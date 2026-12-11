@@ -1,0 +1,8 @@
+# Keep procedural-macro dylibs loadable by the macOS linker/loader.
+# Application release artifacts retain Cargo's normal stripping behavior.
+[profile.release.build-override]
+strip = "none"
+
+# RustCrypto 0.8 requires this flag to use runtime-detected ARM AES intrinsics.
+[target.aarch64-apple-darwin]
+rustflags = ["--cfg", "aes_armv8"]

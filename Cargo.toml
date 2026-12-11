@@ -1,0 +1,84 @@
+[package]
+name = "clipmini"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Local encrypted clipboard history for macOS"
+
+[lib]
+name = "clipmini"
+path = "src/lib.rs"
+
+# The native-owned binary target is auto-discovered from src/main.rs.
+
+[dependencies]
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "std"] }
+getrandom = { version = "0.3", features = ["std"] }
+rusqlite = { version = "0.43", default-features = false }
+
+# Native bindings are macOS-only. The feature list mirrors what the native
+# slice actually uses; default features stay enabled for protocol support.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+global-hotkey = "0.11.0"
+objc2 = { version = "0.6.5", features = ["exception"] }
+objc2-app-kit = { version = "0.3.2", features = [
+    "NSAccessibility",
+    "NSAlert",
+    "NSApplication",
+    "NSBox",
+    "NSButton",
+    "NSClipView",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSGlassEffectView",
+    "NSGraphics",
+    "NSImage",
+    "NSImageView",
+    "NSLayoutAnchor",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSPopUpButton",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSScrollView",
+    "NSSearchField",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSStepper",
+    "NSTabView",
+    "NSTabViewItem",
+    "NSTableCellView",
+    "NSTableColumn",
+    "NSTableRowView",
+    "NSTableView",
+    "NSTextField",
+    "NSTextView",
+    "NSUserInterfaceItemIdentification",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-image-io = "0.3.2"
+objc2-service-management = "0.3.2"
+objc2-vision = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "VNObservation",
+    "VNRecognizeTextRequest",
+    "VNRequest",
+    "VNRequestHandler",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+objc2-security = "0.3.2"

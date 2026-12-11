@@ -1,0 +1,2184 @@
+//! Encrypted, WAL-backed history storage.
+//!
+//! One serialized writer connection handles all mutations. Reads open their
+//! own `query_only` connections so the panel and paste paths never wait on a
+//! capture write. Content and summaries are encrypted with AES-256-GCM;
+//! metadata remains queryable without decrypting bodies.
+
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+};
+
+use crate::crypto;
+use crate::model::{
+    self, constants, Capture, EntryKind, EntrySummary, Representation, Retention, SaveMode,
+    UTI_NS_STRING_PBOARD_TYPE, UTI_PLAIN_TEXT, UTI_UTF16_EXTERNAL_PLAIN_TEXT, UTI_UTF16_PLAIN_TEXT,
+    UTI_UTF8_PLAIN_TEXT,
+};
+use crate::{Error, Result};
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+const BUSY_TIMEOUT_MS: u64 = 5_000;
+const MILLIS_PER_DAY: i64 = 86_400_000;
+const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+
+const SUMMARY_AAD: &[u8] = b"clipmini/entry-summary/v1";
+const REPRESENTATION_AAD: &[u8] = b"clipmini/representation/v1";
+const SEARCH_CANCEL_CHECK_CHARS: usize = 4_096;
+
+const ENTRY_COLUMNS: &[&str] = &[
+    "id",
+    "created_at",
+    "kind",
+    "source_app",
+    "mode",
+    "summary_header",
+    "summary",
+    "size_bytes",
+    "has_text",
+];
+const REPRESENTATION_COLUMNS: &[&str] = &["entry_id", "ord", "uti", "header", "data"];
+
+const SCHEMA_SQL: &str = "\
+CREATE TABLE entries (
+    id INTEGER PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    kind INTEGER NOT NULL,
+    source_app TEXT,
+    mode INTEGER NOT NULL,
+    summary_header BLOB NOT NULL,
+    summary BLOB NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    has_text INTEGER NOT NULL
+);
+CREATE TABLE representations (
+    entry_id INTEGER NOT NULL,
+    ord INTEGER NOT NULL,
+    uti TEXT NOT NULL,
+    header BLOB NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (entry_id, ord)
+);
+";
+
+pub struct History {
+    path: PathBuf,
+    key: [u8; 32],
+    writer: Mutex<Connection>,
+}
+
+impl std::fmt::Debug for History {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("History").field("path", &self.path).finish()
+    }
+}
+
+impl History {
+    /// Opens or creates the history database.
+    ///
+    /// The parent directory must already exist. Existing databases are never
+    /// migrated or rewritten on refusal. A non-empty version-1 database
+    /// verifies `key` against its newest summary before WAL is enabled.
+    pub fn open(path: &Path, key: [u8; 32]) -> Result<Self> {
+        inspect_existing_file(path)?;
+
+        let mut writer = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        writer.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+
+        let version: i64 = writer.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version == 0 {
+            ensure_empty_database(&writer)?;
+            init_schema(&mut writer)?;
+        } else if version == SCHEMA_VERSION {
+            validate_schema(&writer)?;
+            verify_key(&writer, &key)?;
+        } else {
+            return Err(Error::UnsupportedSchemaVersion { found: version });
+        }
+
+        enable_wal(&writer)?;
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            key,
+            writer: Mutex::new(writer),
+        })
+    }
+
+    /// Stores a capture, applying retention in the same transaction.
+    ///
+    /// Returns `Some(id)` for a new retained entry, `None` for an invalidated
+    /// epoch or a consecutive exact duplicate. A capture that cannot be
+    /// retained at all returns `None` without changing the database.
+    pub fn save(
+        &self,
+        capture: Capture,
+        retention: &Retention,
+        expected_epoch: u64,
+        epoch: &AtomicU64,
+    ) -> Result<Option<i64>> {
+        if epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Ok(None);
+        }
+
+        let Capture {
+            created_at,
+            source_app,
+            mode,
+            representations,
+        } = capture;
+
+        let meta = model::inspect_capture(&representations, mode).map_err(Error::InvalidCapture)?;
+
+        let now = model::now_millis();
+        if retention.max_entries == 0 || retention.max_age_days == 0 || retention.max_bytes == 0 {
+            return Ok(None);
+        }
+        if meta.charged_bytes > retention.max_bytes {
+            return Ok(None);
+        }
+        if created_at < age_cutoff(now, retention.max_age_days) {
+            return Ok(None);
+        }
+
+        let mut writer = self.lock_writer()?;
+        if epoch.load(Ordering::SeqCst) != expected_epoch {
+            return Ok(None);
+        }
+
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if let Some(existing_id) = latest_duplicate(
+            &tx,
+            &self.key,
+            source_app.as_deref(),
+            mode,
+            meta.kind,
+            &representations,
+        )? {
+            tx.execute(
+                "UPDATE entries SET created_at = MAX(created_at, ?1) WHERE id = ?2",
+                params![created_at, existing_id],
+            )?;
+            prune_tx(&tx, retention, now)?;
+
+            if epoch.load(Ordering::SeqCst) != expected_epoch {
+                tx.rollback()?;
+                return Ok(None);
+            }
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let kind_code = meta.kind.code();
+        let mode_code = mode.code();
+        let size_bytes = i64::try_from(meta.charged_bytes)
+            .map_err(|_| Error::InvalidCapture("capture exceeds storage limits"))?;
+        let has_text = if meta.has_text { 1i64 } else { 0i64 };
+        let sealed_summary = crypto::seal(&self.key, SUMMARY_AAD, meta.summary.into_bytes())?;
+
+        tx.execute(
+            "INSERT INTO entries
+                (created_at, kind, source_app, mode, summary_header, summary, size_bytes, has_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                created_at,
+                kind_code,
+                source_app.as_deref(),
+                mode_code,
+                sealed_summary.header.as_slice(),
+                sealed_summary.ciphertext.as_slice(),
+                size_bytes,
+                has_text,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+
+        for (ord, mut rep) in representations.into_iter().enumerate() {
+            let ord = i64::try_from(ord)
+                .map_err(|_| Error::InvalidCapture("too many representations"))?;
+            let sealed =
+                crypto::seal(&self.key, REPRESENTATION_AAD, std::mem::take(&mut rep.data))?;
+            tx.execute(
+                "INSERT INTO representations (entry_id, ord, uti, header, data)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    id,
+                    ord,
+                    rep.uti,
+                    sealed.header.as_slice(),
+                    sealed.ciphertext.as_slice(),
+                ],
+            )?;
+        }
+
+        prune_tx(&tx, retention, now)?;
+        let retained = entry_exists(&tx, id)?;
+
+        if epoch.load(Ordering::SeqCst) != expected_epoch {
+            tx.rollback()?;
+            return Ok(None);
+        }
+        tx.commit()?;
+
+        Ok(if retained { Some(id) } else { None })
+    }
+
+    /// Newest-first metadata, decrypting only the bounded summary column.
+    pub fn summaries(&self, limit: usize, offset: usize) -> Result<Vec<EntrySummary>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let conn = self.reader()?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at, source_app, kind, mode,
+                    summary_header, summary, size_bytes, has_text
+             FROM entries ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+        )?;
+        let mut rows = stmt.query(params![limit, offset])?;
+
+        let mut summaries = Vec::new();
+        while let Some(row) = rows.next()? {
+            summaries.push(entry_summary_from_row(row, &self.key)?);
+        }
+        Ok(summaries)
+    }
+
+    /// Returns whether an entry is still present without decrypting its body.
+    pub fn exists(&self, id: i64) -> Result<bool> {
+        let conn = self.reader()?;
+        let found = conn
+            .query_row("SELECT 1 FROM entries WHERE id = ?1", params![id], |_row| {
+                Ok(())
+            })
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Searches metadata and full plain-text representations.
+    ///
+    /// Entries are visited newest first; only `limit` completed matches are
+    /// returned. `None` means the supplied cancellation check went false.
+    /// Bodies are decrypted and scanned one at a time; results never carry
+    /// payloads.
+    pub fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        mut is_current: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<EntrySummary>>> {
+        if !is_current() {
+            return Ok(None);
+        }
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if query.is_empty() {
+            let rows = self.summaries(limit, 0)?;
+            return Ok(if is_current() { Some(rows) } else { None });
+        }
+
+        let mut matcher = SearchMatcher::new(query);
+        let conn = self.reader()?;
+        if !is_current() {
+            return Ok(None);
+        }
+
+        let mut entries_stmt = conn.prepare(
+            "SELECT id, created_at, source_app, kind, mode,
+                    summary_header, summary, size_bytes, has_text
+             FROM entries ORDER BY id DESC",
+        )?;
+        let mut representations_stmt = conn.prepare(
+            "SELECT uti, header, data FROM representations
+             WHERE entry_id = ?1 AND uti IN (?2, ?3, ?4, ?5, ?6)
+             ORDER BY ord",
+        )?;
+        let mut entries = entries_stmt.query([])?;
+        let mut results = Vec::new();
+
+        while let Some(row) = entries.next()? {
+            if !is_current() {
+                return Ok(None);
+            }
+            let summary = entry_summary_from_row(row, &self.key)?;
+            if !is_current() {
+                return Ok(None);
+            }
+
+            let matched = match metadata_matches(&summary, &mut matcher, &mut is_current) {
+                Some(matched) => matched,
+                None => return Ok(None),
+            };
+            let matched = if matched {
+                true
+            } else if summary.has_text {
+                let mut representations = representations_stmt.query(params![
+                    summary.id,
+                    UTI_UTF8_PLAIN_TEXT,
+                    UTI_UTF16_PLAIN_TEXT,
+                    UTI_UTF16_EXTERNAL_PLAIN_TEXT,
+                    UTI_PLAIN_TEXT,
+                    UTI_NS_STRING_PBOARD_TYPE,
+                ])?;
+                let mut found = false;
+                while let Some(row) = representations.next()? {
+                    if !is_current() {
+                        return Ok(None);
+                    }
+                    let uti: String = row.get(0)?;
+                    let header: Vec<u8> = row.get(1)?;
+                    let data: Vec<u8> = row.get(2)?;
+                    let data = crypto::open(&self.key, REPRESENTATION_AAD, &header, data);
+                    if !is_current() {
+                        return Ok(None);
+                    }
+                    let data = data?;
+                    match representation_matches(&data, &uti, &mut matcher, &mut is_current) {
+                        Some(true) => {
+                            found = true;
+                            break;
+                        }
+                        Some(false) => {}
+                        None => return Ok(None),
+                    }
+                }
+                found
+            } else {
+                false
+            };
+
+            if matched {
+                if !is_current() {
+                    return Ok(None);
+                }
+                results.push(summary);
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        if !is_current() {
+            return Ok(None);
+        }
+        Ok(Some(results))
+    }
+
+    /// Loads and decrypts a complete capture.
+    ///
+    /// Both statements run in one read transaction so a concurrent delete
+    /// cannot yield an entry with a partial representation list.
+    pub fn load(&self, id: i64) -> Result<Option<Capture>> {
+        let mut conn = self.reader()?;
+        let tx = conn.transaction()?;
+        let entry: Option<(i64, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT created_at, source_app, mode FROM entries WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((created_at, source_app, mode)) = entry else {
+            return Ok(None);
+        };
+        let mode = SaveMode::from_code(mode).ok_or(Error::Corrupt("invalid save mode"))?;
+
+        let mut stmt = tx.prepare(
+            "SELECT uti, header, data FROM representations
+             WHERE entry_id = ?1 ORDER BY ord",
+        )?;
+        let rows = stmt.query_map(params![id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+
+        let mut representations = Vec::new();
+        for row in rows {
+            let (uti, header, data) = row?;
+            let data = crypto::open(&self.key, REPRESENTATION_AAD, &header, data)?;
+            representations.push(Representation { uti, data });
+        }
+        if representations.is_empty() {
+            return Err(Error::Corrupt("entry has no representations"));
+        }
+        drop(stmt);
+        tx.commit()?;
+
+        Ok(Some(Capture {
+            created_at,
+            source_app,
+            mode,
+            representations,
+        }))
+    }
+
+    pub fn delete(&self, id: i64) -> Result<()> {
+        let mut writer = self.lock_writer()?;
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        delete_entry(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        let mut writer = self.lock_writer()?;
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        delete_all(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn prune(&self, retention: &Retention) -> Result<()> {
+        let mut writer = self.lock_writer()?;
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        prune_tx(&tx, retention, model::now_millis())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_source(&self, source_app: &str) -> Result<()> {
+        let mut writer = self.lock_writer()?;
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM representations WHERE entry_id IN
+                (SELECT id FROM entries WHERE source_app = ?1)",
+            params![source_app],
+        )?;
+        tx.execute(
+            "DELETE FROM entries WHERE source_app = ?1",
+            params![source_app],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn usage(&self) -> Result<(usize, u64)> {
+        let conn = self.reader()?;
+        let (count, bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM entries",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let count = usize::try_from(count).map_err(|_| Error::Corrupt("negative entry count"))?;
+        let bytes = u64::try_from(bytes).map_err(|_| Error::Corrupt("negative history size"))?;
+        Ok((count, bytes))
+    }
+
+    fn lock_writer(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.writer
+            .lock()
+            .map_err(|_| Error::Corrupt("history writer lock poisoned"))
+    }
+
+    fn reader(&self) -> Result<Connection> {
+        // READ_WRITE (without CREATE) lets SQLite attach the WAL shared memory
+        // even when this is the first connection in the process. query_only
+        // makes content writes impossible on read paths.
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        Ok(conn)
+    }
+}
+
+fn inspect_existing_file(path: &Path) -> Result<()> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_file() {
+                return Err(Error::Io(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "history path is not a regular file",
+                )));
+            }
+            if metadata.len() == 0 {
+                return Ok(());
+            }
+
+            let mut file = File::open(path)?;
+            let mut header = [0u8; 100];
+            match file.read_exact(&mut header) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+                    return Err(Error::ForeignDatabase);
+                }
+                Err(error) => return Err(Error::Io(error)),
+            }
+            if &header[..16] != SQLITE_MAGIC {
+                return Err(Error::ForeignDatabase);
+            }
+
+            let version = i64::from(u32::from_be_bytes([
+                header[60], header[61], header[62], header[63],
+            ]));
+            if version != SCHEMA_VERSION && version != 0 {
+                return Err(Error::UnsupportedSchemaVersion { found: version });
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+fn ensure_empty_database(conn: &Connection) -> Result<()> {
+    let objects: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_autoindex_%'",
+        [],
+        |row| row.get(0),
+    )?;
+    if objects != 0 {
+        return Err(Error::ForeignDatabase);
+    }
+    Ok(())
+}
+
+fn init_schema(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(SCHEMA_SQL)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn validate_schema(conn: &Connection) -> Result<()> {
+    let objects: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT type, name FROM sqlite_schema
+             WHERE name NOT LIKE 'sqlite_autoindex_%' ORDER BY type, name",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    if objects.len() != 2
+        || objects[0].0 != "table"
+        || objects[0].1 != "entries"
+        || objects[1].0 != "table"
+        || objects[1].1 != "representations"
+    {
+        return Err(Error::Corrupt("unexpected database schema"));
+    }
+
+    validate_columns(conn, "entries", ENTRY_COLUMNS)?;
+    validate_columns(conn, "representations", REPRESENTATION_COLUMNS)?;
+    Ok(())
+}
+
+fn validate_columns(conn: &Connection, table: &str, expected: &[&str]) -> Result<()> {
+    let columns: Vec<String> = {
+        let sql = format!("PRAGMA table_info({table})");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    if columns.len() != expected.len()
+        || columns
+            .iter()
+            .zip(expected)
+            .any(|(actual, wanted)| actual.as_str() != *wanted)
+    {
+        return Err(Error::Corrupt("unexpected table columns"));
+    }
+    Ok(())
+}
+
+fn verify_key(conn: &Connection, key: &[u8; 32]) -> Result<()> {
+    let sample: Option<(Vec<u8>, Vec<u8>)> = conn
+        .query_row(
+            "SELECT summary_header, summary FROM entries ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((header, summary)) = sample {
+        decrypt_summary(key, &header, summary)?;
+    }
+    Ok(())
+}
+
+fn enable_wal(conn: &Connection) -> Result<()> {
+    let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(Error::Corrupt("could not enable WAL journal mode"));
+    }
+    Ok(())
+}
+
+fn decrypt_summary(key: &[u8; 32], header: &[u8], ciphertext: Vec<u8>) -> Result<String> {
+    if ciphertext.len() > constants::SUMMARY_PREFIX_BYTES {
+        return Err(Error::Corrupt("summary exceeds its bound"));
+    }
+    let plaintext = crypto::open(key, SUMMARY_AAD, header, ciphertext)?;
+    if plaintext.len() > constants::SUMMARY_PREFIX_BYTES {
+        return Err(Error::Corrupt("summary exceeds its bound"));
+    }
+    String::from_utf8(plaintext).map_err(|_| Error::Corrupt("summary is not valid UTF-8"))
+}
+
+fn entry_summary_from_row(row: &Row<'_>, key: &[u8; 32]) -> Result<EntrySummary> {
+    let id: i64 = row.get(0)?;
+    let created_at: i64 = row.get(1)?;
+    let source_app: Option<String> = row.get(2)?;
+    let kind: i64 = row.get(3)?;
+    let mode: i64 = row.get(4)?;
+    let header: Vec<u8> = row.get(5)?;
+    let summary: Vec<u8> = row.get(6)?;
+    let size_bytes: i64 = row.get(7)?;
+    let has_text: i64 = row.get(8)?;
+
+    let kind = EntryKind::from_code(kind).ok_or(Error::Corrupt("invalid entry kind"))?;
+    let mode = SaveMode::from_code(mode).ok_or(Error::Corrupt("invalid save mode"))?;
+    let size_bytes =
+        u64::try_from(size_bytes).map_err(|_| Error::Corrupt("negative entry size"))?;
+    let has_text = match has_text {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::Corrupt("invalid has_text flag")),
+    };
+    let summary = decrypt_summary(key, &header, summary)?;
+
+    Ok(EntrySummary {
+        id,
+        created_at,
+        source_app,
+        kind,
+        mode,
+        summary,
+        size_bytes,
+        has_text,
+    })
+}
+
+struct SearchMatcher {
+    needle: Vec<char>,
+    failure: Vec<usize>,
+    state: usize,
+}
+
+impl SearchMatcher {
+    fn new(query: &str) -> Self {
+        let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        let mut failure = vec![0usize; needle.len()];
+        let mut matched = 0usize;
+        for index in 1..needle.len() {
+            while matched > 0 && needle[index] != needle[matched] {
+                matched = failure[matched - 1];
+            }
+            if needle[index] == needle[matched] {
+                matched += 1;
+            }
+            failure[index] = matched;
+        }
+        Self {
+            needle,
+            failure,
+            state: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.state = 0;
+    }
+
+    fn push(&mut self, ch: char) -> bool {
+        for lower in ch.to_lowercase() {
+            if self.push_lowercase(lower) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn push_lowercase(&mut self, ch: char) -> bool {
+        while self.state > 0 && self.needle[self.state] != ch {
+            self.state = self.failure[self.state - 1];
+        }
+        if self.needle[self.state] == ch {
+            self.state += 1;
+        }
+        if self.state == self.needle.len() {
+            self.state = self.failure[self.state - 1];
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn scan_chars<I, F>(chars: I, matcher: &mut SearchMatcher, is_current: &mut F) -> Option<bool>
+where
+    I: Iterator<Item = char>,
+    F: FnMut() -> bool,
+{
+    let mut since_check = 0usize;
+    for ch in chars {
+        if matcher.push(ch) {
+            return Some(true);
+        }
+        since_check += 1;
+        if since_check >= SEARCH_CANCEL_CHECK_CHARS {
+            since_check = 0;
+            if !is_current() {
+                return None;
+            }
+        }
+    }
+    Some(false)
+}
+
+fn metadata_matches<F>(
+    summary: &EntrySummary,
+    matcher: &mut SearchMatcher,
+    is_current: &mut F,
+) -> Option<bool>
+where
+    F: FnMut() -> bool,
+{
+    matcher.reset();
+    if scan_chars(summary.summary.chars(), matcher, is_current)? {
+        return Some(true);
+    }
+    if let Some(source_app) = summary.source_app.as_deref() {
+        matcher.reset();
+        if scan_chars(source_app.chars(), matcher, is_current)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn representation_matches<F>(
+    data: &[u8],
+    uti: &str,
+    matcher: &mut SearchMatcher,
+    is_current: &mut F,
+) -> Option<bool>
+where
+    F: FnMut() -> bool,
+{
+    matcher.reset();
+    if let Some(default_big_endian) = model::utf16_default_big_endian(uti) {
+        let (body, big_endian) = model::utf16_byte_order(data, default_big_endian);
+        let units = body.chunks_exact(2).map(|pair| {
+            if big_endian {
+                u16::from_be_bytes([pair[0], pair[1]])
+            } else {
+                u16::from_le_bytes([pair[0], pair[1]])
+            }
+        });
+        let chars =
+            char::decode_utf16(units).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER));
+        scan_chars(chars, matcher, is_current)
+    } else {
+        let text = match std::str::from_utf8(data) {
+            Ok(text) => text,
+            Err(error) => std::str::from_utf8(&data[..error.valid_up_to()]).unwrap_or(""),
+        };
+        scan_chars(text.chars(), matcher, is_current)
+    }
+}
+
+fn age_cutoff(now_ms: i64, max_age_days: u32) -> i64 {
+    let age_ms = i64::from(max_age_days).saturating_mul(MILLIS_PER_DAY);
+    now_ms.saturating_sub(age_ms)
+}
+
+fn latest_duplicate(
+    tx: &Transaction<'_>,
+    key: &[u8; 32],
+    source_app: Option<&str>,
+    mode: SaveMode,
+    kind: EntryKind,
+    representations: &[Representation],
+) -> Result<Option<i64>> {
+    let latest: Option<(i64, i64, Option<String>, i64)> = tx
+        .query_row(
+            "SELECT id, kind, source_app, mode FROM entries ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+
+    let Some((id, latest_kind, latest_source, latest_mode)) = latest else {
+        return Ok(None);
+    };
+    if latest_kind != kind.code()
+        || latest_mode != mode.code()
+        || latest_source.as_deref() != source_app
+    {
+        return Ok(None);
+    }
+
+    let metadata: Vec<(String, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT uti, LENGTH(data) FROM representations
+             WHERE entry_id = ?1 ORDER BY ord",
+        )?;
+        let rows = stmt.query_map(params![id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    if metadata.len() != representations.len() {
+        return Ok(None);
+    }
+    for ((uti, len), rep) in metadata.iter().zip(representations) {
+        let len =
+            usize::try_from(*len).map_err(|_| Error::Corrupt("negative representation size"))?;
+        if uti.as_str() != rep.uti.as_str() || len != rep.data.len() {
+            return Ok(None);
+        }
+    }
+
+    let mut stmt = tx.prepare(
+        "SELECT uti, header, data FROM representations
+         WHERE entry_id = ?1 ORDER BY ord",
+    )?;
+    let mut rows = stmt.query(params![id])?;
+    let mut index = 0usize;
+    while let Some(row) = rows.next()? {
+        let uti: String = row.get(0)?;
+        let header: Vec<u8> = row.get(1)?;
+        let data: Vec<u8> = row.get(2)?;
+        let rep = representations
+            .get(index)
+            .ok_or(Error::Corrupt("representation count changed"))?;
+        if uti != rep.uti {
+            return Ok(None);
+        }
+        let plaintext = crypto::open(key, REPRESENTATION_AAD, &header, data)?;
+        if plaintext != rep.data {
+            return Ok(None);
+        }
+        index += 1;
+    }
+    if index != representations.len() {
+        return Ok(None);
+    }
+
+    Ok(Some(id))
+}
+
+fn entry_exists(tx: &Transaction<'_>, id: i64) -> Result<bool> {
+    let exists: Option<i64> = tx
+        .query_row("SELECT 1 FROM entries WHERE id = ?1", params![id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+fn delete_entry(tx: &Transaction<'_>, id: i64) -> Result<()> {
+    tx.execute(
+        "DELETE FROM representations WHERE entry_id = ?1",
+        params![id],
+    )?;
+    tx.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+fn delete_all(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute("DELETE FROM representations", [])?;
+    tx.execute("DELETE FROM entries", [])?;
+    Ok(())
+}
+
+fn prune_tx(tx: &Transaction<'_>, retention: &Retention, now_ms: i64) -> Result<()> {
+    if retention.max_age_days == 0 || retention.max_entries == 0 || retention.max_bytes == 0 {
+        delete_all(tx)?;
+        return Ok(());
+    }
+
+    let cutoff = age_cutoff(now_ms, retention.max_age_days);
+    tx.execute(
+        "DELETE FROM representations WHERE entry_id IN
+            (SELECT id FROM entries WHERE created_at < ?1)",
+        params![cutoff],
+    )?;
+    tx.execute("DELETE FROM entries WHERE created_at < ?1", params![cutoff])?;
+
+    let keep = i64::try_from(retention.max_entries).unwrap_or(i64::MAX);
+    tx.execute(
+        "DELETE FROM representations WHERE entry_id IN
+            (SELECT id FROM entries ORDER BY id DESC LIMIT -1 OFFSET ?1)",
+        params![keep],
+    )?;
+    tx.execute(
+        "DELETE FROM entries WHERE id IN
+            (SELECT id FROM entries ORDER BY id DESC LIMIT -1 OFFSET ?1)",
+        params![keep],
+    )?;
+
+    let max_bytes = i64::try_from(retention.max_bytes).unwrap_or(i64::MAX);
+    let total: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(size_bytes), 0) FROM entries",
+        [],
+        |row| row.get(0),
+    )?;
+    if total < 0 {
+        return Err(Error::Corrupt("negative history size"));
+    }
+    if total <= max_bytes {
+        return Ok(());
+    }
+
+    let entries: Vec<(i64, i64)> = {
+        let mut stmt = tx.prepare("SELECT id, size_bytes FROM entries ORDER BY id DESC")?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut running: i64 = 0;
+    let mut keep_count = 0usize;
+    for (index, (_, size)) in entries.iter().enumerate() {
+        if *size < 0 {
+            return Err(Error::Corrupt("negative entry size"));
+        }
+        match running.checked_add(*size) {
+            Some(next) if next <= max_bytes => {
+                running = next;
+                keep_count = index + 1;
+            }
+            _ => break,
+        }
+    }
+
+    for (id, _) in &entries[keep_count..] {
+        delete_entry(tx, *id)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{
+        UTI_HTML, UTI_PNG, UTI_UTF16_EXTERNAL_PLAIN_TEXT, UTI_UTF16_PLAIN_TEXT, UTI_UTF8_PLAIN_TEXT,
+    };
+    use rusqlite::params;
+    use std::fs;
+
+    struct TempDb {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TempDb {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "clipmini-history-test-{}-{next}",
+                std::process::id()
+            ));
+            fs::remove_dir_all(&dir).ok();
+            fs::create_dir_all(&dir).expect("create temp history dir");
+            let path = dir.join("history.db");
+            Self { dir, path }
+        }
+
+        fn open(&self) -> History {
+            History::open(&self.path, [0x5A; 32]).expect("open history")
+        }
+
+        fn raw(&self) -> Connection {
+            Connection::open(&self.path).expect("open raw history")
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    fn rep(uti: &str, data: Vec<u8>) -> Representation {
+        Representation {
+            uti: uti.to_owned(),
+            data,
+        }
+    }
+
+    fn capture(
+        created_at: i64,
+        source_app: Option<&str>,
+        mode: SaveMode,
+        representations: Vec<Representation>,
+    ) -> Capture {
+        Capture {
+            created_at,
+            source_app: source_app.map(ToOwned::to_owned),
+            mode,
+            representations,
+        }
+    }
+
+    fn prune_at(history: &History, retention: &Retention, now_ms: i64) {
+        let mut writer = history.lock_writer().expect("lock writer");
+        let tx = writer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("begin prune");
+        prune_tx(&tx, retention, now_ms).expect("prune");
+        tx.commit().expect("commit prune");
+    }
+
+    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    #[test]
+    fn history_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<History>();
+    }
+
+    #[test]
+    fn round_trip_preserves_bytes_across_modes_and_representations() {
+        let db = TempDb::new();
+        let history = db.open();
+        let retention = Retention::default();
+        let epoch = std::sync::atomic::AtomicU64::new(1);
+        let now = crate::model::now_millis();
+
+        let utf8_text = "标题\t值\n中文 😀 \"quoted\"".as_bytes().to_vec();
+        let html = b"<b>rich</b>".to_vec();
+        let rich_id = history
+            .save(
+                capture(
+                    now,
+                    Some("com.apple.TextEdit"),
+                    SaveMode::Standard,
+                    vec![
+                        rep(UTI_UTF8_PLAIN_TEXT, utf8_text.clone()),
+                        rep(UTI_HTML, html.clone()),
+                    ],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save rich")
+            .expect("rich id");
+
+        let long_text: String = "ab".repeat(5_000);
+        let table_id = history
+            .save(
+                capture(
+                    now + 1,
+                    None,
+                    SaveMode::TableText,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, long_text.as_bytes().to_vec())],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save table")
+            .expect("table id");
+
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "折行\t表".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let text_id = history
+            .save(
+                capture(
+                    now + 2,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF16_PLAIN_TEXT, utf16.clone())],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save utf16")
+            .expect("utf16 id");
+
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let image_id = history
+            .save(
+                capture(
+                    now + 3,
+                    None,
+                    SaveMode::Standard,
+                    vec![rep(UTI_PNG, png.clone())],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save image")
+            .expect("image id");
+
+        let rich = history.load(rich_id).expect("load").expect("rich exists");
+        assert_eq!(rich.mode, SaveMode::Standard);
+        assert_eq!(rich.created_at, now);
+        assert_eq!(rich.source_app.as_deref(), Some("com.apple.TextEdit"));
+        assert_eq!(rich.representations.len(), 2);
+        assert_eq!(rich.representations[0].uti, UTI_UTF8_PLAIN_TEXT);
+        assert_eq!(rich.representations[0].data, utf8_text);
+        assert_eq!(rich.representations[1].uti, UTI_HTML);
+        assert_eq!(rich.representations[1].data, html);
+
+        let table = history.load(table_id).expect("load").expect("table");
+        assert_eq!(table.mode, SaveMode::TableText);
+        assert_eq!(
+            table.representations[0].data.as_slice(),
+            long_text.as_bytes()
+        );
+
+        let text = history.load(text_id).expect("load").expect("text");
+        assert_eq!(text.mode, SaveMode::TextOnly);
+        assert_eq!(text.representations[0].data, utf16);
+
+        let image = history.load(image_id).expect("load").expect("image");
+        assert_eq!(image.representations[0].data, png);
+
+        let summaries = history.summaries(10, 0).expect("summaries");
+        assert_eq!(summaries.len(), 4);
+        assert_eq!(summaries[0].id, image_id);
+        assert_eq!(summaries[0].kind, EntryKind::Image);
+        assert!(!summaries[0].has_text);
+        assert_eq!(summaries[0].summary, "");
+        assert_eq!(summaries[0].size_bytes, png.len() as u64);
+
+        assert_eq!(summaries[1].id, text_id);
+        assert_eq!(summaries[1].kind, EntryKind::Text);
+        assert!(summaries[1].has_text);
+        assert_eq!(summaries[1].summary, "折行\t表");
+        assert_eq!(
+            summaries[1].size_bytes,
+            (utf16.len() + summaries[1].summary.len()) as u64
+        );
+
+        assert_eq!(summaries[2].id, table_id);
+        assert_eq!(summaries[2].kind, EntryKind::Text);
+        assert_eq!(
+            summaries[2].summary.chars().count(),
+            crate::constants::SUMMARY_MAX_CHARS
+        );
+        assert_eq!(
+            summaries[2].summary,
+            &long_text[..crate::constants::SUMMARY_MAX_CHARS]
+        );
+        assert_eq!(
+            summaries[2].size_bytes,
+            (long_text.len() + summaries[2].summary.len()) as u64
+        );
+
+        assert_eq!(summaries[3].id, rich_id);
+        assert_eq!(summaries[3].kind, EntryKind::RichText);
+        assert!(summaries[3].has_text);
+        assert_eq!(
+            summaries[3].summary,
+            std::str::from_utf8(&utf8_text).expect("utf8")
+        );
+        assert_eq!(
+            summaries[3].size_bytes,
+            (utf8_text.len() + html.len() + summaries[3].summary.len()) as u64
+        );
+
+        let page = history.summaries(2, 1).expect("page");
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].id, text_id);
+        assert_eq!(page[1].id, table_id);
+        assert!(history.summaries(0, 0).expect("empty").is_empty());
+
+        let (count, bytes) = history.usage().expect("usage");
+        assert_eq!(count, 4);
+        assert_eq!(
+            bytes,
+            summaries.iter().map(|item| item.size_bytes).sum::<u64>()
+        );
+    }
+
+    #[test]
+    fn merges_only_consecutive_exact_duplicates() {
+        let db = TempDb::new();
+        let history = db.open();
+        let retention = Retention::default();
+        let epoch = std::sync::atomic::AtomicU64::new(1);
+        let now = crate::model::now_millis();
+
+        let sample = |created_at, source: Option<&str>| {
+            capture(
+                created_at,
+                source,
+                SaveMode::TableText,
+                vec![rep(UTI_UTF8_PLAIN_TEXT, b"same\ttext".to_vec())],
+            )
+        };
+
+        let first = history
+            .save(sample(now, Some("com.apple.Excel")), &retention, 1, &epoch)
+            .expect("first save")
+            .expect("first id");
+        assert_eq!(
+            history
+                .save(
+                    sample(now + 5_000, Some("com.apple.Excel")),
+                    &retention,
+                    1,
+                    &epoch
+                )
+                .expect("duplicate save"),
+            None
+        );
+
+        let summaries = history.summaries(10, 0).expect("summaries");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, first);
+        assert_eq!(summaries[0].created_at, now + 5_000);
+        assert_eq!(
+            history
+                .load(first)
+                .expect("load")
+                .expect("exists")
+                .representations[0]
+                .data
+                .as_slice(),
+            b"same\ttext".as_slice()
+        );
+
+        assert!(history
+            .save(
+                sample(now + 6_000, Some("com.apple.Safari")),
+                &retention,
+                1,
+                &epoch
+            )
+            .expect("different source")
+            .is_some());
+
+        let different = capture(
+            now + 7_000,
+            Some("com.apple.Excel"),
+            SaveMode::TableText,
+            vec![rep(UTI_UTF8_PLAIN_TEXT, b"other".to_vec())],
+        );
+        history
+            .save(different, &retention, 1, &epoch)
+            .expect("different content")
+            .expect("different id");
+
+        assert!(history
+            .save(
+                sample(now + 8_000, Some("com.apple.Excel")),
+                &retention,
+                1,
+                &epoch
+            )
+            .expect("non-consecutive duplicate")
+            .is_some());
+        assert_eq!(history.usage().expect("usage").0, 4);
+
+        let raw = db.raw();
+        let representation_rows: i64 = raw
+            .query_row("SELECT COUNT(*) FROM representations", [], |row| row.get(0))
+            .expect("count representations");
+        assert_eq!(representation_rows, 4);
+    }
+
+    #[test]
+    fn enforces_capture_budgets_at_exact_boundaries() {
+        let db = TempDb::new();
+        let history = db.open();
+        let epoch = std::sync::atomic::AtomicU64::new(1);
+        let retention = Retention {
+            max_entries: 10,
+            max_age_days: 7,
+            max_bytes: 1 << 30,
+        };
+        let now = crate::model::now_millis();
+        let text_limit = usize::try_from(crate::constants::MAX_TEXT_CAPTURE_BYTES)
+            .expect("text budget fits usize");
+        let standard_limit = usize::try_from(crate::constants::MAX_STANDARD_CAPTURE_BYTES)
+            .expect("standard budget fits usize");
+
+        let below = capture(
+            now,
+            None,
+            SaveMode::TextOnly,
+            vec![rep(UTI_UTF8_PLAIN_TEXT, vec![b'a'; text_limit - 1])],
+        );
+        assert!(history
+            .save(below, &retention, 1, &epoch)
+            .expect("below text budget")
+            .is_some());
+
+        let at = capture(
+            now + 1,
+            None,
+            SaveMode::TextOnly,
+            vec![rep(UTI_UTF8_PLAIN_TEXT, vec![b'a'; text_limit])],
+        );
+        assert!(history
+            .save(at, &retention, 1, &epoch)
+            .expect("at text budget")
+            .is_some());
+
+        let count_before = history.usage().expect("usage").0;
+        let above = capture(
+            now + 2,
+            None,
+            SaveMode::TextOnly,
+            vec![rep(UTI_UTF8_PLAIN_TEXT, vec![b'a'; text_limit + 1])],
+        );
+        let error = history
+            .save(above, &retention, 1, &epoch)
+            .expect_err("over text budget");
+        assert!(matches!(error, Error::InvalidCapture(_)));
+        assert_eq!(history.usage().expect("usage").0, count_before);
+
+        let half_a = standard_limit / 2;
+        let half_b = standard_limit - half_a;
+        let combined_below = capture(
+            now + 3,
+            None,
+            SaveMode::Standard,
+            vec![
+                rep(UTI_UTF8_PLAIN_TEXT, vec![b'a'; half_a]),
+                rep(UTI_HTML, vec![b'b'; half_b - 1]),
+            ],
+        );
+        let combined_id = history
+            .save(combined_below, &retention, 1, &epoch)
+            .expect("below standard budget")
+            .expect("combined id");
+        let combined_summaries = history.summaries(1, 0).expect("summary");
+        let combined_summary = &combined_summaries[0];
+        assert_eq!(combined_summary.id, combined_id);
+        assert_eq!(combined_summary.kind, EntryKind::RichText);
+        assert!(combined_summary.has_text);
+
+        let combined_at = capture(
+            now + 4,
+            None,
+            SaveMode::Standard,
+            vec![
+                rep(UTI_UTF8_PLAIN_TEXT, vec![b'a'; half_a]),
+                rep(UTI_HTML, vec![b'b'; half_b]),
+            ],
+        );
+        assert!(history
+            .save(combined_at, &retention, 1, &epoch)
+            .expect("at standard budget")
+            .is_some());
+
+        let count_before = history.usage().expect("usage").0;
+        let combined_above = capture(
+            now + 5,
+            None,
+            SaveMode::Standard,
+            vec![
+                rep(UTI_UTF8_PLAIN_TEXT, vec![b'a'; half_a]),
+                rep(UTI_HTML, vec![b'b'; half_b + 1]),
+            ],
+        );
+        let error = history
+            .save(combined_above, &retention, 1, &epoch)
+            .expect_err("over standard budget");
+        assert!(matches!(error, Error::InvalidCapture(_)));
+        assert_eq!(history.usage().expect("usage").0, count_before);
+    }
+
+    #[test]
+    fn retention_count_and_bytes_use_exact_boundaries() {
+        let db = TempDb::new();
+        let history = db.open();
+        let epoch = std::sync::atomic::AtomicU64::new(1);
+        let setup = Retention {
+            max_entries: 10,
+            max_age_days: 100_000,
+            max_bytes: 1 << 30,
+        };
+        let now = crate::model::now_millis();
+        let mut ids = Vec::new();
+        for (index, len) in [10usize, 20, 30].into_iter().enumerate() {
+            let value = u8::try_from(index).expect("small index") + b'a';
+            let id = history
+                .save(
+                    capture(
+                        now + i64::try_from(index).expect("small index"),
+                        None,
+                        SaveMode::TextOnly,
+                        vec![rep(UTI_UTF8_PLAIN_TEXT, vec![value; len])],
+                    ),
+                    &setup,
+                    1,
+                    &epoch,
+                )
+                .expect("setup save")
+                .expect("setup id");
+            ids.push(id);
+        }
+
+        let sizes: Vec<u64> = history
+            .summaries(10, 0)
+            .expect("summaries")
+            .iter()
+            .map(|item| item.size_bytes)
+            .collect();
+        assert_eq!(sizes, vec![60, 40, 20]);
+
+        prune_at(
+            &history,
+            &Retention {
+                max_entries: 3,
+                max_age_days: 7,
+                max_bytes: u64::MAX,
+            },
+            now,
+        );
+        assert_eq!(history.usage().expect("usage").0, 3);
+
+        prune_at(
+            &history,
+            &Retention {
+                max_entries: 4,
+                max_age_days: 7,
+                max_bytes: u64::MAX,
+            },
+            now,
+        );
+        assert_eq!(history.usage().expect("usage").0, 3);
+
+        prune_at(
+            &history,
+            &Retention {
+                max_entries: 2,
+                max_age_days: 7,
+                max_bytes: u64::MAX,
+            },
+            now,
+        );
+        assert_eq!(history.usage().expect("usage").0, 2);
+        let remaining = history.summaries(10, 0).expect("summaries");
+        assert_eq!(remaining[0].id, ids[2]);
+        assert_eq!(remaining[1].id, ids[1]);
+
+        let byte_db = TempDb::new();
+        let byte_history = byte_db.open();
+        let mut byte_ids = Vec::new();
+        for (index, len) in [10usize, 20, 30].into_iter().enumerate() {
+            let value = u8::try_from(index).expect("small index") + b'a';
+            let id = byte_history
+                .save(
+                    capture(
+                        now + i64::try_from(index).expect("small index"),
+                        None,
+                        SaveMode::TextOnly,
+                        vec![rep(UTI_UTF8_PLAIN_TEXT, vec![value; len])],
+                    ),
+                    &setup,
+                    1,
+                    &epoch,
+                )
+                .expect("setup save")
+                .expect("setup id");
+            byte_ids.push(id);
+        }
+
+        prune_at(
+            &byte_history,
+            &Retention {
+                max_entries: 10,
+                max_age_days: 7,
+                max_bytes: 120,
+            },
+            now,
+        );
+        assert_eq!(byte_history.usage().expect("usage").0, 3);
+
+        prune_at(
+            &byte_history,
+            &Retention {
+                max_entries: 10,
+                max_age_days: 7,
+                max_bytes: 100,
+            },
+            now,
+        );
+        assert_eq!(byte_history.usage().expect("usage").0, 2);
+        assert!(byte_history.load(byte_ids[0]).expect("load").is_none());
+
+        prune_at(
+            &byte_history,
+            &Retention {
+                max_entries: 10,
+                max_age_days: 7,
+                max_bytes: 99,
+            },
+            now,
+        );
+        assert_eq!(byte_history.usage().expect("usage").0, 1);
+        assert!(byte_history.load(byte_ids[1]).expect("load").is_none());
+        assert!(byte_history.load(byte_ids[2]).expect("load").is_some());
+    }
+
+    #[test]
+    fn retention_age_uses_a_strict_cutoff() {
+        let db = TempDb::new();
+        let history = db.open();
+        let epoch = std::sync::atomic::AtomicU64::new(1);
+        let setup = Retention {
+            max_entries: 10,
+            max_age_days: 100_000,
+            max_bytes: u64::MAX,
+        };
+        let now = 1_700_000_000_000i64;
+        let days = 7u32;
+        let cutoff = now - i64::from(days) * MILLIS_PER_DAY;
+
+        let mut ids = Vec::new();
+        for (index, created_at) in [cutoff - 1, cutoff, cutoff + 1].into_iter().enumerate() {
+            let value = u8::try_from(index).expect("small index") + b'a';
+            let id = history
+                .save(
+                    capture(
+                        created_at,
+                        None,
+                        SaveMode::TextOnly,
+                        vec![rep(UTI_UTF8_PLAIN_TEXT, vec![value; 10])],
+                    ),
+                    &setup,
+                    1,
+                    &epoch,
+                )
+                .expect("setup save")
+                .expect("setup id");
+            ids.push(id);
+        }
+
+        prune_at(
+            &history,
+            &Retention {
+                max_entries: 10,
+                max_age_days: days,
+                max_bytes: u64::MAX,
+            },
+            now,
+        );
+
+        let remaining: Vec<i64> = history
+            .summaries(10, 0)
+            .expect("summaries")
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.contains(&ids[1]));
+        assert!(remaining.contains(&ids[2]));
+        assert!(!remaining.contains(&ids[0]));
+    }
+
+    #[test]
+    fn zero_retention_keeps_nothing() {
+        let db = TempDb::new();
+        let history = db.open();
+        let epoch = std::sync::atomic::AtomicU64::new(1);
+        let now = crate::model::now_millis();
+        let defaults = Retention::default();
+        let sample = || {
+            capture(
+                now,
+                None,
+                SaveMode::TextOnly,
+                vec![rep(UTI_UTF8_PLAIN_TEXT, b"zero".to_vec())],
+            )
+        };
+
+        for zero in [
+            Retention {
+                max_entries: 0,
+                ..defaults
+            },
+            Retention {
+                max_age_days: 0,
+                ..defaults
+            },
+            Retention {
+                max_bytes: 0,
+                ..defaults
+            },
+        ] {
+            history
+                .save(sample(), &defaults, 1, &epoch)
+                .expect("seed save")
+                .expect("seed id");
+            assert_eq!(history.usage().expect("usage").0, 1);
+            assert!(history
+                .save(sample(), &zero, 1, &epoch)
+                .expect("cannot retain")
+                .is_none());
+            assert_eq!(history.usage().expect("usage").0, 1);
+            history.prune(&zero).expect("zero prune");
+            assert_eq!(history.usage().expect("usage").0, 0);
+        }
+    }
+
+    #[test]
+    fn delete_clear_and_source_deletion_stay_consistent() {
+        let db = TempDb::new();
+        let history = db.open();
+        let retention = Retention::default();
+        let epoch = std::sync::atomic::AtomicU64::new(1);
+        let now = crate::model::now_millis();
+
+        let excel_id = history
+            .save(
+                capture(
+                    now,
+                    Some("com.apple.Excel"),
+                    SaveMode::TableText,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, b"excel".to_vec())],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save excel")
+            .expect("excel id");
+        let safari_id = history
+            .save(
+                capture(
+                    now + 1,
+                    Some("com.apple.Safari"),
+                    SaveMode::Standard,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, b"safari".to_vec())],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save safari")
+            .expect("safari id");
+        let no_source_id = history
+            .save(
+                capture(
+                    now + 2,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, b"anonymous".to_vec())],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save anonymous")
+            .expect("anonymous id");
+
+        history.delete(safari_id).expect("delete safari");
+        assert!(history.load(safari_id).expect("load").is_none());
+        assert_eq!(history.usage().expect("usage").0, 2);
+
+        let raw = db.raw();
+        let representation_rows: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM representations WHERE entry_id = ?1",
+                [safari_id],
+                |row| row.get(0),
+            )
+            .expect("count deleted representations");
+        assert_eq!(representation_rows, 0);
+        let mode: String = raw
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal mode");
+        assert_eq!(mode, "wal");
+        let tables: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_schema
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count tables");
+        assert_eq!(tables, 2);
+        drop(raw);
+
+        history
+            .delete_source("com.apple.Excel")
+            .expect("delete source");
+        assert!(history.load(excel_id).expect("load").is_none());
+        assert!(history.load(no_source_id).expect("load").is_some());
+        assert_eq!(history.usage().expect("usage").0, 1);
+
+        let other_case_id = history
+            .save(
+                capture(
+                    now + 3,
+                    Some("COM.APPLE.EXCEL"),
+                    SaveMode::TableText,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, b"other case".to_vec())],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save other case")
+            .expect("other case id");
+        history
+            .delete_source("com.apple.Excel")
+            .expect("delete absent source");
+        assert!(history.load(other_case_id).expect("load").is_some());
+
+        epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        history.clear().expect("clear");
+        let (count, bytes) = history.usage().expect("usage");
+        assert_eq!(count, 0);
+        assert_eq!(bytes, 0);
+        let raw = db.raw();
+        let representation_rows: i64 = raw
+            .query_row("SELECT COUNT(*) FROM representations", [], |row| row.get(0))
+            .expect("count representations");
+        assert_eq!(representation_rows, 0);
+        drop(raw);
+
+        let stale = history
+            .save(
+                capture(
+                    now + 4,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, b"stale".to_vec())],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("stale save");
+        assert_eq!(stale, None);
+        assert_eq!(history.usage().expect("usage").0, 0);
+
+        let fresh = history
+            .save(
+                capture(
+                    now + 5,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, b"fresh".to_vec())],
+                ),
+                &retention,
+                2,
+                &epoch,
+            )
+            .expect("fresh save");
+        assert!(fresh.is_some());
+        assert_eq!(history.usage().expect("usage").0, 1);
+    }
+
+    #[test]
+    fn refuses_foreign_and_future_databases_without_writing() {
+        let future = TempDb::new();
+        {
+            let conn = Connection::open(&future.path).expect("open raw");
+            conn.execute_batch(
+                "CREATE TABLE foreign_data (value TEXT NOT NULL);
+                 INSERT INTO foreign_data VALUES ('keep');
+                 PRAGMA user_version = 2;",
+            )
+            .expect("create future database");
+        }
+        let before = fs::read(&future.path).expect("read future db");
+        let error = History::open(&future.path, [0x5A; 32]).expect_err("future refused");
+        assert!(matches!(
+            error,
+            Error::UnsupportedSchemaVersion { found: 2 }
+        ));
+        assert_eq!(fs::read(&future.path).expect("read future db"), before);
+        {
+            let conn = Connection::open(&future.path).expect("reopen raw");
+            let value: String = conn
+                .query_row("SELECT value FROM foreign_data", [], |row| row.get(0))
+                .expect("foreign row survives");
+            assert_eq!(value, "keep");
+        }
+
+        let garbage = TempDb::new();
+        fs::write(&garbage.path, vec![b'x'; 128]).expect("write garbage");
+        let before = fs::read(&garbage.path).expect("read garbage");
+        let error = History::open(&garbage.path, [0x5A; 32]).expect_err("garbage refused");
+        assert!(matches!(error, Error::ForeignDatabase));
+        assert_eq!(fs::read(&garbage.path).expect("read garbage"), before);
+
+        let unversioned = TempDb::new();
+        {
+            let conn = Connection::open(&unversioned.path).expect("open raw");
+            conn.execute_batch(
+                "CREATE TABLE foreign_empty (value TEXT);
+                 PRAGMA user_version = 0;",
+            )
+            .expect("create unversioned database");
+        }
+        let before = fs::read(&unversioned.path).expect("read unversioned");
+        let error = History::open(&unversioned.path, [0x5A; 32]).expect_err("unversioned refused");
+        assert!(matches!(error, Error::ForeignDatabase));
+        assert_eq!(
+            fs::read(&unversioned.path).expect("read unversioned"),
+            before
+        );
+
+        let wrong_schema = TempDb::new();
+        {
+            let conn = Connection::open(&wrong_schema.path).expect("open raw");
+            conn.execute_batch(
+                "CREATE TABLE wrong_table (value TEXT);
+                 PRAGMA user_version = 1;",
+            )
+            .expect("create wrong schema");
+        }
+        let before = fs::read(&wrong_schema.path).expect("read wrong schema");
+        let error =
+            History::open(&wrong_schema.path, [0x5A; 32]).expect_err("wrong schema refused");
+        assert!(matches!(error, Error::Corrupt(_)));
+        assert_eq!(
+            fs::read(&wrong_schema.path).expect("read wrong schema"),
+            before
+        );
+    }
+
+    #[test]
+    fn rejects_wrong_keys_and_corrupt_bodies_while_listing_stays_metadata_only() {
+        let db = TempDb::new();
+        let key = [0x11; 32];
+        let other_key = [0x22; 32];
+        let epoch = std::sync::atomic::AtomicU64::new(1);
+        let now = crate::model::now_millis();
+
+        let history = History::open(&db.path, key).expect("open history");
+        let id = history
+            .save(
+                capture(
+                    now,
+                    None,
+                    SaveMode::Standard,
+                    vec![
+                        rep(UTI_UTF8_PLAIN_TEXT, b"body".to_vec()),
+                        rep(UTI_HTML, b"<b>body</b>".to_vec()),
+                    ],
+                ),
+                &Retention::default(),
+                1,
+                &epoch,
+            )
+            .expect("save")
+            .expect("id");
+        drop(history);
+
+        let error = History::open(&db.path, other_key).expect_err("wrong key refused");
+        assert!(matches!(error, Error::Decryption));
+
+        let history = History::open(&db.path, key).expect("open with original key");
+        assert!(history.load(id).expect("load").is_some());
+        drop(history);
+
+        {
+            let conn = Connection::open(&db.path).expect("open raw");
+            let mut data: Vec<u8> = conn
+                .query_row(
+                    "SELECT data FROM representations WHERE entry_id = ?1 AND ord = 0",
+                    [id],
+                    |row| row.get(0),
+                )
+                .expect("read ciphertext");
+            data[0] ^= 0x01;
+            conn.execute(
+                "UPDATE representations SET data = ?1 WHERE entry_id = ?2 AND ord = 0",
+                params![data, id],
+            )
+            .expect("corrupt ciphertext");
+        }
+
+        let history = History::open(&db.path, key).expect("summary still authentic");
+        let summaries = history.summaries(10, 0).expect("summaries");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].summary, "body");
+        let error = history.load(id).expect_err("corrupt body refused");
+        assert!(matches!(error, Error::Decryption));
+    }
+
+    #[test]
+    fn database_files_contain_no_plaintext_body_or_summary() {
+        let db = TempDb::new();
+        let key = [0x33; 32];
+        let history = History::open(&db.path, key).expect("open history");
+        let epoch = std::sync::atomic::AtomicU64::new(1);
+        let summary_canary = "summary-canary-4c9b";
+        let body_canary = "body-canary-7e1d";
+        let mut body = summary_canary.as_bytes().to_vec();
+        body.extend(std::iter::repeat_n(b'a', 1_024));
+        body.extend_from_slice(body_canary.as_bytes());
+
+        let id = history
+            .save(
+                Capture {
+                    created_at: crate::model::now_millis(),
+                    source_app: Some("com.clipmini.test".to_owned()),
+                    mode: SaveMode::TextOnly,
+                    representations: vec![Representation {
+                        uti: UTI_UTF8_PLAIN_TEXT.to_owned(),
+                        data: body,
+                    }],
+                },
+                &Retention::default(),
+                1,
+                &epoch,
+            )
+            .expect("save")
+            .expect("id");
+
+        let summaries = history.summaries(1, 0).expect("summaries");
+        assert!(summaries[0].summary.starts_with(summary_canary));
+        let loaded = history.load(id).expect("load").expect("stored");
+        assert!(loaded.representations[0]
+            .data
+            .starts_with(summary_canary.as_bytes()));
+        assert!(loaded.representations[0]
+            .data
+            .ends_with(body_canary.as_bytes()));
+
+        let mut files = vec![fs::read(&db.path).expect("read history db")];
+        let wal = PathBuf::from(format!("{}-wal", db.path.display()));
+        if wal.exists() {
+            files.push(fs::read(&wal).expect("read history wal"));
+        }
+        for bytes in files {
+            assert!(!contains_subslice(&bytes, summary_canary.as_bytes()));
+            assert!(!contains_subslice(&bytes, body_canary.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn search_matches_body_encodings_metadata_order_and_limit() {
+        let db = TempDb::new();
+        let history = db.open();
+        let retention = Retention::default();
+        let epoch = std::sync::atomic::AtomicU64::new(1);
+        let now = crate::model::now_millis();
+
+        let long_text = format!("{}正文关键字😀", "a".repeat(6_000));
+        let long_id = history
+            .save(
+                capture(
+                    now,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, long_text.into_bytes())],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save long text")
+            .expect("long id");
+
+        let case_id = history
+            .save(
+                capture(
+                    now + 1,
+                    Some("com.apple.TextEdit"),
+                    SaveMode::Standard,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, b"The Quick Brown Fox".to_vec())],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save case text")
+            .expect("case id");
+
+        let native_text = "原生搜索😀";
+        let mut native_data = Vec::new();
+        let native_big_endian = cfg!(target_endian = "big");
+        for unit in native_text.encode_utf16() {
+            native_data.extend_from_slice(&if native_big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            });
+        }
+        let native_id = history
+            .save(
+                capture(
+                    now + 2,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF16_PLAIN_TEXT, native_data)],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save native utf16")
+            .expect("native id");
+
+        let external_text = "外部检索😀";
+        let mut external_data = vec![0xFF, 0xFE];
+        for unit in external_text.encode_utf16() {
+            external_data.extend_from_slice(&unit.to_le_bytes());
+        }
+        let external_id = history
+            .save(
+                capture(
+                    now + 3,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF16_EXTERNAL_PLAIN_TEXT, external_data)],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save external utf16")
+            .expect("external id");
+
+        let source_id = history
+            .save(
+                capture(
+                    now + 4,
+                    Some("com.example.SecretNotes"),
+                    SaveMode::Standard,
+                    vec![rep(UTI_PNG, vec![0x89, b'P', b'N', b'G', 1, 2, 3])],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save image")
+            .expect("source id");
+
+        history
+            .save(
+                capture(
+                    now + 5,
+                    None,
+                    SaveMode::Standard,
+                    vec![rep(UTI_HTML, b"<p>rendered-token</p>".to_vec())],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save html")
+            .expect("html id");
+
+        let search = |query: &str, limit: usize| {
+            history
+                .search(query, limit, || true)
+                .expect("search completed")
+        };
+
+        let rows = search("关键字", 10).expect("body match");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, long_id);
+        assert!(!rows[0].summary.contains("关键字"));
+
+        let rows = search("qUiCk", 10).expect("case-insensitive match");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, case_id);
+
+        let rows = search("搜索", 10).expect("native utf16 match");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, native_id);
+
+        let rows = search("检索", 10).expect("external utf16 match");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, external_id);
+
+        let rows = search("😀", 10).expect("emoji ordering");
+        assert_eq!(
+            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![external_id, native_id, long_id]
+        );
+        let rows = search("😀", 2).expect("limited ordering");
+        assert_eq!(
+            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![external_id, native_id]
+        );
+
+        let rows = search("secretnotes", 10).expect("source metadata match");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, source_id);
+
+        assert!(search("rendered-token", 10)
+            .expect("html-only completed")
+            .is_empty());
+        assert!(search("😀", 0).expect("zero limit").is_empty());
+        assert_eq!(
+            search("", 3).expect("empty query"),
+            history.summaries(3, 0).expect("summaries")
+        );
+    }
+
+    #[test]
+    fn search_stops_when_canceled_during_scan() {
+        let db = TempDb::new();
+        let history = db.open();
+        let retention = Retention::default();
+        let epoch = std::sync::atomic::AtomicU64::new(1);
+        let now = crate::model::now_millis();
+
+        history
+            .save(
+                capture(
+                    now,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(
+                        UTI_UTF8_PLAIN_TEXT,
+                        "x".repeat(256 * 1024).into_bytes(),
+                    )],
+                ),
+                &retention,
+                1,
+                &epoch,
+            )
+            .expect("save large text")
+            .expect("large id");
+
+        let mut checks = 0;
+        let result = history
+            .search("missing-token", 10, || {
+                checks += 1;
+                checks < 8
+            })
+            .expect("search completed");
+        assert_eq!(result, None);
+
+        assert_eq!(
+            history.search("", 10, || false).expect("empty search"),
+            None
+        );
+    }
+}

@@ -1,0 +1,14 @@
+.DS_Store
+/target/
+/dist/
+*.dSYM/
+.env
+.env.*
+!.env.example
+*.p12
+*.p8
+*.mobileprovision
+*.provisionprofile
+*.keychain-db
+/history.db
+/history.db-*
