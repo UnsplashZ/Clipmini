@@ -93,8 +93,8 @@ impl Strings {
             ClipboardAccess::Default => {
                 self.t("尚未请求剪贴板权限", "Clipboard access not requested")
             }
-            ClipboardAccess::Ask => self.t("仅允许一次访问", "One-time access only"),
-            ClipboardAccess::AlwaysAllow => self.t("已允许持续读取", "Continuous access allowed"),
+            ClipboardAccess::Ask => self.t("读取剪贴板时询问", "Ask before reading the clipboard"),
+            ClipboardAccess::AlwaysAllow => self.t("已允许读取剪贴板", "Clipboard reading allowed"),
             ClipboardAccess::AlwaysDeny => self.t("剪贴板读取已被拒绝", "Clipboard access denied"),
             ClipboardAccess::Unknown => {
                 self.t("无法检查剪贴板权限", "Can't check clipboard access")
@@ -105,24 +105,24 @@ impl Strings {
     pub fn clipboard_guidance(&self, access: ClipboardAccess) -> &'static str {
         match access {
             ClipboardAccess::Default => self.t(
-                "点“启用剪贴板记录”后，系统会询问一次；原有剪贴板内容不会被保存。",
-                "Click Enable clipboard recording to ask macOS once; existing clipboard content is not saved.",
+                "允许 Clipmini 读取剪贴板，用于保存复制历史。",
+                "Allow Clipmini to read the clipboard to save your copy history.",
             ),
             ClipboardAccess::Ask => self.t(
-                "在“系统设置 → 隐私与安全性 → 从其他App粘贴”中允许持续读取，才会自动记录。",
-                "Allow continuous reading in System Settings → Privacy & Security → Paste from Other Apps to record automatically.",
+                "在系统剪贴板权限中，将 Clipmini 设为“始终允许”，即可自动记录。",
+                "Choose Always Allow for Clipmini in Clipboard Permissions to save copies automatically.",
             ),
             ClipboardAccess::AlwaysAllow => self.t(
-                "只记录之后的新复制。可在菜单栏暂停记录。",
-                "Only new copies are saved. Pause recording from the menu bar.",
+                "可随时从菜单栏暂停记录。",
+                "Pause recording at any time from the menu bar.",
             ),
             ClipboardAccess::AlwaysDeny => self.t(
-                "在“系统设置 → 隐私与安全性 → 从其他App粘贴”中允许读取，才能恢复记录。",
-                "Allow clipboard access in System Settings → Privacy & Security → Paste from Other Apps to resume recording.",
+                "在系统剪贴板权限中允许 Clipmini 读取，即可恢复记录。",
+                "Allow Clipmini to read the clipboard in Clipboard Permissions to resume recording.",
             ),
             ClipboardAccess::Unknown => self.t(
-                "无法确认剪贴板权限；自动记录保持关闭。",
-                "Clipboard permission can't be confirmed; recording stays off.",
+                "无法检查读取权限，暂不记录新内容。",
+                "Clipboard access can't be checked; new copies aren't being saved.",
             ),
         }
     }
@@ -338,20 +338,6 @@ impl Strings {
         } else {
             format!("Recording from {name} is allowed again.")
         }
-    }
-
-    pub fn about_text(&self, version: &str) -> String {
-        if self.zh {
-            format!("版本 {version}\n\n本地加密剪贴板历史。历史只保存在这台 Mac，不上传、不联网。")
-        } else {
-            format!(
-                "Version {version}\n\nLocal encrypted clipboard history. History stays on this Mac; nothing is uploaded."
-            )
-        }
-    }
-
-    pub fn ok(&self) -> &'static str {
-        self.t("好", "OK")
     }
 
     pub fn hotkey_unavailable(&self, display: &str) -> String {

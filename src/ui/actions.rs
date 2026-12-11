@@ -6,7 +6,8 @@ use std::rc::Weak;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
-use objc2_foundation::{MainThreadMarker, NSObject};
+use objc2_app_kit::NSWindowDelegate;
+use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol};
 
 use crate::app::App;
 
@@ -22,7 +23,26 @@ define_class!(
     #[ivars = ActionsIvars]
     pub struct Actions;
 
+    unsafe impl NSObjectProtocol for Actions {}
+
+    // SAFETY: Only the settings window uses this main-thread delegate.
+    unsafe impl NSWindowDelegate for Actions {
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.settings_will_close();
+            }
+        }
+    }
+
     impl Actions {
+        #[unsafe(method(performClose:))]
+        fn perform_close(&self, sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.close_key_window(sender);
+            }
+        }
+
         #[unsafe(method(openHistory:))]
         fn open_history(&self, _sender: Option<&AnyObject>) {
             if let Some(app) = self.ivars().app.upgrade() {

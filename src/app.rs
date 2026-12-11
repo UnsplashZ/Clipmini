@@ -22,12 +22,15 @@ use objc2::runtime::AnyObject;
 use objc2::AllocAnyThread;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication, NSBitmapImageRep,
-    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSModalResponseOK,
-    NSOpenPanel, NSPasteboard, NSWindow,
+    NSAboutPanelOptionApplicationName, NSAboutPanelOptionApplicationVersion,
+    NSAboutPanelOptionCredits, NSAboutPanelOptionVersion, NSAlert, NSAlertFirstButtonReturn,
+    NSAlertSecondButtonReturn, NSApplication, NSBitmapImageRep, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSImage, NSModalResponseOK, NSOpenPanel, NSPasteboard,
+    NSWindow,
 };
 use objc2_foundation::{
-    ns_string, NSData, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+    ns_string, NSAttributedString, NSData, NSDictionary, NSRunLoop, NSRunLoopCommonModes, NSSize,
+    NSString, NSTimer,
 };
 
 use crate::clipboard;
@@ -707,6 +710,7 @@ pub struct App {
     usage_token: Cell<u64>,
     open_token: Cell<u64>,
     panel_open_since: Cell<Option<Instant>>,
+    panel_return_window: Cell<Option<Retained<NSWindow>>>,
     user_interacted: Cell<bool>,
     transient: RefCell<Option<(String, Instant)>>,
     last_status: RefCell<Option<String>>,
@@ -806,6 +810,7 @@ impl App {
                 usage_token: Cell::new(0),
                 open_token: Cell::new(0),
                 panel_open_since: Cell::new(None),
+                panel_return_window: Cell::new(None),
                 user_interacted: Cell::new(false),
                 transient: RefCell::new(None),
                 last_status: RefCell::new(None),
@@ -954,19 +959,6 @@ impl App {
             }
         }
         self.drain_hotkeys();
-
-        if self.hotkey_recording.get() {
-            let visible = self
-                .ui
-                .settings
-                .borrow()
-                .as_ref()
-                .map(|window| window.window.isVisible())
-                .unwrap_or(false);
-            if !visible {
-                self.stop_hotkey_recording(false);
-            }
-        }
 
         let flags = NSEvent::modifierFlags_class();
         self.command_held
@@ -1385,6 +1377,7 @@ impl App {
         if text_input::responder_has_marked_text(self.ui.panel.window.firstResponder().as_deref()) {
             return;
         }
+        self.ui.panel.close_preview();
         let query = self.ui.panel.search.stringValue().to_string();
         if query.is_empty() {
             let publish_history =
@@ -1596,7 +1589,7 @@ impl App {
 
     pub fn toggle_panel(&self) {
         if self.ui.panel.window.isVisible() {
-            self.close_panel(true);
+            self.close_panel();
         } else {
             self.open_panel();
         }
@@ -1609,9 +1602,11 @@ impl App {
             return;
         }
 
+        let application = NSApplication::sharedApplication(self.mtm);
         let front = system::frontmost_app();
         let target = front.and_then(|front| {
             if front.pid == self.runtime.own_pid {
+                self.panel_return_window.set(application.keyWindow());
                 return None;
             }
             let window = window::front_window(front.pid);
@@ -1643,7 +1638,7 @@ impl App {
         self.refresh_status();
 
         self.ui.panel.window.makeKeyAndOrderFront(None);
-        NSApplication::sharedApplication(self.mtm).activate();
+        application.activate();
         self.ui.panel.focus_search();
 
         let needs_refresh = self.snapshot_dirty.get() || !self.snapshot_ready.get();
@@ -1661,35 +1656,27 @@ impl App {
         }
     }
 
-    fn close_panel(&self, restore_focus: bool) {
+    fn close_panel(&self) {
+        let target = if self.ui.panel.window.isKeyWindow() {
+            self.current_target()
+        } else {
+            None
+        };
+        let front_pid = target
+            .as_ref()
+            .and_then(|_| system::frontmost_app())
+            .map(|app| app.pid);
         self.hide_panel_only();
-        if restore_focus {
-            self.restore_target_focus();
+        if let Some(target) = target {
+            self.restore_target_focus_to(&target, front_pid);
         }
     }
 
-    fn restore_target_focus(&self) {
-        let target = self.current_target();
-        self.restore_target_focus_to(target.as_ref());
-    }
-
-    fn restore_target_focus_to(&self, target: Option<&TargetSnapshot>) {
-        let front = system::frontmost_app();
-        match target {
-            Some(target) => {
-                let front_pid = front.as_ref().map(|app| app.pid);
-                if (front_pid == Some(self.runtime.own_pid) || front_pid == Some(target.pid))
-                    && !system::activate_pid(target.pid)
-                {
-                    NSApplication::sharedApplication(self.mtm).hide(None);
-                }
-            }
-            None => {
-                if front.as_ref().map(|app| app.pid) == Some(self.runtime.own_pid) {
-                    NSApplication::sharedApplication(self.mtm).hide(None);
-                }
-            }
+    fn restore_target_focus_to(&self, target: &TargetSnapshot, front_pid: Option<i32>) -> bool {
+        if front_pid == Some(target.pid) {
+            return true;
         }
+        front_pid == Some(self.runtime.own_pid) && system::activate_pid(target.pid)
     }
 
     fn current_target(&self) -> Option<TargetSnapshot> {
@@ -1701,8 +1688,20 @@ impl App {
     }
 
     fn hide_panel_only(&self) {
+        let was_key = self.ui.panel.window.isKeyWindow();
+        let return_window = self.panel_return_window.take();
+        self.ui.panel.close_preview();
         self.ui.panel.clear_row_thumbnails();
         self.ui.panel.window.orderOut(None);
+        if let Some(window) = return_window {
+            if was_key
+                && window.isVisible()
+                && !window.isKeyWindow()
+                && NSApplication::sharedApplication(self.mtm).isActive()
+            {
+                window.makeKeyWindow();
+            }
+        }
         self.clear_search_state();
         self.ui.panel.reset_search();
         self.panel_open_since.set(None);
@@ -1878,45 +1877,23 @@ impl App {
             return;
         }
 
-        let front = system::frontmost_app();
-        let explicit_switch = match (&front, &target) {
-            (Some(front), Some(target)) => {
-                front.pid != self.runtime.own_pid && front.pid != target.pid
-            }
-            (Some(front), None) => front.pid != self.runtime.own_pid,
-            _ => false,
-        };
+        let front_pid = system::frontmost_app().map(|app| app.pid);
+        let explicit_switch = front_pid.is_some_and(|pid| {
+            pid != self.runtime.own_pid && target.as_ref().is_none_or(|target| pid != target.pid)
+        });
         if explicit_switch {
             self.hide_panel_only();
             self.show_toast(self.ui.strings.paste_target_changed());
             return;
         }
 
-        let wants_auto =
-            !force_copy && target.is_some() && system::ax_trusted() && keys::can_send_keys();
-        let target_for_focus = target.clone();
-
         self.hide_panel_only();
 
-        let mut auto_paste = wants_auto;
-        let mut copy_only = !wants_auto;
-        match target_for_focus {
-            Some(target) => {
-                let front_pid = front.as_ref().map(|app| app.pid);
-                if (front_pid == Some(self.runtime.own_pid) || front_pid == Some(target.pid))
-                    && !system::activate_pid(target.pid)
-                {
-                    NSApplication::sharedApplication(self.mtm).hide(None);
-                    auto_paste = false;
-                    copy_only = true;
-                }
-            }
-            None => {
-                if front.as_ref().map(|app| app.pid) == Some(self.runtime.own_pid) {
-                    NSApplication::sharedApplication(self.mtm).hide(None);
-                }
-            }
-        }
+        let target_available = target.as_ref().is_some_and(|target| {
+            front_pid.is_none() || self.restore_target_focus_to(target, front_pid)
+        });
+        let auto_paste =
+            target_available && !force_copy && system::ax_trusted() && keys::can_send_keys();
         if self.runtime.history().is_none() {
             self.show_toast(self.ui.strings.storage_unavailable());
             return;
@@ -1931,7 +1908,7 @@ impl App {
             capture_epoch: self.runtime.epoch.load(Ordering::SeqCst),
             expected_change_count,
             text_only,
-            copy_only,
+            copy_only: !auto_paste,
             auto_paste: auto_paste && self.runtime.allows_auto_paste(),
             target,
         };
@@ -2045,8 +2022,8 @@ impl App {
         if let Some(window) = self.ui.ocr.borrow().as_ref() {
             window.hide_and_clear();
         }
-        if restore_focus {
-            self.restore_target_focus_to(target.as_ref());
+        if let Some(target) = target.filter(|_| restore_focus) {
+            self.restore_target_focus_to(&target, system::frontmost_app().map(|app| app.pid));
         }
     }
 
@@ -2066,6 +2043,7 @@ impl App {
     }
 
     pub fn request_clear_history(&self) {
+        self.ui.panel.close_preview();
         if !self.runtime.storage_ready.load(Ordering::SeqCst) || self.runtime.history().is_none() {
             self.show_toast(self.ui.strings.storage_unavailable());
             return;
@@ -2127,6 +2105,7 @@ impl App {
         else {
             return;
         };
+        self.ui.panel.close_preview();
         self.user_interacted.set(true);
         if self.ocr_source.get() == Some(row.summary.id) {
             self.cancel_ocr_window(false);
@@ -2169,17 +2148,56 @@ impl App {
     }
 
     pub fn show_about(&self) {
-        NSApplication::sharedApplication(self.mtm).activate();
-        let alert = NSAlert::new(self.mtm);
-        alert.setMessageText(ns_string!("Clipmini"));
-        alert.setInformativeText(&NSString::from_str(
-            &self.ui.strings.about_text(env!("CARGO_PKG_VERSION")),
-        ));
-        if let Some(icon) = NSApplication::sharedApplication(self.mtm).applicationIconImage() {
-            unsafe { alert.setIcon(Some(&icon)) };
+        self.ui.panel.close_preview();
+        let application = NSApplication::sharedApplication(self.mtm);
+        let developer = self.ui.strings.t(
+            concat!("开发者：", env!("CARGO_PKG_AUTHORS")),
+            concat!("Developer: ", env!("CARGO_PKG_AUTHORS")),
+        );
+        let credits = NSAttributedString::initWithString(
+            NSAttributedString::alloc(),
+            &NSString::from_str(developer),
+        );
+        // Supply credits and an empty build version to override bundle defaults.
+        unsafe {
+            let options = NSDictionary::<NSString, AnyObject>::from_slices(
+                &[
+                    NSAboutPanelOptionApplicationName,
+                    NSAboutPanelOptionApplicationVersion,
+                    NSAboutPanelOptionVersion,
+                    NSAboutPanelOptionCredits,
+                ],
+                &[
+                    ns_string!("Clipmini"),
+                    ns_string!(env!("CARGO_PKG_VERSION")),
+                    ns_string!(""),
+                    &credits,
+                ],
+            );
+            application.activate();
+            application.orderFrontStandardAboutPanelWithOptions(&options);
         }
-        alert.addButtonWithTitle(&NSString::from_str(self.ui.strings.ok()));
-        alert.runModal();
+    }
+
+    pub(crate) fn close_key_window(&self, sender: Option<&AnyObject>) {
+        let Some(window) = NSApplication::sharedApplication(self.mtm).keyWindow() else {
+            return;
+        };
+        let panel_window: &NSWindow = &self.ui.panel.window;
+        let ocr_is_key = self
+            .ui
+            .ocr
+            .borrow()
+            .as_ref()
+            .is_some_and(|ocr| std::ptr::eq(&*window, &***ocr.window));
+        // These two panels have no standard close button.
+        if std::ptr::eq(&*window, panel_window) {
+            self.close_panel();
+        } else if ocr_is_key {
+            self.close_ocr_window(true);
+        } else {
+            window.performClose(sender);
+        }
     }
 
     pub fn quit(&self) {
@@ -2248,6 +2266,10 @@ impl App {
     }
 
     // --- Shortcut recording and login item --------------------------------
+
+    pub(crate) fn settings_will_close(&self) {
+        self.stop_hotkey_recording(true);
+    }
 
     pub fn toggle_hotkey_recording(&self) {
         if self.hotkey_recording.get() {
@@ -2879,22 +2901,25 @@ impl App {
         let Some(event_window) = event.window(self.mtm) else {
             return false;
         };
-        if self.hotkey_recording.get() {
-            let recording_window = self
-                .ui
-                .settings
-                .borrow()
-                .as_ref()
-                .map(|window| window.window.clone());
-            if let Some(recording_window) = recording_window {
-                if std::ptr::eq(&*event_window, &*recording_window) {
-                    if event_type == NSEventType::KeyDown {
-                        self.capture_hotkey(event);
-                    }
-                    return true;
-                }
+        if event_type == NSEventType::KeyDown {
+            if event
+                .modifierFlags()
+                .contains(NSEventModifierFlags::Command)
+                && self.ui.menu.perform_close_key_equivalent(event)
+            {
+                return true;
             }
-            return true;
+            if self.hotkey_recording.get()
+                && self
+                    .ui
+                    .settings
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|settings| std::ptr::eq(&*event_window, &*settings.window))
+            {
+                self.capture_hotkey(event);
+                return true;
+            }
         }
         let ocr_window = self
             .ui
@@ -2994,7 +3019,7 @@ impl App {
                     true
                 }
                 53 => {
-                    self.close_panel(true);
+                    self.close_panel();
                     true
                 }
                 49 => {
@@ -3027,6 +3052,7 @@ impl App {
         if row < 0 {
             return false;
         }
+        self.ui.panel.close_preview();
         self.ui.panel.select_index(row as usize);
         let (has_text, is_image) = self
             .ui

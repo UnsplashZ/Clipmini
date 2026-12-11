@@ -1,6 +1,7 @@
 [package]
 name = "clipmini"
 version = "0.1.0"
+authors = ["UnsplashZ"]
 edition = "2021"
 license = "MIT"
 description = "Local encrypted clipboard history for macOS"
@@ -45,6 +46,7 @@ objc2-app-kit = { version = "0.3.2", features = [
     "NSPasteboard",
     "NSPasteboardItem",
     "NSPopUpButton",
+    "NSPopover",
     "NSResponder",
     "NSRunningApplication",
     "NSScreen",
@@ -62,8 +64,10 @@ objc2-app-kit = { version = "0.3.2", features = [
     "NSTableView",
     "NSTextField",
     "NSTextView",
+    "NSTrackingArea",
     "NSUserInterfaceItemIdentification",
     "NSView",
+    "NSViewController",
     "NSWindow",
     "NSWorkspace",
 ] }

@@ -54,8 +54,8 @@ impl OnboardingWindow {
 
         let body = NSTextField::wrappingLabelWithString(
             &NSString::from_str(strings.t(
-                "历史仅在本机保存并加密。按 ⌘⇧V 打开，选中后按 ↩ 粘贴。",
-                "History is saved and encrypted on this Mac. Press ⌘⇧V to open it, then Return to paste.",
+                "读取剪贴板用于保存历史；控制其他应用用于自动粘贴。按 ⌘⇧V 打开历史。",
+                "Clipboard access saves copies; system control pastes them into other apps. Press ⌘⇧V to open history.",
             )),
             mtm,
         );
@@ -108,7 +108,7 @@ impl OnboardingWindow {
             NSPoint::new(22.0, 16.0),
             NSSize::new(190.0, 28.0),
         ));
-        clipboard_button.setBezelStyle(objc2_app_kit::NSBezelStyle::Badge);
+        clipboard_button.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
 
         let later_button = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -145,7 +145,7 @@ impl OnboardingWindow {
             NSPoint::new(286.0, 99.0),
             NSSize::new(210.0, 24.0),
         ));
-        accessibility_button.setBezelStyle(objc2_app_kit::NSBezelStyle::Badge);
+        accessibility_button.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
 
         content.addSubview(&title);
         content.addSubview(&body);
@@ -213,11 +213,14 @@ impl OnboardingWindow {
         }
         self.accessibility_status
             .setStringValue(&NSString::from_str(if ax_trusted {
-                strings.t("已允许自动粘贴", "Automatic paste is allowed")
+                strings.t(
+                    "系统控制已允许，可自动粘贴",
+                    "System control allowed for automatic paste",
+                )
             } else {
                 strings.t(
-                    "未允许自动粘贴，可复制后手动粘贴",
-                    "Copy, then paste manually until access is allowed",
+                    "自动粘贴需要系统控制权限；也可手动粘贴",
+                    "Automatic paste needs system control; manual paste is available",
                 )
             }));
     }

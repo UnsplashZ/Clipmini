@@ -5,6 +5,7 @@ pub mod menu;
 pub mod ocr;
 pub mod onboarding;
 pub mod panel;
+mod preview;
 pub mod settings;
 pub mod strings;
 pub mod time;

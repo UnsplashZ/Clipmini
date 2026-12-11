@@ -1,32 +1,34 @@
 //! The glass history panel and its reusable NSTableView rows.
 
-use std::cell::RefCell;
-use std::rc::Weak;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak as ObjcWeak};
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSColor,
-    NSControlTextEditingDelegate, NSFocusRingType, NSFont, NSGlassEffectView,
+    NSControlTextEditingDelegate, NSEvent, NSFocusRingType, NSFont, NSGlassEffectView,
     NSGlassEffectViewStyle, NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSMenu,
     NSMenuItem, NSPanel, NSScrollView, NSSearchField, NSSearchFieldDelegate, NSTableColumn,
     NSTableView, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
     NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle, NSTableViewStyle,
-    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSView, NSWindowCollectionBehavior,
+    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSViewBoundsDidChangeNotification, NSWindow, NSWindowCollectionBehavior,
     NSWindowStyleMask,
 };
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
-    NSSize, NSString,
+    ns_string, MainThreadMarker, NSMouseInRect, NSNotification, NSNotificationCenter, NSObject,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 
 use crate::app::App;
 use crate::config::{
-    CONTENT_VERTICAL_PADDING, FOOTER_HEIGHT, PANEL_CORNER_RADIUS, PANEL_HORIZONTAL_INSET,
+    RowModel, CONTENT_VERTICAL_PADDING, FOOTER_HEIGHT, PANEL_CORNER_RADIUS, PANEL_HORIZONTAL_INSET,
     ROW_HEIGHT, SEARCH_HEIGHT,
 };
 use crate::macos::glass;
+use crate::ui::preview::HoverPreview;
 use crate::ui::strings::Strings;
 
 pub const PANEL_TABLE_TOP: f64 = CONTENT_VERTICAL_PADDING + FOOTER_HEIGHT + 8.0;
@@ -52,6 +54,8 @@ struct RowIvars {
     summary: Retained<NSTextField>,
     meta: Retained<NSTextField>,
     digit: Retained<NSTextField>,
+    controller: ObjcWeak<PanelDataSource>,
+    entry_id: Cell<Option<i64>>,
 }
 
 define_class!(
@@ -66,11 +70,34 @@ define_class!(
         fn layout_row(&self) {
             self.arrange();
         }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.preview_at(event.locationInWindow());
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.preview_at(event.locationInWindow());
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.close_preview();
+        }
+
+        #[unsafe(method(viewWillMoveToWindow:))]
+        fn will_move_to_window(&self, window: Option<&NSWindow>) {
+            if window.is_none() {
+                self.close_preview();
+            }
+            unsafe { msg_send![super(self), viewWillMoveToWindow: window] }
+        }
     }
 );
 
 impl ClipRowView {
-    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, controller: &PanelDataSource) -> Retained<Self> {
         let icon = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
             NSRect::new(NSPoint::new(14.0, 17.0), NSSize::new(24.0, 24.0)),
@@ -107,6 +134,8 @@ impl ClipRowView {
             summary,
             meta,
             digit,
+            controller: ObjcWeak::new(controller),
+            entry_id: Cell::new(None),
         });
         let view: Retained<Self> = unsafe {
             msg_send![
@@ -120,12 +149,62 @@ impl ClipRowView {
         row.addSubview(&view.ivars().summary);
         row.addSubview(&view.ivars().meta);
         row.addSubview(&view.ivars().digit);
+        // InVisibleRect makes AppKit keep the area in sync with clipping and scrolling.
+        let tracking = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::ActiveInKeyWindow
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(as_any(&*view)),
+                None,
+            )
+        };
+        row.addTrackingArea(&tracking);
         view.arrange();
         view
     }
 
-    fn configure(&self, row: &crate::config::RowModel, strings: &Strings, selected: bool) {
+    fn preview_at(&self, window_point: NSPoint) {
         let ivars = self.ivars();
+        let (Some(id), Some(controller)) = (ivars.entry_id.get(), ivars.controller.load()) else {
+            return;
+        };
+        let data = controller.ivars();
+        if data.preview.shows(id) {
+            return;
+        }
+        let visible = self.visibleRect();
+        let point = self.convertPoint_fromView(window_point, None);
+        if !NSMouseInRect(point, visible, self.isFlipped()) {
+            return;
+        }
+        let Some(table) = data.table.load() else {
+            return;
+        };
+        let view = row_as_nsview(self);
+        let index = table.rowForView(view);
+        let rows = data.rows.borrow();
+        if let Some(model) = rows.get(index as usize).filter(|row| row.summary.id == id) {
+            data.preview.show(model, view, visible);
+        }
+    }
+
+    fn close_preview(&self) {
+        let ivars = self.ivars();
+        if let (Some(id), Some(controller)) = (ivars.entry_id.get(), ivars.controller.load()) {
+            controller.ivars().preview.close_for(id);
+        }
+    }
+
+    fn configure(&self, row: &RowModel, strings: &Strings, selected: bool) {
+        let ivars = self.ivars();
+        if ivars.entry_id.get() != Some(row.summary.id) {
+            self.close_preview();
+            ivars.entry_id.set(Some(row.summary.id));
+        }
         let preview = if row.summary.summary.is_empty() {
             match row.summary.kind {
                 clipmini::EntryKind::Image => strings.t("图片", "Image"),
@@ -226,8 +305,10 @@ impl ClipRowView {
 
 pub struct PanelIvars {
     app: Weak<App>,
-    rows: RefCell<Vec<crate::config::RowModel>>,
+    rows: RefCell<Vec<RowModel>>,
     strings: Strings,
+    table: ObjcWeak<NSTableView>,
+    preview: Rc<HoverPreview>,
 }
 
 define_class!(
@@ -238,6 +319,13 @@ define_class!(
     struct PanelDataSource;
 
     unsafe impl NSObjectProtocol for PanelDataSource {}
+
+    impl PanelDataSource {
+        #[unsafe(method(clipBoundsChanged:))]
+        fn clip_bounds_changed(&self, _notification: &NSNotification) {
+            self.ivars().preview.close();
+        }
+    }
 
     // SAFETY: Optional protocol methods are implemented with correct selectors.
     unsafe impl NSTableViewDataSource for PanelDataSource {
@@ -250,6 +338,7 @@ define_class!(
     unsafe impl NSControlTextEditingDelegate for PanelDataSource {
         #[unsafe(method(controlTextDidChange:))]
         fn control_text_changed(&self, _notification: &NSNotification) {
+            self.ivars().preview.close();
             if let Some(app) = self.ivars().app.upgrade() {
                 app.search_typed();
             }
@@ -275,16 +364,16 @@ define_class!(
                 let view = if let Some(view) = reused {
                     view.downcast::<ClipRowView>().ok()?
                 } else {
-                    ClipRowView::new(mtm)
+                    ClipRowView::new(mtm, self)
                 };
-                let rows = self.ivars().rows.borrow();
-                let mut model = rows.get(row as usize)?.clone();
-                drop(rows);
                 if let Some(app) = self.ivars().app.upgrade() {
-                    app.prepare_row_thumbnail(&mut model);
+                    let mut rows = self.ivars().rows.borrow_mut();
+                    app.prepare_row_thumbnail(rows.get_mut(row as usize)?);
                 }
+                let rows = self.ivars().rows.borrow();
+                let model = rows.get(row as usize)?;
                 let selected = table_view.selectedRow() == row;
-                view.configure(&model, &self.ivars().strings, selected);
+                view.configure(model, &self.ivars().strings, selected);
                 Some(view.into_super())
             })()
         }
@@ -309,11 +398,19 @@ define_class!(
 );
 
 impl PanelDataSource {
-    fn new(mtm: MainThreadMarker, app: Weak<App>, strings: Strings) -> Retained<Self> {
+    fn new(
+        mtm: MainThreadMarker,
+        app: Weak<App>,
+        strings: Strings,
+        table: &NSTableView,
+        preview: Rc<HoverPreview>,
+    ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(PanelIvars {
             app,
             rows: RefCell::new(Vec::new()),
             strings,
+            table: ObjcWeak::new(table),
+            preview,
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -413,8 +510,9 @@ pub struct Panel {
     ocr_item: Retained<NSMenuItem>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClipPanelIvars;
+pub struct ClipPanelIvars {
+    preview: Rc<HoverPreview>,
+}
 
 define_class!(
     // SAFETY: NSPanel has no subclassing requirements for this panel.
@@ -433,17 +531,29 @@ define_class!(
         fn can_become_main(&self) -> bool {
             false
         }
+
+        #[unsafe(method(orderOut:))]
+        fn order_out(&self, sender: Option<&AnyObject>) {
+            self.ivars().preview.close();
+            unsafe { msg_send![super(self), orderOut: sender] }
+        }
+
+        #[unsafe(method(resignKeyWindow))]
+        fn resign_key_window(&self) {
+            unsafe { msg_send![super(self), resignKeyWindow] }
+            self.ivars().preview.close();
+        }
     }
 );
 
 impl ClipPanel {
-    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, preview: Rc<HoverPreview>) -> Retained<Self> {
         let rect = NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(crate::config::PANEL_WIDTH, 400.0),
         );
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
-        let this = Self::alloc(mtm).set_ivars(ClipPanelIvars);
+        let this = Self::alloc(mtm).set_ivars(ClipPanelIvars { preview });
         let window: Retained<Self> = unsafe {
             msg_send![
                 super(this),
@@ -470,6 +580,7 @@ impl ClipPanel {
         window.setBecomesKeyOnlyIfNeeded(false);
         window.setMovableByWindowBackground(true);
         window.setHidesOnDeactivate(false);
+        window.setAcceptsMouseMovedEvents(true);
         window
     }
 }
@@ -481,7 +592,8 @@ impl Panel {
         app: Weak<App>,
         strings: Strings,
     ) -> Self {
-        let window = ClipPanel::new(mtm);
+        let preview = Rc::new(HoverPreview::new(mtm, strings));
+        let window = ClipPanel::new(mtm, preview.clone());
         let content_rect = NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(crate::config::PANEL_WIDTH, 400.0),
@@ -544,7 +656,7 @@ impl Panel {
             strings.history_list_accessibility(),
         )));
 
-        let controller = PanelDataSource::new(mtm, app, strings);
+        let controller = PanelDataSource::new(mtm, app, strings, &table, preview);
         let data_source: &ProtocolObject<dyn NSTableViewDataSource> =
             ProtocolObject::from_ref(&*controller);
         let delegate: &ProtocolObject<dyn NSTableViewDelegate> =
@@ -568,6 +680,16 @@ impl Panel {
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
         scroll.setDocumentView(Some(&table));
+        let clip_view = scroll.contentView();
+        clip_view.setPostsBoundsChangedNotifications(true);
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                as_any(&*controller),
+                sel!(clipBoundsChanged:),
+                Some(NSViewBoundsDidChangeNotification),
+                Some(as_any(&*clip_view)),
+            );
+        }
 
         let empty_label = NSTextField::labelWithString(
             &NSString::from_str(strings.t("还没有复制记录", "No copies yet")),
@@ -670,7 +792,12 @@ impl Panel {
         panel
     }
 
+    pub fn close_preview(&self) {
+        self.controller.ivars().preview.close();
+    }
+
     pub fn set_rows(&self, rows: Vec<crate::config::RowModel>) {
+        self.close_preview();
         let is_empty = rows.is_empty();
         self.controller.set_rows(rows);
         self.table.reloadData();
@@ -698,6 +825,7 @@ impl Panel {
             return;
         };
         self.configure_row(index, &model);
+        self.controller.ivars().preview.update(&model);
     }
 
     /// Drops one evicted thumbnail from its row model and any existing cell.
@@ -706,10 +834,12 @@ impl Panel {
             return;
         };
         self.configure_row(index, &model);
+        self.controller.ivars().preview.update(&model);
     }
 
     /// Drops all row thumbnails without rebuilding rows or losing selection.
     pub fn clear_row_thumbnails(&self) {
+        self.close_preview();
         for index in self.controller.clear_all_thumbnails() {
             let row = index as isize;
             let Some(view) = self.table.viewAtColumn_row_makeIfNecessary(0, row, false) else {
@@ -747,6 +877,7 @@ impl Panel {
     }
 
     pub fn reset_search(&self) {
+        self.close_preview();
         self.search.setStringValue(ns_string!(""));
     }
 
@@ -764,6 +895,7 @@ impl Panel {
     }
 
     pub fn prepare_context_menu(&self, has_text: bool, is_image: bool) {
+        self.close_preview();
         if let Some(item) = self.context_menu.itemAtIndex(1) {
             item.setEnabled(has_text);
         }
