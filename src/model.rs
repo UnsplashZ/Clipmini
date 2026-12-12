@@ -344,22 +344,44 @@ fn decode_utf8_prefix(data: &[u8]) -> String {
     text.chars().take(constants::SUMMARY_MAX_CHARS).collect()
 }
 
+/// Decode one complete plain-text representation on the preview worker.
+/// Reuse the original buffer for valid UTF-8, including legacy string types.
+pub fn decode_plain_text(rep: Representation) -> String {
+    if let Some(default) = utf16_default_big_endian(&rep.uti) {
+        let mut text = String::with_capacity(rep.data.len() / 2);
+        text.extend(utf16_chars(&rep.data, default));
+        if !rep.data.len().is_multiple_of(2) {
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+        return text;
+    }
+    let mut bytes = rep.data;
+    if bytes.starts_with(b"\xEF\xBB\xBF") {
+        bytes.drain(..3);
+    }
+    String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
 /// Decodes at most 4 KiB of UTF-16. A BOM always overrides the UTI's default
 /// byte order; only the native plain-text UTI defaults to host order.
 fn decode_utf16_prefix(data: &[u8], default_big_endian: bool) -> String {
     let prefix = &data[..data.len().min(constants::SUMMARY_PREFIX_BYTES)];
-    let (prefix, big_endian) = utf16_byte_order(prefix, default_big_endian);
-    let units = prefix.chunks_exact(2).map(|pair| {
+    utf16_chars(prefix, default_big_endian)
+        .take(constants::SUMMARY_MAX_CHARS)
+        .collect()
+}
+
+fn utf16_chars(data: &[u8], default_big_endian: bool) -> impl Iterator<Item = char> + '_ {
+    let (body, big_endian) = utf16_byte_order(data, default_big_endian);
+    let units = body.chunks_exact(2).map(move |pair| {
         if big_endian {
             u16::from_be_bytes([pair[0], pair[1]])
         } else {
             u16::from_le_bytes([pair[0], pair[1]])
         }
     });
-    char::decode_utf16(units)
-        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .take(constants::SUMMARY_MAX_CHARS)
-        .collect()
+    char::decode_utf16(units).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
 }
 
 #[cfg(test)]
@@ -383,6 +405,22 @@ mod tests {
             });
         }
         bytes
+    }
+
+    #[test]
+    fn preview_decodes_past_summary_and_preserves_table_text() {
+        let text = "中\tvalue\r\n".repeat(constants::SUMMARY_PREFIX_BYTES);
+        let mut external = vec![0xFF, 0xFE];
+        external.extend(utf16_bytes(&text, false));
+        assert_eq!(
+            decode_plain_text(text_rep(UTI_UTF16_EXTERNAL_PLAIN_TEXT, external)),
+            text
+        );
+        let utf8 = b"\xEF\xBB\xBFa\xFFb".to_vec();
+        assert_eq!(
+            decode_plain_text(text_rep(UTI_UTF8_PLAIN_TEXT, utf8)),
+            "a�b"
+        );
     }
 
     #[test]

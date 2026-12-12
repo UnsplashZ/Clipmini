@@ -137,8 +137,8 @@ impl Strings {
 
     pub fn panel_help(&self) -> &'static str {
         self.t(
-            "⌘1–9、⌘0 / ↩ 粘贴 · ⌘⇧↩ 纯文本 · Esc 关闭",
-            "⌘1–9, ⌘0 / ↩ Paste · ⌘⇧↩ Plain · Esc Close",
+            "空格 预览 · ⌘1–9、⌘0 / ↩ 粘贴 · ⌘⇧↩ 纯文本 · Esc 关闭",
+            "Space Preview · ⌘1–9, ⌘0 / ↩ Paste · ⌘⇧↩ Plain · Esc Close",
         )
     }
 
@@ -504,8 +504,8 @@ impl Strings {
 
     pub fn search_help(&self) -> &'static str {
         self.t(
-            "输入关键词搜索已保存的记录。",
-            "Type to search saved history.",
+            "输入关键词搜索，按 ⌘Y 预览选中的记录。",
+            "Type to search. Press ⌘Y to preview the selected item.",
         )
     }
 

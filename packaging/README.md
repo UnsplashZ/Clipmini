@@ -61,7 +61,7 @@ Apple Development 签名包用于本机开发，不作为面向普通用户的�
 
 ```sh
 CLIPMINI_SIGN_IDENTITY=- packaging/build-app.sh
-ditto -c -k --keepParent dist/Clipmini.app dist/Clipmini-0.1.1-arm64.zip
+ditto -c -k --keepParent dist/Clipmini.app dist/Clipmini-0.1.2-arm64.zip
 ```
 
 该 ZIP 可作为 GitHub 预发布版本提供下载。用户解压后将应用移入“应用程序”；

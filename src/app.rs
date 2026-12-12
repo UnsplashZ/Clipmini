@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use clipmini::constants::THUMBNAIL_CACHE_BYTES;
-use clipmini::{is_image_uti, Capture, EntryKind, EntrySummary, History, Retention};
+use clipmini::{
+    is_image_uti, is_plain_text_uti, Capture, EntryKind, EntrySummary, History, Retention,
+};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use objc2::rc::Retained;
@@ -30,11 +32,11 @@ use objc2_foundation::{NSData, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString
 
 use crate::clipboard;
 use crate::config::{
-    ClipboardAccess, FrontmostApp, OcrOutcome, PasteOutcome, RowModel, Settings, Shortcut,
-    TargetSnapshot, UiEvent, HISTORY_DB_FILE, MODIFIER_POLL_INTERVAL, PANEL_BOTTOM_MARGIN,
-    PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES,
-    RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION,
-    TOAST_DURATION,
+    ClipboardAccess, FrontmostApp, OcrOutcome, PasteOutcome, PreviewBody, PreviewKind, RowModel,
+    Settings, Shortcut, TargetSnapshot, UiEvent, HISTORY_DB_FILE, MODIFIER_POLL_INTERVAL,
+    PANEL_BOTTOM_MARGIN, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, RETENTION_MAX_DAYS,
+    RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SNAPSHOT_LIMIT,
+    STATUS_TRANSIENT_DURATION, TOAST_DURATION,
 };
 use crate::macos::{
     defaults, hotkey, image, keychain, keys, login, ocr, pasteboard, screen, system, text_input,
@@ -335,7 +337,7 @@ struct PendingImages {
 
 struct PreviewRequest {
     request: u64,
-    max_edge_px: u32,
+    kind: PreviewKind,
 }
 
 struct ThumbnailQueue {
@@ -578,27 +580,39 @@ fn spawn_thumbnail_worker(
             if runtime.thumbnail_generation.load(Ordering::SeqCst) != generation {
                 continue;
             }
-            let data = history.load(id).ok().flatten().and_then(|capture| {
-                capture
-                    .representations
-                    .into_iter()
-                    .find(|representation| is_image_uti(&representation.uti))
-                    .map(|representation| representation.data)
+            let text = matches!(preview.as_ref().map(|p| p.kind), Some(PreviewKind::Text));
+            let representation = history.load(id).ok().flatten().and_then(|capture| {
+                capture.representations.into_iter().find(|rep| {
+                    if text {
+                        is_plain_text_uti(&rep.uti)
+                    } else {
+                        is_image_uti(&rep.uti)
+                    }
+                })
             });
             let event = match preview {
-                Some(PreviewRequest {
-                    request,
-                    max_edge_px,
-                }) => UiEvent::PreviewReady {
+                Some(PreviewRequest { request, kind }) => UiEvent::PreviewReady {
                     id,
                     generation,
                     request,
-                    image: data.and_then(|data| image::hover_preview(data, max_edge_px)),
+                    body: representation.and_then(|rep| match kind {
+                        PreviewKind::Hover {
+                            width_px,
+                            height_px,
+                        } => image::hover_preview(rep.data, width_px, height_px)
+                            .map(PreviewBody::Image),
+                        PreviewKind::Image => {
+                            image::expanded_preview(rep.data).map(PreviewBody::Image)
+                        }
+                        PreviewKind::Text => {
+                            Some(PreviewBody::Text(crate::ui::reading::decode_text(rep)))
+                        }
+                    }),
                 },
                 None => UiEvent::ThumbnailReady {
                     id,
                     generation,
-                    png: data.and_then(image::thumbnail_png),
+                    png: representation.and_then(|rep| image::thumbnail_png(rep.data)),
                 },
             };
             if runtime.thumbnail_generation.load(Ordering::SeqCst) == generation
@@ -1012,6 +1026,7 @@ impl App {
         }
 
         if self.ui.panel.window.isVisible() {
+            self.ui.panel.expire_hover();
             if let Some(since) = self.panel_open_since.get() {
                 if since.elapsed() > STARTUP_ACTIVATION_GRACE
                     && !NSApplication::sharedApplication(self.mtm).isActive()
@@ -1173,10 +1188,10 @@ impl App {
                 id,
                 generation,
                 request,
-                image,
+                body,
             } => {
                 if generation == self.runtime.thumbnail_generation.load(Ordering::SeqCst) {
-                    self.ui.panel.set_image_preview(id, request, image);
+                    self.ui.panel.set_preview(id, request, body);
                 }
             }
             UiEvent::ThumbnailReady {
@@ -1608,16 +1623,15 @@ impl App {
         }
     }
 
-    pub(crate) fn request_image_preview(&self, id: i64, request: u64, max_edge_px: u32) {
+    pub(crate) fn request_preview(&self, id: i64, request: u64, kind: PreviewKind) {
         if let Some(queue) = self.thumbnail_queue.borrow().as_ref() {
             let generation = self.runtime.thumbnail_generation.load(Ordering::SeqCst);
             queue.preview(
                 ThumbnailJob { id, generation },
-                PreviewRequest {
-                    request,
-                    max_edge_px,
-                },
+                PreviewRequest { request, kind },
             );
+        } else {
+            self.ui.panel.set_preview(id, request, None);
         }
     }
 
@@ -2260,7 +2274,11 @@ impl App {
             .is_some_and(|ocr| std::ptr::eq(&*window, &***ocr.window));
         // These two panels have no standard close button.
         if std::ptr::eq(&*window, panel_window) {
-            self.close_panel();
+            if self.ui.panel.expanded() {
+                self.ui.panel.close_preview();
+            } else {
+                self.close_panel();
+            }
         } else if ocr_is_key {
             self.close_ocr_window(true);
         } else {
@@ -2963,6 +2981,15 @@ impl App {
     fn handle_local_event(&self, event: &NSEvent) -> bool {
         let event_type = event.r#type();
         if event_type == NSEventType::LeftMouseDown {
+            let panel_window: &NSWindow = &self.ui.panel.window;
+            if self.ui.panel.expanded()
+                && event
+                    .window(self.mtm)
+                    .is_some_and(|w| std::ptr::eq(&*w, panel_window))
+            {
+                self.ui.panel.close_preview();
+                return true;
+            }
             if let Some(action) = self.hotkey_recording.get() {
                 let inside = self
                     .ui
@@ -3055,9 +3082,26 @@ impl App {
         let has_marked_text =
             text_input::responder_has_marked_text(self.ui.panel.window.firstResponder().as_deref());
         let key_code = event.keyCode();
-        if has_marked_text && matches!(key_code, 123 | 124 | 125 | 126 | 36 | 53) {
-            // The input method gets arrows, Return and Escape while composing.
+        if has_marked_text && matches!(key_code, 123 | 124 | 125 | 126 | 36 | 49 | 53) {
             return false;
+        }
+
+        let panel = &self.ui.panel;
+        let expanded = panel.expanded();
+        let preview_key = if command {
+            !has_marked_text
+                && event
+                    .charactersIgnoringModifiers()
+                    .is_some_and(|s| s.to_string().eq_ignore_ascii_case("y"))
+        } else {
+            key_code == 49 && (expanded || panel.search.stringValue().length() == 0)
+        };
+        if !shift && !option && !control && preview_key && (expanded || panel.row_count() > 0) {
+            if !event.isARepeat() {
+                self.user_interacted.set(true);
+                panel.toggle_preview();
+            }
+            return true;
         }
 
         if command && !shift && !option && !control {
@@ -3097,12 +3141,14 @@ impl App {
                     true
                 }
                 53 => {
-                    self.close_panel();
+                    if !event.isARepeat() {
+                        if expanded {
+                            panel.close_preview();
+                        } else {
+                            self.close_panel();
+                        }
+                    }
                     true
-                }
-                49 => {
-                    // Space belongs to the search field; no list action.
-                    false
                 }
                 _ => false,
             }
@@ -3333,7 +3379,7 @@ mod tests {
                 ThumbnailJob { id, generation: 2 },
                 super::PreviewRequest {
                     request: id as u64,
-                    max_edge_px: 800,
+                    kind: super::PreviewKind::Image,
                 },
             );
         }

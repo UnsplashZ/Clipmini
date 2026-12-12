@@ -1,26 +1,25 @@
-//! Native hover popovers for bounded text excerpts and display-sized images.
+//! Passive row previews and explicit Quick Look share one latest request slot.
 
 use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
-use clipmini::{constants::SUMMARY_MAX_CHARS, EntryKind};
+use clipmini::{constants::SUMMARY_MAX_CHARS, EntryKind, SaveMode};
 use objc2::rc::{Retained, Weak};
 use objc2::{AnyThread, MainThreadOnly};
 use objc2_app_kit::{
-    NSAccessibility, NSColor, NSFont, NSImage, NSImageScaling, NSImageView, NSLineBreakMode,
-    NSPopover, NSTextField, NSView, NSViewController,
+    NSAccessibility, NSColor, NSEvent, NSFont, NSImage, NSImageScaling, NSImageView,
+    NSLineBreakMode, NSPopover, NSScrollView, NSTextField, NSView, NSViewController, NSWindow,
 };
-use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSPoint, NSRect, NSRectEdge, NSSize, NSString,
+    ns_string, MainThreadMarker, NSMouseInRect, NSPoint, NSRect, NSRectEdge, NSSize, NSString,
 };
 
+use super::quicklook::QuickPanel;
+use super::strings::Strings;
 use crate::config::{
-    RowModel, PANEL_SIDE_MARGIN, PREVIEW_PADDING, PREVIEW_TEXT_MAX_HEIGHT, PREVIEW_TEXT_WIDTH,
+    PreviewBody, PreviewKind, RowModel, PANEL_SIDE_MARGIN, PANEL_WIDTH, PREVIEW_PADDING,
 };
-use crate::ui::strings::Strings;
-
-const PREVIEW_IMAGE_MAX_EDGE: f64 = 520.0;
 
 struct PopoverPlacement {
     anchor: Retained<NSView>,
@@ -28,7 +27,6 @@ struct PopoverPlacement {
     edge: NSRectEdge,
     room: NSSize,
     backing_scale: f64,
-    scale: f64,
     padding: f64,
 }
 
@@ -45,7 +43,6 @@ impl PopoverPlacement {
         let bounds = anchor.bounds();
         let left = panel.origin.x - visible.origin.x;
         let right = visible.origin.x + visible.size.width - panel.origin.x - panel.size.width;
-        // Keep a margin at both the arrow and screen edges so AppKit won't flip over the list.
         let padding = (PREVIEW_PADDING * scale).round();
         let reserved = 2.0 * (PANEL_SIDE_MARGIN + padding);
         let (rect, edge, width, height) = if left.max(right) > reserved + padding {
@@ -75,34 +72,24 @@ impl PopoverPlacement {
             edge,
             room,
             backing_scale: screen.backingScaleFactor(),
-            scale,
             padding,
         })
     }
-
-    fn image_room(&self) -> NSSize {
-        NSSize::new(
-            self.room.width.min(PREVIEW_IMAGE_MAX_EDGE * self.scale),
-            self.room.height.min(PREVIEW_IMAGE_MAX_EDGE * self.scale),
-        )
-    }
-}
-
-struct PendingImage {
-    request: u64,
-    row: Weak<NSView>,
 }
 
 pub(super) struct HoverPreview {
     popover: Retained<NSPopover>,
-    content: Retained<NSView>,
+    scroll: Retained<NSScrollView>,
     text: Retained<NSTextField>,
     excerpt: Retained<NSTextField>,
     image: Retained<NSImageView>,
     scale: Cell<f64>,
     entry_id: Cell<Option<i64>>,
-    next_request: Cell<u64>,
-    pending_image: RefCell<Option<PendingImage>>,
+    request: Cell<u64>,
+    pending_row: RefCell<Option<Weak<NSView>>>,
+    exited: Cell<Option<Instant>>,
+    expanded: RefCell<Option<Retained<QuickPanel>>>,
+    table: Cell<bool>,
     strings: Strings,
 }
 
@@ -112,43 +99,41 @@ impl HoverPreview {
         text.setTextColor(Some(&NSColor::labelColor()));
         text.setSelectable(false);
         text.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
-        if let Some(cell) = text.cell() {
-            cell.setTruncatesLastVisibleLine(true);
-        }
-
         let excerpt = NSTextField::labelWithString(
             &NSString::from_str(strings.t("文本摘录", "Text excerpt")),
             mtm,
         );
         excerpt.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        excerpt.setSelectable(false);
-
         let image = NSImageView::initWithFrame(NSImageView::alloc(mtm), NSRect::ZERO);
-        image.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+        image.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
         image.setAccessibilityLabel(Some(&NSString::from_str(
             strings.t("图片预览", "Image preview"),
         )));
-
+        let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
+        scroll.setDrawsBackground(false);
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
         let content = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
-        content.addSubview(&text);
+        content.addSubview(&scroll);
         content.addSubview(&excerpt);
-        content.addSubview(&image);
         let controller = NSViewController::new(mtm);
         controller.setView(&content);
         let popover = NSPopover::new(mtm);
         popover.setContentViewController(Some(&controller));
-        // Hover follows the pointer immediately, including with Reduce Motion enabled.
         popover.setAnimates(false);
         Self {
             popover,
-            content,
+            scroll,
             text,
             excerpt,
             image,
             scale: Cell::new(1.0),
             entry_id: Cell::new(None),
-            next_request: Cell::new(0),
-            pending_image: RefCell::new(None),
+            request: Cell::new(0),
+            pending_row: RefCell::new(None),
+            exited: Cell::new(None),
+            expanded: RefCell::new(None),
+            table: Cell::new(false),
             strings,
         }
     }
@@ -159,9 +144,52 @@ impl HoverPreview {
         self.excerpt.setFont(Some(secondary));
     }
 
+    pub(super) fn is_expanded(&self) -> bool {
+        self.expanded
+            .borrow()
+            .as_ref()
+            .is_some_and(|panel| panel.isVisible())
+    }
+
+    pub(super) fn hovered(&self) -> Option<i64> {
+        self.entry_id
+            .get()
+            .filter(|_| self.exited.get().is_none() || self.pointer_inside())
+    }
+
+    fn next_request(&self) -> u64 {
+        let request = self.request.get().wrapping_add(1);
+        self.request.set(request);
+        request
+    }
+
+    pub(super) fn expand(&self, parent: &NSWindow, row: &RowModel) -> Option<(u64, PreviewKind)> {
+        self.close_hover();
+        let mut expanded = self.expanded.borrow_mut();
+        if expanded.is_none() {
+            *expanded = QuickPanel::new(parent, self.scale.get(), self.strings);
+        }
+        expanded.as_ref()?.present(parent, row);
+        self.table.set(row.summary.mode == SaveMode::TableText);
+        let kind = if row.summary.kind == EntryKind::Image {
+            PreviewKind::Image
+        } else {
+            PreviewKind::Text
+        };
+        Some((self.next_request(), kind))
+    }
+
     pub(super) fn tracks(&self, id: i64) -> bool {
-        self.entry_id.get() == Some(id)
-            && (self.pending_image.borrow().is_some() || self.popover.isShown())
+        if self.is_expanded() {
+            return true;
+        }
+        if self.entry_id.get() == Some(id)
+            && (self.pending_row.borrow().is_some() || self.popover.isShown())
+        {
+            self.exited.set(None);
+            return true;
+        }
+        false
     }
 
     pub(super) fn show(
@@ -169,163 +197,197 @@ impl HoverPreview {
         row: &RowModel,
         anchor: &NSView,
         visible: NSRect,
-    ) -> Option<(u64, u32)> {
+    ) -> Option<(u64, PreviewKind)> {
         let placement = PopoverPlacement::for_row(anchor, visible, self.scale.get())?;
-        self.close();
+        self.close_hover();
         self.entry_id.set(Some(row.summary.id));
         if row.summary.kind == EntryKind::Image {
-            let request = self.next_request.get().wrapping_add(1);
-            self.next_request.set(request);
-            *self.pending_image.borrow_mut() = Some(PendingImage {
-                request,
-                row: Weak::new(anchor),
-            });
-            let room = placement.image_room();
-            let max_edge_px = (room.width.max(room.height) * placement.backing_scale).ceil() as u32;
-            return Some((request, max_edge_px));
+            self.pending_row.replace(Some(Weak::new(anchor)));
+            let pixels = |side: f64| (side * placement.backing_scale).ceil() as u32;
+            return Some((
+                self.next_request(),
+                PreviewKind::Hover {
+                    width_px: pixels(placement.room.width),
+                    height_px: pixels(placement.room.height),
+                },
+            ));
         }
-
-        self.render_row_text(row, &placement);
+        let summary = &row.summary.summary;
+        if summary.trim().is_empty() {
+            self.render_text(
+                self.strings.t("没有可显示的文本预览", "No text preview"),
+                false,
+                &placement,
+            );
+        } else {
+            self.render_text(
+                summary,
+                summary.chars().count() >= SUMMARY_MAX_CHARS,
+                &placement,
+            );
+        }
         None
     }
 
-    pub(super) fn set_image_preview(
-        &self,
-        id: i64,
-        request: u64,
-        image: Option<CFRetained<CGImage>>,
-    ) {
+    pub(super) fn set_preview(&self, id: i64, request: u64, body: Option<PreviewBody>) {
+        if self.request.get() != request {
+            return;
+        }
+        if let Some(panel) = self
+            .expanded
+            .borrow()
+            .as_ref()
+            .filter(|panel| panel.isVisible())
+        {
+            panel.render(body, self.table.get());
+            return;
+        }
         if self.entry_id.get() != Some(id) {
             return;
         }
-        let pending = {
-            let mut pending = self.pending_image.borrow_mut();
-            if pending
-                .as_ref()
-                .is_none_or(|image| image.request != request)
-            {
-                return;
-            }
-            pending.take()
-        };
+        let pending = self.pending_row.take();
         let Some(placement) = pending
-            .and_then(|pending| pending.row.load())
+            .and_then(|row| row.load())
             .and_then(|row| PopoverPlacement::for_row(&row, row.visibleRect(), self.scale.get()))
         else {
-            self.close();
+            self.close_hover();
             return;
         };
-        if let Some(image) = image {
+        if let Some(PreviewBody::Image(image)) = body {
             self.render_image(&image, &placement);
         } else {
             self.render_text(
                 self.strings.t("没有可显示的图片预览", "No image preview"),
-                None,
+                false,
                 &placement,
             );
         }
     }
 
-    pub(super) fn close_for(&self, id: i64) {
+    pub(super) fn leave_row(&self, id: i64) {
         if self.entry_id.get() == Some(id) {
-            self.close();
+            self.exited.set(Some(Instant::now()));
         }
     }
 
-    pub(super) fn close(&self) {
+    fn pointer_inside(&self) -> bool {
+        self.popover.isShown()
+            && self.scroll.window().is_some_and(|window| {
+                NSMouseInRect(NSEvent::mouseLocation(), window.frame(), false)
+            })
+    }
+
+    pub(super) fn expire_hover(&self) {
+        // Allow the pointer to cross the inset and popover arrow in either direction.
+        if let Some(left) = self.exited.get() {
+            if self.pointer_inside() {
+                self.exited.set(Some(Instant::now()));
+            } else if left.elapsed() >= Duration::from_millis(220) {
+                self.close_hover();
+            }
+        }
+    }
+
+    pub(super) fn close_for(&self, id: i64) {
+        if self.entry_id.get() == Some(id) {
+            self.close_hover();
+        }
+    }
+
+    pub(super) fn close_hover(&self) {
         if self.entry_id.take().is_some() {
-            self.pending_image.borrow_mut().take();
+            self.exited.set(None);
+            self.pending_row.take();
             self.popover.close();
+            self.scroll.setDocumentView(None);
             self.image.setImage(None);
             self.text.setStringValue(ns_string!(""));
         }
     }
 
+    pub(super) fn close(&self) {
+        self.close_hover();
+        if let Some(panel) = self.expanded.take() {
+            panel.dismiss();
+        }
+    }
+
     fn render_image(&self, image: &CGImage, placement: &PopoverPlacement) {
-        let room = placement.image_room();
         let width = CGImage::width(Some(image)) as f64;
         let height = CGImage::height(Some(image)) as f64;
-        let scale = (room.width / width)
-            .min(room.height / height)
-            .min(placement.backing_scale.recip());
-        let size = NSSize::new(width * scale, height * scale);
-        let preview = NSImage::initWithCGImage_size(NSImage::alloc(), image, size);
-        self.text.setHidden(true);
-        self.excerpt.setHidden(true);
-        self.image.setImage(Some(&preview));
-        self.image.setFrame(NSRect::new(
-            NSPoint::new(placement.padding, placement.padding),
-            size,
-        ));
-        self.image.setHidden(false);
-        self.present(size, placement);
-    }
-
-    fn render_row_text(&self, row: &RowModel, placement: &PopoverPlacement) {
-        let summary = &row.summary.summary;
-        let limit = summary.char_indices().nth(SUMMARY_MAX_CHARS - 1);
-        let at_limit = limit.is_some();
-        let summary = match limit {
-            Some((offset, last)) => &summary[..offset + last.len_utf8()],
-            None => summary.as_str(),
-        };
-        let has_summary = !summary.trim().is_empty();
-        let text = if has_summary {
-            summary
+        let room = placement.room;
+        let fit_width = (room.width / width).min(1.0);
+        let scale = if height > width && height * fit_width > room.height {
+            fit_width
         } else {
-            self.strings.t("没有可显示的文本预览", "No text preview")
+            fit_width.min(room.height / height)
         };
-        self.render_text(
-            text,
-            has_summary.then_some(at_limit || row.summary.kind != EntryKind::Text),
-            placement,
-        );
+        let size = NSSize::new((width * scale).ceil(), (height * scale).ceil());
+        let preview = NSImage::initWithCGImage_size(NSImage::alloc(), image, size);
+        self.image.setImage(Some(&preview));
+        self.present(&self.image, size, false, placement);
     }
 
-    fn render_text(&self, text: &str, is_excerpt: Option<bool>, placement: &PopoverPlacement) {
-        let padding = placement.padding;
-        let width = (PREVIEW_TEXT_WIDTH * placement.scale).min(placement.room.width);
-        self.image.setHidden(true);
-        self.text.setPreferredMaxLayoutWidth(width);
+    fn render_text(&self, text: &str, excerpt: bool, placement: &PopoverPlacement) {
+        let max_width = (PANEL_WIDTH * self.scale.get()).min(placement.room.width);
+        self.text.setPreferredMaxLayoutWidth(max_width);
         self.text.setStringValue(&NSString::from_str(text));
-        self.text.setHidden(false);
-        let full_height = self.text.intrinsicContentSize().height.ceil();
-        let max_height = (PREVIEW_TEXT_MAX_HEIGHT * placement.scale).min(placement.room.height);
-        let note_size = self.excerpt.intrinsicContentSize();
-        let note_margin = note_size.height.ceil() + padding / 2.0;
-        let show_excerpt = is_excerpt.is_some_and(|excerpt| excerpt || full_height > max_height)
-            && note_size.width <= width
-            && note_margin <= placement.room.height / 2.0;
-        self.excerpt.setHidden(!show_excerpt);
-        let note_height = if show_excerpt {
+        let intrinsic = self.text.intrinsicContentSize();
+        let min_width = if excerpt {
+            self.excerpt.intrinsicContentSize().width
+        } else {
+            1.0
+        };
+        let width = intrinsic.width.ceil().max(min_width).min(max_width);
+        self.text.setPreferredMaxLayoutWidth(width);
+        let size = NSSize::new(width, self.text.intrinsicContentSize().height.ceil());
+        self.present(&self.text, size, excerpt, placement);
+    }
+
+    fn present(
+        &self,
+        document: &NSView,
+        size: NSSize,
+        excerpt: bool,
+        placement: &PopoverPlacement,
+    ) {
+        let padding = placement.padding;
+        let note = self.excerpt.intrinsicContentSize();
+        let show_note =
+            excerpt && note.width <= size.width && note.height + padding < placement.room.height;
+        self.excerpt.setHidden(!show_note);
+        let footer = if show_note {
             self.excerpt
-                .setFrame(NSRect::new(NSPoint::new(padding, padding), note_size));
-            note_margin
+                .setFrame(NSRect::new(NSPoint::new(padding, padding), note));
+            note.height.ceil() + padding / 2.0
         } else {
             0.0
         };
-        let height = full_height
-            .min(max_height)
-            .min(placement.room.height - note_height);
-        self.text.setFrame(NSRect::new(
-            NSPoint::new(padding, padding + note_height),
-            NSSize::new(width, height),
+        let mut max_height = placement.room.height;
+        if let Some(screen) = placement.anchor.window().and_then(|w| w.screen()) {
+            max_height = max_height.min(screen.visibleFrame().size.height * 0.7);
+        }
+        let viewport = NSSize::new(size.width, size.height.min(max_height - footer));
+        document.setFrame(NSRect::new(NSPoint::ZERO, size));
+        self.scroll.setFrame(NSRect::new(
+            NSPoint::new(padding, padding + footer),
+            viewport,
         ));
-        self.present(NSSize::new(width, height + note_height), placement);
-    }
-
-    fn present(&self, size: NSSize, placement: &PopoverPlacement) {
+        self.scroll.setDocumentView(Some(document));
         self.popover.setContentSize(NSSize::new(
-            size.width + 2.0 * placement.padding,
-            size.height + 2.0 * placement.padding,
+            viewport.width + 2.0 * padding,
+            viewport.height + footer + 2.0 * padding,
         ));
         self.popover.showRelativeToRect_ofView_preferredEdge(
             placement.rect,
             &placement.anchor,
             placement.edge,
         );
-        if let Some(window) = self.content.window() {
-            window.setIgnoresMouseEvents(true);
-        }
+        let top = if document.isFlipped() {
+            0.0
+        } else {
+            size.height - self.scroll.contentSize().height
+        };
+        document.scrollPoint(NSPoint::new(0.0, top.max(0.0)));
     }
 }

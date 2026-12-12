@@ -1,4 +1,4 @@
-//! Bounded ImageIO decoding for list thumbnails, hover previews and OCR.
+//! Bounded ImageIO decoding for list thumbnails, previews and OCR.
 
 use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFNumberType, CFRange, CFRetained,
@@ -7,7 +7,7 @@ use objc2_core_foundation::{
 use objc2_core_graphics::CGImage;
 use objc2_foundation::NSData;
 use objc2_image_io::{
-    kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth,
+    kCGImagePropertyOrientation, kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth,
     kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailFromImageIfAbsent,
     kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceShouldCacheImmediately,
     kCGImageSourceThumbnailMaxPixelSize, CGImageDestination, CGImageSource,
@@ -21,7 +21,7 @@ fn number(dict: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<i64> 
     number.as_i64()
 }
 
-fn dimensions(source: &CGImageSource) -> Option<(usize, usize)> {
+fn dimensions(source: &CGImageSource, oriented: bool) -> Option<(usize, usize)> {
     let properties = unsafe { source.properties_at_index(0, None) }?;
     let dict: &CFDictionary = properties.as_opaque();
     let typed = unsafe { dict.cast_unchecked::<CFString, CFType>() };
@@ -30,7 +30,17 @@ fn dimensions(source: &CGImageSource) -> Option<(usize, usize)> {
     if width <= 0 || height <= 0 {
         return None;
     }
-    Some((width as usize, height as usize))
+    // ImageIO applies the orientation transform when producing the thumbnail.
+    if oriented
+        && matches!(
+            number(typed, unsafe { kCGImagePropertyOrientation }),
+            Some(5..=8)
+        )
+    {
+        Some((height as usize, width as usize))
+    } else {
+        Some((width as usize, height as usize))
+    }
 }
 
 fn thumbnail_options(
@@ -70,11 +80,30 @@ pub(crate) enum BoundedImageError {
     TooLarge,
 }
 
+enum DecodeTarget {
+    Thumbnail { max_edge: u32, reuse_embedded: bool },
+    Hover { width_px: u32, height_px: u32 },
+    Expanded,
+}
+
+fn hover_edge(width: usize, height: usize, width_px: u32, height_px: u32) -> usize {
+    // A portrait preview scrolls vertically. Keep text readable at the available
+    // width, bounding both bitmap memory (~32 MiB at 4 B/px) and extreme strips.
+    const PIXELS: f64 = 8_000_000.0;
+    const MAX_EDGE: usize = 16_384;
+    let (long, short) = (width.max(height), width.min(height));
+    let requested = if height > width {
+        (height * width_px as usize).div_ceil(width)
+    } else {
+        (width_px as usize).min((width * height_px as usize).div_ceil(height))
+    };
+    let budget = (PIXELS * long as f64 / short as f64).sqrt() as usize;
+    requested.min(budget).min(MAX_EDGE).min(long)
+}
+
 fn decode_bounded_image(
     data: Vec<u8>,
-    max_edge: u32,
-    reuse_embedded: bool,
-    cache_immediately: bool,
+    target: DecodeTarget,
 ) -> Result<CFRetained<CGImage>, BoundedImageError> {
     if data.is_empty() {
         return Err(BoundedImageError::Empty);
@@ -87,7 +116,8 @@ fn decode_bounded_image(
     let cf_data: &CFData = unsafe { &*cf_ptr };
     let source =
         unsafe { CGImageSource::with_data(cf_data, None) }.ok_or(BoundedImageError::Unreadable)?;
-    let (width, height) = dimensions(&source).ok_or(BoundedImageError::Unreadable)?;
+    let (width, height) = dimensions(&source, matches!(target, DecodeTarget::Hover { .. }))
+        .ok_or(BoundedImageError::Unreadable)?;
     if (width as u64)
         .checked_mul(height as u64)
         .ok_or(BoundedImageError::TooLarge)?
@@ -96,15 +126,26 @@ fn decode_bounded_image(
         return Err(BoundedImageError::TooLarge);
     }
 
-    let max_edge = (max_edge as usize).min(width.max(height)) as u32;
-    let options = thumbnail_options(max_edge, reuse_embedded, cache_immediately)
+    let source_edge = width.max(height);
+    let (max_edge, reuse_embedded, cache_immediately) = match target {
+        DecodeTarget::Thumbnail {
+            max_edge,
+            reuse_embedded,
+        } => (source_edge.min(max_edge as usize), reuse_embedded, false),
+        DecodeTarget::Hover {
+            width_px,
+            height_px,
+        } => (hover_edge(width, height, width_px, height_px), false, true),
+        DecodeTarget::Expanded => (source_edge, false, true),
+    };
+    let options = thumbnail_options(max_edge as u32, reuse_embedded, cache_immediately)
         .ok_or(BoundedImageError::Unreadable)?;
     let image = unsafe { source.thumbnail_at_index(0, Some(options.as_opaque())) }
         .ok_or(BoundedImageError::Unreadable)?;
     let image_ref: &CGImage = &image;
     let image_width = CGImage::width(Some(image_ref));
     let image_height = CGImage::height(Some(image_ref));
-    if image_width == 0 || image_height == 0 || image_width.max(image_height) > max_edge as usize {
+    if image_width == 0 || image_height == 0 || image_width.max(image_height) > max_edge {
         return Err(BoundedImageError::Unreadable);
     }
     Ok(image)
@@ -118,14 +159,36 @@ pub(crate) fn with_bounded_image<T>(
     reuse_embedded: bool,
     decode: impl FnOnce(&CGImage) -> T,
 ) -> Result<T, BoundedImageError> {
-    let image = decode_bounded_image(data, max_edge, reuse_embedded, false)?;
+    let image = decode_bounded_image(
+        data,
+        DecodeTarget::Thumbnail {
+            max_edge,
+            reuse_embedded,
+        },
+    )?;
     Ok(decode(&image))
 }
 
 /// Decodes a display-sized preview from the original pixels on the worker.
 /// AppKit can wrap the retained bitmap directly when the hovered row still matches.
-pub(crate) fn hover_preview(data: Vec<u8>, max_edge_px: u32) -> Option<CFRetained<CGImage>> {
-    decode_bounded_image(data, max_edge_px, false, true).ok()
+pub(crate) fn hover_preview(
+    data: Vec<u8>,
+    width_px: u32,
+    height_px: u32,
+) -> Option<CFRetained<CGImage>> {
+    decode_bounded_image(
+        data,
+        DecodeTarget::Hover {
+            width_px,
+            height_px,
+        },
+    )
+    .ok()
+}
+
+/// Explicit previews need the original pixels at 1:1. Decode once on the worker.
+pub(crate) fn expanded_preview(data: Vec<u8>) -> Option<CFRetained<CGImage>> {
+    decode_bounded_image(data, DecodeTarget::Expanded).ok()
 }
 
 fn png_from_image(image: &CGImage) -> Option<Vec<u8>> {

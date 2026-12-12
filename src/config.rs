@@ -43,8 +43,6 @@ pub const FOOTER_HEIGHT: f64 = 20.0;
 pub const CONTENT_VERTICAL_PADDING: f64 = 16.0;
 pub const PANEL_CORNER_RADIUS: f64 = 24.0;
 pub const PREVIEW_PADDING: f64 = 14.0;
-pub const PREVIEW_TEXT_WIDTH: f64 = 360.0;
-pub const PREVIEW_TEXT_MAX_HEIGHT: f64 = 208.0;
 pub const TOAST_DURATION: Duration = Duration::from_secs(3);
 pub const ONBOARDING_WIDTH: f64 = 520.0;
 pub const SETTINGS_WIDTH: f64 = 560.0;
@@ -223,6 +221,19 @@ pub enum OcrOutcome {
     Canceled,
 }
 
+#[derive(Clone, Copy)]
+pub enum PreviewKind {
+    Hover { width_px: u32, height_px: u32 },
+    Image,
+    Text,
+}
+
+#[derive(Clone, Debug)]
+pub enum PreviewBody {
+    Image(objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>),
+    Text(std::sync::Arc<String>),
+}
+
 #[derive(Clone, Debug)]
 pub enum UiEvent {
     StorageReady,
@@ -244,7 +255,7 @@ pub enum UiEvent {
         id: i64,
         request: u64,
         generation: u64,
-        image: Option<objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>>,
+        body: Option<PreviewBody>,
     },
     ThumbnailReady {
         id: i64,

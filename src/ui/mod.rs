@@ -7,10 +7,13 @@ pub mod ocr;
 pub mod onboarding;
 pub mod panel;
 mod preview;
+mod quicklook;
+pub(crate) mod reading;
 pub mod settings;
 pub mod strings;
 pub mod time;
 pub mod toast;
+mod zoom;
 
 use std::cell::RefCell;
 use std::rc::Weak;

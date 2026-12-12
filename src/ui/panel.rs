@@ -19,8 +19,6 @@ use objc2_app_kit::{
     NSTrackingAreaOptions, NSView, NSViewBoundsDidChangeNotification, NSWindow,
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::CGImage;
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSMouseInRect, NSNotification, NSNotificationCenter, NSObject,
     NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -28,8 +26,8 @@ use objc2_foundation::{
 
 use crate::app::App;
 use crate::config::{
-    RowModel, CONTENT_VERTICAL_PADDING, EMPTY_LIST_HEIGHT, FOOTER_HEIGHT, PANEL_CORNER_RADIUS,
-    PANEL_HORIZONTAL_INSET, PANEL_WIDTH, ROW_HEIGHT, SEARCH_HEIGHT,
+    PreviewBody, RowModel, CONTENT_VERTICAL_PADDING, EMPTY_LIST_HEIGHT, FOOTER_HEIGHT,
+    PANEL_CORNER_RADIUS, PANEL_HORIZONTAL_INSET, PANEL_WIDTH, ROW_HEIGHT, SEARCH_HEIGHT,
 };
 use crate::macos::glass;
 use crate::ui::preview::HoverPreview;
@@ -206,7 +204,10 @@ define_class!(
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
-            self.close_preview();
+            let ivars = self.ivars();
+            if let (Some(id), Some(controller)) = (ivars.entry_id.get(), ivars.controller.load()) {
+                controller.ivars().preview.leave_row(id);
+            }
         }
 
         #[unsafe(method(viewWillMoveToWindow:))]
@@ -310,8 +311,8 @@ impl ClipRowView {
                 .filter(|row| row.summary.id == id)
                 .and_then(|model| data.preview.show(model, view, visible))
         };
-        if let (Some((request, max_edge_px)), Some(app)) = (request, data.app.upgrade()) {
-            app.request_image_preview(id, request, max_edge_px);
+        if let (Some((request, kind)), Some(app)) = (request, data.app.upgrade()) {
+            app.request_preview(id, request, kind);
         }
     }
 
@@ -464,7 +465,7 @@ define_class!(
     impl PanelDataSource {
         #[unsafe(method(clipBoundsChanged:))]
         fn clip_bounds_changed(&self, _notification: &NSNotification) {
-            self.ivars().preview.close();
+            self.ivars().preview.close_hover();
         }
     }
 
@@ -934,11 +935,43 @@ impl Panel {
         self.controller.ivars().preview.close();
     }
 
-    pub fn set_image_preview(&self, id: i64, request: u64, image: Option<CFRetained<CGImage>>) {
+    pub fn set_preview(&self, id: i64, request: u64, body: Option<PreviewBody>) {
         self.controller
             .ivars()
             .preview
-            .set_image_preview(id, request, image);
+            .set_preview(id, request, body);
+    }
+
+    pub fn expire_hover(&self) {
+        self.controller.ivars().preview.expire_hover();
+    }
+
+    pub fn expanded(&self) -> bool {
+        self.controller.ivars().preview.is_expanded()
+    }
+
+    pub fn toggle_preview(&self) {
+        if self.expanded() {
+            self.close_preview();
+            return;
+        }
+        let data = self.controller.ivars();
+        if let Some(id) = data.preview.hovered() {
+            let index = data.rows.borrow().iter().position(|r| r.summary.id == id);
+            if let Some(index) = index {
+                self.select_index(index);
+            }
+        }
+        self.preview_selection();
+    }
+
+    fn preview_selection(&self) {
+        let data = self.controller.ivars();
+        if let (Some(row), Some(app)) = (self.selected(), data.app.upgrade()) {
+            if let Some((request, kind)) = data.preview.expand(&self.window, &row) {
+                app.request_preview(row.summary.id, request, kind);
+            }
+        }
     }
 
     pub fn preferred_size(&self, available_height: f64) -> NSSize {
@@ -1160,11 +1193,11 @@ impl Panel {
         }
         let current = self.table.selectedRow().max(0);
         let target = (current + delta).clamp(0, count as isize - 1);
-        self.table.selectRowIndexes_byExtendingSelection(
-            &objc2_foundation::NSIndexSet::indexSetWithIndex(target as usize),
-            false,
-        );
-        self.table.scrollRowToVisible(target);
+        self.controller.ivars().preview.close_hover();
+        self.select_index(target as usize);
+        if current != target && self.expanded() {
+            self.preview_selection();
+        }
     }
 
     pub fn row_at(&self, index: usize) -> Option<crate::config::RowModel> {
