@@ -2,6 +2,7 @@
 //! Only visible pages become native strings on the main thread. In particular,
 //! neither a single enormous paragraph nor a wide TSV row is a layout unit.
 
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
@@ -9,16 +10,19 @@ use std::sync::{Arc, Mutex};
 use block2::RcBlock;
 use objc2::rc::{autoreleasepool, Retained, Weak};
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
+use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSColor, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSMutableParagraphStyle,
-    NSParagraphStyleAttributeName, NSScrollView, NSStringDrawingOptions,
-    NSStringNSExtendedStringDrawing, NSTextAlignment, NSView,
+    NSBackgroundColorAttributeName, NSColor, NSEvent, NSEventModifierFlags, NSFont,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSLayoutManager, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSScrollView, NSTextAlignment, NSTextContainer, NSTextStorage,
+    NSView,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSRunLoop,
-    NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+    MainThreadMarker, NSAttributedString, NSAttributedStringKey, NSDictionary, NSPoint, NSRange,
+    NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
+
+pub(super) mod find;
 
 pub(crate) fn decode_text(rep: clipmini::Representation) -> Arc<String> {
     Arc::new(clipmini::model::decode_plain_text(rep))
@@ -26,11 +30,11 @@ pub(crate) fn decode_text(rep: clipmini::Representation) -> Arc<String> {
 
 pub(super) struct ReadingView {
     pub(super) view: Retained<NSScrollView>,
+    document: Retained<ClipReadingDocument>,
 }
 
 const PAGE_BYTES: usize = 2048;
 const UNCONSTRAINED: f64 = 1_000_000.0;
-const OPTIONS: NSStringDrawingOptions = NSStringDrawingOptions::UsesLineFragmentOrigin;
 type Attributes = NSDictionary<NSAttributedStringKey, AnyObject>;
 
 fn attributes(table: bool, scale: f64) -> Retained<Attributes> {
@@ -87,12 +91,23 @@ fn page_prefix(text: &str, continuing_row: bool, table: bool) -> &str {
             }
         }
     }
+    if end < text.len() {
+        let sample = &text[..text.floor_char_boundary(end + PAGE_BYTES)];
+        let string = NSString::from_str(sample);
+        let boundary = page.encode_utf16().count();
+        let cluster = string.rangeOfComposedCharacterSequenceAtIndex(boundary);
+        let start = byte_at_utf16(sample, cluster.location);
+        if start != 0 && start < end {
+            return &text[..start];
+        }
+    }
     page
 }
 
 #[derive(Clone)]
 struct Page {
     bytes: Range<usize>,
+    next: usize,
     x: f64,
     y: f64,
     width: f64,
@@ -130,36 +145,146 @@ impl Index {
         }
         visible
     }
+
+    fn at_point(&self, point: NSPoint) -> Option<&Page> {
+        let row = self
+            .pages
+            .partition_point(|page| page.y <= point.y)
+            .saturating_sub(1);
+        let y = self.pages.get(row)?.y;
+        let first = self.pages.partition_point(|page| page.y < y);
+        let row = &self.pages[first..=row];
+        let column = row
+            .partition_point(|page| page.x <= point.x)
+            .saturating_sub(1);
+        row.get(column)
+    }
+
+    fn at_byte(&self, offset: usize) -> Option<&Page> {
+        self.pages
+            .get(self.pages.partition_point(|page| page.next <= offset))
+    }
+}
+
+struct PageLayout {
+    storage: Retained<NSTextStorage>,
+    manager: Retained<NSLayoutManager>,
+    container: Retained<NSTextContainer>,
+}
+
+impl PageLayout {
+    fn new(width: f64) -> Self {
+        let storage = NSTextStorage::new();
+        let manager = NSLayoutManager::new();
+        manager.setBackgroundLayoutEnabled(false);
+        let container = NSTextContainer::initWithSize(
+            NSTextContainer::alloc(),
+            NSSize::new(width, UNCONSTRAINED),
+        );
+        container.setLineFragmentPadding(0.0);
+        manager.addTextContainer(&container);
+        storage.addLayoutManager(&manager);
+        Self {
+            storage,
+            manager,
+            container,
+        }
+    }
+
+    fn set_text(&self, text: &str, attrs: &Attributes) {
+        let string = NSString::from_str(if text.is_empty() { " " } else { text });
+        let attributed = unsafe {
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &string,
+                Some(attrs),
+            )
+        };
+        self.storage.setAttributedString(&attributed);
+        self.manager.ensureLayoutForTextContainer(&self.container);
+    }
+
+    fn highlight(
+        &self,
+        text: &str,
+        page: &Page,
+        range: &Range<usize>,
+        background: &NSColor,
+        foreground: &NSColor,
+    ) {
+        let start = range.start.max(page.bytes.start);
+        let end = range.end.min(page.bytes.end);
+        if start < end {
+            let range = utf16_range(text, start - page.bytes.start..end - page.bytes.start);
+            unsafe {
+                self.manager.addTemporaryAttribute_value_forCharacterRange(
+                    NSBackgroundColorAttributeName,
+                    background,
+                    range,
+                );
+                self.manager.addTemporaryAttribute_value_forCharacterRange(
+                    NSForegroundColorAttributeName,
+                    foreground,
+                    range,
+                );
+            }
+        }
+    }
+}
+
+fn utf16_range(text: &str, bytes: Range<usize>) -> NSRange {
+    NSRange::new(
+        text[..bytes.start].encode_utf16().count(),
+        text[bytes].encode_utf16().count(),
+    )
+}
+
+fn byte_at_utf16(text: &str, index: usize) -> usize {
+    let mut units = 0;
+    for (offset, ch) in text.char_indices() {
+        units += ch.len_utf16();
+        if units > index {
+            return offset;
+        }
+    }
+    text.len()
 }
 
 fn measure(text: &str, index: &Arc<Mutex<Index>>, table: bool, scale: f64, width: f64) {
     let attrs = attributes(table, scale);
+    let layout = PageLayout::new(width);
     let mut start = 0;
     let mut x = 0.0;
     let mut y = 0.0;
     while start < text.len() && Arc::strong_count(index) > 1 {
-        let chunk = page_prefix(&text[start..], x > 0.0, table);
-        let end = start + chunk.len();
-        // The next page already starts on a new line. AppKit would count the
-        // final separator as an additional empty line on this page as well.
-        let body = chunk
-            .strip_suffix("\r\n")
-            .or_else(|| chunk.strip_suffix(['\r', '\n']))
-            .unwrap_or(chunk);
-        // Keep the native typesetter and temporary strings local to one page.
-        // SAFETY: attributes() supplies only supported text drawing attributes.
-        let size = autoreleasepool(|_| unsafe {
-            NSString::from_str(if body.is_empty() { " " } else { body })
-                .boundingRectWithSize_options_attributes_context(
-                    NSSize::new(width, UNCONSTRAINED),
-                    OPTIONS,
-                    Some(&attrs),
-                    None,
-                )
-                .size
+        let (chunk, body_len, size) = autoreleasepool(|_| {
+            let chunk = page_prefix(&text[start..], x > 0.0, table);
+            // The next page already starts on a new line. AppKit would count
+            // the separator as an additional empty line on this page as well.
+            let body = if start + chunk.len() < text.len() {
+                chunk
+                    .strip_suffix("\r\n")
+                    .or_else(|| chunk.strip_suffix(['\r', '\n']))
+                    .unwrap_or(chunk)
+            } else {
+                chunk
+            };
+            layout.set_text(body, &attrs);
+            let size = layout
+                .manager
+                .usedRectForTextContainer(&layout.container)
+                .size;
+            let size = NSSize::new(
+                size.width,
+                size.height
+                    .max(layout.manager.extraLineFragmentRect().max().y),
+            );
+            (chunk, body.len(), size)
         });
+        let end = start + chunk.len();
         let page = Page {
-            bytes: start..start + body.len(),
+            bytes: start..start + body_len,
+            next: end,
             x,
             y,
             width: size.width.ceil().max(1.0),
@@ -183,8 +308,12 @@ struct DocumentIvars {
     text: Arc<String>,
     index: Arc<Mutex<Index>>,
     attrs: Retained<Attributes>,
-    width: f64,
+    layout: PageLayout,
     inset: f64,
+    anchor: Cell<Option<usize>>,
+    selection: RefCell<Range<usize>>,
+    found: RefCell<Option<Range<usize>>>,
+    reveal: Cell<Option<usize>>,
 }
 
 define_class!(
@@ -200,6 +329,32 @@ define_class!(
             true
         }
 
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            super::quicklook::end_find_on_click(self);
+            let Some(position) = self.byte_at_point(event) else {
+                return;
+            };
+            let doc = self.ivars();
+            if !event.modifierFlags().contains(NSEventModifierFlags::Shift) || doc.anchor.get().is_none() {
+                doc.anchor.set(Some(position));
+            }
+            self.select_to(position);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.autoscroll(event);
+            if let Some(position) = self.byte_at_point(event) {
+                self.select_to(position);
+            }
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_pages(&self, _dirty: NSRect) {
             let doc = self.ivars();
@@ -207,19 +362,116 @@ define_class!(
             rect.origin.x -= doc.inset;
             rect.origin.y -= doc.inset;
             let pages = doc.index.lock().unwrap().visible(rect);
+            let found = doc.found.borrow();
+            let selected = doc.selection.borrow();
             for page in pages {
                 let origin = NSPoint::new(page.x + doc.inset, page.y + doc.inset);
-                let size = NSSize::new(doc.width, page.height);
-                // SAFETY: same attributes, width and options used in measure().
-                unsafe {
-                    NSString::from_str(&doc.text[page.bytes]).drawWithRect_options_attributes_context(
-                        NSRect::new(origin, size), OPTIONS, Some(&doc.attrs), None,
-                    );
+                let text = &doc.text[page.bytes.clone()];
+                if text.is_empty() {
+                    continue;
                 }
+                doc.layout.set_text(text, &doc.attrs);
+                if let Some(found) = found.as_ref() {
+                    doc.layout.highlight(text, &page, found, &NSColor::findHighlightColor(), &NSColor::blackColor());
+                }
+                doc.layout.highlight(text, &page, &selected, &NSColor::selectedTextBackgroundColor(), &NSColor::selectedTextColor());
+                let glyphs = doc.layout.manager.glyphRangeForTextContainer(&doc.layout.container);
+                doc.layout.manager.drawBackgroundForGlyphRange_atPoint(glyphs, origin);
+                doc.layout.manager.drawGlyphsForGlyphRange_atPoint(glyphs, origin);
             }
         }
     }
 );
+
+impl ClipReadingDocument {
+    fn byte_at_point(&self, event: &NSEvent) -> Option<usize> {
+        let doc = self.ivars();
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        let point = NSPoint::new(point.x - doc.inset, point.y - doc.inset);
+        let page = doc.index.lock().unwrap().at_point(point)?.clone();
+        if point.y < 0.0 {
+            return Some(0);
+        }
+        if point.y >= page.y + page.height {
+            return Some(page.next);
+        }
+        let text = &doc.text[page.bytes.clone()];
+        doc.layout.set_text(text, &doc.attrs);
+        let local = NSPoint::new(point.x - page.x, point.y - page.y);
+        let mut fraction = 0.0;
+        let index = unsafe {
+            doc.layout
+                .manager
+                .characterIndexForPoint_inTextContainer_fractionOfDistanceBetweenInsertionPoints(
+                    local,
+                    &doc.layout.container,
+                    &mut fraction,
+                )
+        };
+        let mut offset = byte_at_utf16(text, index);
+        if fraction >= 0.5 && offset < text.len() && !text[offset..].starts_with(['\r', '\n']) {
+            let string = doc.layout.storage.string();
+            let cluster = string.rangeOfComposedCharacterSequenceAtIndex(index);
+            offset = byte_at_utf16(text, cluster.location + cluster.length);
+        }
+        Some(page.bytes.start + offset)
+    }
+
+    fn select_to(&self, position: usize) {
+        if let Some(anchor) = self.ivars().anchor.get() {
+            self.ivars()
+                .selection
+                .replace(anchor.min(position)..anchor.max(position));
+            self.setNeedsDisplayInRect(self.visibleRect());
+        }
+    }
+
+    fn reveal_match(&self) {
+        let doc = self.ivars();
+        let Some(offset) = doc.reveal.get() else {
+            return;
+        };
+        let Some(page) = doc.index.lock().unwrap().at_byte(offset).cloned() else {
+            return;
+        };
+        let text = &doc.text[page.bytes.clone()];
+        let mut rect = NSRect::new(
+            NSPoint::new(page.x + doc.inset, page.y + doc.inset),
+            NSSize::new(1.0, page.height),
+        );
+        let target = doc
+            .text
+            .get(offset..page.bytes.end)
+            .and_then(|tail| tail.chars().next().map(|ch| (offset, ch)))
+            .or_else(|| {
+                text.char_indices()
+                    .next_back()
+                    .map(|(offset, ch)| (page.bytes.start + offset, ch))
+            });
+        if let Some((offset, ch)) = target {
+            doc.layout.set_text(text, &doc.attrs);
+            let bytes = offset - page.bytes.start;
+            let chars = utf16_range(text, bytes..bytes + ch.len_utf8());
+            let glyphs = unsafe {
+                doc.layout
+                    .manager
+                    .glyphRangeForCharacterRange_actualCharacterRange(chars, std::ptr::null_mut())
+            };
+            let glyph = doc
+                .layout
+                .manager
+                .boundingRectForGlyphRange_inTextContainer(glyphs, &doc.layout.container);
+            rect.origin.x += glyph.origin.x;
+            rect.origin.y += glyph.origin.y;
+            rect.size = NSSize::new(glyph.size.width.max(1.0), glyph.size.height.max(1.0));
+        }
+        let frame = self.frame();
+        if rect.origin.y < frame.size.height && rect.origin.x < frame.size.width {
+            self.scrollRectToVisible(rect);
+            doc.reveal.set(None);
+        }
+    }
+}
 
 impl ReadingView {
     pub(super) fn new(
@@ -246,8 +498,12 @@ impl ReadingView {
             text: text.clone(),
             index: index.clone(),
             attrs: attributes(table, scale),
-            width,
+            layout: PageLayout::new(width),
             inset,
+            anchor: Cell::new(None),
+            selection: RefCell::new(0..0),
+            found: RefCell::new(None),
+            reveal: Cell::new(None),
         });
         let frame = NSRect::new(NSPoint::ZERO, viewport);
         // SAFETY: initialized ivars, designated NSView initializer.
@@ -283,6 +539,7 @@ impl ReadingView {
             if old != size {
                 document.setFrameSize(size);
             }
+            document.reveal_match();
             // Do not re-typeset the first screen on every timer tick while
             // the background thread measures the rest of a large document.
             let visible = document.visibleRect();
@@ -298,7 +555,41 @@ impl ReadingView {
             let timer = NSTimer::timerWithTimeInterval_repeats_block(1.0 / 30.0, true, &update);
             NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
         }
-        Self { view }
+        Self { view, document }
+    }
+
+    pub(super) fn show_match(&self, range: Option<Range<usize>>) {
+        self.document
+            .ivars()
+            .reveal
+            .set(range.as_ref().map(|range| range.start));
+        self.document.ivars().found.replace(range);
+        self.document.reveal_match();
+        self.document
+            .setNeedsDisplayInRect(self.document.visibleRect());
+    }
+
+    pub(super) fn select_all(&self) {
+        self.document.ivars().anchor.set(Some(0));
+        self.document.select_to(self.document.ivars().text.len());
+    }
+
+    pub(super) fn selected_text(&self) -> Option<String> {
+        let doc = self.document.ivars();
+        let range = doc.selection.borrow().clone();
+        (!range.is_empty()).then(|| doc.text[range].to_owned())
+    }
+
+    pub(super) fn cancel_selection(&self) -> bool {
+        let doc = self.document.ivars();
+        if doc.selection.borrow().is_empty() {
+            return false;
+        }
+        doc.selection.replace(0..0);
+        doc.anchor.set(None);
+        self.document
+            .setNeedsDisplayInRect(self.document.visibleRect());
+        true
     }
 }
 
@@ -312,6 +603,7 @@ mod tests {
         for i in 0..=1_000 {
             index.pages.push(Page {
                 bytes: i..i + 1,
+                next: i + 1,
                 x: (i % 1_000) as f64 * 500.0,
                 y: (i / 1_000) as f64 * 20.0,
                 width: 500.0,
@@ -339,5 +631,35 @@ mod tests {
         assert!(second.starts_with("中\t"));
         assert_eq!(&tail[second.len()..], "\r\nnext");
         assert_eq!(page_prefix(&tail[second.len()..], true, true), "\r\n");
+    }
+
+    #[test]
+    fn byte_and_utf16_positions_preserve_original_selection() {
+        let text = "a😀e\u{301}\r\n中";
+        let end = text.find('\r').unwrap();
+        assert_eq!(utf16_range(text, 1..end), NSRange::new(1, 4));
+        assert_eq!(byte_at_utf16(text, 2), 1);
+        assert_eq!(byte_at_utf16(text, 5), end);
+        assert_eq!(byte_at_utf16(text, 7), end + 2);
+    }
+
+    #[test]
+    fn hard_page_break_keeps_an_emoji_cluster_together() {
+        let text = format!("{}👩🏽‍💻end", "x".repeat(PAGE_BYTES - 4));
+        let first = page_prefix(&text, false, false);
+        assert_eq!(first.len(), PAGE_BYTES - 4);
+        assert_eq!(&text[first.len()..], "👩🏽‍💻end");
+    }
+
+    #[test]
+    fn searches_across_the_page_break_with_original_offsets() {
+        use std::sync::atomic::AtomicBool;
+
+        let text = format!("{}AB😀\r\nCD", "x".repeat(PAGE_BYTES - 3));
+        let broken_at = page_prefix(&text, false, false).len();
+        let query = find::Pattern::new("ab😀\r\ncd", find::Direction::Next);
+        let found = query.find(&text, None, &AtomicBool::new(false)).unwrap();
+        assert!(found.contains(&broken_at));
+        assert_eq!(&text[found], "AB😀\r\nCD");
     }
 }

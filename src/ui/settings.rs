@@ -380,8 +380,8 @@ impl SettingsWindow {
         ));
         history.note(
             strings.t(
-                "仅影响新复制的 Excel 和 Numbers 表格。大表格建议选择“文本优先”。",
-                "Applies to new copies from Excel and Numbers. Choose Text first for large tables.",
+                "适用于新复制的 Excel、Numbers 和已识别的 WPS 表格。大表格建议选择“文本优先”。",
+                "Applies to new Excel, Numbers, and recognized WPS spreadsheet copies. Choose Text first for large tables.",
             ),
             second + row,
         );

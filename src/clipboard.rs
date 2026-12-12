@@ -16,13 +16,13 @@ use clipmini::constants::{
     LARGE_TEXT_THRESHOLD_BYTES, MAX_STANDARD_CAPTURE_BYTES, MAX_TEXT_CAPTURE_BYTES,
 };
 use clipmini::{
-    now_millis, Capture, Representation, Retention, SaveMode, UTI_HTML, UTI_NS_STRING_PBOARD_TYPE,
+    now_millis, Capture, Representation, SaveMode, UTI_HTML, UTI_NS_STRING_PBOARD_TYPE,
     UTI_PLAIN_TEXT, UTI_PNG, UTI_RTF, UTI_TIFF, UTI_UTF16_EXTERNAL_PLAIN_TEXT,
     UTI_UTF16_PLAIN_TEXT, UTI_UTF8_PLAIN_TEXT,
 };
 use objc2_app_kit::NSPasteboard;
 
-use crate::app::{Runtime, WriterMsg};
+use crate::app::{CoordInner, Runtime, WriterMsg};
 use crate::config::{
     CaptureProblem, ClipboardAccess, FrontmostApp, Settings, TableMode, UiEvent, POLL_INTERVAL,
     SLOW_READ_THRESHOLD,
@@ -44,14 +44,14 @@ struct CaptureJob {
     source: Option<FrontmostApp>,
 }
 
-struct CaptureQueue {
+pub(crate) struct CaptureQueue {
     pending: Mutex<Option<CaptureJob>>,
     ready: Condvar,
     stopped: AtomicBool,
 }
 
 impl CaptureQueue {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             pending: Mutex::new(None),
             ready: Condvar::new(),
@@ -67,6 +67,21 @@ impl CaptureQueue {
             *slot = Some(job);
             self.ready.notify_one();
         }
+    }
+
+    fn observe(&self, coord: &mut CoordInner, job: CaptureJob) {
+        if coord.last_seen == job.count {
+            return;
+        }
+        coord.last_seen = job.count;
+        if coord.self_write.take() == Some(job.count) {
+            return;
+        }
+        if let Some(notify) = coord.skip_once.take() {
+            let _ = notify.send(UiEvent::SkippedCopy);
+            return;
+        }
+        self.push(job);
     }
 
     fn pop(&self) -> Option<CaptureJob> {
@@ -96,12 +111,32 @@ impl Drop for CaptureActivity {
 
 /// Starts the monitor and single capture worker. Call once.
 pub fn start(runtime: Arc<Runtime>) {
-    let queue = Arc::new(CaptureQueue::new());
-    spawn_monitor(Arc::clone(&runtime), Arc::clone(&queue));
-    spawn_worker(runtime, queue);
+    spawn_monitor(Arc::clone(&runtime));
+    spawn_worker(runtime);
 }
 
-fn spawn_monitor(runtime: Arc<Runtime>, queue: Arc<CaptureQueue>) {
+pub fn observe_before_activation(runtime: &Runtime, source: Option<FrontmostApp>) {
+    let board = runtime.board();
+    let mut coord = runtime.coord.lock();
+    if !runtime.capture_gate_open_for(pasteboard::access_behavior(&board))
+        || system::secure_input_enabled()
+    {
+        return;
+    }
+    if let Some(count) = pasteboard::change_count(&board) {
+        let epoch = runtime.epoch.load(Ordering::SeqCst);
+        runtime.capture_queue.observe(
+            &mut coord,
+            CaptureJob {
+                count,
+                epoch,
+                source,
+            },
+        );
+    }
+}
+
+fn spawn_monitor(runtime: Arc<Runtime>) {
     thread::Builder::new()
         .name("clipmini-clipboard-monitor".into())
         .spawn(move || {
@@ -114,7 +149,6 @@ fn spawn_monitor(runtime: Arc<Runtime>, queue: Arc<CaptureQueue>) {
             loop {
                 let access = pasteboard::access_behavior(&board);
                 let secure = system::secure_input_enabled();
-                let allowed = runtime.capture_gate_open_for(access);
                 let mut coord = runtime.coord.lock();
                 let Some(count) = pasteboard::change_count(&board) else {
                     drop(coord);
@@ -127,13 +161,14 @@ fn spawn_monitor(runtime: Arc<Runtime>, queue: Arc<CaptureQueue>) {
                 last_baseline = Some(baseline_before);
                 let access_changed = access != last_access;
                 let secure_changed = last_secure != Some(secure);
+                runtime.secure_input.store(secure, Ordering::SeqCst);
+                let allowed = runtime.capture_gate_open_for(access);
                 let gate_changed = last_allowed != Some(allowed);
 
                 if first_tick {
                     runtime
                         .access
                         .store(access.atomic_value(), Ordering::SeqCst);
-                    runtime.secure_input.store(secure, Ordering::SeqCst);
                     runtime.epoch.fetch_add(1, Ordering::SeqCst);
                     coord.last_seen = count;
                     coord.self_write = None;
@@ -154,7 +189,6 @@ fn spawn_monitor(runtime: Arc<Runtime>, queue: Arc<CaptureQueue>) {
                     runtime
                         .access
                         .store(access.atomic_value(), Ordering::SeqCst);
-                    runtime.secure_input.store(secure, Ordering::SeqCst);
                     permission_event = access_changed;
                     system_event = true;
                 }
@@ -191,31 +225,10 @@ fn spawn_monitor(runtime: Arc<Runtime>, queue: Arc<CaptureQueue>) {
                     thread::sleep(POLL_INTERVAL);
                     continue;
                 }
-                if coord.self_write == Some(count) {
-                    coord.last_seen = count;
-                    coord.self_write = None;
-                    drop(coord);
-                    thread::sleep(POLL_INTERVAL);
-                    continue;
-                }
                 let candidate_baseline = coord.baseline_generation;
                 drop(coord);
 
                 let source = runtime.frontmost.read().ok().and_then(|slot| slot.clone());
-                let skip_source = match &source {
-                    Some(source) => {
-                        source.pid == runtime.own_pid
-                            || (runtime.own_bundle.as_deref().is_some()
-                                && runtime.own_bundle.as_deref() == source.bundle_id.as_deref())
-                            || runtime
-                                .settings
-                                .read()
-                                .map(|settings| settings.excludes(source.bundle_id.as_deref()))
-                                .unwrap_or(false)
-                    }
-                    None => false,
-                };
-                let source = if skip_source { None } else { source };
 
                 // Revalidate under the same coordination lock used by
                 // invalidation and baseline changes before replacing the one
@@ -236,15 +249,14 @@ fn spawn_monitor(runtime: Arc<Runtime>, queue: Arc<CaptureQueue>) {
                     thread::sleep(POLL_INTERVAL);
                     continue;
                 }
-                coord.last_seen = count;
-                coord.self_write = None;
-                if !skip_source {
-                    queue.push(CaptureJob {
+                runtime.capture_queue.observe(
+                    &mut coord,
+                    CaptureJob {
                         count,
                         epoch: observed_epoch,
                         source,
-                    });
-                }
+                    },
+                );
                 drop(coord);
                 thread::sleep(POLL_INTERVAL);
             }
@@ -267,11 +279,11 @@ fn observation_current(
     epoch == observed_epoch && baseline == observed_baseline && count == Some(observed_count)
 }
 
-fn spawn_worker(runtime: Arc<Runtime>, queue: Arc<CaptureQueue>) {
+fn spawn_worker(runtime: Arc<Runtime>) {
     thread::Builder::new()
         .name("clipmini-capture".into())
         .spawn(move || {
-            while let Some(job) = queue.pop() {
+            while let Some(job) = runtime.capture_queue.pop() {
                 let CaptureJob {
                     count,
                     epoch,
@@ -297,45 +309,26 @@ fn spawn_worker(runtime: Arc<Runtime>, queue: Arc<CaptureQueue>) {
                 let Some(writer) = runtime.writer.get() else {
                     continue;
                 };
-                let retention = runtime
-                    .settings
-                    .read()
-                    .map(|settings| settings.retention)
-                    .unwrap_or_default();
-                save_and_wait(writer, capture, retention, epoch);
+                save_and_wait(writer, capture, epoch);
             }
         })
         .expect("capture worker thread");
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlanKind {
-    TableText,
-    TextOnly,
-    Standard,
-    Skip,
-}
-
-fn decide_initial_plan(
-    has_text: bool,
-    table_source: bool,
-    table_mode: TableMode,
-    text_len: usize,
-) -> PlanKind {
+fn capture_mode(table_source: bool, table_mode: TableMode, text_len: Option<usize>) -> SaveMode {
+    let Some(text_len) = text_len else {
+        return SaveMode::Standard;
+    };
     if table_source {
-        return match (table_mode, has_text) {
-            (TableMode::TextFirst, true) => PlanKind::TableText,
-            (TableMode::TextFirst, false) => PlanKind::Skip,
-            (TableMode::RichText, _) => PlanKind::Standard,
+        return match table_mode {
+            TableMode::TextFirst => SaveMode::TableText,
+            TableMode::RichText => SaveMode::Standard,
         };
     }
-    if !has_text {
-        return PlanKind::Standard;
-    }
     if text_len > LARGE_TEXT_THRESHOLD_BYTES as usize {
-        return PlanKind::TextOnly;
+        return SaveMode::TextOnly;
     }
-    PlanKind::Standard
+    SaveMode::Standard
 }
 
 fn capture_budget(mode: SaveMode) -> u64 {
@@ -390,13 +383,6 @@ struct Reader<'a> {
     board: &'a NSPasteboard,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReadFailure {
-    Stale,
-    Missing,
-    OverBudget,
-}
-
 impl<'a> Reader<'a> {
     fn still_current(&self) -> bool {
         if self.runtime.epoch.load(Ordering::SeqCst) != self.job.epoch {
@@ -414,31 +400,26 @@ impl<'a> Reader<'a> {
         pasteboard::change_count(self.board) == Some(self.job.count)
     }
 
-    fn read(&self, uti: &str, max_bytes: u64) -> Result<Vec<u8>, ReadFailure> {
+    fn read(&self, uti: &str, max_bytes: u64) -> Option<Representation> {
         if !self.still_current() {
-            return Err(ReadFailure::Stale);
+            return None;
         }
-        match pasteboard::read_type_bytes(self.board, uti, max_bytes) {
+        let read = pasteboard::read_type_bytes(self.board, uti, max_bytes);
+        if !self.still_current() {
+            return None;
+        }
+        let problem = match read {
             pasteboard::ReadBytes::Data(data) => {
-                if !self.still_current() {
-                    return Err(ReadFailure::Stale);
-                }
-                Ok(data)
+                return Some(Representation {
+                    uti: uti.to_owned(),
+                    data,
+                });
             }
-            pasteboard::ReadBytes::Missing => Err(ReadFailure::Missing),
-            pasteboard::ReadBytes::OverBudget => Err(ReadFailure::OverBudget),
-        }
-    }
-
-    fn source_app_for(&self, hint: Option<&str>) -> Option<String> {
-        if let Some(source) = &self.job.source {
-            if source.pid != self.runtime.own_pid {
-                if let Some(bundle) = &source.bundle_id {
-                    return Some(bundle.clone());
-                }
-            }
-        }
-        hint.map(str::to_owned)
+            pasteboard::ReadBytes::Missing => CaptureProblem::ReadFailed,
+            pasteboard::ReadBytes::OverBudget => CaptureProblem::TooLarge,
+        };
+        let _ = self.runtime.ui.send(UiEvent::CaptureProblem(problem));
+        None
     }
 }
 
@@ -446,13 +427,35 @@ fn hint_bundle(hint: Option<&str>) -> Option<&str> {
     hint.filter(|value| looks_like_bundle_id(value))
 }
 
-fn source_excluded(settings: &Settings, source: Option<&FrontmostApp>, hint: Option<&str>) -> bool {
-    settings.excludes(source.and_then(|app| app.bundle_id.as_deref())) || settings.excludes(hint)
+fn source_excluded(
+    settings: &Settings,
+    source: Option<&FrontmostApp>,
+    hint: Option<&str>,
+    inferred: Option<&str>,
+) -> bool {
+    settings.excludes(source.and_then(|app| app.bundle_id.as_deref()))
+        || settings.excludes(hint)
+        || settings.excludes(inferred)
 }
 
 fn source_is_table(source: Option<&FrontmostApp>, hint: Option<&str>) -> bool {
-    Settings::is_table_source(source.and_then(|app| app.bundle_id.as_deref()))
-        || Settings::is_table_source(hint)
+    let frontmost = source.and_then(|app| app.bundle_id.as_deref());
+    match (frontmost, hint) {
+        (Some(frontmost), Some(hint)) if frontmost != hint => false,
+        _ => Settings::is_table_source(frontmost.or(hint)),
+    }
+}
+
+fn wps_table_source(types: &[String], text_uti: Option<&str>) -> Option<&'static str> {
+    const WPS_CELL_TYPES: [&str; 2] = [
+        "com.trolltech.anymime.WPS Spreadsheets 6.0 Format",
+        "com.trolltech.anymime.XML Spreadsheet",
+    ];
+    (text_uti.is_some()
+        && WPS_CELL_TYPES
+            .iter()
+            .all(|marker| types.iter().any(|declared| declared == marker)))
+    .then_some("com.kingsoft.wpsoffice.mac")
 }
 
 /// Reads one complete stage-one capture from `board` under the same policy as
@@ -498,7 +501,7 @@ pub fn capture_from_board(
                 return None;
             }
         }
-        if source_excluded(&settings, Some(source), None) {
+        if settings.excludes(source.bundle_id.as_deref()) {
             return None;
         }
     }
@@ -516,16 +519,36 @@ pub fn capture_from_board(
         return None;
     }
     let hint = hint_bundle(source_hint.as_deref());
-    if source_excluded(&settings, job.source.as_ref(), hint) {
+    capture_from_types(
+        &settings,
+        job.source.as_ref(),
+        hint,
+        &meta.types,
+        |uti, limit| reader.read(uti, limit),
+    )
+}
+
+fn capture_from_types(
+    settings: &Settings,
+    source: Option<&FrontmostApp>,
+    hint: Option<&str>,
+    types: &[String],
+    mut read: impl FnMut(&str, u64) -> Option<Representation>,
+) -> Option<Capture> {
+    let text_uti = choose_text_uti(types);
+    let wps_source = wps_table_source(types, text_uti);
+    if source_excluded(settings, source, hint, wps_source) {
         return None;
     }
-    let source_app = reader.source_app_for(hint);
-    let table_source = source_is_table(job.source.as_ref(), hint);
+    let source_app = wps_source
+        .or_else(|| source.and_then(|app| app.bundle_id.as_deref()))
+        .or(hint)
+        .map(str::to_owned);
+    let table_source = wps_source.is_some() || source_is_table(source, hint);
 
-    let text_uti = choose_text_uti(&meta.types);
-    let rich_utis = choose_rich_utis(&meta.types);
+    let rich_utis = choose_rich_utis(types);
     let image_uti = if text_uti.is_none() && rich_utis.is_empty() {
-        choose_image_uti(&meta.types)
+        choose_image_uti(types)
     } else {
         None
     };
@@ -536,12 +559,8 @@ pub fn capture_from_board(
     }
 
     let mut representations = Vec::new();
-    let mut aggregate = 0u64;
-    let mode;
-    let mut problem = None;
-
-    if let Some(uti) = text_uti {
-        // A known Excel/Numbers source in rich-text mode is a 16 MiB standard
+    let text_len = if let Some(uti) = text_uti {
+        // A recognized table source in rich-text mode is a 16 MiB standard
         // capture from its first format; other sources must read text to learn
         // whether the 256 KiB text-only rule applies.
         let text_budget = if table_source && settings.table_mode == TableMode::RichText {
@@ -549,122 +568,21 @@ pub fn capture_from_board(
         } else {
             MAX_TEXT_CAPTURE_BYTES
         };
-        let text = match reader.read(uti, text_budget) {
-            Ok(data) => data,
-            Err(ReadFailure::Stale) => return None,
-            Err(ReadFailure::Missing) => {
-                let _ = runtime
-                    .ui
-                    .send(UiEvent::CaptureProblem(CaptureProblem::ReadFailed));
-                return None;
-            }
-            Err(ReadFailure::OverBudget) => {
-                let _ = runtime
-                    .ui
-                    .send(UiEvent::CaptureProblem(CaptureProblem::TooLarge));
-                return None;
-            }
-        };
-        let text_len = text.len();
-        aggregate = aggregate.saturating_add(text_len as u64);
-        representations.push(Representation {
-            uti: uti.to_owned(),
-            data: text,
-        });
-
-        let plan = decide_initial_plan(true, table_source, settings.table_mode, text_len);
-        match plan {
-            PlanKind::TableText => mode = SaveMode::TableText,
-            PlanKind::TextOnly => mode = SaveMode::TextOnly,
-            PlanKind::Standard => {
-                mode = SaveMode::Standard;
-                for rich_uti in rich_utis {
-                    let remaining = MAX_STANDARD_CAPTURE_BYTES.saturating_sub(aggregate);
-                    match reader.read(rich_uti, remaining) {
-                        Ok(data) => {
-                            aggregate = aggregate.saturating_add(data.len() as u64);
-                            representations.push(Representation {
-                                uti: rich_uti.to_owned(),
-                                data,
-                            });
-                        }
-                        Err(ReadFailure::Stale) => return None,
-                        Err(ReadFailure::Missing) => {
-                            problem = Some(CaptureProblem::ReadFailed);
-                            break;
-                        }
-                        Err(ReadFailure::OverBudget) => {
-                            problem = Some(CaptureProblem::TooLarge);
-                            break;
-                        }
-                    }
-                }
-            }
-            PlanKind::Skip => return None,
-        }
+        let text = read(uti, text_budget)?;
+        let len = text.data.len();
+        representations.push(text);
+        Some(len)
     } else {
-        if decide_initial_plan(false, table_source, settings.table_mode, 0) == PlanKind::Skip {
-            return None;
+        None
+    };
+    let mode = capture_mode(table_source, settings.table_mode, text_len);
+    if mode == SaveMode::Standard {
+        let mut remaining = capture_budget(mode) - text_len.unwrap_or_default() as u64;
+        for uti in rich_utis.into_iter().chain(image_uti) {
+            let representation = read(uti, remaining)?;
+            remaining -= representation.data.len() as u64;
+            representations.push(representation);
         }
-        mode = SaveMode::Standard;
-        if rich_utis.is_empty() {
-            let uti = image_uti?;
-            match reader.read(uti, MAX_STANDARD_CAPTURE_BYTES) {
-                Ok(data) => {
-                    aggregate = data.len() as u64;
-                    representations.push(Representation {
-                        uti: uti.to_owned(),
-                        data,
-                    });
-                }
-                Err(ReadFailure::Stale) => return None,
-                Err(ReadFailure::Missing) => {
-                    problem = Some(CaptureProblem::ReadFailed);
-                }
-                Err(ReadFailure::OverBudget) => {
-                    problem = Some(CaptureProblem::TooLarge);
-                }
-            }
-        } else {
-            for rich_uti in rich_utis {
-                let remaining = MAX_STANDARD_CAPTURE_BYTES.saturating_sub(aggregate);
-                match reader.read(rich_uti, remaining) {
-                    Ok(data) => {
-                        aggregate = aggregate.saturating_add(data.len() as u64);
-                        representations.push(Representation {
-                            uti: rich_uti.to_owned(),
-                            data,
-                        });
-                    }
-                    Err(ReadFailure::Stale) => return None,
-                    Err(ReadFailure::Missing) => {
-                        problem = Some(CaptureProblem::ReadFailed);
-                        break;
-                    }
-                    Err(ReadFailure::OverBudget) => {
-                        problem = Some(CaptureProblem::TooLarge);
-                        break;
-                    }
-                }
-            }
-        }
-        if representations.is_empty() && problem.is_none() {
-            return None;
-        }
-    }
-
-    if let Some(problem) = problem {
-        let _ = runtime.ui.send(UiEvent::CaptureProblem(problem));
-        return None;
-    }
-    if representations.is_empty() || !reader.still_current() {
-        return None;
-    }
-    if aggregate > capture_budget(mode) {
-        let _ = runtime
-            .ui
-            .send(UiEvent::CaptureProblem(CaptureProblem::TooLarge));
-        return None;
     }
 
     Some(Capture {
@@ -690,17 +608,11 @@ fn capture_job(
 /// only a replaceable metadata slot while the writer catches up. The wait never
 /// holds the clipboard coordination lock and does not touch the history read
 /// connections.
-fn save_and_wait(
-    writer: &Sender<WriterMsg>,
-    capture: Capture,
-    retention: Retention,
-    expected_epoch: u64,
-) {
+fn save_and_wait(writer: &Sender<WriterMsg>, capture: Capture, expected_epoch: u64) {
     let (ack, done) = mpsc::channel();
     if writer
         .send(WriterMsg::Save {
             capture,
-            retention,
             expected_epoch,
             ack,
         })
@@ -763,18 +675,18 @@ mod tests {
     }
 
     #[test]
-    fn text_first_table_sources_request_only_text() {
+    fn text_first_tables_keep_standalone_formats_when_text_is_absent() {
         assert_eq!(
-            decide_initial_plan(true, true, TableMode::TextFirst, 5_000),
-            PlanKind::TableText
+            capture_mode(true, TableMode::TextFirst, Some(5_000)),
+            SaveMode::TableText
         );
         assert_eq!(
-            decide_initial_plan(false, true, TableMode::TextFirst, 0),
-            PlanKind::Skip
+            capture_mode(true, TableMode::TextFirst, None),
+            SaveMode::Standard
         );
         assert_eq!(
-            decide_initial_plan(true, true, TableMode::RichText, 5_000),
-            PlanKind::Standard
+            capture_mode(true, TableMode::RichText, Some(5_000)),
+            SaveMode::Standard
         );
     }
 
@@ -782,16 +694,16 @@ mod tests {
     fn large_non_table_text_is_text_only_regardless_of_format_availability() {
         let boundary = LARGE_TEXT_THRESHOLD_BYTES as usize;
         assert_eq!(
-            decide_initial_plan(true, false, TableMode::TextFirst, boundary),
-            PlanKind::Standard
+            capture_mode(false, TableMode::TextFirst, Some(boundary)),
+            SaveMode::Standard
         );
         assert_eq!(
-            decide_initial_plan(true, false, TableMode::TextFirst, boundary + 1),
-            PlanKind::TextOnly
+            capture_mode(false, TableMode::TextFirst, Some(boundary + 1)),
+            SaveMode::TextOnly
         );
         assert_eq!(
-            decide_initial_plan(true, true, TableMode::TextFirst, boundary + 1),
-            PlanKind::TableText
+            capture_mode(true, TableMode::TextFirst, Some(boundary + 1)),
+            SaveMode::TableText
         );
     }
 
@@ -825,12 +737,253 @@ mod tests {
         assert_eq!(choose_image_uti(&["public.jpeg".to_owned()]), None);
     }
 
+    #[test]
+    fn unknown_or_conflicting_source_metadata_uses_general_capture() {
+        let wps_id = "com.kingsoft.wpsoffice.mac";
+        let excel_id = crate::config::TABLE_APP_BUNDLE_IDS[0];
+        let numbers_id = crate::config::TABLE_APP_BUNDLE_IDS[1];
+        let wps = FrontmostApp {
+            pid: 1,
+            bundle_id: Some(wps_id.to_owned()),
+            name: Some("WPS Spreadsheets".to_owned()),
+        };
+        let excel = FrontmostApp {
+            pid: 2,
+            bundle_id: Some(excel_id.to_owned()),
+            name: None,
+        };
+        let browser_id = "com.apple.Safari";
+        let browser = FrontmostApp {
+            pid: 3,
+            bundle_id: Some(browser_id.to_owned()),
+            name: None,
+        };
+        for (source, hint) in [
+            (None, None),
+            (Some(&wps), None),
+            (Some(&wps), Some(wps_id)),
+            (None, Some(wps_id)),
+            (Some(&wps), Some(excel_id)),
+            (Some(&excel), Some(wps_id)),
+            (Some(&browser), Some(excel_id)),
+            (Some(&excel), Some(browser_id)),
+            (Some(&excel), Some(numbers_id)),
+        ] {
+            let table_source = source_is_table(source, hint);
+            assert!(!table_source);
+            assert_eq!(
+                capture_mode(table_source, TableMode::TextFirst, Some("A\tB\n1\t2".len())),
+                SaveMode::Standard
+            );
+            assert_eq!(
+                capture_mode(
+                    table_source,
+                    TableMode::RichText,
+                    Some(LARGE_TEXT_THRESHOLD_BYTES as usize + 1)
+                ),
+                SaveMode::TextOnly
+            );
+        }
+        assert!(source_is_table(Some(&excel), None));
+        assert!(source_is_table(Some(&excel), Some(excel_id)));
+        assert!(source_is_table(None, Some(numbers_id)));
+    }
+
+    #[test]
+    fn recorded_wps_declarations_use_existing_modes_and_exclusion() {
+        let codex = FrontmostApp {
+            pid: 1,
+            bundle_id: Some("com.openai.codex".to_owned()),
+            name: Some("Codex".to_owned()),
+        };
+        let declared = [
+            "com.trolltech.anymime.WPS Spreadsheets 6.0 Format",
+            "com.trolltech.anymime.XML Spreadsheet",
+            UTI_PNG,
+            "public.jpeg",
+            UTI_HTML,
+            UTI_UTF8_PLAIN_TEXT,
+        ]
+        .map(str::to_owned);
+        let mut settings = Settings::default();
+        for (table_mode, expected_mode, text_budget, expected_formats) in [
+            (
+                TableMode::TextFirst,
+                SaveMode::TableText,
+                MAX_TEXT_CAPTURE_BYTES,
+                &[UTI_UTF8_PLAIN_TEXT][..],
+            ),
+            (
+                TableMode::RichText,
+                SaveMode::Standard,
+                MAX_STANDARD_CAPTURE_BYTES,
+                &[UTI_UTF8_PLAIN_TEXT, UTI_HTML][..],
+            ),
+        ] {
+            settings.table_mode = table_mode;
+            let capture =
+                capture_from_types(&settings, Some(&codex), None, &declared, |uti, limit| {
+                    let length = match uti {
+                        UTI_UTF8_PLAIN_TEXT => {
+                            assert_eq!(limit, text_budget);
+                            64
+                        }
+                        UTI_HTML => {
+                            assert_eq!(limit, MAX_STANDARD_CAPTURE_BYTES - 64);
+                            2_030
+                        }
+                        _ => panic!("unexpected read of {uti}"),
+                    };
+                    Some(Representation {
+                        uti: uti.to_owned(),
+                        data: vec![b'x'; length],
+                    })
+                })
+                .unwrap();
+            assert_eq!(capture.mode, expected_mode);
+            assert_eq!(
+                capture.source_app.as_deref(),
+                Some("com.kingsoft.wpsoffice.mac")
+            );
+            assert_eq!(
+                capture
+                    .representations
+                    .iter()
+                    .map(|rep| rep.uti.as_str())
+                    .collect::<Vec<_>>(),
+                expected_formats
+            );
+        }
+
+        settings
+            .excluded_apps
+            .push("com.kingsoft.wpsoffice.mac".to_owned());
+        assert!(
+            capture_from_types(&settings, Some(&codex), None, &declared, |_, _| {
+                panic!("excluded WPS source should be rejected before reading formats")
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn wps_requires_both_cell_declarations_and_supported_text() {
+        let private_format = "com.trolltech.anymime.WPS Spreadsheets 6.0 Format";
+        let xml_format = "com.trolltech.anymime.XML Spreadsheet";
+        let settings = Settings::default();
+        for (formats, expected_uti) in [
+            (
+                [private_format, UTI_UTF8_PLAIN_TEXT, "public.jpeg"],
+                UTI_UTF8_PLAIN_TEXT,
+            ),
+            (
+                [xml_format, UTI_UTF8_PLAIN_TEXT, "public.jpeg"],
+                UTI_UTF8_PLAIN_TEXT,
+            ),
+            ([private_format, xml_format, UTI_PNG], UTI_PNG),
+            ([private_format, xml_format, UTI_RTF], UTI_RTF),
+        ] {
+            let mut reads = 0;
+            let capture = capture_from_types(
+                &settings,
+                None,
+                None,
+                &formats.map(str::to_owned),
+                |uti, _| {
+                    reads += 1;
+                    assert_eq!(uti, expected_uti);
+                    Some(Representation {
+                        uti: uti.to_owned(),
+                        data: b"A\tB\n1\t2".to_vec(),
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(reads, 1);
+            assert_eq!(capture.mode, SaveMode::Standard);
+            assert_eq!(capture.source_app, None);
+        }
+    }
+
+    #[test]
+    fn wps_unconfirmed_types_use_standard_text_rich_and_image_selection() {
+        let wps_id = "com.kingsoft.wpsoffice.mac";
+        let table_source = source_is_table(None, Some(wps_id));
+        let declared = [
+            UTI_UTF8_PLAIN_TEXT,
+            UTI_RTF,
+            UTI_HTML,
+            "org.openwpsformat.spreadsheetml.sheet",
+            "org.openwpsformats.spreadsheetml.template",
+        ]
+        .map(str::to_owned);
+        let text_uti = choose_text_uti(&declared);
+        assert_eq!(text_uti, Some(UTI_UTF8_PLAIN_TEXT));
+        assert_eq!(choose_rich_utis(&declared), [UTI_RTF, UTI_HTML]);
+        assert_eq!(
+            capture_mode(table_source, TableMode::TextFirst, text_uti.map(|_| 10)),
+            SaveMode::Standard
+        );
+
+        let declared = [UTI_PNG, "org.opendpsformats.presentation"].map(str::to_owned);
+        assert_eq!(choose_text_uti(&declared), None);
+        assert!(choose_rich_utis(&declared).is_empty());
+        assert_eq!(choose_image_uti(&declared), Some(UTI_PNG));
+        assert_eq!(
+            capture_mode(table_source, TableMode::TextFirst, None),
+            SaveMode::Standard
+        );
+    }
+
     fn test_job(count: i64) -> CaptureJob {
         CaptureJob {
             count,
             epoch: 0,
             source: None,
         }
+    }
+
+    #[test]
+    fn panel_and_monitor_keep_the_first_source_for_each_change() {
+        let queue = CaptureQueue::new();
+        let mut coord = CoordInner {
+            last_seen: 0,
+            self_write: None,
+            skip_once: None,
+            baseline_generation: 0,
+        };
+        let external = FrontmostApp {
+            pid: 1,
+            bundle_id: Some(crate::config::TABLE_APP_BUNDLE_IDS[0].into()),
+            name: None,
+        };
+        let mut job = test_job(1);
+        job.source = Some(external.clone());
+        queue.observe(&mut coord, job);
+        queue.observe(&mut coord, test_job(1));
+        assert_eq!(
+            queue.pending.lock().unwrap().take().unwrap().source,
+            Some(external)
+        );
+
+        let (notify, skipped) = mpsc::channel();
+        coord.skip_once = Some(notify);
+        coord.self_write = Some(2);
+        queue.observe(&mut coord, test_job(2));
+        queue.observe(&mut coord, test_job(2));
+        assert!(queue.pending.lock().unwrap().is_none());
+        assert!(coord.skip_once.is_some());
+        assert!(matches!(skipped.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        queue.observe(&mut coord, test_job(3));
+        queue.observe(&mut coord, test_job(3));
+        assert!(queue.pending.lock().unwrap().is_none());
+        assert!(coord.skip_once.is_none());
+        assert!(matches!(skipped.try_recv(), Ok(UiEvent::SkippedCopy)));
+
+        queue.observe(&mut coord, test_job(4));
+        assert_eq!(queue.pending.lock().unwrap().take().unwrap().count, 4);
+        assert!(skipped.try_iter().next().is_none());
     }
 
     fn test_capture() -> Capture {
@@ -868,7 +1021,7 @@ mod tests {
 
         let worker_writer = writer.clone();
         let worker = thread::spawn(move || {
-            save_and_wait(&worker_writer, test_capture(), Retention::default(), 0);
+            save_and_wait(&worker_writer, test_capture(), 0);
         });
         received_rx.recv().unwrap();
         assert!(!worker.is_finished());

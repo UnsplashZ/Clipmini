@@ -1,0 +1,596 @@
+use super::filters::Filter;
+use super::*;
+use crate::transform::Transform;
+use crate::ui::compose::Compose;
+use clipmini::constants::MAX_TEXT_CAPTURE_BYTES;
+use objc2_app_kit::{NSControlStateValueOn, NSMenu, NSMenuItem, NSView};
+use objc2_foundation::{ns_string, NSPoint};
+
+pub(super) enum Command {
+    Filter(Filter),
+    ClearFilters,
+    Select(i64),
+    Transform(i64, Transform),
+    Details(EntrySummary),
+    Exclude(String),
+    Next,
+    Back,
+    Skip,
+    Stop,
+}
+
+pub(super) struct Menu<'a> {
+    app: &'a App,
+    native: Retained<NSMenu>,
+    choices: Vec<Command>,
+}
+
+impl<'a> Menu<'a> {
+    pub(super) fn new(app: &'a App) -> Self {
+        let native = NSMenu::new(app.mtm);
+        native.setAutoenablesItems(false);
+        Self {
+            app,
+            native,
+            choices: Vec::new(),
+        }
+    }
+
+    pub(super) fn add(
+        &mut self,
+        title: &str,
+        command: Command,
+        enabled: bool,
+        checked: bool,
+    ) -> Retained<NSMenuItem> {
+        let item = unsafe {
+            let item = self.native.addItemWithTitle_action_keyEquivalent(
+                &NSString::from_str(title),
+                Some(objc2::sel!(chooseCommand:)),
+                ns_string!(""),
+            );
+            item.setTarget(Some(&self.app.actions));
+            item
+        };
+        item.setTag(self.choices.len() as isize);
+        self.choices.push(command);
+        item.setEnabled(enabled);
+        if checked {
+            item.setState(NSControlStateValueOn);
+        }
+        item
+    }
+
+    pub(super) fn separator(&self) {
+        self.native
+            .addItem(&NSMenuItem::separatorItem(self.app.mtm));
+    }
+
+    pub(super) fn present(self, anchor: &NSView) {
+        self.app.ui.panel.close_preview();
+        let bounds = anchor.bounds();
+        let point = NSPoint::new(
+            0.,
+            if anchor.isFlipped() {
+                bounds.size.height
+            } else {
+                0.
+            },
+        );
+        self.show(point, Some(anchor));
+    }
+
+    pub(super) fn show(self, point: NSPoint, anchor: Option<&NSView>) {
+        self.app.commands.chosen.set(None);
+        self.native
+            .popUpMenuPositioningItem_atLocation_inView(None, point, anchor);
+        if let Some(index) = self.app.commands.chosen.take() {
+            let command = self
+                .choices
+                .into_iter()
+                .nth(index)
+                .expect("menu item belongs to menu");
+            self.app.execute(command);
+        }
+    }
+}
+
+struct Composition {
+    ids: Vec<i64>,
+    times: Vec<(i64, i64)>,
+    transform: Option<Transform>,
+    target: Option<TargetSnapshot>,
+    count: i64,
+    window: Option<Compose>,
+}
+
+#[derive(Default)]
+pub(super) struct Commands {
+    chosen: Cell<Option<usize>>,
+    pub(super) selection: RefCell<Option<Vec<i64>>>,
+    anchor: Cell<Option<i64>>,
+    composition: RefCell<Option<Composition>>,
+    details: Cell<Option<i64>>,
+    transpose: RefCell<Option<Retained<NSMenuItem>>>,
+    token: Cell<u64>,
+}
+
+fn select_ids(ids: &mut Vec<i64>, id: i64, anchor: Option<i64>, rows: &[i64]) {
+    if let Some((start, end)) = anchor
+        .and_then(|first| rows.iter().position(|&row| row == first))
+        .zip(rows.iter().position(|&row| row == id))
+    {
+        let mut selected: HashSet<_> = ids.iter().copied().collect();
+        for offset in 0..=start.abs_diff(end) {
+            let index = if start < end {
+                start + offset
+            } else {
+                start - offset
+            };
+            if selected.insert(rows[index]) {
+                ids.push(rows[index]);
+            }
+        }
+        return;
+    }
+    if let Some(index) = ids.iter().position(|item| *item == id) {
+        ids.remove(index);
+    } else {
+        ids.push(id);
+    }
+}
+
+fn load_entries(history: &History, ids: &[i64]) -> Option<Vec<(i64, String)>> {
+    let mut remaining = MAX_TEXT_CAPTURE_BYTES as usize;
+    ids.iter()
+        .map(|&id| {
+            let capture = history.load(id).ok()??;
+            let rep = capture
+                .representations
+                .into_iter()
+                .find(|rep| is_plain_text_uti(&rep.uti))?;
+            let text = clipmini::model::decode_plain_text(rep);
+            remaining = remaining.checked_sub(text.len())?;
+            Some((id, text))
+        })
+        .collect()
+}
+
+fn details(history: &History, row: EntrySummary, strings: Strings) -> Option<String> {
+    use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
+    let capture = history.load(row.id).ok()??;
+    let date = NSDate::dateWithTimeIntervalSince1970(capture.created_at as f64 / 1000.);
+    let time = NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
+        &date,
+        NSDateFormatterStyle::MediumStyle,
+        NSDateFormatterStyle::MediumStyle,
+    );
+    let mut lines = vec![
+        row.source_app
+            .unwrap_or_else(|| strings.source_unknown().into()),
+        time.to_string(),
+        strings.mode_label(row.mode, row.kind),
+    ];
+    let mut measured = false;
+    for rep in capture.representations {
+        lines.push(format!("{} · {} B", rep.uti, rep.data.len()));
+        if !measured && is_image_uti(&rep.uti) {
+            if let Some((width, height)) = image::pixel_size(&rep.data) {
+                lines.push(format!("{width} × {height} px"));
+                measured = true;
+            }
+        } else if !measured && is_plain_text_uti(&rep.uti) {
+            let text = clipmini::model::decode_plain_text(rep);
+            lines.push(format!(
+                "{} {}",
+                text.chars().count(),
+                strings.t("个字符", "characters")
+            ));
+            if row.mode == clipmini::SaveMode::TableText {
+                if let Some(table) = crate::table::Table::parse(&text) {
+                    lines.push(format!(
+                        "{} {} × {} {}",
+                        table.rows(),
+                        strings.t("行", "rows"),
+                        table.cols(),
+                        strings.t("列", "columns")
+                    ));
+                }
+            }
+            measured = true;
+        }
+    }
+    Some(lines.join("\n"))
+}
+
+impl App {
+    pub fn choose_command(&self, index: usize) {
+        self.commands.chosen.set(Some(index));
+    }
+
+    fn execute(&self, command: Command) {
+        match command {
+            Command::Filter(filter) => self.toggle_filter(filter),
+            Command::ClearFilters => self.clear_filters(),
+            Command::Select(id) => self.toggle_multi(id, false),
+            Command::Transform(id, transform) => self.begin_compose(vec![id], Some(transform)),
+            Command::Details(row) => self.show_details(row),
+            Command::Exclude(bundle) => self.exclude_application(bundle),
+            Command::Next => self.send_sequence_item(),
+            Command::Back => self.move_sequence(false),
+            Command::Skip => self.move_sequence(true),
+            Command::Stop => self.stop_sequence(),
+        }
+    }
+
+    pub fn show_actions(&self, anchor: &NSView) {
+        if self.commands.selection.borrow().is_some() {
+            self.merge_selected();
+            return;
+        }
+        let Some(row) = self.ui.panel.selected() else {
+            return;
+        };
+        let strings = self.ui.strings;
+        let id = row.summary.id;
+        let mut menu = Menu::new(self);
+        menu.add(
+            strings.t("多选…", "Select Multiple…"),
+            Command::Select(id),
+            true,
+            false,
+        );
+        if row.has_text() {
+            menu.separator();
+            for &transform in Transform::ALL {
+                let item = menu.add(
+                    transform.label(strings),
+                    Command::Transform(id, transform),
+                    transform != Transform::Transpose,
+                    false,
+                );
+                if transform == Transform::Transpose {
+                    self.check_table(id, item);
+                }
+            }
+        }
+        menu.separator();
+        if let Some(bundle) = &row.summary.source_app {
+            menu.add(
+                strings.t("排除此应用…", "Exclude This App…"),
+                Command::Exclude(bundle.clone()),
+                true,
+                false,
+            );
+        }
+        menu.add(
+            strings.t("记录详情…", "Item Details…"),
+            Command::Details(row.summary),
+            true,
+            false,
+        );
+        menu.present(anchor);
+        self.commands.transpose.take();
+    }
+
+    fn check_table(&self, id: i64, item: Retained<NSMenuItem>) {
+        let Some(history) = self.runtime.history() else {
+            return;
+        };
+        let sender = self.ui_tx.clone();
+        self.cancel_composition();
+        let token = self.commands.token.get();
+        self.commands.transpose.replace(Some(item));
+        if thread::Builder::new()
+            .name("clipmini-table-check".into())
+            .spawn(move || {
+                let valid = load_entries(&history, &[id])
+                    .is_some_and(|entries| crate::table::Table::parse(&entries[0].1).is_some());
+                let _ = sender.send(UiEvent::TableChecked { token, valid });
+            })
+            .is_err()
+        {
+            self.history_error()
+        }
+    }
+
+    pub(super) fn table_checked(&self, token: u64, valid: bool) {
+        if token == self.commands.token.get() {
+            if let Some(item) = self.commands.transpose.take() {
+                item.setEnabled(valid);
+            }
+        }
+    }
+
+    pub(super) fn update_mode(&self) {
+        let count = self.commands.selection.borrow().as_ref().map(Vec::len);
+        self.ui.panel.set_mode(
+            !self.filters.borrow().is_empty(),
+            self.ui.panel.search.stringValue().length() > 0,
+            count,
+        );
+    }
+
+    pub fn toggle_multi(&self, id: i64, extend: bool) {
+        self.ui.panel.close_preview();
+        {
+            let mut selection = self.commands.selection.borrow_mut();
+            let ids = selection.get_or_insert_with(Vec::new);
+            let anchor = self
+                .commands
+                .anchor
+                .get()
+                .filter(|last| extend && ids.contains(last));
+            let rows = if anchor.is_some() {
+                self.ui
+                    .panel
+                    .rows()
+                    .into_iter()
+                    .map(|row| row.summary.id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            select_ids(ids, id, anchor, &rows);
+            self.commands.anchor.set(Some(id));
+        }
+        self.update_mode();
+        self.ui.panel.update_rows(self.row_models());
+    }
+
+    pub fn cancel_multi(&self) {
+        self.commands.selection.take();
+        self.update_mode();
+        self.ui.panel.update_rows(self.row_models());
+        self.ui.panel.focus_search();
+    }
+
+    pub fn merge_selected(&self) {
+        let Some(ids) = self
+            .commands
+            .selection
+            .borrow()
+            .clone()
+            .filter(|ids| ids.len() >= 2)
+        else {
+            return;
+        };
+        let rows = self.ui.panel.rows();
+        let unsupported = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| ids.contains(&row.summary.id) && !row.has_text())
+            .map(|(index, _)| (index + 1).to_string())
+            .collect::<Vec<_>>();
+        if !unsupported.is_empty() {
+            let message = format!(
+                "{} {}",
+                self.ui.strings.t(
+                    "以下位置无纯文本，请取消勾选",
+                    "Deselect items without text at positions"
+                ),
+                unsupported.join(", ")
+            );
+            self.show_toast(&message);
+            return;
+        }
+        self.begin_compose(ids, None);
+    }
+
+    fn begin_compose(&self, ids: Vec<i64>, transform: Option<Transform>) {
+        let Some(history) = self.runtime.history() else {
+            return;
+        };
+        let Some(count) = pasteboard::change_count(&self.runtime.board()) else {
+            self.handle_paste_outcome(PasteOutcome::Failed);
+            return;
+        };
+        let times = self
+            .fixed_history
+            .borrow()
+            .iter()
+            .filter(|row| ids.contains(&row.id))
+            .map(|row| (row.id, row.created_at))
+            .collect();
+        self.hide_panel_only();
+        self.cancel_composition();
+        let token = self.commands.token.get();
+        self.commands.composition.replace(Some(Composition {
+            ids: ids.clone(),
+            times,
+            transform,
+            target: self.current_target(),
+            count,
+            window: None,
+        }));
+        let sender = self.ui_tx.clone();
+        if thread::Builder::new()
+            .name("clipmini-compose".into())
+            .spawn(move || {
+                let entries = load_entries(&history, &ids);
+                let _ = sender.send(UiEvent::ComposeReady { token, entries });
+            })
+            .is_err()
+        {
+            self.cancel_composition();
+            self.history_error()
+        }
+    }
+
+    pub(super) fn compose_ready(&self, token: u64, entries: Option<Vec<(i64, String)>>) {
+        if self.commands.token.get() != token {
+            return;
+        }
+        let Some(entries) = entries else {
+            self.cancel_composition();
+            self.show_toast(self.ui.strings.t(
+                "记录已失效、读取失败或文本超出上限",
+                "Items unavailable or over the text limit",
+            ));
+            return;
+        };
+        let mut current = self.commands.composition.borrow_mut();
+        let Some(request) = current.as_mut() else {
+            return;
+        };
+        let window = Compose::new(
+            self.mtm,
+            self.weak.clone(),
+            self.ui.strings,
+            entries,
+            request.transform,
+        );
+        window.set_copy_times(&request.times);
+        request.window = Some(window);
+    }
+
+    pub fn abandon_compose(&self) {
+        self.commands.composition.take();
+    }
+
+    pub fn finish_compose(&self, result: Option<(String, bool)>) {
+        let Some(request) = self.commands.composition.take() else {
+            return;
+        };
+        if let Some(window) = request.window {
+            window.dismiss()
+        }
+        if let Some((text, copy_only)) = result {
+            if pasteboard::change_count(&self.runtime.board()) != Some(request.count) {
+                self.handle_paste_outcome(PasteOutcome::CancelClipboardChanged);
+                return;
+            }
+            self.dispatch_paste(
+                PasteSource::Selection(request.ids, text),
+                true,
+                copy_only,
+                request.target,
+                request.count,
+            );
+        } else if let Some(target) = request.target {
+            self.restore_target_focus_to(&target, system::frontmost_app().map(|front| front.pid));
+        }
+    }
+
+    pub(super) fn cancel_composition(&self) {
+        self.commands
+            .token
+            .set(self.commands.token.get().wrapping_add(1));
+        self.commands.details.set(None);
+        if let Some(window) = self
+            .commands
+            .composition
+            .take()
+            .and_then(|request| request.window)
+        {
+            if window.is_visible() {
+                window.dismiss()
+            }
+        }
+    }
+
+    pub(super) fn forget_ids(&self, deleted: &HashSet<i64>) {
+        let disappearing = self
+            .commands
+            .composition
+            .borrow()
+            .as_ref()
+            .is_some_and(|request| request.ids.iter().any(|id| deleted.contains(id)));
+        if disappearing
+            || self
+                .commands
+                .details
+                .get()
+                .is_some_and(|id| deleted.contains(&id))
+        {
+            self.cancel_composition();
+        }
+        if self
+            .sequence
+            .borrow()
+            .as_ref()
+            .is_some_and(|sequence| sequence.ids.iter().any(|id| deleted.contains(id)))
+        {
+            self.stop_sequence();
+        }
+        if let Some(ids) = self.commands.selection.borrow_mut().as_mut() {
+            ids.retain(|id| !deleted.contains(id));
+        }
+        self.update_mode();
+    }
+
+    fn show_details(&self, row: EntrySummary) {
+        let Some(history) = self.runtime.history() else {
+            return;
+        };
+        let sender = self.ui_tx.clone();
+        self.cancel_composition();
+        let token = self.commands.token.get();
+        self.commands.details.set(Some(row.id));
+        let strings = self.ui.strings;
+        if thread::Builder::new()
+            .name("clipmini-details".into())
+            .spawn(move || {
+                let details = objc2::rc::autoreleasepool(|_| details(&history, row, strings));
+                let _ = sender.send(UiEvent::DetailsReady { token, details });
+            })
+            .is_err()
+        {
+            self.history_error()
+        }
+    }
+
+    pub(super) fn details_ready(&self, token: u64, details: Option<String>) {
+        if token != self.commands.token.get() || !self.ui.panel.window.isVisible() {
+            return;
+        }
+        self.commands.details.set(None);
+        let Some(details) = details else {
+            self.history_error();
+            return;
+        };
+        let alert = NSAlert::new(self.mtm);
+        alert.setMessageText(&NSString::from_str(
+            self.ui.strings.t("记录详情", "Item Details"),
+        ));
+        alert.setInformativeText(&NSString::from_str(&details));
+        alert.runModal();
+    }
+
+    pub fn preview_query(&self) -> String {
+        self.search_query.borrow().clone()
+    }
+
+    pub fn use_preview_text(&self, text: String, copy_only: bool) {
+        if let Some(id) = self.ui.panel.expanded_id() {
+            self.begin_paste_source(PasteSource::Selection(vec![id], text), true, copy_only);
+        }
+    }
+
+    pub fn use_preview_image(&self, image: PreviewImage, ocr: bool) {
+        let Some(id) = self.ui.panel.expanded_id() else {
+            return;
+        };
+        if ocr {
+            self.start_ocr(id, Some(image))
+        } else {
+            self.begin_paste_source(PasteSource::Image(id, image), false, true)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_selection_follows_click_direction_and_keeps_prior_order() {
+        let rows = [11, 12, 13, 14, 15, 16];
+        let mut ids = vec![16, 15];
+        select_ids(&mut ids, 12, Some(15), &rows);
+        assert_eq!(ids, [16, 15, 14, 13, 12]);
+        select_ids(&mut ids, 11, Some(12), &rows);
+        select_ids(&mut ids, 16, Some(11), &rows);
+        assert_eq!(ids, [16, 15, 14, 13, 12, 11]);
+    }
+}

@@ -24,13 +24,30 @@ use crate::config::{
 };
 use crate::macos::{keys, pasteboard, system, window};
 
-/// Stored history content or explicit in-memory OCR text. OCR text is never
-/// written to history or disk; it only lives in this request until the paste
-/// task writes the plain-text representation.
 #[derive(Debug)]
 pub enum PasteSource {
     History(i64),
+    Sequence(i64),
     Text(String),
+    Selection(Vec<i64>, String),
+    Image(
+        i64,
+        objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>,
+    ),
+}
+
+impl PasteSource {
+    fn history_ids(&self) -> &[i64] {
+        match self {
+            Self::History(id) | Self::Sequence(id) | Self::Image(id, _) => std::slice::from_ref(id),
+            Self::Selection(ids, _) => ids,
+            Self::Text(_) => &[],
+        }
+    }
+
+    fn requires_exact_window(&self) -> bool {
+        matches!(self, Self::Sequence(_))
+    }
 }
 
 #[derive(Debug)]
@@ -45,10 +62,11 @@ pub struct PasteRequest {
     pub target: Option<TargetSnapshot>,
 }
 
-pub fn start(runtime: Arc<Runtime>, request: PasteRequest) {
-    let _ = thread::Builder::new()
+pub fn start(runtime: Arc<Runtime>, request: PasteRequest) -> std::io::Result<()> {
+    thread::Builder::new()
         .name("clipmini-paste".into())
-        .spawn(move || run(runtime, request));
+        .spawn(move || run(runtime, request))?;
+    Ok(())
 }
 
 fn run(runtime: Arc<Runtime>, request: PasteRequest) {
@@ -60,25 +78,53 @@ fn run(runtime: Arc<Runtime>, request: PasteRequest) {
 /// board; the isolated harness passes a unique named board while the same
 /// history load, generation, focus, count and write checks run.
 pub fn run_with_board(runtime: &Runtime, request: &PasteRequest, board: &NSPasteboard) {
+    let report = |outcome| {
+        let _ = runtime
+            .ui
+            .send(UiEvent::PasteOutcome(request.task_generation, outcome));
+    };
+    let history = runtime.history.get().map(Arc::as_ref);
+    if matches!(
+        request.source,
+        PasteSource::Selection(..) | PasteSource::Image(..)
+    ) {
+        if let Err(outcome) = validate_sources(history, &request.source) {
+            return report(outcome);
+        }
+    }
     let capture = match &request.source {
-        PasteSource::History(id) => {
-            let Some(history) = runtime.history.get().cloned() else {
-                send_outcome(runtime, PasteOutcome::Failed);
+        PasteSource::History(id) | PasteSource::Sequence(id) => {
+            let Some(history) = history else {
+                report(PasteOutcome::Failed);
                 return;
             };
             match history.load(*id) {
                 Ok(Some(capture)) => capture,
                 Ok(None) => {
-                    send_outcome(runtime, PasteOutcome::CancelStale);
+                    report(PasteOutcome::CancelStale);
                     return;
                 }
                 Err(_) => {
-                    send_outcome(runtime, PasteOutcome::Failed);
+                    report(PasteOutcome::Failed);
                     return;
                 }
             }
         }
-        PasteSource::Text(text) => Capture {
+        PasteSource::Image(_, image) => {
+            let Some(data) = crate::macos::image::encode_png(image) else {
+                return report(PasteOutcome::Failed);
+            };
+            Capture {
+                created_at: now_millis(),
+                source_app: None,
+                mode: SaveMode::Standard,
+                representations: vec![Representation {
+                    uti: clipmini::UTI_PNG.into(),
+                    data,
+                }],
+            }
+        }
+        PasteSource::Text(text) | PasteSource::Selection(_, text) => Capture {
             created_at: now_millis(),
             source_app: None,
             mode: SaveMode::TextOnly,
@@ -90,7 +136,7 @@ pub fn run_with_board(runtime: &Runtime, request: &PasteRequest, board: &NSPaste
     };
 
     if !base_state_current(runtime, request) {
-        send_outcome(runtime, PasteOutcome::CancelStale);
+        report(PasteOutcome::CancelStale);
         return;
     }
 
@@ -100,11 +146,15 @@ pub fn run_with_board(runtime: &Runtime, request: &PasteRequest, board: &NSPaste
         runtime.allows_auto_paste(),
         pasteboard::is_general(board),
     );
-    if wants_keys && request.target.is_some() {
-        match wait_until_target_ready(runtime, request, board) {
+    let target = match checked_target(request, wants_keys) {
+        Ok(target) => target,
+        Err(outcome) => return report(outcome),
+    };
+    if let Some(target) = target {
+        match wait_until_target_ready(runtime, request, target, board, wants_keys) {
             Ok(()) => {}
             Err(outcome) => {
-                send_outcome(runtime, outcome);
+                report(outcome);
                 return;
             }
         }
@@ -112,93 +162,64 @@ pub fn run_with_board(runtime: &Runtime, request: &PasteRequest, board: &NSPaste
 
     let represented = select_representations(capture, request.text_only);
     if represented.is_empty() {
-        send_outcome(runtime, PasteOutcome::Failed);
+        report(PasteOutcome::Failed);
         return;
     }
 
-    if !base_state_current(runtime, request) {
-        send_outcome(runtime, PasteOutcome::CancelStale);
-        return;
-    }
-    if request.copy_only || !wants_keys {
-        write_clipboard(runtime, request, represented, board);
-        return;
-    }
-
-    let Some(target) = request.target.as_ref() else {
-        send_outcome(runtime, PasteOutcome::CopiedForManualPaste);
-        return;
-    };
-    match target_state(target) {
-        TargetState::Gone => {
-            send_outcome(runtime, PasteOutcome::CancelTargetExited);
-            return;
-        }
-        TargetState::WindowGone => {
-            send_outcome(runtime, PasteOutcome::CancelTargetChanged);
-            return;
-        }
-        TargetState::Available => {}
-    }
-    if !target_is_frontmost(target) {
-        send_outcome(runtime, PasteOutcome::CancelTargetChanged);
-        return;
-    }
-    if !clipboard_count_matches(board, request.expected_change_count) {
-        send_outcome(runtime, PasteOutcome::CancelClipboardChanged);
-        return;
-    }
-
-    // Permission can disappear while content loads; in that case copy is the
-    // only safe action and the user gets a manual-paste hint.
-    if !keys::can_send_keys() {
-        write_clipboard(runtime, request, represented, board);
-        return;
-    }
-
-    let written = match write_clipboard_internal(runtime, request, represented, true, board) {
+    let written = match write_clipboard(runtime, request, represented, target, board) {
         WriteResult::Written(count) => count,
         WriteResult::Cancel(outcome) => {
-            send_outcome(runtime, outcome);
+            report(outcome);
             return;
         }
         WriteResult::Failed => {
-            send_outcome(runtime, PasteOutcome::Failed);
+            report(PasteOutcome::Failed);
             return;
         }
     };
 
-    // Post-write, pre-key validation. The clipboard already holds the saved
-    // formats (no restoration is attempted); any failure here simply skips the
-    // synthetic Command-V and tells the user to paste manually.
+    let key_target = target.filter(|target| {
+        wants_keys
+            && system::ax_trusted()
+            && keys::can_send_keys()
+            && validate_foreground_target(target, request.source.requires_exact_window()).is_ok()
+    });
+    let clipboard_current = clipboard_count_matches(board, written);
     if !base_state_current(runtime, request) {
-        send_outcome(runtime, PasteOutcome::CancelStale);
+        report(PasteOutcome::CancelStale);
         return;
     }
-    if !clipboard_count_matches(board, written) {
-        send_outcome(runtime, PasteOutcome::CancelClipboardChanged);
+    if !clipboard_current {
+        report(PasteOutcome::CancelClipboardChanged);
         return;
     }
-    if !target_is_frontmost(target)
-        || !system::app_is_alive(target.pid)
-        || !target_window_available(target)
-        || !keys::can_send_keys()
-    {
-        send_outcome(runtime, PasteOutcome::CopiedForManualPaste);
-        return;
+    if let Some(target) = key_target {
+        if !keys::modifiers_held() && keys::post_command_v(target.pid) {
+            return report(PasteOutcome::AutoPasted(written));
+        }
     }
-    if !keys::post_command_v(target.pid) {
-        send_outcome(runtime, PasteOutcome::CopiedForManualPaste);
-        return;
-    }
-    send_outcome(runtime, PasteOutcome::AutoPasted);
+    report(PasteOutcome::CopiedForManualPaste(written));
 }
 
-fn send_outcome(runtime: &Runtime, outcome: PasteOutcome) {
-    let _ = runtime.ui.send(UiEvent::PasteOutcome(outcome));
+fn validate_sources(
+    history: Option<&clipmini::History>,
+    source: &PasteSource,
+) -> Result<(), PasteOutcome> {
+    let ids = source.history_ids();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    match history.map(|history| history.contains_all(ids)) {
+        Some(Ok(true)) => Ok(()),
+        Some(Ok(false)) => Err(PasteOutcome::CancelStale),
+        _ => Err(PasteOutcome::Failed),
+    }
 }
 
 fn base_state_current(runtime: &Runtime, request: &PasteRequest) -> bool {
+    if !runtime.session_active.load(Ordering::SeqCst) || runtime.locked.load(Ordering::SeqCst) {
+        return false;
+    }
     let serial = runtime.paste_serial.load(Ordering::SeqCst);
     let epoch = runtime.epoch.load(Ordering::SeqCst);
     state_matches(
@@ -216,42 +237,64 @@ fn clipboard_count_matches(board: &NSPasteboard, expected: i64) -> bool {
     pasteboard::change_count(board) == Some(expected)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TargetState {
-    Available,
-    WindowGone,
-    Gone,
+fn checked_target(
+    request: &PasteRequest,
+    wants_keys: bool,
+) -> Result<Option<&TargetSnapshot>, PasteOutcome> {
+    let exact_window = request.source.requires_exact_window();
+    let target = request.target.as_ref();
+    if exact_window && target.is_none_or(|target| target.window_id.is_none()) {
+        return Err(PasteOutcome::CancelTargetChanged);
+    }
+    Ok(target.filter(|_| wants_keys || exact_window))
 }
 
-fn target_state(target: &TargetSnapshot) -> TargetState {
+fn validate_target(target: &TargetSnapshot, exact_window: bool) -> Result<(), PasteOutcome> {
     if !system::app_is_alive(target.pid) {
-        return TargetState::Gone;
+        return Err(PasteOutcome::CancelTargetExited);
     }
-    if target_window_available(target) {
-        TargetState::Available
-    } else {
-        TargetState::WindowGone
+    if !target_window_available(target, exact_window) {
+        return Err(PasteOutcome::CancelTargetChanged);
     }
+    Ok(())
 }
 
-fn target_window_available(target: &TargetSnapshot) -> bool {
-    match target.window_id {
-        Some(window_id) => match window::front_window(target.pid) {
-            Some(info) => window_identity_matches(Some(window_id), Some(info.id), None),
-            None => {
-                let exists = window::window_still_exists(target.pid, window_id);
-                window_identity_matches(Some(window_id), None, exists)
-            }
-        },
-        None => true,
+fn validate_foreground_target(
+    target: &TargetSnapshot,
+    exact_window: bool,
+) -> Result<(), PasteOutcome> {
+    validate_target(target, exact_window)?;
+    if !target_is_frontmost(target) {
+        return Err(PasteOutcome::CancelTargetChanged);
     }
+    Ok(())
+}
+
+pub(crate) fn validate_sequence_target(target: &TargetSnapshot) -> Result<(), PasteOutcome> {
+    validate_foreground_target(target, true)
+}
+
+fn target_window_available(target: &TargetSnapshot, exact_window: bool) -> bool {
+    let frontmost = target
+        .window_id
+        .and_then(|_| window::front_window(target.pid))
+        .map(|info| info.id);
+    let still_exists = target
+        .window_id
+        .filter(|_| frontmost.is_none() && !exact_window)
+        .and_then(|window_id| window::window_still_exists(target.pid, window_id));
+    window_identity_matches(target.window_id, frontmost, still_exists, exact_window)
 }
 
 fn window_identity_matches(
     original: Option<u32>,
     frontmost: Option<u32>,
     still_exists: Option<bool>,
+    exact_window: bool,
 ) -> bool {
+    if exact_window {
+        return original.is_some() && original == frontmost;
+    }
     let Some(original) = original else {
         return true;
     };
@@ -270,22 +313,26 @@ fn key_events_allowed(
     auto_paste && !copy_only && runtime_general_board && replay_board_general
 }
 
-fn target_is_frontmost(target: &TargetSnapshot) -> bool {
-    system::frontmost_app()
-        .map(|app| app.pid == target.pid)
-        .unwrap_or(false)
+pub(crate) fn target_is_frontmost(target: &TargetSnapshot) -> bool {
+    frontmost_pid() == Some(target.pid)
+}
+
+fn frontmost_pid() -> Option<i32> {
+    objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|app| app.processIdentifier())
 }
 
 fn wait_until_target_ready(
     runtime: &Runtime,
     request: &PasteRequest,
+    target: &TargetSnapshot,
     board: &NSPasteboard,
+    wants_keys: bool,
 ) -> Result<(), PasteOutcome> {
-    let Some(target) = request.target.as_ref() else {
-        return Err(PasteOutcome::CancelTargetChanged);
-    };
     let deadline = Instant::now() + MODIFIER_RELEASE_TIMEOUT;
     let own_pid = runtime.own_pid;
+    let exact_window = request.source.requires_exact_window();
     loop {
         if !base_state_current(runtime, request) {
             return Err(PasteOutcome::CancelStale);
@@ -293,22 +340,16 @@ fn wait_until_target_ready(
         if !clipboard_count_matches(board, request.expected_change_count) {
             return Err(PasteOutcome::CancelClipboardChanged);
         }
-        match target_state(target) {
-            TargetState::Gone => return Err(PasteOutcome::CancelTargetExited),
-            TargetState::WindowGone => return Err(PasteOutcome::CancelTargetChanged),
-            TargetState::Available => {}
+        let front = frontmost_pid();
+        let ready = front == Some(target.pid);
+        if ready {
+            validate_target(target, exact_window)?;
+        } else if !system::app_is_alive(target.pid) {
+            return Err(PasteOutcome::CancelTargetExited);
+        } else if front.is_some_and(|pid| pid != own_pid) {
+            return Err(PasteOutcome::CancelTargetChanged);
         }
-        let frontmost = system::frontmost_app();
-        let frontmost_pid = frontmost.as_ref().map(|app| app.pid);
-        if let Some(pid) = frontmost_pid {
-            if pid != target.pid && pid != own_pid {
-                // The user explicitly moved to a third application while the
-                // body was loading; do not steal focus back.
-                return Err(PasteOutcome::CancelTargetChanged);
-            }
-        }
-        let ready = frontmost_pid == Some(target.pid);
-        let modifiers = keys::modifiers_held();
+        let modifiers = wants_keys && keys::modifiers_held();
         if ready && !modifiers {
             return Ok(());
         }
@@ -336,21 +377,6 @@ enum WriteResult {
     Failed,
 }
 
-fn write_clipboard(
-    runtime: &Runtime,
-    request: &PasteRequest,
-    represented: Vec<Representation>,
-    board: &NSPasteboard,
-) {
-    match write_clipboard_internal(runtime, request, represented, false, board) {
-        WriteResult::Written(_) => {
-            send_outcome(runtime, PasteOutcome::CopiedForManualPaste);
-        }
-        WriteResult::Cancel(outcome) => send_outcome(runtime, outcome),
-        WriteResult::Failed => send_outcome(runtime, PasteOutcome::Failed),
-    }
-}
-
 fn apply_pasteboard_write(
     coord: &mut crate::app::CoordInner,
     outcome: pasteboard::PasteboardWrite,
@@ -370,51 +396,41 @@ fn apply_pasteboard_write(
     }
 }
 
-fn write_clipboard_internal(
+fn write_clipboard(
     runtime: &Runtime,
     request: &PasteRequest,
     represented: Vec<Representation>,
-    require_full_validation: bool,
+    target: Option<&TargetSnapshot>,
     board: &NSPasteboard,
 ) -> WriteResult {
-    if !base_state_current(runtime, request) {
-        return WriteResult::Cancel(PasteOutcome::CancelStale);
-    }
-    if !clipboard_count_matches(board, request.expected_change_count) {
-        return WriteResult::Cancel(PasteOutcome::CancelClipboardChanged);
-    }
-    if require_full_validation && !keys::can_send_keys() {
-        return WriteResult::Cancel(PasteOutcome::CopiedForManualPaste);
-    }
-
-    // Keep metadata observation serialized across prepare + setData so the
-    // monitor never observes a half-written pasteboard as an external copy.
-    let mut coord = runtime.coord.lock();
-    if !base_state_current(runtime, request) {
-        return WriteResult::Cancel(PasteOutcome::CancelStale);
-    }
-    if require_full_validation {
-        let Some(target) = request.target.as_ref() else {
-            return WriteResult::Cancel(PasteOutcome::CancelTargetChanged);
-        };
-        match target_state(target) {
-            TargetState::Gone => return WriteResult::Cancel(PasteOutcome::CancelTargetExited),
-            TargetState::WindowGone => {
-                return WriteResult::Cancel(PasteOutcome::CancelTargetChanged)
-            }
-            TargetState::Available => {}
-        }
-        if !target_is_frontmost(target) {
-            return WriteResult::Cancel(PasteOutcome::CancelTargetChanged);
-        }
-    }
-    if pasteboard::change_count(board) != Some(request.expected_change_count) {
-        return WriteResult::Cancel(PasteOutcome::CancelClipboardChanged);
-    }
     let owned: Vec<(String, Vec<u8>)> = represented
         .into_iter()
         .map(|representation| (representation.uti, representation.data))
         .collect();
+    if let Err(outcome) = validate_sources(runtime.history.get().map(Arc::as_ref), &request.source)
+    {
+        return match outcome {
+            PasteOutcome::Failed => WriteResult::Failed,
+            _ => WriteResult::Cancel(outcome),
+        };
+    }
+    // Keep metadata observation serialized across prepare + setData so the
+    // monitor never observes a half-written pasteboard as an external copy.
+    let mut coord = runtime.coord.lock();
+    if let Some(target) = target {
+        if let Err(outcome) =
+            validate_foreground_target(target, request.source.requires_exact_window())
+        {
+            return WriteResult::Cancel(outcome);
+        }
+    }
+    let clipboard_current = clipboard_count_matches(board, request.expected_change_count);
+    if !base_state_current(runtime, request) {
+        return WriteResult::Cancel(PasteOutcome::CancelStale);
+    }
+    if !clipboard_current {
+        return WriteResult::Cancel(PasteOutcome::CancelClipboardChanged);
+    }
     apply_pasteboard_write(&mut coord, pasteboard::write_representations(board, owned))
 }
 
@@ -471,12 +487,96 @@ mod tests {
 
     #[test]
     fn same_pid_window_change_cancels_even_when_original_still_exists() {
-        assert!(!window_identity_matches(Some(7), Some(9), Some(true)));
-        assert!(window_identity_matches(Some(7), Some(7), Some(true)));
-        assert!(window_identity_matches(Some(7), None, Some(true)));
-        assert!(window_identity_matches(Some(7), None, None));
-        assert!(!window_identity_matches(Some(7), None, Some(false)));
-        assert!(window_identity_matches(None, Some(9), Some(true)));
+        assert!(!window_identity_matches(
+            Some(7),
+            Some(9),
+            Some(true),
+            false
+        ));
+        assert!(window_identity_matches(Some(7), Some(7), Some(true), false));
+        assert!(window_identity_matches(Some(7), None, Some(true), false));
+        assert!(window_identity_matches(Some(7), None, None, false));
+        assert!(!window_identity_matches(Some(7), None, Some(false), false));
+        assert!(window_identity_matches(None, Some(9), Some(true), false));
+    }
+
+    #[test]
+    fn sequence_copy_requires_the_original_foreground_window() {
+        let mut request = PasteRequest {
+            source: PasteSource::Sequence(1),
+            task_generation: 1,
+            capture_epoch: 1,
+            expected_change_count: 1,
+            text_only: false,
+            copy_only: true,
+            auto_paste: false,
+            target: None,
+        };
+        assert!(matches!(
+            checked_target(&request, false),
+            Err(PasteOutcome::CancelTargetChanged)
+        ));
+        request.target = Some(TargetSnapshot {
+            pid: 42,
+            bundle_id: None,
+            name: None,
+            window_id: None,
+            window_frame: None,
+        });
+        assert!(matches!(
+            checked_target(&request, false),
+            Err(PasteOutcome::CancelTargetChanged)
+        ));
+        request.target.as_mut().unwrap().window_id = Some(7);
+        assert_eq!(
+            checked_target(&request, false).unwrap().unwrap().window_id,
+            Some(7)
+        );
+        assert!(window_identity_matches(Some(7), Some(7), None, true));
+        assert!(!window_identity_matches(Some(7), Some(9), Some(true), true));
+        assert!(!window_identity_matches(Some(7), None, Some(true), true));
+        assert!(!window_identity_matches(None, None, None, true));
+
+        request.source = PasteSource::History(1);
+        assert!(checked_target(&request, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn rechecking_sources_catches_expiration_after_loading() {
+        let path = std::env::temp_dir().join(format!(
+            "clipmini-paste-sources-{}-{}.db",
+            std::process::id(),
+            now_millis()
+        ));
+        let history = clipmini::History::open(&path, [0; 32]).unwrap();
+        let mut capture = capture_with(vec![rep(UTI_UTF8_PLAIN_TEXT, b"source")]);
+        capture.created_at = now_millis();
+        let id = history
+            .save(capture, &clipmini::Retention::default(), 1, &1.into())
+            .unwrap()
+            .unwrap();
+        assert!(history.load(id).unwrap().is_some());
+        let sources = [
+            PasteSource::History(id),
+            PasteSource::Sequence(id),
+            PasteSource::Selection(vec![id], "selected text".into()),
+        ];
+        for source in &sources {
+            assert_eq!(validate_sources(Some(&history), source), Ok(()));
+        }
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE entries SET created_at = 0 WHERE id = ?1", [id])
+            .unwrap();
+        for source in &sources {
+            assert_eq!(
+                validate_sources(Some(&history), source),
+                Err(PasteOutcome::CancelStale)
+            );
+            assert_eq!(validate_sources(None, source), Err(PasteOutcome::Failed));
+        }
+        drop(history);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -492,6 +592,7 @@ mod tests {
         let mut coord = crate::app::CoordInner {
             last_seen: 4,
             self_write: None,
+            skip_once: None,
             baseline_generation: 0,
         };
         assert!(matches!(
@@ -520,6 +621,6 @@ mod tests {
             window_id: None,
             window_frame: None,
         };
-        assert!(target_window_available(&target));
+        assert!(target_window_available(&target, false));
     }
 }

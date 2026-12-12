@@ -32,11 +32,11 @@ use objc2_foundation::{NSData, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString
 
 use crate::clipboard;
 use crate::config::{
-    ClipboardAccess, FrontmostApp, OcrOutcome, PasteOutcome, PreviewBody, PreviewKind, RowModel,
-    Settings, Shortcut, TargetSnapshot, UiEvent, HISTORY_DB_FILE, MODIFIER_POLL_INTERVAL,
-    PANEL_BOTTOM_MARGIN, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, RETENTION_MAX_DAYS,
-    RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SNAPSHOT_LIMIT,
-    STATUS_TRANSIENT_DURATION, TOAST_DURATION,
+    ClipboardAccess, FrontmostApp, HistoryAction, OcrOutcome, PasteOutcome, PreviewBody,
+    PreviewKind, RowModel, Settings, Shortcut, TargetSnapshot, UiEvent, HISTORY_DB_FILE,
+    MODIFIER_POLL_INTERVAL, PANEL_BOTTOM_MARGIN, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN,
+    RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES,
+    SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION, TOAST_DURATION,
 };
 use crate::macos::{
     defaults, hotkey, image, keychain, keys, login, ocr, pasteboard, screen, system, text_input,
@@ -50,6 +50,16 @@ use crate::ui::settings::SettingsWindow;
 use crate::ui::strings::Strings;
 use crate::ui::Ui;
 
+mod commands;
+mod filters;
+mod privacy;
+mod sequence;
+
+use clipmini::history::SearchResult;
+use commands::Commands;
+use filters::Filters;
+use sequence::Sequence;
+
 /// Serialized metadata coordination between the capture monitor, clipboard
 /// replay and the panel's own actions.
 pub struct ClipboardCoord {
@@ -59,6 +69,7 @@ pub struct ClipboardCoord {
 pub struct CoordInner {
     pub last_seen: i64,
     pub self_write: Option<i64>,
+    pub skip_once: Option<Sender<UiEvent>>,
     pub baseline_generation: u64,
 }
 
@@ -68,6 +79,7 @@ impl ClipboardCoord {
             inner: Mutex::new(CoordInner {
                 last_seen: initial_count,
                 self_write: None,
+                skip_once: None,
                 baseline_generation: 0,
             }),
         }
@@ -106,6 +118,7 @@ pub struct Runtime {
     pub frontmost: RwLock<Option<FrontmostApp>>,
     pub target: RwLock<Option<TargetSnapshot>>,
     pub coord: ClipboardCoord,
+    pub capture_queue: clipboard::CaptureQueue,
     board_name: Option<String>,
     pub ui: Sender<UiEvent>,
     pub history: OnceLock<Arc<History>>,
@@ -144,6 +157,7 @@ impl Runtime {
             frontmost: RwLock::new(None),
             target: RwLock::new(None),
             coord: ClipboardCoord::new(initial_count),
+            capture_queue: clipboard::CaptureQueue::new(),
             board_name,
             ui,
             history: OnceLock::new(),
@@ -231,6 +245,24 @@ impl Runtime {
     pub fn history(&self) -> Option<Arc<History>> {
         self.history.get().cloned()
     }
+
+    fn retention(&self) -> Retention {
+        self.settings
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retention
+    }
+
+    fn stop_writer(&self) {
+        let Some(writer) = self.writer.get() else {
+            return;
+        };
+        self.storage_ready.store(false, Ordering::SeqCst);
+        let (ack, done) = mpsc::channel();
+        if writer.send(WriterMsg::Shutdown(ack)).is_ok() {
+            let _ = done.recv();
+        }
+    }
 }
 
 /// Serialized writes. The writer never touches AppKit and never runs on the
@@ -238,14 +270,11 @@ impl Runtime {
 pub enum WriterMsg {
     Save {
         capture: Capture,
-        retention: Retention,
         expected_epoch: u64,
         ack: Sender<()>,
     },
-    Clear,
-    Delete(i64),
-    Prune(Retention),
-    DeleteSource(String),
+    Apply(HistoryAction),
+    Shutdown(Sender<()>),
 }
 
 /// One latest-query slot. A newer query replaces an older pending one; the
@@ -254,6 +283,7 @@ struct SearchJob {
     token: u64,
     version: u64,
     query: String,
+    candidates: HashSet<i64>,
 }
 
 struct SearchQueue {
@@ -405,12 +435,12 @@ impl ThumbnailQueue {
     }
 }
 
-/// One in-flight OCR request plus at most one latest replacement. The slot
-/// holds only an entry id and generation; image bytes are loaded by the worker.
-#[derive(Clone, Copy)]
+type PreviewImage = objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>;
+
 struct OcrJob {
     id: i64,
     generation: u64,
+    selection: Option<PreviewImage>,
 }
 
 struct OcrQueue {
@@ -547,10 +577,15 @@ fn spawn_search_worker(
         .name("clipmini-search".into())
         .spawn(move || {
             while let Some(job) = queue.pop() {
-                let result = history.search(&job.query, SNAPSHOT_LIMIT, || {
-                    runtime.search_token.load(Ordering::SeqCst) == job.token
-                        && runtime.search_version.load(Ordering::SeqCst) == job.version
-                });
+                let result = history.search_hits(
+                    &job.query,
+                    SNAPSHOT_LIMIT,
+                    |row| job.candidates.contains(&row.id),
+                    || {
+                        runtime.search_token.load(Ordering::SeqCst) == job.token
+                            && runtime.search_version.load(Ordering::SeqCst) == job.version
+                    },
+                );
                 let rows = match result {
                     Ok(Some(rows)) => Ok(rows),
                     Ok(None) => continue,
@@ -637,23 +672,28 @@ fn spawn_ocr_worker(
                 if runtime.ocr_generation.load(Ordering::SeqCst) != job.generation {
                     continue;
                 }
-                let representation = match history.load(job.id) {
-                    Ok(Some(capture)) => capture
-                        .representations
-                        .into_iter()
-                        .find(|representation| is_image_uti(&representation.uti)),
-                    Ok(None) => {
-                        let _ = ui.send(UiEvent::OcrFinished {
-                            id: job.id,
-                            generation: job.generation,
-                            outcome: OcrOutcome::Canceled,
-                        });
-                        continue;
+                let data = if let Some(selection) = job.selection {
+                    image::encode_png(&selection)
+                } else {
+                    match history.load(job.id) {
+                        Ok(Some(capture)) => capture
+                            .representations
+                            .into_iter()
+                            .find(|representation| is_image_uti(&representation.uti))
+                            .map(|representation| representation.data),
+                        Ok(None) => {
+                            let _ = ui.send(UiEvent::OcrFinished {
+                                id: job.id,
+                                generation: job.generation,
+                                outcome: OcrOutcome::Canceled,
+                            });
+                            continue;
+                        }
+                        Err(_) => None,
                     }
-                    Err(_) => None,
                 };
-                let outcome = match representation {
-                    Some(representation) => match ocr::recognize(representation.data, || {
+                let outcome = match data {
+                    Some(data) => match ocr::recognize(data, || {
                         runtime.ocr_generation.load(Ordering::SeqCst) == job.generation
                     }) {
                         Ok(Some(text)) if text.trim().is_empty() => OcrOutcome::NoText,
@@ -695,7 +735,7 @@ enum PendingSearchView {
     Results {
         token: u64,
         version: u64,
-        rows: Vec<EntrySummary>,
+        rows: Vec<SearchResult>,
     },
 }
 
@@ -727,6 +767,12 @@ const STARTUP_ACTIVATION_GRACE: Duration = Duration::from_millis(300);
 
 pub struct App {
     mtm: MainThreadMarker,
+    weak: Weak<App>,
+    commands: Commands,
+    filters: RefCell<Filters>,
+    sequence: RefCell<Option<Sequence>>,
+    pause_until: Cell<Option<i64>>,
+    pause_status: RefCell<Option<String>>,
     pub ui: Ui,
     actions: Retained<Actions>,
     pub runtime: Arc<Runtime>,
@@ -754,7 +800,7 @@ pub struct App {
     search_pending: Cell<bool>,
     search_failed: Cell<bool>,
     search_query: RefCell<String>,
-    search_results: RefCell<Vec<EntrySummary>>,
+    search_results: RefCell<Vec<SearchResult>>,
     search_candidates: RefCell<HashSet<i64>>,
     pending_search_view: RefCell<Option<PendingSearchView>>,
     thumbnail_queue: RefCell<Option<Arc<ThumbnailQueue>>>,
@@ -764,13 +810,13 @@ pub struct App {
     ocr_source: Cell<Option<i64>>,
     ocr_target: RefCell<Option<TargetSnapshot>>,
     usage: Cell<Option<(usize, u64)>>,
+    next_expiration: Cell<Option<i64>>,
     usage_loading: Cell<bool>,
     usage_token: Cell<u64>,
     open_token: Cell<u64>,
     panel_open_since: Cell<Option<Instant>>,
     panel_return_window: Cell<Option<Retained<NSWindow>>>,
     system_settings_origin: Cell<Option<Retained<NSWindow>>>,
-    user_interacted: Cell<bool>,
     transient: RefCell<Option<(String, Instant)>>,
     last_status: RefCell<Option<String>>,
     slow_shown: Cell<bool>,
@@ -817,10 +863,9 @@ impl App {
             initial_count,
         ));
         if let Some(history) = history {
-            let (writer_tx, writer_rx) = mpsc::channel();
-            spawn_writer(writer_rx, Arc::clone(&runtime), Arc::clone(&history));
-            let _ = runtime.history.set(history);
-            let _ = runtime.writer.set(writer_tx);
+            if install_history(&runtime, history).is_err() {
+                fail_storage(&runtime);
+            }
         }
 
         Rc::new_cyclic(|weak| {
@@ -828,6 +873,12 @@ impl App {
             let ui = Ui::new(mtm, &actions, weak.clone(), strings);
             Self {
                 mtm,
+                weak: weak.clone(),
+                commands: Commands::default(),
+                filters: RefCell::default(),
+                sequence: RefCell::default(),
+                pause_until: Cell::new(None),
+                pause_status: RefCell::default(),
                 ui,
                 actions,
                 runtime,
@@ -865,13 +916,13 @@ impl App {
                 ocr_source: Cell::new(None),
                 ocr_target: RefCell::new(None),
                 usage: Cell::new(None),
+                next_expiration: Cell::new(None),
                 usage_loading: Cell::new(false),
                 usage_token: Cell::new(0),
                 open_token: Cell::new(0),
                 panel_open_since: Cell::new(None),
                 panel_return_window: Cell::new(None),
                 system_settings_origin: Cell::new(None),
-                user_interacted: Cell::new(false),
                 transient: RefCell::new(None),
                 last_status: RefCell::new(None),
                 slow_shown: Cell::new(false),
@@ -883,7 +934,10 @@ impl App {
     /// Starts clipboard observation, storage, global shortcut, system
     /// observers and the main-thread timer. Safe to call once after launch.
     pub fn start(self: &Rc<Self>) {
-        self.ui.menu.set_paused(false, self.ui.strings);
+        let (paused, until) = defaults::recording_pause();
+        self.runtime.paused.store(paused, Ordering::SeqCst);
+        self.pause_until.set(until);
+        self.refresh_pause_menu();
         self.ui.panel.set_scale(defaults::panel_scale());
         for action in Shortcut::ALL {
             let key = self.bindings[action as usize].key.get();
@@ -1008,6 +1062,17 @@ impl App {
     }
 
     fn tick(&self) {
+        if self
+            .pause_until
+            .get()
+            .is_some_and(|deadline| clipmini::now_millis() >= deadline)
+        {
+            self.set_pause(false, None);
+        }
+        self.check_sequence();
+        let flags = NSEvent::modifierFlags_class();
+        self.command_held
+            .set(flags.contains(NSEventModifierFlags::Command));
         for _ in 0..64 {
             let event = self.ui_rx.borrow().try_recv();
             match event {
@@ -1015,11 +1080,8 @@ impl App {
                 Err(_) => break,
             }
         }
+        self.prune_if_due();
         self.drain_hotkeys();
-
-        let flags = NSEvent::modifierFlags_class();
-        self.command_held
-            .set(flags.contains(NSEventModifierFlags::Command));
 
         if !self.command_held.get() && self.ui.panel.window.isVisible() {
             self.publish_pending_search_view();
@@ -1098,6 +1160,10 @@ impl App {
 
     fn handle_ui_event(&self, event: UiEvent) {
         match event {
+            UiEvent::ComposeReady { token, entries } => self.compose_ready(token, entries),
+            UiEvent::DetailsReady { token, details } => self.details_ready(token, details),
+            UiEvent::SkippedCopy => self.refresh_pause_menu(),
+            UiEvent::TableChecked { token, valid } => self.table_checked(token, valid),
             UiEvent::StorageReady => {
                 self.runtime.storage_failed.store(false, Ordering::SeqCst);
                 self.snapshot_ready.set(false);
@@ -1146,26 +1212,19 @@ impl App {
                         *self.snapshot.borrow_mut() = rows;
                         self.snapshot_ready.set(true);
                         self.snapshot_dirty.set(false);
-                        let candidates_empty = self.search_candidates.borrow().is_empty();
-                        if request.apply_on_open
-                            && self.search_active.get()
-                            && request.open_token == self.open_token.get()
-                            && candidates_empty
-                        {
-                            self.freeze_open_history();
-                            let adopted = !self.search_candidates.borrow().is_empty();
-                            if adopted {
-                                self.resubmit_search();
-                            }
-                        }
                         if self.ui.panel.window.isVisible()
                             && request.apply_on_open
                             && request.open_token == self.open_token.get()
-                            && !self.user_interacted.get()
-                            && (!self.command_held.get() || self.ui.panel.row_count() == 0)
+                            && self.fixed_history.borrow().is_empty()
                         {
-                            self.apply_snapshot_to_panel();
+                            self.freeze_open_history();
+                            if self.search_active.get() {
+                                self.resubmit_search();
+                            } else {
+                                self.publish_search_view(PendingSearchView::History);
+                            }
                         } else {
+                            self.reconcile_history();
                             self.update_empty_label();
                         }
                     }
@@ -1176,8 +1235,9 @@ impl App {
                     }
                 }
             }
-            UiEvent::HistoryChanged => self.note_history_change(false),
-            UiEvent::HistoryMutated => self.note_history_change(true),
+            UiEvent::CaptureSaved(Ok(())) => self.refresh_history(),
+            UiEvent::CaptureSaved(Err(())) => self.history_error(),
+            UiEvent::HistoryFinished { action, result } => self.finish_history(action, result),
             UiEvent::SearchResults {
                 token,
                 version,
@@ -1204,15 +1264,6 @@ impl App {
                 generation,
                 outcome,
             } => self.handle_ocr_finished(id, generation, outcome),
-            UiEvent::HistoryError => {
-                self.clear_pending.set(false);
-                self.summary_failed.set(true);
-                self.search_pending.set(false);
-                self.set_transient(self.ui.strings.history_error());
-                self.show_toast(self.ui.strings.history_error());
-                self.resubmit_search();
-                self.refresh_status();
-            }
             UiEvent::UsageLoaded {
                 token,
                 version,
@@ -1226,6 +1277,10 @@ impl App {
                     self.request_usage();
                     return;
                 }
+                if let Some(usage) = usage {
+                    self.next_expiration.set(usage.next_expiration);
+                }
+                let usage = usage.map(|usage| (usage.entries, usage.bytes));
                 self.usage.set(usage);
                 if let Some(settings) = self.ui.settings.borrow().as_ref() {
                     settings.update_usage(usage, self.ui.strings);
@@ -1276,6 +1331,16 @@ impl App {
                 }
             }
             UiEvent::SystemChanged => {
+                if self.runtime.locked.load(Ordering::SeqCst)
+                    || !self.runtime.session_active.load(Ordering::SeqCst)
+                {
+                    self.cancel_composition();
+                    self.stop_sequence();
+                    self.cancel_ocr_window(false);
+                    if self.ui.panel.window.isVisible() {
+                        self.hide_panel_only();
+                    }
+                }
                 if NSApplication::sharedApplication(self.mtm).isActive() {
                     self.update_permission_windows();
                 }
@@ -1298,37 +1363,173 @@ impl App {
                 }
                 self.refresh_status();
             }
-            UiEvent::PasteOutcome(outcome) => self.handle_paste_outcome(outcome),
+            UiEvent::PasteOutcome(serial, outcome) => {
+                if serial == self.runtime.paste_serial.load(Ordering::SeqCst) {
+                    self.sequence_outcome(serial, outcome);
+                    self.handle_paste_outcome(outcome);
+                }
+            }
             UiEvent::HotkeyUnavailable(key) => {
                 self.show_toast(&self.ui.strings.hotkey_unavailable(&hotkey::display(&key)));
             }
         }
     }
 
-    fn note_history_change(&self, mutated: bool) {
-        let version = self.history_version.get().saturating_add(1);
-        self.history_version.set(version);
+    fn refresh_history(&self) {
+        if self.clear_pending.get() {
+            return;
+        }
+        self.history_version
+            .set(self.history_version.get().saturating_add(1));
         self.snapshot_dirty.set(true);
-        if mutated {
-            self.runtime.search_version.fetch_add(1, Ordering::SeqCst);
-            self.invalidate_thumbnails();
-            if self.search_active.get() {
-                if self.ui.panel.window.isVisible() {
-                    self.resubmit_search();
-                } else {
-                    self.cancel_search_requests();
-                }
+        self.summary_failed.set(false);
+        self.request_cached_summaries();
+        self.request_usage();
+    }
+
+    fn history_error(&self) {
+        self.set_transient(self.ui.strings.history_error());
+        self.show_toast(self.ui.strings.history_error());
+    }
+
+    fn submit_history(&self, action: HistoryAction) -> bool {
+        if self
+            .runtime
+            .writer
+            .get()
+            .is_some_and(|writer| writer.send(WriterMsg::Apply(action)).is_ok())
+        {
+            true
+        } else {
+            self.show_toast(self.ui.strings.storage_unavailable());
+            false
+        }
+    }
+
+    fn prune_if_due(&self) {
+        if self
+            .next_expiration
+            .get()
+            .is_some_and(|deadline| clipmini::now_millis() >= deadline)
+        {
+            self.next_expiration.set(None);
+            self.invalidate_usage_requests();
+            self.submit_history(HistoryAction::Prune);
+        }
+    }
+
+    fn finish_history(&self, action: HistoryAction, result: Result<(), ()>) {
+        if matches!(action, HistoryAction::Clear) {
+            self.clear_pending.set(false);
+            self.snapshot_ready.set(result.is_ok());
+        }
+        if let HistoryAction::DeleteSource(source) = &action {
+            if let Some(window) = self.ui.settings.borrow().as_ref() {
+                let name = system::app_name_for_bundle(source).unwrap_or_else(|| source.clone());
+                window.set_exclusions_status(Some(
+                    &self.ui.strings.exclude_result(&name, result.is_ok()),
+                ));
+            }
+        }
+        if result.is_err() {
+            self.history_error();
+            if matches!(action, HistoryAction::Prune) {
+                self.next_expiration.set(None);
+                self.invalidate_usage_requests();
+                self.invalidate_summary_requests();
+                self.request_cached_summaries();
+                return;
             }
         } else {
-            // Refresh only the next-open summary cache. The visible fixed list
-            // and any active/in-flight search stay untouched.
-            self.request_cached_summaries();
+            match action {
+                HistoryAction::Clear => self.set_transient(self.ui.strings.history_cleared()),
+                HistoryAction::Delete(id) => {
+                    self.remove_history(|entry| entry.id == id);
+                    self.set_transient(self.ui.strings.deleted());
+                }
+                HistoryAction::DeleteSource(source) => {
+                    self.remove_history(|entry| entry.source_app.as_ref() == Some(&source));
+                }
+                HistoryAction::DeleteRange { ids, .. } => {
+                    let deleted: HashSet<_> = ids.into_iter().collect();
+                    self.remove_history(|entry| deleted.contains(&entry.id));
+                    let message = if self.ui.strings.zh() {
+                        format!("已删除 {} 条记录", deleted.len())
+                    } else {
+                        format!("Items deleted: {}", deleted.len())
+                    };
+                    self.set_transient(&message);
+                    if !self.ui.panel.window.isVisible() {
+                        self.show_toast(&message);
+                    }
+                }
+                HistoryAction::Prune => {}
+            }
         }
-        if self.clear_pending.replace(false) {
-            self.set_transient(self.ui.strings.history_cleared());
+        self.refresh_history();
+    }
+
+    fn reconcile_history(&self) {
+        if self.fixed_history.borrow().is_empty() {
+            return;
         }
-        self.request_usage();
-        self.refresh_status();
+        let retained: HashSet<_> = self.snapshot.borrow().iter().map(|row| row.id).collect();
+        self.remove_history(|entry| !retained.contains(&entry.id));
+    }
+
+    fn remove_history(&self, removed: impl Fn(&EntrySummary) -> bool) {
+        let removed_ids: HashSet<_> = self
+            .snapshot
+            .borrow()
+            .iter()
+            .chain(self.fixed_history.borrow().iter())
+            .filter(|entry| removed(entry))
+            .map(|entry| entry.id)
+            .collect();
+        if !removed_ids.is_empty() {
+            self.forget_ids(&removed_ids);
+        }
+        self.snapshot.borrow_mut().retain(|row| !removed(row));
+        if !self.fixed_history.borrow().iter().any(&removed) {
+            return;
+        }
+        let selected = self.ui.panel.selected_index();
+        let selected_id = self.ui.panel.selected().map(|row| row.summary.id);
+        self.fixed_history.borrow_mut().retain(|row| !removed(row));
+        self.refresh_candidates_from_fixed_history();
+        if self
+            .ocr_source
+            .get()
+            .is_some_and(|id| !self.search_candidates.borrow().contains(&id))
+        {
+            self.cancel_ocr_window(false);
+        }
+        self.search_results
+            .borrow_mut()
+            .retain(|row| !removed(&row.summary));
+        self.invalidate_thumbnails();
+        self.runtime.search_version.fetch_add(1, Ordering::SeqCst);
+        if !self.ui.panel.window.isVisible() {
+            self.ui.panel.set_rows(Vec::new());
+        } else if self.search_active.get() {
+            self.resubmit_search();
+        } else if self.command_held.get() {
+            self.queue_search_view(PendingSearchView::History);
+        } else {
+            let rows = self.row_models();
+            let next = rows
+                .iter()
+                .position(|row| Some(row.summary.id) == selected_id)
+                .or(selected);
+            self.ui.panel.set_rows(rows);
+            if let Some(index) = next {
+                self.ui
+                    .panel
+                    .select_index(index.min(self.ui.panel.row_count().saturating_sub(1)));
+            }
+            self.update_empty_label();
+            self.layout_panel();
+        }
     }
 
     fn invalidate_thumbnails(&self) {
@@ -1377,7 +1578,7 @@ impl App {
     }
 
     fn submit_search(&self) {
-        if !self.search_active.get() || self.search_query.borrow().is_empty() {
+        if !self.search_active.get() {
             return;
         }
         self.ensure_workers();
@@ -1399,14 +1600,12 @@ impl App {
             token,
             version,
             query: self.search_query.borrow().clone(),
+            candidates: self.matching_ids(),
         });
     }
 
     fn resubmit_search(&self) {
-        if !self.search_active.get()
-            || !self.ui.panel.window.isVisible()
-            || self.search_query.borrow().is_empty()
-        {
+        if !self.search_active.get() || !self.ui.panel.window.isVisible() {
             return;
         }
         self.cancel_search_requests();
@@ -1453,7 +1652,7 @@ impl App {
                 }
                 {
                     let candidates = self.search_candidates.borrow();
-                    rows.retain(|row| candidates.contains(&row.id));
+                    rows.retain(|row| candidates.contains(&row.summary.id));
                 }
                 self.apply_search_rows(token, rows);
                 return;
@@ -1469,17 +1668,21 @@ impl App {
             return;
         }
         self.ui.panel.close_preview();
+        let was_multi = self.commands.selection.take().is_some();
         let query = self.ui.panel.search.stringValue().to_string();
-        if query.is_empty() {
+        self.suggest_filter(&query);
+        self.update_mode();
+        if query.is_empty() && self.filters.borrow().is_empty() {
             let publish_history =
                 self.search_active.get() || self.pending_search_view.borrow().is_some();
             if publish_history {
                 self.clear_search_state();
                 self.queue_search_view(PendingSearchView::History);
+            } else if was_multi {
+                self.ui.panel.update_rows(self.row_models());
             }
             return;
         }
-        self.user_interacted.set(true);
         if self.search_active.get()
             && self.search_query.borrow().as_str() == query
             && (self.search_pending.get() || self.search_failed.get())
@@ -1499,7 +1702,7 @@ impl App {
         token: u64,
         version: u64,
         query: &str,
-        rows: Result<Vec<EntrySummary>, ()>,
+        rows: Result<Vec<SearchResult>, ()>,
     ) {
         if !self.search_active.get()
             || token != self.runtime.search_token.load(Ordering::SeqCst)
@@ -1509,13 +1712,9 @@ impl App {
             return;
         }
         match rows {
-            Ok(mut rows) => {
+            Ok(rows) => {
                 self.search_pending.set(false);
                 self.search_failed.set(false);
-                {
-                    let candidates = self.search_candidates.borrow();
-                    rows.retain(|row| candidates.contains(&row.id));
-                }
                 self.queue_search_view(PendingSearchView::Results {
                     token,
                     version,
@@ -1531,7 +1730,7 @@ impl App {
         }
     }
 
-    fn apply_search_rows(&self, token: u64, rows: Vec<EntrySummary>) {
+    fn apply_search_rows(&self, token: u64, rows: Vec<SearchResult>) {
         if token != self.runtime.search_token.load(Ordering::SeqCst) {
             return;
         }
@@ -1675,8 +1874,8 @@ impl App {
 
     fn handle_paste_outcome(&self, outcome: PasteOutcome) {
         let text = match outcome {
-            PasteOutcome::AutoPasted => return,
-            PasteOutcome::CopiedForManualPaste => self.ui.strings.paste_copied(),
+            PasteOutcome::AutoPasted(_) => return,
+            PasteOutcome::CopiedForManualPaste(_) => self.ui.strings.paste_copied(),
             PasteOutcome::CancelTargetChanged => self.ui.strings.paste_target_changed(),
             PasteOutcome::CancelTargetExited => self.ui.strings.paste_target_exited(),
             PasteOutcome::CancelClipboardChanged => self.ui.strings.paste_clipboard_changed(),
@@ -1699,14 +1898,24 @@ impl App {
     }
 
     pub fn open_panel(&self) {
+        if self.present_sequence() {
+            return;
+        }
+        self.cancel_composition();
         if self.ui.panel.window.isVisible() {
             self.ui.panel.focus_search();
             self.refresh_status();
             return;
         }
 
+        if self.next_expiration.get().is_none()
+            && self.usage.get().is_none_or(|(count, _)| count > 0)
+        {
+            self.request_usage();
+        }
         let application = NSApplication::sharedApplication(self.mtm);
         let front = system::frontmost_app();
+        clipboard::observe_before_activation(&self.runtime, front.clone());
         let target = front.and_then(|front| {
             if front.pid == self.runtime.own_pid {
                 self.panel_return_window.set(application.keyWindow());
@@ -1726,7 +1935,6 @@ impl App {
         }
         self.command_held
             .set(NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Command));
-        self.user_interacted.set(false);
         self.open_token.set(self.open_token.get().saturating_add(1));
         self.panel_open_since.set(Some(Instant::now()));
         self.clear_search_state();
@@ -1735,6 +1943,7 @@ impl App {
         let rows = self.row_models();
         self.ui.panel.set_rows(rows);
         self.ui.panel.reset_search();
+        self.update_mode();
         self.update_empty_label();
         self.layout_panel();
         self.refresh_status();
@@ -1790,6 +1999,8 @@ impl App {
     }
 
     fn hide_panel_only(&self) {
+        self.commands.selection.borrow_mut().take();
+        self.filters.replace(Filters::default());
         let was_key = self.ui.panel.window.isKeyWindow();
         let return_window = self.panel_return_window.take();
         self.ui.panel.close_preview();
@@ -1808,7 +2019,6 @@ impl App {
         self.ui.panel.reset_search();
         self.panel_open_since.set(None);
         self.open_token.set(self.open_token.get().saturating_add(1));
-        self.user_interacted.set(false);
         self.runtime.cancel_paste_tasks();
         if self.snapshot_dirty.get() {
             self.request_cached_summaries();
@@ -1816,7 +2026,7 @@ impl App {
     }
 
     pub fn panel_selection_changed(&self) {
-        if self.ui.panel.window.isVisible() {
+        if self.ui.panel.window.isVisible() && self.ui.panel.search_has_focus() {
             self.ui.panel.focus_search();
         }
     }
@@ -1824,17 +2034,21 @@ impl App {
     fn row_models(&self) -> Vec<RowModel> {
         let history = self.fixed_history.borrow();
         let search = self.search_results.borrow();
-        let summaries: &[EntrySummary] = if self.search_active.get() {
-            &search
-        } else {
-            &history
-        };
+        let searching = self.search_active.get();
+        let selection = self.commands.selection.borrow();
         let mut source_names: std::collections::HashMap<&str, String> =
             std::collections::HashMap::new();
-        summaries
-            .iter()
-            .enumerate()
-            .map(|(index, summary)| {
+        (0..if searching {
+            search.len()
+        } else {
+            history.len()
+        })
+            .map(|index| {
+                let summary = if searching {
+                    &search[index].summary
+                } else {
+                    &history[index]
+                };
                 let source_name = summary
                     .source_app
                     .as_deref()
@@ -1857,37 +2071,19 @@ impl App {
                     time_label,
                     PASTE_DIGITS.get(index).copied(),
                 );
+                if searching {
+                    row.hit = search[index].hit.clone();
+                }
+                if let Some(ids) = selection.as_ref() {
+                    row.checked = Some(ids.contains(&summary.id));
+                    row.digit = None;
+                }
                 if summary.kind == EntryKind::Image {
                     row.thumbnail = self.thumbnail_cache.borrow().get(summary.id);
                 }
                 row
             })
             .collect()
-    }
-
-    fn apply_snapshot_to_panel(&self) {
-        if !self.ui.panel.window.isVisible() || self.search_active.get() {
-            return;
-        }
-        self.freeze_open_history();
-        let selected = self.ui.panel.selected().map(|row| row.summary.id);
-        let rows = self.row_models();
-        self.ui.panel.set_rows(rows);
-        if let Some(id) = selected {
-            if let Some((index, _)) = self
-                .ui
-                .panel
-                .rows()
-                .iter()
-                .enumerate()
-                .find(|(_, row)| row.summary.id == id)
-            {
-                self.ui.panel.select_index(index);
-            }
-        }
-        self.update_empty_label();
-        self.layout_panel();
-        self.refresh_status();
     }
 
     fn update_empty_label(&self) {
@@ -1906,10 +2102,7 @@ impl App {
         } else {
             self.ui.strings.empty_history()
         };
-        self.ui
-            .panel
-            .empty_label
-            .setStringValue(&NSString::from_str(text));
+        self.ui.panel.set_empty_message(text);
     }
 
     fn layout_panel(&self) {
@@ -1942,6 +2135,10 @@ impl App {
     }
 
     pub fn paste_selected(&self, text_only: bool) {
+        if self.commands.selection.borrow().is_some() {
+            self.merge_selected();
+            return;
+        }
         let Some(row) = self.ui.panel.selected() else {
             return;
         };
@@ -1949,7 +2146,6 @@ impl App {
             self.show_toast(self.ui.strings.paste_no_text());
             return;
         }
-        self.user_interacted.set(true);
         self.begin_paste_source(PasteSource::History(row.summary.id), text_only, false);
     }
 
@@ -1957,7 +2153,6 @@ impl App {
         let Some(row) = self.ui.panel.selected() else {
             return;
         };
-        self.user_interacted.set(true);
         self.begin_paste_source(PasteSource::History(row.summary.id), false, true);
     }
 
@@ -1973,11 +2168,27 @@ impl App {
         force_copy: bool,
         target: Option<TargetSnapshot>,
     ) {
+        let Some(count) = pasteboard::change_count(&self.runtime.board()) else {
+            self.handle_paste_outcome(PasteOutcome::Failed);
+            return;
+        };
+        self.dispatch_paste(source, text_only, force_copy, target, count);
+    }
+
+    fn dispatch_paste(
+        &self,
+        source: PasteSource,
+        text_only: bool,
+        force_copy: bool,
+        target: Option<TargetSnapshot>,
+        expected_change_count: i64,
+    ) -> Option<u64> {
         if self.runtime.history().is_none() || !self.runtime.storage_ready.load(Ordering::SeqCst) {
             self.show_toast(self.ui.strings.storage_unavailable());
-            return;
+            return None;
         }
 
+        let capture_epoch = self.runtime.epoch.load(Ordering::SeqCst);
         let front_pid = system::frontmost_app().map(|app| app.pid);
         let explicit_switch = front_pid.is_some_and(|pid| {
             pid != self.runtime.own_pid && target.as_ref().is_none_or(|target| pid != target.pid)
@@ -1985,35 +2196,34 @@ impl App {
         if explicit_switch {
             self.hide_panel_only();
             self.show_toast(self.ui.strings.paste_target_changed());
-            return;
+            return None;
         }
 
+        if matches!(source, PasteSource::Text(_)) && !force_copy {
+            self.cancel_ocr_window(false);
+        }
         self.hide_panel_only();
-
         let target_available = target.as_ref().is_some_and(|target| {
             front_pid.is_none() || self.restore_target_focus_to(target, front_pid)
         });
         let auto_paste =
             target_available && !force_copy && system::ax_trusted() && keys::can_send_keys();
-        if self.runtime.history().is_none() {
-            self.show_toast(self.ui.strings.storage_unavailable());
-            return;
-        }
-
-        let expected_change_count = pasteboard::change_count(&self.runtime.board())
-            .unwrap_or_else(|| self.runtime.coord.lock().last_seen);
         let task_generation = self.runtime.next_paste_serial();
         let request = PasteRequest {
             source,
             task_generation,
-            capture_epoch: self.runtime.epoch.load(Ordering::SeqCst),
+            capture_epoch,
             expected_change_count,
             text_only,
             copy_only: !auto_paste,
             auto_paste: auto_paste && self.runtime.allows_auto_paste(),
             target,
         };
-        paste::start(Arc::clone(&self.runtime), request);
+        if paste::start(Arc::clone(&self.runtime), request).is_err() {
+            self.handle_paste_outcome(PasteOutcome::Failed);
+            return None;
+        }
+        Some(task_generation)
     }
 
     // --- OCR --------------------------------------------------------------
@@ -2036,8 +2246,11 @@ impl App {
             self.show_toast(self.ui.strings.storage_unavailable());
             return;
         }
-        self.user_interacted.set(true);
         let id = row.summary.id;
+        self.start_ocr(id, None);
+    }
+
+    fn start_ocr(&self, id: i64, selection: Option<PreviewImage>) {
         let generation = self
             .runtime
             .ocr_generation
@@ -2069,7 +2282,11 @@ impl App {
         self.ensure_workers();
         let queue = self.ocr_queue.borrow().as_ref().cloned();
         match queue {
-            Some(queue) => queue.push(OcrJob { id, generation }),
+            Some(queue) => queue.push(OcrJob {
+                id,
+                generation,
+                selection,
+            }),
             None => {
                 if let Some(window) = self.ui.ocr.borrow().as_ref() {
                     window.present_error(self.ui.strings.ocr_image_error());
@@ -2090,7 +2307,6 @@ impl App {
         if text.is_empty() {
             return;
         }
-        self.user_interacted.set(true);
         let target = self.ocr_target.borrow().clone();
         self.begin_paste_source_to(PasteSource::Text(text), true, true, target);
     }
@@ -2102,9 +2318,7 @@ impl App {
         if text.is_empty() {
             return;
         }
-        self.user_interacted.set(true);
-        let target = self.ocr_target.borrow_mut().take();
-        self.cancel_ocr_window(false);
+        let target = self.ocr_target.borrow().clone();
         self.begin_paste_source_to(PasteSource::Text(text), true, false, target);
     }
 
@@ -2132,14 +2346,23 @@ impl App {
 
     pub fn pause_resume(&self) {
         let paused = !self.runtime.paused.load(Ordering::SeqCst);
+        self.set_pause(paused, None);
+    }
+
+    fn set_pause(&self, paused: bool, until: Option<i64>) {
+        self.pause_until.set(until);
         self.runtime.set_paused_and_reset_baseline_current(paused);
+        if self.runtime.board_name.is_none() {
+            defaults::save_recording_pause(paused, until);
+        }
+        self.stop_sequence();
+        self.cancel_composition();
         self.runtime.cancel_paste_tasks();
-        self.ui.menu.set_paused(paused, self.ui.strings);
-        let message = if paused {
-            self.ui.strings.paused()
-        } else {
-            self.ui.strings.resumed()
-        };
+        self.refresh_pause_menu();
+        let status = self.pause_status.borrow();
+        let message = status
+            .as_deref()
+            .unwrap_or_else(|| self.ui.strings.resumed());
         self.set_transient(message);
         if !self.ui.panel.window.isVisible() {
             self.show_toast(message);
@@ -2147,6 +2370,9 @@ impl App {
     }
 
     pub fn request_clear_history(&self) {
+        if self.clear_pending.get() {
+            return;
+        }
         self.ui.panel.close_preview();
         if !self.runtime.storage_ready.load(Ordering::SeqCst) || self.runtime.history().is_none() {
             self.show_toast(self.ui.strings.storage_unavailable());
@@ -2162,11 +2388,19 @@ impl App {
             return;
         }
 
-        let Some(writer) = self.runtime.writer.get().cloned() else {
-            self.show_toast(self.ui.strings.storage_unavailable());
-            return;
-        };
+        self.clear_history();
+    }
+
+    fn clear_history(&self) {
+        self.cancel_composition();
+        self.stop_sequence();
         self.runtime.reset_clipboard_baseline_current();
+        if !self.submit_history(HistoryAction::Clear) {
+            return;
+        }
+        self.commands.selection.take();
+        self.update_mode();
+        self.clear_pending.set(true);
         self.runtime.cancel_paste_tasks();
         self.cancel_ocr_window(false);
         self.invalidate_summary_requests();
@@ -2177,78 +2411,26 @@ impl App {
         self.search_candidates.borrow_mut().clear();
         self.search_results.borrow_mut().clear();
         self.cancel_search_requests();
-        self.search_pending.set(self.search_active.get());
-        self.snapshot_ready.set(true);
+        self.snapshot_ready.set(false);
         self.snapshot_dirty.set(false);
         self.summary_failed.set(false);
-        self.usage.set(Some((0, 0)));
-        self.clear_pending.set(true);
+        self.next_expiration.set(None);
+        self.ui.panel.set_rows(Vec::new());
         if self.ui.panel.window.isVisible() {
-            self.ui.panel.set_rows(Vec::new());
             self.update_empty_label();
             self.layout_panel();
         }
         self.set_transient(self.ui.strings.clearing_history());
-        self.refresh_status();
-        if writer.send(WriterMsg::Clear).is_err() {
-            self.clear_pending.set(false);
-            self.search_pending.set(false);
-            self.summary_failed.set(false);
-            self.snapshot_dirty.set(true);
-            self.show_toast(self.ui.strings.storage_unavailable());
-            self.resubmit_search();
-        }
     }
 
     pub fn delete_selected(&self) {
-        let Some((index, row)) = self
-            .ui
-            .panel
-            .selected_index()
-            .and_then(|index| self.ui.panel.row_at(index).map(|row| (index, row)))
-        else {
+        let Some(row) = self.ui.panel.selected() else {
             return;
         };
         self.ui.panel.close_preview();
-        self.user_interacted.set(true);
-        if self.ocr_source.get() == Some(row.summary.id) {
-            self.cancel_ocr_window(false);
+        if self.submit_history(HistoryAction::Delete(row.summary.id)) {
+            self.runtime.cancel_paste_tasks();
         }
-        self.runtime.cancel_paste_tasks();
-        self.invalidate_summary_requests();
-        self.invalidate_usage_requests();
-        let Some(writer) = self.runtime.writer.get().cloned() else {
-            self.show_toast(self.ui.strings.storage_unavailable());
-            return;
-        };
-        if writer.send(WriterMsg::Delete(row.summary.id)).is_err() {
-            self.show_toast(self.ui.strings.storage_unavailable());
-            return;
-        }
-
-        self.snapshot
-            .borrow_mut()
-            .retain(|summary| summary.id != row.summary.id);
-        self.fixed_history
-            .borrow_mut()
-            .retain(|summary| summary.id != row.summary.id);
-        self.search_results
-            .borrow_mut()
-            .retain(|summary| summary.id != row.summary.id);
-        self.search_candidates.borrow_mut().remove(&row.summary.id);
-        self.invalidate_thumbnails();
-        self.cancel_search_requests();
-        self.search_pending.set(self.search_active.get());
-        let rows = self.row_models();
-        self.ui.panel.set_rows(rows);
-        let len = self.ui.panel.row_count();
-        if len > 0 {
-            self.ui.panel.select_index(index.min(len - 1));
-        }
-        self.update_empty_label();
-        self.layout_panel();
-        self.set_transient(self.ui.strings.deleted());
-        self.refresh_status();
     }
 
     pub fn show_about(&self) {
@@ -2273,7 +2455,7 @@ impl App {
             .as_ref()
             .is_some_and(|ocr| std::ptr::eq(&*window, &***ocr.window));
         // These two panels have no standard close button.
-        if std::ptr::eq(&*window, panel_window) {
+        if std::ptr::eq(&*window, panel_window) || self.ui.panel.owns_find_window(&window) {
             if self.ui.panel.expanded() {
                 self.ui.panel.close_preview();
             } else {
@@ -2288,6 +2470,10 @@ impl App {
 
     pub fn quit(&self) {
         NSApplication::sharedApplication(self.mtm).terminate(None);
+    }
+
+    pub fn shutdown(&self) {
+        self.runtime.stop_writer();
     }
 
     // --- Settings ---------------------------------------------------------
@@ -2565,10 +2751,9 @@ impl App {
         {
             self.cancel_ocr_window(false);
         }
-        if let Some(writer) = self.runtime.writer.get().cloned() {
-            let _ = writer.send(WriterMsg::Prune(new_retention));
+        if self.runtime.storage_ready.load(Ordering::SeqCst) {
+            self.submit_history(HistoryAction::Prune);
         }
-        self.request_usage();
         self.refresh_status();
     }
 
@@ -2630,6 +2815,10 @@ impl App {
             }
             return;
         };
+        self.exclude_application(bundle_id);
+    }
+
+    fn exclude_application(&self, bundle_id: String) {
         let name = system::app_name_for_bundle(&bundle_id).unwrap_or_else(|| bundle_id.clone());
         let already_excluded = self
             .runtime
@@ -2642,18 +2831,18 @@ impl App {
                     .any(|value| value == &bundle_id)
             })
             .unwrap_or(false);
-        if already_excluded {
-            if let Some(window) = self.ui.settings.borrow().as_ref() {
-                window.set_exclusions_status(Some(self.ui.strings.exclude_duplicate()));
-            }
-            return;
-        }
-
         let alert = NSAlert::new(self.mtm);
-        alert.setMessageText(&NSString::from_str(self.ui.strings.exclude_title()));
+        let title = if already_excluded {
+            self.ui.strings.exclude_duplicate()
+        } else {
+            self.ui.strings.exclude_title()
+        };
+        alert.setMessageText(&NSString::from_str(title));
         alert.setInformativeText(&NSString::from_str(&self.ui.strings.exclude_message(&name)));
         alert.addButtonWithTitle(&NSString::from_str(self.ui.strings.exclude_keep()));
-        alert.addButtonWithTitle(&NSString::from_str(self.ui.strings.exclude_delete()));
+        let delete =
+            alert.addButtonWithTitle(&NSString::from_str(self.ui.strings.exclude_delete()));
+        delete.setEnabled(self.runtime.storage_ready.load(Ordering::SeqCst));
         alert.addButtonWithTitle(&NSString::from_str(self.ui.strings.cancel()));
         let response = alert.runModal();
         if response != NSAlertFirstButtonReturn && response != NSAlertSecondButtonReturn {
@@ -2661,7 +2850,7 @@ impl App {
         }
         let delete_old = response == NSAlertSecondButtonReturn;
 
-        {
+        if !already_excluded {
             let mut settings = self
                 .runtime
                 .settings
@@ -2673,66 +2862,22 @@ impl App {
             let exclusions = settings.excluded_apps.clone();
             drop(settings);
             defaults::save_exclusions(&exclusions);
+            if let Some(window) = self.ui.settings.borrow().as_ref() {
+                window.update_exclusions(&exclusions, self.ui.strings);
+            }
         }
         self.runtime.reset_clipboard_baseline_current();
         self.runtime.cancel_paste_tasks();
-        self.snapshot_dirty.set(true);
-        if delete_old {
-            let deleted_ocr_source = self
-                .ocr_source
-                .get()
-                .map(|id| {
-                    self.snapshot
-                        .borrow()
-                        .iter()
-                        .chain(self.fixed_history.borrow().iter())
-                        .chain(self.search_results.borrow().iter())
-                        .any(|summary| {
-                            summary.id == id
-                                && summary.source_app.as_deref() == Some(bundle_id.as_str())
-                        })
-                })
-                .unwrap_or(false);
-            if deleted_ocr_source {
-                self.cancel_ocr_window(false);
-            }
-            self.invalidate_summary_requests();
-            self.invalidate_usage_requests();
-            self.snapshot
-                .borrow_mut()
-                .retain(|summary| summary.source_app.as_deref() != Some(bundle_id.as_str()));
-            self.fixed_history
-                .borrow_mut()
-                .retain(|summary| summary.source_app.as_deref() != Some(bundle_id.as_str()));
-            self.search_results
-                .borrow_mut()
-                .retain(|summary| summary.source_app.as_deref() != Some(bundle_id.as_str()));
-            self.refresh_candidates_from_fixed_history();
-            self.invalidate_thumbnails();
-            self.cancel_search_requests();
-            self.search_pending.set(self.search_active.get());
-            if self.ui.panel.window.isVisible() {
-                let rows = self.row_models();
-                self.ui.panel.set_rows(rows);
-                self.update_empty_label();
-                self.layout_panel();
-            }
-            if let Some(writer) = self.runtime.writer.get().cloned() {
-                let _ = writer.send(WriterMsg::DeleteSource(bundle_id.clone()));
-            }
-        }
-        let settings = self
-            .runtime
-            .settings
-            .read()
-            .map(|settings| settings.clone())
-            .unwrap_or_default();
-        let added_status = self.ui.strings.exclude_added(&name);
+        let status = if !delete_old {
+            self.ui.strings.exclude_added(&name)
+        } else if self.submit_history(HistoryAction::DeleteSource(bundle_id)) {
+            self.ui.strings.deleting_source().to_owned()
+        } else {
+            self.ui.strings.exclude_result(&name, false)
+        };
         if let Some(window) = self.ui.settings.borrow().as_ref() {
-            window.update_exclusions(&settings.excluded_apps, self.ui.strings);
-            window.set_exclusions_status(Some(&added_status));
+            window.set_exclusions_status(Some(&status));
         }
-        self.request_usage();
         self.refresh_status();
     }
 
@@ -2761,8 +2906,6 @@ impl App {
         defaults::save_exclusions(&exclusions);
         self.runtime.reset_clipboard_baseline_current();
         self.runtime.cancel_paste_tasks();
-        self.invalidate_summary_requests();
-        self.invalidate_usage_requests();
         let name = system::app_name_for_bundle(&removed).unwrap_or(removed);
         let removed_status = self.ui.strings.exclude_removed(&name);
         if let Some(window) = self.ui.settings.borrow().as_ref() {
@@ -2828,7 +2971,7 @@ impl App {
             return Some(self.ui.strings.loading_history().to_owned());
         }
         if self.runtime.paused.load(Ordering::SeqCst) {
-            return Some(self.ui.strings.paused().to_owned());
+            return self.pause_status.borrow().clone();
         }
         if self.runtime.locked.load(Ordering::SeqCst) {
             return Some(self.ui.strings.locked().to_owned());
@@ -2850,7 +2993,7 @@ impl App {
         if self.slow_shown.get() {
             return Some(self.ui.strings.reading_slow().to_owned());
         }
-        None
+        self.filter_label()
     }
 
     fn show_toast(&self, text: &str) {
@@ -2875,9 +3018,6 @@ impl App {
         self.usage_loading.set(false);
     }
 
-    /// Starts one cache-only summaries refresh when the slot is free. The
-    /// visible fixed list is not published; stale in-flight results are retried
-    /// by the summaries handler with the latest history version.
     fn request_cached_summaries(&self) {
         if self.summary_request.get().is_some()
             || self.summary_failed.get()
@@ -2885,10 +3025,13 @@ impl App {
         {
             return;
         }
-        self.request_summaries(false);
+        self.request_summaries(self.ui.panel.window.isVisible() && !self.snapshot_ready.get());
     }
 
     fn request_summaries(&self, apply_on_open: bool) {
+        if self.clear_pending.get() {
+            return;
+        }
         let Some(history) = self.runtime.history() else {
             return;
         };
@@ -2938,7 +3081,7 @@ impl App {
     }
 
     fn request_usage(&self) {
-        if self.usage_loading.get() {
+        if self.clear_pending.get() || self.usage_loading.get() {
             return;
         }
         let Some(history) = self.runtime.history() else {
@@ -2952,7 +3095,7 @@ impl App {
         let spawn = thread::Builder::new()
             .name("clipmini-usage".into())
             .spawn(move || {
-                let usage = history.usage().ok();
+                let usage = history.usage_and_expiration().ok();
                 let _ = sender.send(UiEvent::UsageLoaded {
                     token,
                     version,
@@ -3082,23 +3225,67 @@ impl App {
         let has_marked_text =
             text_input::responder_has_marked_text(self.ui.panel.window.firstResponder().as_deref());
         let key_code = event.keyCode();
-        if has_marked_text && matches!(key_code, 123 | 124 | 125 | 126 | 36 | 49 | 53) {
+        if has_marked_text {
             return false;
         }
 
         let panel = &self.ui.panel;
         let expanded = panel.expanded();
+        if expanded && panel.preview_key(event) {
+            return true;
+        }
+        if !expanded && panel.button_has_focus() && matches!(key_code, 36 | 49 | 125 | 126) {
+            return false;
+        }
+        let multi = self.commands.selection.borrow().is_some();
+        if !expanded {
+            if !command
+                && !shift
+                && !option
+                && !control
+                && key_code == 48
+                && panel.search_has_focus()
+                && self.accept_filter()
+            {
+                return true;
+            }
+            if command && !shift && !control && !option {
+                if let Some(chars) = event.charactersIgnoringModifiers() {
+                    match chars.to_string().to_ascii_lowercase().as_str() {
+                        "k" => {
+                            self.show_actions(panel.actions_anchor());
+                            return true;
+                        }
+                        "f" => {
+                            self.show_filters(panel.filters_anchor());
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if multi
+                && !command
+                && !control
+                && !option
+                && key_code == 49
+                && (!panel.search_has_focus() || panel.search.stringValue().length() == 0)
+            {
+                if let Some(row) = panel.selected() {
+                    self.toggle_multi(row.summary.id, shift)
+                }
+                return true;
+            }
+        }
         let preview_key = if command {
-            !has_marked_text
-                && event
-                    .charactersIgnoringModifiers()
-                    .is_some_and(|s| s.to_string().eq_ignore_ascii_case("y"))
+            event
+                .charactersIgnoringModifiers()
+                .is_some_and(|s| s.to_string().eq_ignore_ascii_case("y"))
         } else {
             key_code == 49 && (expanded || panel.search.stringValue().length() == 0)
         };
         if !shift && !option && !control && preview_key && (expanded || panel.row_count() > 0) {
             if !event.isARepeat() {
-                self.user_interacted.set(true);
                 panel.toggle_preview();
             }
             return true;
@@ -3109,7 +3296,9 @@ impl App {
                 if let Some(index) =
                     paste_shortcut_index(&chars.to_string(), self.ui.panel.row_count())
                 {
-                    self.user_interacted.set(true);
+                    if multi {
+                        return true;
+                    }
                     self.ui.panel.select_index(index);
                     self.paste_selected(false);
                     return true;
@@ -3144,6 +3333,8 @@ impl App {
                     if !event.isARepeat() {
                         if expanded {
                             panel.close_preview();
+                        } else if multi {
+                            self.cancel_multi();
                         } else {
                             self.close_panel();
                         }
@@ -3231,10 +3422,10 @@ fn storage_thread(runtime: Arc<Runtime>) {
             return;
         }
     };
-    let (writer_tx, writer_rx) = mpsc::channel();
-    spawn_writer(writer_rx, Arc::clone(&runtime), Arc::clone(&history));
-    let _ = runtime.history.set(history);
-    let _ = runtime.writer.set(writer_tx);
+    if install_history(&runtime, history).is_err() {
+        fail_storage(&runtime);
+        return;
+    }
     runtime.storage_ready.store(true, Ordering::SeqCst);
     runtime.storage_failed.store(false, Ordering::SeqCst);
     runtime.reset_clipboard_baseline_current();
@@ -3247,47 +3438,58 @@ fn fail_storage(runtime: &Runtime) {
     let _ = runtime.ui.send(UiEvent::StorageFailed);
 }
 
-fn spawn_writer(receiver: Receiver<WriterMsg>, runtime: Arc<Runtime>, history: Arc<History>) {
-    let _ = thread::Builder::new()
+fn install_history(runtime: &Arc<Runtime>, history: Arc<History>) -> clipmini::Result<()> {
+    history.prune(&runtime.retention())?;
+    let (writer, receiver) = mpsc::channel();
+    let worker = Arc::clone(runtime);
+    let store = Arc::clone(&history);
+    thread::Builder::new()
         .name("clipmini-history-writer".into())
-        .spawn(move || {
-            while let Ok(message) = receiver.recv() {
-                let (result, mutated) = match message {
-                    WriterMsg::Save {
-                        capture,
-                        retention,
-                        expected_epoch,
-                        ack,
-                    } => {
-                        let result = history
-                            .save(capture, &retention, expected_epoch, &runtime.epoch)
-                            .map(|_| true);
-                        let _ = ack.send(());
-                        (result, false)
-                    }
-                    WriterMsg::Clear => (history.clear().map(|_| true), true),
-                    WriterMsg::Delete(id) => (history.delete(id).map(|_| true), true),
-                    WriterMsg::Prune(retention) => (history.prune(&retention).map(|_| true), true),
-                    WriterMsg::DeleteSource(source) => {
-                        (history.delete_source(&source).map(|_| true), true)
-                    }
+        .spawn(move || run_writer(receiver, &worker, &store))?;
+    let _ = runtime.history.set(history);
+    let _ = runtime.writer.set(writer);
+    Ok(())
+}
+
+fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Runtime, history: &History) {
+    while let Ok(message) = receiver.recv() {
+        let event = match message {
+            WriterMsg::Save {
+                capture,
+                expected_epoch,
+                ack,
+            } => {
+                let result = history.save(
+                    capture,
+                    &runtime.retention(),
+                    expected_epoch,
+                    &runtime.epoch,
+                );
+                let _ = ack.send(());
+                UiEvent::CaptureSaved(result.map(|_| ()).map_err(|_| ()))
+            }
+            WriterMsg::Apply(mut action) => {
+                let result = match &mut action {
+                    HistoryAction::Clear => history.clear(),
+                    HistoryAction::Delete(id) => history.delete(*id),
+                    HistoryAction::DeleteRange { ids, start, end } => history
+                        .delete_ids(ids, *start, *end)
+                        .map(|deleted| *ids = deleted),
+                    HistoryAction::Prune => history.prune(&runtime.retention()),
+                    HistoryAction::DeleteSource(source) => history.delete_source(source),
                 };
-                match result {
-                    Ok(true) => {
-                        let event = if mutated {
-                            UiEvent::HistoryMutated
-                        } else {
-                            UiEvent::HistoryChanged
-                        };
-                        let _ = runtime.ui.send(event);
-                    }
-                    Ok(false) => {}
-                    Err(_) => {
-                        let _ = runtime.ui.send(UiEvent::HistoryError);
-                    }
+                UiEvent::HistoryFinished {
+                    action,
+                    result: result.map_err(|_| ()),
                 }
             }
-        });
+            WriterMsg::Shutdown(ack) => {
+                let _ = ack.send(());
+                break;
+            }
+        };
+        let _ = runtime.ui.send(event);
+    }
 }
 
 #[cfg(test)]
@@ -3310,6 +3512,97 @@ mod tests {
             size_bytes: 1,
             has_text: true,
         }
+    }
+
+    #[test]
+    fn writer_reports_each_transaction_and_drains_before_exit() {
+        use super::{
+            install_history, ClipboardAccess, HistoryAction, Runtime, Settings, UiEvent, WriterMsg,
+        };
+        use std::sync::{mpsc, Arc};
+
+        let path = std::env::temp_dir().join(format!(
+            "clipmini-writer-{}-{}.db",
+            std::process::id(),
+            clipmini::now_millis()
+        ));
+        let (ui, events) = mpsc::channel();
+        let runtime = Arc::new(Runtime::new(
+            Settings::default(),
+            ClipboardAccess::Unknown,
+            None,
+            ui,
+            0,
+        ));
+        let history = Arc::new(clipmini::History::open(&path, [0; 32]).unwrap());
+        install_history(&runtime, history.clone()).unwrap();
+        let writer = runtime.writer.get().unwrap();
+        let save = |expected_epoch| {
+            let (ack, done) = mpsc::channel();
+            let capture = clipmini::Capture {
+                created_at: clipmini::now_millis(),
+                source_app: None,
+                mode: SaveMode::TextOnly,
+                representations: vec![clipmini::Representation {
+                    uti: clipmini::UTI_UTF8_PLAIN_TEXT.into(),
+                    data: b"entry".to_vec(),
+                }],
+            };
+            writer
+                .send(WriterMsg::Save {
+                    capture,
+                    expected_epoch,
+                    ack,
+                })
+                .unwrap();
+            done.recv().unwrap();
+        };
+        save(0);
+        assert!(matches!(
+            events.recv().unwrap(),
+            UiEvent::CaptureSaved(Ok(()))
+        ));
+        let id = history.summaries(1, 0).unwrap()[0].id;
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_clear BEFORE DELETE ON entries
+             BEGIN SELECT RAISE(ABORT, 'simulated rollback'); END;",
+            )
+            .unwrap();
+        save(1);
+        writer.send(WriterMsg::Apply(HistoryAction::Clear)).unwrap();
+        assert!(matches!(
+            events.recv().unwrap(),
+            UiEvent::CaptureSaved(Ok(()))
+        ));
+        assert!(matches!(
+            events.recv().unwrap(),
+            UiEvent::HistoryFinished {
+                action: HistoryAction::Clear,
+                result: Err(())
+            }
+        ));
+        assert!(history.load(id).unwrap().is_some());
+        connection
+            .execute_batch("DROP TRIGGER reject_clear;")
+            .unwrap();
+        drop(connection);
+        writer
+            .send(WriterMsg::Apply(HistoryAction::Delete(id)))
+            .unwrap();
+        runtime.stop_writer();
+        assert!(
+            matches!(events.try_recv().unwrap(), UiEvent::HistoryFinished {
+            action: HistoryAction::Delete(deleted), result: Ok(())
+        } if deleted == id)
+        );
+        drop(runtime);
+        drop(history);
+        let reopened = clipmini::History::open(&path, [0; 32]).unwrap();
+        assert_eq!(reopened.usage().unwrap(), (0, 0));
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -3340,11 +3633,13 @@ mod tests {
             token: 1,
             version: 1,
             query: "first".to_owned(),
+            candidates: HashSet::new(),
         });
         queue.push(SearchJob {
             token: 2,
             version: 1,
             query: "second".to_owned(),
+            candidates: HashSet::new(),
         });
         let job = queue.pop().expect("queued search");
         assert_eq!(job.token, 2);

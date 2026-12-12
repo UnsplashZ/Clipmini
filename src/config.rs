@@ -34,13 +34,11 @@ pub const PANEL_TOP_MARGIN: f64 = 64.0;
 pub const PANEL_BOTTOM_MARGIN: f64 = 32.0;
 pub const PANEL_SIDE_MARGIN: f64 = 24.0;
 pub const PANEL_HORIZONTAL_INSET: f64 = 18.0;
-pub const SEARCH_HEIGHT: f64 = 30.0;
 pub const ROW_HEIGHT: f64 = 68.0;
 pub const DEFAULT_VISIBLE_ROWS: usize = 7;
 pub const VISIBLE_ROWS: std::ops::RangeInclusive<usize> = 4..=10;
 pub const EMPTY_LIST_HEIGHT: f64 = 132.0;
 pub const FOOTER_HEIGHT: f64 = 20.0;
-pub const CONTENT_VERTICAL_PADDING: f64 = 16.0;
 pub const PANEL_CORNER_RADIUS: f64 = 24.0;
 pub const PREVIEW_PADDING: f64 = 14.0;
 pub const TOAST_DURATION: Duration = Duration::from_secs(3);
@@ -200,8 +198,8 @@ pub enum CaptureProblem {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteOutcome {
-    AutoPasted,
-    CopiedForManualPaste,
+    AutoPasted(i64),
+    CopiedForManualPaste(i64),
     CancelTargetChanged,
     CancelTargetExited,
     CancelClipboardChanged,
@@ -235,6 +233,15 @@ pub enum PreviewBody {
 }
 
 #[derive(Clone, Debug)]
+pub enum HistoryAction {
+    Clear,
+    Delete(i64),
+    DeleteRange { ids: Vec<i64>, start: i64, end: i64 },
+    Prune,
+    DeleteSource(String),
+}
+
+#[derive(Clone, Debug)]
 pub enum UiEvent {
     StorageReady,
     StorageFailed,
@@ -242,14 +249,29 @@ pub enum UiEvent {
         token: u64,
         rows: Result<Vec<EntrySummary>, String>,
     },
-    HistoryChanged,
-    HistoryMutated,
-    HistoryError,
+    CaptureSaved(Result<(), ()>),
+    HistoryFinished {
+        action: HistoryAction,
+        result: Result<(), ()>,
+    },
     SearchResults {
         token: u64,
         version: u64,
         query: String,
-        rows: Result<Vec<EntrySummary>, ()>,
+        rows: Result<Vec<clipmini::history::SearchResult>, ()>,
+    },
+    ComposeReady {
+        token: u64,
+        entries: Option<Vec<(i64, String)>>,
+    },
+    DetailsReady {
+        token: u64,
+        details: Option<String>,
+    },
+    SkippedCopy,
+    TableChecked {
+        token: u64,
+        valid: bool,
     },
     PreviewReady {
         id: i64,
@@ -270,7 +292,7 @@ pub enum UiEvent {
     UsageLoaded {
         token: u64,
         version: u64,
-        usage: Option<(usize, u64)>,
+        usage: Option<clipmini::history::HistoryUsage>,
     },
     PermissionChanged,
     AuthorizationFinished(ClipboardAccess),
@@ -279,7 +301,7 @@ pub enum UiEvent {
     SystemChanged,
     SlowCaptureFinished,
     CaptureProblem(CaptureProblem),
-    PasteOutcome(PasteOutcome),
+    PasteOutcome(u64, PasteOutcome),
     HotkeyUnavailable(HotKey),
 }
 
@@ -287,6 +309,8 @@ pub enum UiEvent {
 #[derive(Clone)]
 pub struct RowModel {
     pub summary: EntrySummary,
+    pub hit: Option<clipmini::history::SearchHit>,
+    pub checked: Option<bool>,
     pub source_name: String,
     pub mode_label: String,
     pub time_label: String,
@@ -304,6 +328,8 @@ impl RowModel {
     ) -> Self {
         Self {
             summary,
+            hit: None,
+            checked: None,
             source_name,
             mode_label,
             time_label,

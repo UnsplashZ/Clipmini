@@ -157,6 +157,27 @@ pub fn save_panel_scale(percent: isize) {
         .setInteger_forKey(percent, ns_string!("panelScalePercent"));
 }
 
+pub fn recording_pause() -> (bool, Option<i64>) {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let until = defaults.integerForKey(ns_string!("recordingPauseUntil")) as i64;
+    let deadline = (until > clipmini::now_millis()).then_some(until);
+    (
+        deadline.is_some() || defaults.boolForKey(ns_string!("manualPause")),
+        deadline,
+    )
+}
+
+pub fn save_recording_pause(paused: bool, until: Option<i64>) {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    defaults.setBool_forKey(paused && until.is_none(), ns_string!("manualPause"));
+    let key = ns_string!("recordingPauseUntil");
+    if let Some(deadline) = until {
+        defaults.setInteger_forKey(deadline as isize, key);
+    } else {
+        defaults.removeObjectForKey(key);
+    }
+}
+
 pub fn save_seen_onboarding(seen: bool) {
     let defaults = NSUserDefaults::standardUserDefaults();
     defaults.setBool_forKey(seen, ns_string!("hasSeenOnboarding"));

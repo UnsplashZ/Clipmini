@@ -43,6 +43,51 @@ define_class!(
     }
 
     impl Actions {
+        #[unsafe(method(chooseCommand:))]
+        fn choose_command(&self, sender: &objc2_app_kit::NSMenuItem) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.choose_command(sender.tag() as usize);
+            }
+        }
+
+        #[unsafe(method(pauseFive:))]
+        fn pause_five(&self, _sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.pause_minutes(5);
+            }
+        }
+
+        #[unsafe(method(pauseFifteen:))]
+        fn pause_fifteen(&self, _sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.pause_minutes(15);
+            }
+        }
+
+        #[unsafe(method(pauseHour:))]
+        fn pause_hour(&self, _sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.pause_minutes(60);
+            }
+        }
+
+        #[unsafe(method(skipNext:))]
+        fn skip_next(&self, _sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.toggle_skip_next();
+            }
+        }
+
+        #[unsafe(method(clearHour:))]
+        fn clear_hour(&self, _sender: Option<&AnyObject>) {
+            self.show_window_after_menu(App::clear_hour);
+        }
+
+        #[unsafe(method(clearToday:))]
+        fn clear_today(&self, _sender: Option<&AnyObject>) {
+            self.show_window_after_menu(App::clear_today);
+        }
+
         #[unsafe(method(performClose:))]
         fn perform_close(&self, sender: Option<&AnyObject>) {
             if let Some(app) = self.ivars().app.upgrade() {

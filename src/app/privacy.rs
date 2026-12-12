@@ -1,0 +1,114 @@
+use super::filters::start_of_day;
+use super::*;
+use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
+
+impl App {
+    pub fn pause_minutes(&self, minutes: u64) {
+        self.set_pause(
+            true,
+            Some(clipmini::now_millis() + Duration::from_secs(minutes * 60).as_millis() as i64),
+        );
+    }
+
+    pub fn toggle_skip_next(&self) {
+        let mut coord = self.runtime.coord.lock();
+        let armed = coord.skip_once.is_none();
+        if armed {
+            if let Some(count) = pasteboard::change_count(&self.runtime.board()) {
+                coord.last_seen = count;
+                coord.self_write = None;
+                coord.baseline_generation = coord.baseline_generation.wrapping_add(1);
+            }
+        }
+        coord.skip_once = armed.then(|| self.ui_tx.clone());
+        drop(coord);
+        self.refresh_pause_menu();
+        self.show_toast(if armed {
+            self.ui
+                .strings
+                .t("下次复制不记录", "Next copy will be skipped")
+        } else {
+            self.ui.strings.t("已取消跳过", "Skip canceled")
+        });
+    }
+
+    pub(super) fn refresh_pause_menu(&self) {
+        let skip = self.runtime.coord.lock().skip_once.is_some();
+        let paused = self.runtime.paused.load(Ordering::SeqCst);
+        let time = self.pause_until.get().map(|until| {
+            NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
+                &NSDate::dateWithTimeIntervalSince1970(until as f64 / 1000.),
+                NSDateFormatterStyle::NoStyle,
+                NSDateFormatterStyle::ShortStyle,
+            )
+            .to_string()
+        });
+        self.ui
+            .menu
+            .set_pause_state(paused, time.as_deref(), skip, self.ui.strings);
+        self.pause_status.replace(paused.then(|| match time {
+            Some(time) => format!("{} {time}", self.ui.strings.t("暂停至", "Paused until")),
+            None => self.ui.strings.paused().into(),
+        }));
+    }
+
+    pub fn clear_hour(&self) {
+        let now = clipmini::now_millis();
+        self.confirm_range(now - Duration::from_secs(60 * 60).as_millis() as i64, now);
+    }
+
+    pub fn clear_today(&self) {
+        let now = clipmini::now_millis();
+        self.confirm_range(start_of_day(now), now);
+    }
+
+    fn confirm_range(&self, start: i64, end: i64) {
+        if self.clear_pending.get() || !self.snapshot_ready.get() || self.snapshot_dirty.get() {
+            self.request_cached_summaries();
+            self.show_toast(self.ui.strings.t(
+                "历史正在更新，请稍后再试",
+                "History is refreshing. Try again shortly.",
+            ));
+            return;
+        }
+        let ids: Vec<_> = self
+            .snapshot
+            .borrow()
+            .iter()
+            .filter(|row| (start..=end).contains(&row.created_at))
+            .map(|row| row.id)
+            .collect();
+        let strings = self.ui.strings;
+        if ids.is_empty() {
+            self.show_toast(strings.t("此时间段没有记录", "No items in this time range"));
+            return;
+        }
+        let format = |millis: i64| {
+            NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
+                &NSDate::dateWithTimeIntervalSince1970(millis as f64 / 1000.),
+                NSDateFormatterStyle::ShortStyle,
+                NSDateFormatterStyle::MediumStyle,
+            )
+        };
+        let alert = NSAlert::new(self.mtm);
+        let title = if strings.zh() {
+            format!("删除这 {} 条历史记录？", ids.len())
+        } else {
+            format!("Delete {} history items?", ids.len())
+        };
+        alert.setMessageText(&NSString::from_str(&title));
+        alert.setInformativeText(&NSString::from_str(&format!(
+            "{} – {}\n{}",
+            format(start),
+            format(end),
+            strings.t("删除后无法恢复。", "This cannot be undone.")
+        )));
+        alert.addButtonWithTitle(&NSString::from_str(strings.cancel()));
+        alert.addButtonWithTitle(&NSString::from_str(strings.t("删除", "Delete")));
+        if alert.runModal() == NSAlertSecondButtonReturn
+            && self.submit_history(HistoryAction::DeleteRange { ids, start, end })
+        {
+            self.runtime.cancel_paste_tasks();
+        }
+    }
+}

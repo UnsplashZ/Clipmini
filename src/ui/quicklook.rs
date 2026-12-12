@@ -1,34 +1,121 @@
 //! A child panel keeps typing, selection and paste targeting in the history window.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::ptr::NonNull;
+use std::rc::Weak as AppWeak;
+use std::sync::Arc;
 
-use objc2::rc::Retained;
+use block2::RcBlock;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAccessibility, NSBackingStoreType, NSButton, NSColor, NSFont, NSGlassEffectView,
-    NSGlassEffectViewStyle, NSImage, NSLineBreakMode, NSPanel, NSTextAlignment, NSTextField,
-    NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+    NSAccessibility, NSBackingStoreType, NSButton, NSColor, NSEvent, NSEventModifierFlags,
+    NSEventType, NSFont, NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSLineBreakMode,
+    NSPanel, NSSearchField, NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowOrderingMode,
+    NSWindowStyleMask,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize,
+    NSString, NSTimer,
+};
 
+use super::reading::find::{Direction, Pattern};
 use super::reading::ReadingView;
 use super::strings::Strings;
 use super::zoom::ZoomView;
+use crate::app::App;
 use crate::config::{PreviewBody, RowModel, PANEL_CORNER_RADIUS, PANEL_HORIZONTAL_INSET};
-use crate::macos::glass;
+use crate::macos::{glass, text_input};
+use crate::table::Table;
+
+mod grid;
+mod task;
+
+use grid::{GridView, Source};
+use task::Task;
+
+struct TextPreview {
+    text: Arc<String>,
+    raw: ReadingView,
+    parsed: Option<Option<Arc<Table>>>,
+    grid: Option<GridView>,
+    output: Option<(Arc<String>, ReadingView)>,
+    query: String,
+    found: Option<Match>,
+}
+
+#[derive(Clone)]
+enum Match {
+    Text(Range<usize>),
+    Cell(usize, usize),
+}
+
+#[derive(Default)]
+struct Jobs {
+    parse: Option<Task<Option<Table>>>,
+    search: Option<Task<Option<Match>>>,
+    export: Option<Task<Option<String>>>,
+}
+
+impl Jobs {
+    fn pending(&self) -> bool {
+        self.parse.is_some() || self.search.is_some() || self.export.is_some()
+    }
+}
+
+struct Toolbar {
+    header: Retained<NSView>,
+    footer: Retained<NSView>,
+    find: Retained<ClipPreviewFind>,
+    mode: Retained<NSButton>,
+    dimensions: Retained<NSTextField>,
+    copy: Retained<NSButton>,
+    paste: Retained<NSButton>,
+    transpose: Retained<NSButton>,
+    status: Retained<NSTextField>,
+}
 
 pub(super) struct PreviewIvars {
     content: Retained<NSView>,
     title: Retained<NSTextField>,
     message: Retained<NSTextField>,
     controls: Retained<NSView>,
+    hints: Retained<NSTextField>,
+    toolbar: RefCell<Option<Toolbar>>,
     viewport: NSRect,
+    text_viewport: NSRect,
     strings: Strings,
     scale: f64,
+    app: RefCell<AppWeak<App>>,
     zoom: RefCell<Option<ZoomView>>,
-    reader: RefCell<Option<ReadingView>>,
+    text: RefCell<Option<TextPreview>>,
+    jobs: RefCell<Jobs>,
+    polling: Cell<bool>,
+    editing_find: Cell<bool>,
+    transferring_focus: Cell<bool>,
 }
+
+define_class!(
+    #[unsafe(super = NSSearchField)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    struct ClipPreviewFind;
+
+    impl ClipPreviewFind {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool { true }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if let Some(panel) = self.window().and_then(|window| window.downcast::<QuickPanel>().ok()) {
+                panel.begin_find_editing();
+            }
+            unsafe { msg_send![super(self), mouseDown: event] }
+        }
+    }
+);
 
 define_class!(
     // SAFETY: This NSPanel subclass and its target/action methods run on the main thread.
@@ -39,7 +126,22 @@ define_class!(
 
     impl QuickPanel {
         #[unsafe(method(canBecomeKeyWindow))]
-        fn can_become_key(&self) -> bool { false }
+        fn can_become_key(&self) -> bool { self.ivars().editing_find.get() }
+
+        #[unsafe(method(resignKeyWindow))]
+        fn resign_key(&self) {
+            let _: () = unsafe { msg_send![super(self), resignKeyWindow] };
+            if self.ivars().editing_find.replace(false) {
+                self.dismiss();
+            }
+        }
+
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            if event.r#type() != NSEventType::KeyDown || !self.handle_key(event) {
+                let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+            }
+        }
 
         #[unsafe(method(dismissPreview:))]
         fn dismiss_preview(&self, _sender: &AnyObject) { self.dismiss(); }
@@ -58,6 +160,35 @@ define_class!(
         fn toggle_fit(&self, _sender: &AnyObject) {
             if let Some(zoom) = self.ivars().zoom.borrow().as_ref() { zoom.toggle_fit(); }
         }
+
+        #[unsafe(method(findPreview:))]
+        fn submit_find(&self, _sender: &AnyObject) {
+            if self.ivars().editing_find.get() {
+                self.find_from_field(Direction::Next, false);
+            }
+        }
+
+        #[unsafe(method(previousPreviewMatch:))]
+        fn previous_match(&self, _sender: &AnyObject) {
+            self.find_from_field(Direction::Previous, true);
+        }
+
+        #[unsafe(method(nextPreviewMatch:))]
+        fn next_match(&self, _sender: &AnyObject) {
+            self.find_from_field(Direction::Next, true);
+        }
+
+        #[unsafe(method(togglePreviewTable:))]
+        fn toggle_preview_table(&self, _sender: &AnyObject) { self.toggle_table(); }
+
+        #[unsafe(method(copyPreviewSelection:))]
+        fn copy_selection(&self, _sender: &AnyObject) { self.use_selection(true); }
+
+        #[unsafe(method(pastePreviewSelection:))]
+        fn paste_selection(&self, _sender: &AnyObject) { self.use_selection(false); }
+
+        #[unsafe(method(transposePreviewSelection:))]
+        fn transpose_selection(&self, _sender: &AnyObject) { self.export_selection(true); }
     }
 );
 
@@ -81,6 +212,10 @@ impl QuickPanel {
         let viewport = NSRect::new(
             NSPoint::new(inset, footer),
             NSSize::new(width - inset * 2.0, height - header - footer),
+        );
+        let text_viewport = NSRect::new(
+            viewport.origin,
+            NSSize::new(viewport.size.width, viewport.size.height - 38.0),
         );
         let content = NSView::initWithFrame(NSView::alloc(mtm), bounds);
         let title = label(
@@ -135,11 +270,19 @@ impl QuickPanel {
             title,
             message,
             controls,
+            hints,
+            toolbar: RefCell::new(None),
             viewport,
+            text_viewport,
             strings,
             scale,
+            app: RefCell::new(AppWeak::new()),
             zoom: RefCell::new(None),
-            reader: RefCell::new(None),
+            text: RefCell::new(None),
+            jobs: RefCell::new(Jobs::default()),
+            polling: Cell::new(false),
+            editing_find: Cell::new(false),
+            transferring_focus: Cell::new(false),
         });
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         let panel: Retained<Self> = unsafe {
@@ -189,7 +332,146 @@ impl QuickPanel {
                 action,
             );
         }
+        ui.toolbar.replace(Some(panel.text_toolbar()));
         Some(panel)
+    }
+
+    fn text_toolbar(&self) -> Toolbar {
+        let ui = self.ivars();
+        let mtm = self.mtm();
+        let strings = ui.strings;
+        let room = ui.text_viewport;
+        let header = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(room.origin.x, room.max().y + 2.0),
+                NSSize::new(room.size.width, 34.0),
+            ),
+        );
+        let footer = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(room.origin.x, 2.0),
+                NSSize::new(room.size.width, 32.0),
+            ),
+        );
+        let target: &AnyObject = self;
+        let text_button = |view: &NSView, x: f64, width: f64, title: &str, action| {
+            let button = unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(title),
+                    Some(target),
+                    Some(action),
+                    mtm,
+                )
+            };
+            button.setFrame(NSRect::new(NSPoint::new(x, 3.0), NSSize::new(width, 27.0)));
+            view.addSubview(&button);
+            button
+        };
+        let mode = text_button(
+            &header,
+            0.0,
+            118.0,
+            strings.t("表格视图", "Show Table"),
+            sel!(togglePreviewTable:),
+        );
+        let copy = text_button(
+            &footer,
+            0.0,
+            116.0,
+            strings.t("复制选区", "Copy Selection"),
+            sel!(copyPreviewSelection:),
+        );
+        let paste = text_button(
+            &footer,
+            116.0,
+            116.0,
+            strings.t("粘贴选区", "Paste Selection"),
+            sel!(pastePreviewSelection:),
+        );
+        let transpose = text_button(
+            &footer,
+            232.0,
+            112.0,
+            strings.t("预览转置", "Transpose"),
+            sel!(transposePreviewSelection:),
+        );
+        let find_width = (room.size.width * 0.43).min(360.0);
+        let find_frame = NSRect::new(
+            NSPoint::new(room.size.width - find_width - 64.0, 5.0),
+            NSSize::new(find_width, 24.0),
+        );
+        let dimensions = label(
+            mtm,
+            NSRect::new(
+                NSPoint::new(126.0, 8.0),
+                NSSize::new((find_frame.origin.x - 134.0).max(0.0), 18.0),
+            ),
+        );
+        dimensions.setAlignment(NSTextAlignment::Left);
+        dimensions.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        header.addSubview(&dimensions);
+        let this = ClipPreviewFind::alloc(mtm).set_ivars(());
+        let find: Retained<ClipPreviewFind> =
+            unsafe { msg_send![super(this), initWithFrame: find_frame] };
+        find.setPlaceholderString(Some(&NSString::from_str(strings.t("查找 ⌘F", "Find ⌘F"))));
+        find.setSendsWholeSearchString(true);
+        unsafe {
+            find.setTarget(Some(target));
+            find.setAction(Some(sel!(findPreview:)));
+        }
+        header.addSubview(&find);
+        for (offset, symbol, title, selector) in [
+            (
+                64.0,
+                "chevron.up",
+                strings.t("上一处 ⌘⇧G", "Previous match ⌘⇧G"),
+                sel!(previousPreviewMatch:),
+            ),
+            (
+                32.0,
+                "chevron.down",
+                strings.t("下一处 ⌘G", "Next match ⌘G"),
+                sel!(nextPreviewMatch:),
+            ),
+        ] {
+            self.button(
+                &header,
+                NSPoint::new(room.size.width - offset, 0.0),
+                symbol,
+                title,
+                selector,
+            );
+        }
+        let status = label(
+            mtm,
+            NSRect::new(
+                NSPoint::new(348.0, 8.0),
+                NSSize::new((room.size.width - 352.0).max(0.0), 18.0),
+            ),
+        );
+        status.setAlignment(NSTextAlignment::Right);
+        status.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        status.setFont(Some(&NSFont::systemFontOfSize(
+            NSFont::smallSystemFontSize(),
+        )));
+        footer.addSubview(&status);
+        header.setHidden(true);
+        footer.setHidden(true);
+        ui.content.addSubview(&header);
+        ui.content.addSubview(&footer);
+        Toolbar {
+            header,
+            footer,
+            find,
+            mode,
+            dimensions,
+            copy,
+            paste,
+            transpose,
+            status,
+        }
     }
 
     fn button(&self, view: &NSView, origin: NSPoint, symbol: &str, name: &str, selector: Sel) {
@@ -216,6 +498,7 @@ impl QuickPanel {
     }
 
     pub(super) fn present(&self, parent: &NSWindow, row: &RowModel) {
+        self.finish_find_editing();
         self.clear();
         let ui = self.ivars();
         let title = NSString::from_str(&format!(
@@ -245,14 +528,37 @@ impl QuickPanel {
                     self.backingScaleFactor(),
                     ui.strings,
                 );
-                ui.content.addSubview(&zoom.view);
+                zoom.set_app(ui.app.borrow().clone());
+                ui.content.addSubview(zoom.container());
                 ui.controls.setHidden(false);
                 ui.zoom.replace(Some(zoom));
             }
             Some(PreviewBody::Text(text)) if !text.is_empty() => {
-                let reader = ReadingView::new(self.mtm(), ui.viewport, text, table, ui.scale);
-                ui.content.addSubview(&reader.view);
-                ui.reader.replace(Some(reader));
+                let raw =
+                    ReadingView::new(self.mtm(), ui.text_viewport, text.clone(), table, ui.scale);
+                ui.content.addSubview(&raw.view);
+                let query = ui
+                    .app
+                    .borrow()
+                    .upgrade()
+                    .map_or_else(String::new, |app| app.preview_query());
+                let toolbar = ui.toolbar.borrow();
+                let toolbar = toolbar.as_ref().unwrap();
+                toolbar.find.setStringValue(&NSString::from_str(&query));
+                toolbar.header.setHidden(false);
+                toolbar.footer.setHidden(false);
+                ui.hints.setHidden(true);
+                ui.text.replace(Some(TextPreview {
+                    text,
+                    raw,
+                    parsed: None,
+                    grid: None,
+                    output: None,
+                    query: String::new(),
+                    found: None,
+                }));
+                self.update_toolbar();
+                self.start_find(query, Direction::Next, false);
             }
             _ => {
                 ui.message.setStringValue(&NSString::from_str(
@@ -266,21 +572,497 @@ impl QuickPanel {
     fn clear(&self) {
         let ui = self.ivars();
         if let Some(view) = ui.zoom.take() {
-            view.view.removeFromSuperview();
+            view.container().removeFromSuperview();
         }
-        if let Some(view) = ui.reader.take() {
-            view.view.removeFromSuperview();
+        if let Some(text) = ui.text.take() {
+            text.raw.view.removeFromSuperview();
+            if let Some(grid) = text.grid {
+                grid.view.removeFromSuperview();
+            }
+            if let Some((_, output)) = text.output {
+                output.view.removeFromSuperview();
+            }
+        }
+        ui.jobs.replace(Jobs::default());
+        if let Some(toolbar) = ui.toolbar.borrow().as_ref() {
+            toolbar.header.setHidden(true);
+            toolbar.footer.setHidden(true);
         }
         ui.controls.setHidden(true);
+        ui.hints.setHidden(false);
         ui.message.setHidden(false);
     }
 
     pub(super) fn dismiss(&self) {
+        self.finish_find_editing();
         if let Some(parent) = self.parentWindow() {
             parent.removeChildWindow(self);
         }
         self.orderOut(None);
         self.clear();
+    }
+
+    pub(super) fn set_app(&self, app: AppWeak<App>) {
+        self.ivars().app.replace(app);
+    }
+
+    pub(super) fn is_transferring_find_focus(&self) -> bool {
+        self.ivars().transferring_focus.get()
+    }
+
+    pub(super) fn handle_key(&self, event: &NSEvent) -> bool {
+        let ui = self.ivars();
+        let flags = event.modifierFlags();
+        let command = flags.contains(NSEventModifierFlags::Command);
+        let shift = flags.contains(NSEventModifierFlags::Shift);
+        if flags.intersects(NSEventModifierFlags::Option | NSEventModifierFlags::Control) {
+            return false;
+        }
+        if ui.editing_find.get()
+            && text_input::responder_has_marked_text(self.firstResponder().as_deref())
+        {
+            return false;
+        }
+        if !command && !shift && event.keyCode() == 53 {
+            return !event.isARepeat() && self.cancel_selection();
+        }
+        if !command || ui.text.borrow().is_none() {
+            return false;
+        }
+        let Some(key) = event.charactersIgnoringModifiers() else {
+            return false;
+        };
+        match key.to_string().to_ascii_lowercase().as_str() {
+            "f" if !shift => self.begin_find_editing(),
+            "g" => {
+                if !event.isARepeat() {
+                    let direction = if shift {
+                        Direction::Previous
+                    } else {
+                        Direction::Next
+                    };
+                    self.find_from_field(direction, true);
+                }
+            }
+            "c" if !shift && !ui.editing_find.get() => {
+                if !event.isARepeat() {
+                    self.use_selection(true);
+                }
+            }
+            "a" if !shift && !ui.editing_find.get() => {
+                if let Some(text) = ui.text.borrow().as_ref() {
+                    if let Some((_, output)) = &text.output {
+                        output.select_all();
+                    } else if let Some(grid) = &text.grid {
+                        grid.select_all();
+                    } else {
+                        text.raw.select_all();
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn begin_find_editing(&self) {
+        let find = {
+            let toolbar = self.ivars().toolbar.borrow();
+            toolbar.as_ref().map(|toolbar| toolbar.find.clone())
+        };
+        let ui = self.ivars();
+        let Some(find) = find.filter(|find| find.isEnabled()) else {
+            return;
+        };
+        if ui.editing_find.replace(true) {
+            unsafe { find.selectText(None) };
+            return;
+        }
+        ui.transferring_focus.set(true);
+        self.makeKeyWindow();
+        ui.transferring_focus.set(false);
+        if self.isKeyWindow() {
+            unsafe { find.selectText(None) };
+        } else {
+            ui.editing_find.set(false);
+        }
+    }
+
+    fn finish_find_editing(&self) {
+        if self.ivars().editing_find.replace(false) && self.isKeyWindow() {
+            self.makeFirstResponder(None);
+            if let Some(parent) = self.parentWindow().filter(|window| window.isVisible()) {
+                parent.makeKeyWindow();
+            }
+        }
+    }
+
+    fn find_from_field(&self, direction: Direction, advance: bool) {
+        let ui = self.ivars();
+        if text_input::responder_has_marked_text(self.firstResponder().as_deref()) {
+            return;
+        }
+        let find = ui.toolbar.borrow().as_ref().unwrap().find.clone();
+        let query = find
+            .currentEditor()
+            .map_or_else(|| find.stringValue(), |editor| editor.string())
+            .to_string();
+        self.finish_find_editing();
+        find.setStringValue(&NSString::from_str(&query));
+        self.start_find(query, direction, advance);
+    }
+
+    fn start_find(&self, query: String, direction: Direction, advance: bool) {
+        let ui = self.ivars();
+        let mut state = ui.text.borrow_mut();
+        let Some(text) = state.as_mut().filter(|text| text.output.is_none()) else {
+            return;
+        };
+        if text.query != query {
+            text.query = query;
+            text.found = None;
+            if let Some(grid) = &text.grid {
+                grid.show_match(None);
+            } else {
+                text.raw.show_match(None);
+            }
+        } else if !advance && text.found.is_some() {
+            return;
+        }
+        if text.query.is_empty() {
+            ui.jobs.borrow_mut().search.take();
+            self.set_status(ui.strings.t("↩ 整条粘贴", "↩ Paste entire item"));
+            return;
+        }
+        let query = text.query.clone();
+        let current = text.found.clone();
+        let source = text.grid.as_ref().map(|_| Source {
+            text: text.text.clone(),
+            table: text.parsed.as_ref().unwrap().as_ref().unwrap().clone(),
+        });
+        let raw = text.text.clone();
+        ui.jobs.borrow_mut().search = Some(Task::start(move |cancelled| {
+            if let Some(source) = source {
+                let current = match current {
+                    Some(Match::Cell(row, col)) => Some((row, col)),
+                    _ => None,
+                };
+                source
+                    .find_cell(&query, direction, current, cancelled)
+                    .map(|(row, col)| Match::Cell(row, col))
+            } else {
+                let current = match current {
+                    Some(Match::Text(range)) => Some(range),
+                    _ => None,
+                };
+                Pattern::new(&query, direction)
+                    .find(&raw, current.as_ref(), cancelled)
+                    .map(Match::Text)
+            }
+        }));
+        self.set_status(ui.strings.t("正在查找…", "Finding…"));
+        self.poll_jobs();
+    }
+
+    fn toggle_table(&self) {
+        let ui = self.ivars();
+        self.finish_find_editing();
+        let mut state = ui.text.borrow_mut();
+        let Some(text) = state.as_mut() else { return };
+        if let Some((_, output)) = text.output.take() {
+            output.view.removeFromSuperview();
+            ui.content.addSubview(&text.grid.as_ref().unwrap().view);
+            drop(state);
+            self.update_toolbar();
+            return;
+        }
+        if let Some(grid) = text.grid.take() {
+            grid.view.removeFromSuperview();
+            ui.content.addSubview(&text.raw.view);
+        } else {
+            match &text.parsed {
+                Some(Some(table)) => {
+                    let source = Source {
+                        text: text.text.clone(),
+                        table: table.clone(),
+                    };
+                    let grid =
+                        GridView::new(self.mtm(), ui.text_viewport, source, ui.scale, ui.strings);
+                    text.raw.view.removeFromSuperview();
+                    ui.content.addSubview(&grid.view);
+                    text.grid = Some(grid);
+                }
+                Some(None) => {
+                    self.set_status(
+                        ui.strings
+                            .t("无法识别为规则表格，显示原文", "No rectangular table found"),
+                    );
+                    return;
+                }
+                None => {
+                    let mut jobs = ui.jobs.borrow_mut();
+                    if jobs.parse.is_none() {
+                        let raw = text.text.clone();
+                        jobs.parse = Some(Task::start(move |_| Table::parse(&raw)));
+                        self.set_status(ui.strings.t("正在解析表格…", "Reading table…"));
+                        self.poll_jobs();
+                    }
+                    return;
+                }
+            }
+        }
+        text.found = None;
+        text.raw.show_match(None);
+        let query = text.query.clone();
+        drop(state);
+        ui.jobs.borrow_mut().export.take();
+        self.update_toolbar();
+        if !query.is_empty() {
+            self.start_find(query, Direction::Next, false);
+        }
+    }
+
+    fn export_selection(&self, transpose: bool) {
+        let ui = self.ivars();
+        if ui.jobs.borrow().export.is_some() {
+            return;
+        }
+        let state = ui.text.borrow();
+        let Some(text) = state.as_ref().filter(|text| text.output.is_none()) else {
+            return;
+        };
+        let Some(grid) = &text.grid else { return };
+        let Some(region) = grid.region() else {
+            self.set_status(ui.strings.t("请选择区域或列", "Select cells or a column"));
+            return;
+        };
+        let table = text.parsed.as_ref().unwrap().as_ref().unwrap().clone();
+        let source = text.text.clone();
+        ui.jobs.borrow_mut().export = Some(Task::start(move |_| {
+            table.export(&source, region.rows, region.cols, transpose)
+        }));
+        self.set_status(ui.strings.t("正在生成选区预览…", "Preparing selection…"));
+        self.poll_jobs();
+    }
+
+    fn use_selection(&self, copy_only: bool) {
+        let ui = self.ivars();
+        self.finish_find_editing();
+        let selected = {
+            let state = ui.text.borrow();
+            let Some(text) = state.as_ref() else { return };
+            if let Some((output, _)) = &text.output {
+                Some((**output).clone())
+            } else if text.grid.is_some() {
+                drop(state);
+                self.export_selection(false);
+                return;
+            } else {
+                text.raw.selected_text()
+            }
+        };
+        if let Some(text) = selected {
+            let app = ui.app.borrow().upgrade();
+            if let Some(app) = app {
+                app.use_preview_text(text, copy_only);
+            }
+        } else {
+            self.set_status(ui.strings.t("请先选择文字", "Select text first"));
+        }
+    }
+
+    fn cancel_selection(&self) -> bool {
+        let ui = self.ivars();
+        if ui.editing_find.get() {
+            self.finish_find_editing();
+            if let Some(text) = ui.text.borrow().as_ref() {
+                let toolbar = ui.toolbar.borrow();
+                toolbar
+                    .as_ref()
+                    .unwrap()
+                    .find
+                    .setStringValue(&NSString::from_str(&text.query));
+            }
+            return true;
+        }
+        let mut jobs = ui.jobs.borrow_mut();
+        if jobs.export.take().is_some() || jobs.parse.take().is_some() {
+            drop(jobs);
+            self.update_toolbar();
+            return true;
+        }
+        drop(jobs);
+        if let Some(zoom) = ui.zoom.borrow().as_ref() {
+            return zoom.cancel_selection();
+        }
+        let state = ui.text.borrow();
+        let Some(text) = state.as_ref() else {
+            return false;
+        };
+        if text.output.is_some() {
+            drop(state);
+            self.toggle_table();
+            true
+        } else if let Some(grid) = &text.grid {
+            grid.cancel_selection()
+        } else {
+            text.raw.cancel_selection()
+        }
+    }
+
+    fn update_toolbar(&self) {
+        let ui = self.ivars();
+        let state = ui.text.borrow();
+        let Some(text) = state.as_ref() else { return };
+        let toolbar = ui.toolbar.borrow();
+        let toolbar = toolbar.as_ref().unwrap();
+        let strings = ui.strings;
+        let grid = text.grid.is_some();
+        let output = text.output.is_some();
+        toolbar.find.setEnabled(!output);
+        toolbar.transpose.setHidden(!grid || output);
+        toolbar.paste.setHidden(grid && !output);
+        toolbar.mode.setTitle(&NSString::from_str(if output {
+            strings.t("返回表格", "Back to Table")
+        } else if grid {
+            strings.t("原文", "Show Text")
+        } else {
+            strings.t("表格视图", "Show Table")
+        }));
+        toolbar.copy.setTitle(&NSString::from_str(if output {
+            strings.t("复制输出", "Copy Output")
+        } else if grid {
+            strings.t("预览选区", "Review Selection")
+        } else {
+            strings.t("复制选区", "Copy Selection")
+        }));
+        toolbar.paste.setTitle(&NSString::from_str(if output {
+            strings.t("粘贴输出", "Paste Output")
+        } else {
+            strings.t("粘贴选区", "Paste Selection")
+        }));
+        toolbar.dimensions.setHidden(!grid || output);
+        if grid && !output {
+            let table = text.parsed.as_ref().unwrap().as_ref().unwrap();
+            toolbar
+                .dimensions
+                .setStringValue(&NSString::from_str(&format!(
+                    "{} × {}",
+                    table.rows(),
+                    table.cols(),
+                )));
+        }
+        if output {
+            self.set_status(strings.t("选区输出预览", "Selection output preview"));
+        } else if grid {
+            self.set_status(strings.t("点列标选择整列", "Click a column header to select it"));
+        } else {
+            self.set_status(strings.t("↩ 整条粘贴", "↩ Paste entire item"));
+        }
+    }
+
+    fn set_status(&self, status: &str) {
+        if let Some(toolbar) = self.ivars().toolbar.borrow().as_ref() {
+            toolbar.status.setStringValue(&NSString::from_str(status));
+        }
+    }
+
+    fn poll_jobs(&self) {
+        if self.ivars().polling.replace(true) {
+            return;
+        }
+        let weak = Weak::new(self);
+        let update = RcBlock::new(move |timer: NonNull<NSTimer>| {
+            let timer = unsafe { timer.as_ref() };
+            let Some(panel) = weak.load() else {
+                timer.invalidate();
+                return;
+            };
+            panel.apply_job_results();
+            if !panel.ivars().jobs.borrow().pending() {
+                panel.ivars().polling.set(false);
+                timer.invalidate();
+            }
+        });
+        unsafe {
+            let timer = NSTimer::timerWithTimeInterval_repeats_block(1.0 / 30.0, true, &update);
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        }
+    }
+
+    fn apply_job_results(&self) {
+        let ui = self.ivars();
+        let parsed = ui.jobs.borrow().parse.as_ref().and_then(Task::poll);
+        if let Some(table) = parsed {
+            ui.jobs.borrow_mut().parse.take();
+            if let Some(text) = ui.text.borrow_mut().as_mut() {
+                text.parsed = Some(table.map(Arc::new));
+            }
+            self.toggle_table();
+        }
+        let found = ui.jobs.borrow().search.as_ref().and_then(Task::poll);
+        if let Some(found) = found {
+            ui.jobs.borrow_mut().search.take();
+            if let Some(text) = ui.text.borrow_mut().as_mut() {
+                match &found {
+                    Some(Match::Text(range)) => {
+                        text.raw.show_match(Some(range.clone()));
+                        self.set_status(ui.strings.t("找到匹配文字", "Match found"));
+                    }
+                    Some(Match::Cell(row, col)) => {
+                        if let Some(grid) = &text.grid {
+                            grid.show_match(Some((*row, *col)));
+                            self.set_status(&format!("{} · {}", row + 1, grid::column_name(*col)));
+                        }
+                    }
+                    None => {
+                        if let Some(grid) = &text.grid {
+                            grid.show_match(None);
+                        } else {
+                            text.raw.show_match(None);
+                        }
+                        self.set_status(ui.strings.no_search_matches());
+                    }
+                }
+                text.found = found;
+            }
+        }
+        let exported = ui.jobs.borrow().export.as_ref().and_then(Task::poll);
+        if let Some(exported) = exported {
+            ui.jobs.borrow_mut().export.take();
+            self.show_output(exported);
+        }
+    }
+
+    fn show_output(&self, output: Option<String>) {
+        let ui = self.ivars();
+        let Some(output) = output else {
+            self.set_status(
+                ui.strings
+                    .t("无法生成选区输出", "Couldn't prepare the selection"),
+            );
+            return;
+        };
+        let mut state = ui.text.borrow_mut();
+        let Some(text) = state.as_mut() else { return };
+        let Some(grid) = &text.grid else { return };
+        let output = Arc::new(output);
+        let reader = ReadingView::new(self.mtm(), ui.text_viewport, output.clone(), true, ui.scale);
+        grid.view.removeFromSuperview();
+        ui.content.addSubview(&reader.view);
+        text.output = Some((output, reader));
+        ui.jobs.borrow_mut().search.take();
+        drop(state);
+        self.update_toolbar();
+    }
+}
+
+pub(super) fn end_find_on_click(view: &NSView) {
+    if let Some(panel) = view
+        .window()
+        .and_then(|window| window.downcast::<QuickPanel>().ok())
+    {
+        panel.finish_find_editing();
     }
 }
 

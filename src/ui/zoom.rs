@@ -1,16 +1,25 @@
 //! An expanded image uses one document coordinate system for scrolling and zoom.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Weak;
+
 use objc2::rc::Retained;
-use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
+use objc2::runtime::AnyObject;
+use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAccessibility, NSClipView, NSEvent, NSImage, NSImageCacheMode, NSImageView, NSScrollView,
+    NSAccessibility, NSAutoresizingMaskOptions, NSBezierPath, NSButton, NSClipView, NSColor,
+    NSCursor, NSEvent, NSFont, NSImage, NSImageCacheMode, NSImageFrameStyle, NSImageScaling,
+    NSImageView, NSLineBreakMode, NSScrollView, NSTextField, NSView,
 };
+use objc2_core_foundation::{CFRetained, Type};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
+use crate::app::App;
 use crate::ui::strings::Strings;
 
 const ZOOM_STEP: f64 = 1.25;
+const SELECTION_BAR_HEIGHT: f64 = 34.0;
 
 struct Viewport {
     image: NSSize,
@@ -46,11 +55,97 @@ define_class!(
     }
 );
 
+struct ImageCoordinates {
+    bounds: NSRect,
+    pixels: NSSize,
+    flipped: bool,
+}
+
+impl ImageCoordinates {
+    fn to_pixels(&self, point: NSPoint) -> NSPoint {
+        let x = (point.x - self.bounds.origin.x) / self.bounds.size.width;
+        let y = (point.y - self.bounds.origin.y) / self.bounds.size.height;
+        let from_top = if self.flipped { y } else { 1.0 - y };
+        NSPoint::new(
+            x.clamp(0.0, 1.0) * self.pixels.width,
+            from_top.clamp(0.0, 1.0) * self.pixels.height,
+        )
+    }
+
+    fn to_document(&self, rect: NSRect) -> NSRect {
+        let y = if self.flipped {
+            rect.origin.y
+        } else {
+            self.pixels.height - rect.origin.y - rect.size.height
+        };
+        let width_per_pixel = self.bounds.size.width / self.pixels.width;
+        let height_per_pixel = self.bounds.size.height / self.pixels.height;
+        NSRect::new(
+            NSPoint::new(
+                self.bounds.origin.x + rect.origin.x * width_per_pixel,
+                self.bounds.origin.y + y * height_per_pixel,
+            ),
+            NSSize::new(
+                rect.size.width * width_per_pixel,
+                rect.size.height * height_per_pixel,
+            ),
+        )
+    }
+}
+
+fn selection_rect(first: NSPoint, last: NSPoint) -> Option<NSRect> {
+    let snap = |pixel: f64| {
+        let nearest = pixel.round();
+        if (pixel - nearest).abs() <= 1e-8 {
+            nearest
+        } else {
+            pixel
+        }
+    };
+    let first = NSPoint::new(snap(first.x), snap(first.y));
+    let last = NSPoint::new(snap(last.x), snap(last.y));
+    if first.x == last.x || first.y == last.y {
+        return None;
+    }
+    let left = first.x.min(last.x).floor();
+    let top = first.y.min(last.y).floor();
+    Some(NSRect::new(
+        NSPoint::new(left, top),
+        NSSize::new(
+            first.x.max(last.x).ceil() - left,
+            first.y.max(last.y).ceil() - top,
+        ),
+    ))
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    start: NSPoint,
+    moved: bool,
+}
+
+struct SelectionBar {
+    copy: Retained<NSButton>,
+    ocr: Retained<NSButton>,
+    cancel: Retained<NSButton>,
+    hint: Retained<NSTextField>,
+}
+
+struct ImageDocument {
+    image: CFRetained<CGImage>,
+    pixels: NSSize,
+    app: RefCell<Weak<App>>,
+    drag: Cell<Option<Drag>>,
+    selection: Cell<Option<NSRect>>,
+    bar: SelectionBar,
+    strings: Strings,
+}
+
 define_class!(
-    // SAFETY: A read-only image view has no editing or drag state to forward.
+    // SAFETY: Drawing, mouse events and button actions run on the main thread.
     #[unsafe(super = NSImageView)]
     #[thread_kind = MainThreadOnly]
-    #[ivars = ()]
+    #[ivars = ImageDocument]
     struct ClipZoomImage;
 
     impl ClipZoomImage {
@@ -62,16 +157,189 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             if event.clickCount() == 2 {
+                self.ivars().drag.take();
                 if let Some(view) = self.enclosingScrollView() {
                     let point = view
                         .contentView()
                         .convertPoint_fromView(event.locationInWindow(), None);
                     toggle_fit_at(&view, Some(point));
                 }
+            } else {
+                self.ivars().drag.set(Some(Drag {
+                    start: self.event_pixel(event),
+                    moved: false,
+                }));
             }
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            let Some(mut drag) = self.ivars().drag.take() else {
+                return;
+            };
+            self.autoscroll(event);
+            self.set_selection(selection_rect(drag.start, self.event_pixel(event)));
+            drag.moved = true;
+            self.ivars().drag.set(Some(drag));
+            self.refresh_selection_bar();
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            if let Some(drag) = self.ivars().drag.take() {
+                if drag.moved {
+                    self.set_selection(selection_rect(drag.start, self.event_pixel(event)));
+                }
+                self.refresh_selection_bar();
+            }
+        }
+
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            self.addCursorRect_cursor(self.visibleRect(), &NSCursor::crosshairCursor());
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty: NSRect) {
+            let _: () = unsafe { msg_send![super(self), drawRect: dirty] };
+            let Some(selected) = self.ivars().selection.get() else {
+                return;
+            };
+            let outline = NSBezierPath::bezierPathWithRect(self.coordinates().to_document(selected));
+            NSColor::controlAccentColor().colorWithAlphaComponent(0.18).setFill();
+            outline.fill();
+            let point = self.convertSize_fromView(NSSize::new(1.0, 1.0), None).width.abs();
+            NSColor::blackColor().setStroke();
+            outline.setLineWidth(3.0 * point);
+            outline.stroke();
+            NSColor::whiteColor().setStroke();
+            outline.setLineWidth(point);
+            outline.stroke();
+        }
+
+        #[unsafe(method(copyPreviewSelection:))]
+        fn copy_selection(&self, _sender: &AnyObject) {
+            self.use_selection(false);
+        }
+
+        #[unsafe(method(recognizePreviewSelection:))]
+        fn recognize_selection(&self, _sender: &AnyObject) {
+            self.use_selection(true);
+        }
+
+        #[unsafe(method(cancelPreviewSelection:))]
+        fn cancel_selection_action(&self, _sender: &AnyObject) {
+            self.cancel_selection();
         }
     }
 );
+
+impl ClipZoomImage {
+    fn coordinates(&self) -> ImageCoordinates {
+        ImageCoordinates {
+            bounds: self.bounds(),
+            pixels: self.ivars().pixels,
+            flipped: self.isFlipped(),
+        }
+    }
+
+    fn event_pixel(&self, event: &NSEvent) -> NSPoint {
+        self.coordinates()
+            .to_pixels(self.convertPoint_fromView(event.locationInWindow(), None))
+    }
+
+    fn set_selection(&self, selection: Option<NSRect>) {
+        if self.ivars().selection.replace(selection) != selection {
+            NSView::setNeedsDisplay(self, true);
+        }
+    }
+
+    fn refresh_selection_bar(&self) {
+        let ui = self.ivars();
+        let selected = ui.selection.get();
+        let dragging = ui.drag.get().is_some();
+        let ready = selected.is_some() && !dragging && ui.app.borrow().strong_count() > 0;
+        ui.bar.copy.setEnabled(ready);
+        ui.bar.ocr.setEnabled(ready);
+        ui.bar.cancel.setEnabled(selected.is_some() || dragging);
+        let hint = match selected {
+            Some(rect) => format!(
+                "{} × {} {}",
+                rect.size.width,
+                rect.size.height,
+                ui.strings.t("像素", "px"),
+            ),
+            None => ui
+                .strings
+                .t("在图片上拖动框选", "Drag on the image to select")
+                .to_string(),
+        };
+        ui.bar.hint.setStringValue(&NSString::from_str(&hint));
+    }
+
+    fn cancel_selection(&self) -> bool {
+        let dragging = self.ivars().drag.take().is_some();
+        let selected = self.ivars().selection.get().is_some();
+        if dragging || selected {
+            self.set_selection(None);
+            self.refresh_selection_bar();
+        }
+        dragging || selected
+    }
+
+    fn use_selection(&self, ocr: bool) {
+        let ui = self.ivars();
+        let Some((rect, app)) = ui.selection.get().zip(ui.app.borrow().upgrade()) else {
+            return;
+        };
+        let Some(image) = CGImage::with_image_in_rect(Some(&ui.image), rect) else {
+            ui.bar.hint.setStringValue(&NSString::from_str(
+                ui.strings.t("无法裁剪选区", "Could not crop selection"),
+            ));
+            return;
+        };
+        app.use_preview_image(image, ocr);
+    }
+}
+
+fn selection_bar(container: &NSView, mtm: MainThreadMarker, strings: Strings) -> SelectionBar {
+    let mut left = 0.0;
+    let mut button = |title: &str| {
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm)
+        };
+        button.sizeToFit();
+        let size = button.frame().size;
+        button.setFrameOrigin(NSPoint::new(
+            left,
+            (SELECTION_BAR_HEIGHT - size.height) * 0.5,
+        ));
+        left += size.width + 5.0;
+        container.addSubview(&button);
+        button
+    };
+    let copy = button(strings.t("复制选区", "Copy Selection"));
+    let ocr = button(strings.t("识别选区", "Recognize Selection"));
+    let cancel = button(strings.t("取消选区", "Cancel Selection"));
+    let hint = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+    hint.setFont(Some(&NSFont::systemFontOfSize(
+        NSFont::smallSystemFontSize(),
+    )));
+    hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    hint.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    hint.setFrame(NSRect::new(
+        NSPoint::new(left + 4.0, (SELECTION_BAR_HEIGHT - 18.0) * 0.5),
+        NSSize::new((container.bounds().size.width - left - 4.0).max(0.0), 18.0),
+    ));
+    hint.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    container.addSubview(&hint);
+    SelectionBar {
+        copy,
+        ocr,
+        cancel,
+        hint,
+    }
+}
 
 fn fit_scale(room: NSSize, image: NSSize) -> f64 {
     (room.width / image.width).min(room.height / image.height)
@@ -99,6 +367,8 @@ fn toggle_fit_at(view: &NSScrollView, point: Option<NSPoint>) {
 
 pub(super) struct ZoomView {
     pub(super) view: Retained<NSScrollView>,
+    container: Retained<NSView>,
+    document: Retained<ClipZoomImage>,
 }
 
 impl ZoomView {
@@ -111,11 +381,22 @@ impl ZoomView {
     ) -> Self {
         // At 1x each source pixel occupies exactly one backing pixel. AppKit
         // magnifies the clip view, so zoom changes never resize the bitmap.
-        let size = NSSize::new(
-            CGImage::width(Some(image)) as f64 / backing_scale,
-            CGImage::height(Some(image)) as f64 / backing_scale,
+        let pixels = NSSize::new(
+            CGImage::width(Some(image)) as f64,
+            CGImage::height(Some(image)) as f64,
         );
-        let view = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
+        let size = NSSize::new(pixels.width / backing_scale, pixels.height / backing_scale);
+        let container = NSView::initWithFrame(NSView::alloc(mtm), frame);
+        let viewport = NSRect::new(
+            NSPoint::new(0.0, SELECTION_BAR_HEIGHT),
+            NSSize::new(frame.size.width, frame.size.height - SELECTION_BAR_HEIGHT),
+        );
+        let view = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), viewport);
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        container.addSubview(&view);
         let this = ClipImageViewport::alloc(mtm).set_ivars(Viewport {
             image: size,
             backing_scale,
@@ -130,17 +411,39 @@ impl ZoomView {
 
         let bitmap = NSImage::initWithCGImage_size(NSImage::alloc(), image, size);
         bitmap.setCacheMode(NSImageCacheMode::Never);
-        let this = ClipZoomImage::alloc(mtm).set_ivars(());
+        let this = ClipZoomImage::alloc(mtm).set_ivars(ImageDocument {
+            image: image.retain(),
+            pixels,
+            app: RefCell::new(Weak::new()),
+            drag: Cell::new(None),
+            selection: Cell::new(None),
+            bar: selection_bar(&container, mtm, strings),
+            strings,
+        });
         let document: Retained<ClipZoomImage> =
             unsafe { msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, size)] };
+        document.setImageFrameStyle(NSImageFrameStyle::None);
+        document.setImageScaling(NSImageScaling::ScaleAxesIndependently);
         document.setImage(Some(&bitmap));
         document.setAccessibilityLabel(Some(&NSString::from_str(
             strings.t("图片预览", "Image preview"),
         )));
         document.setAccessibilityHelp(Some(&NSString::from_str(strings.t(
-            "捏合缩放，双击切换原始大小和适合窗口。",
-            "Pinch to zoom. Double-click to switch between actual size and fit to window.",
+            "拖动框选图片区域。捏合缩放，双击切换原始大小和适合窗口。",
+            "Drag to select an area. Pinch to zoom. Double-click to switch between actual size and fit to window.",
         ))));
+        let bar = &document.ivars().bar;
+        for (button, action) in [
+            (&bar.copy, sel!(copyPreviewSelection:)),
+            (&bar.ocr, sel!(recognizePreviewSelection:)),
+            (&bar.cancel, sel!(cancelPreviewSelection:)),
+        ] {
+            unsafe {
+                button.setTarget(Some(&*document));
+                button.setAction(Some(action));
+            }
+        }
+        document.refresh_selection_bar();
         let room = view.contentSize();
         let fit = fit_scale(room, size).min(1.0);
         view.setDocumentView(Some(&document));
@@ -163,7 +466,24 @@ impl ZoomView {
         };
         clip.scrollToPoint(clip.constrainBoundsRect(bounds).origin);
         view.reflectScrolledClipView(&clip);
-        Self { view }
+        Self {
+            view,
+            container,
+            document,
+        }
+    }
+
+    pub(super) fn container(&self) -> &NSView {
+        &self.container
+    }
+
+    pub(super) fn set_app(&self, app: Weak<App>) {
+        self.document.ivars().app.replace(app);
+        self.document.refresh_selection_bar();
+    }
+
+    pub(super) fn cancel_selection(&self) -> bool {
+        self.document.cancel_selection()
     }
 
     pub(super) fn zoom_in(&self) {
@@ -180,5 +500,66 @@ impl ZoomView {
 
     pub(super) fn toggle_fit(&self) {
         toggle_fit_at(&self.view, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{selection_rect, ImageCoordinates, NSPoint, NSRect, NSSize};
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+    }
+
+    #[test]
+    fn maps_the_same_pixels_at_different_scales_and_document_origins() {
+        for scale in [1.0, 1.5, 2.0, 3.0] {
+            for flipped in [false, true] {
+                let bounds = rect(11.0, -20.0, 120.0 / scale, 3500.0 / scale);
+                let coordinates = ImageCoordinates {
+                    bounds,
+                    pixels: NSSize::new(120.0, 3500.0),
+                    flipped,
+                };
+                let document_point = |x: f64, y: f64| {
+                    let y = if flipped { y } else { 3500.0 - y };
+                    NSPoint::new(bounds.origin.x + x / scale, bounds.origin.y + y / scale)
+                };
+                let start = coordinates.to_pixels(document_point(15.0, 2499.0));
+                let end = coordinates.to_pixels(document_point(28.1, 2510.9));
+                let expected = rect(15.0, 2499.0, 14.0, 12.0);
+                assert_eq!(selection_rect(start, end), Some(expected));
+                assert_eq!(selection_rect(end, start), Some(expected));
+
+                let overlay = coordinates.to_document(expected);
+                let first = coordinates.to_pixels(overlay.origin);
+                let last = coordinates.to_pixels(NSPoint::new(
+                    overlay.origin.x + overlay.size.width,
+                    overlay.origin.y + overlay.size.height,
+                ));
+                assert_eq!(selection_rect(first, last), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn clamps_drag_outside_the_image_and_rejects_zero_area() {
+        let coordinates = ImageCoordinates {
+            bounds: rect(0.0, 0.0, 50.0, 25.0),
+            pixels: NSSize::new(100.0, 50.0),
+            flipped: false,
+        };
+        let start = coordinates.to_pixels(NSPoint::new(0.75, 24.75));
+        let outside = coordinates.to_pixels(NSPoint::new(70.0, -10.0));
+        assert_eq!(
+            selection_rect(start, outside),
+            Some(rect(1.0, 0.0, 99.0, 50.0))
+        );
+        assert_eq!(selection_rect(start, start), None);
+        assert_eq!(selection_rect(start, NSPoint::new(start.x, 27.0)), None);
+        assert_eq!(
+            selection_rect(NSPoint::new(99.2, 49.1), outside),
+            Some(rect(99.0, 49.0, 1.0, 1.0))
+        );
     }
 }

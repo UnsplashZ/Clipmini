@@ -1,6 +1,7 @@
 //! Passive row previews and explicit Quick Look share one latest request slot.
 
 use std::cell::{Cell, RefCell};
+use std::rc::Weak as AppWeak;
 use std::time::{Duration, Instant};
 
 use clipmini::{constants::SUMMARY_MAX_CHARS, EntryKind, SaveMode};
@@ -17,6 +18,7 @@ use objc2_foundation::{
 
 use super::quicklook::QuickPanel;
 use super::strings::Strings;
+use crate::app::App;
 use crate::config::{
     PreviewBody, PreviewKind, RowModel, PANEL_SIDE_MARGIN, PANEL_WIDTH, PREVIEW_PADDING,
 };
@@ -89,6 +91,8 @@ pub(super) struct HoverPreview {
     pending_row: RefCell<Option<Weak<NSView>>>,
     exited: Cell<Option<Instant>>,
     expanded: RefCell<Option<Retained<QuickPanel>>>,
+    expanded_id: Cell<Option<i64>>,
+    app: RefCell<AppWeak<App>>,
     table: Cell<bool>,
     strings: Strings,
 }
@@ -133,9 +137,41 @@ impl HoverPreview {
             pending_row: RefCell::new(None),
             exited: Cell::new(None),
             expanded: RefCell::new(None),
+            expanded_id: Cell::new(None),
+            app: RefCell::new(AppWeak::new()),
             table: Cell::new(false),
             strings,
         }
+    }
+
+    pub(super) fn set_app(&self, app: AppWeak<App>) {
+        self.app.replace(app.clone());
+        if let Some(panel) = self.expanded.borrow().as_ref() {
+            panel.set_app(app);
+        }
+    }
+
+    pub(super) fn handle_key(&self, event: &NSEvent) -> bool {
+        let panel = self.expanded.borrow().clone();
+        panel.is_some_and(|panel| panel.isVisible() && panel.handle_key(event))
+    }
+
+    pub(super) fn is_transferring_find_focus(&self) -> bool {
+        self.expanded
+            .borrow()
+            .as_ref()
+            .is_some_and(|panel| panel.is_transferring_find_focus())
+    }
+
+    pub(super) fn owns_find_window(&self, window: &NSWindow) -> bool {
+        self.expanded.borrow().as_ref().is_some_and(|panel| {
+            let preview_window: &NSWindow = panel;
+            panel.isVisible() && std::ptr::eq(preview_window, window)
+        })
+    }
+
+    pub(super) fn expanded_id(&self) -> Option<i64> {
+        self.expanded_id.get().filter(|_| self.is_expanded())
     }
 
     pub(super) fn set_fonts(&self, body: &NSFont, secondary: &NSFont, scale: f64) {
@@ -165,11 +201,16 @@ impl HoverPreview {
 
     pub(super) fn expand(&self, parent: &NSWindow, row: &RowModel) -> Option<(u64, PreviewKind)> {
         self.close_hover();
-        let mut expanded = self.expanded.borrow_mut();
-        if expanded.is_none() {
-            *expanded = QuickPanel::new(parent, self.scale.get(), self.strings);
-        }
-        expanded.as_ref()?.present(parent, row);
+        let panel = {
+            let mut expanded = self.expanded.borrow_mut();
+            if expanded.is_none() {
+                *expanded = QuickPanel::new(parent, self.scale.get(), self.strings);
+            }
+            expanded.clone()?
+        };
+        panel.set_app(self.app.borrow().clone());
+        panel.present(parent, row);
+        self.expanded_id.set(Some(row.summary.id));
         self.table.set(row.summary.mode == SaveMode::TableText);
         let kind = if row.summary.kind == EntryKind::Image {
             PreviewKind::Image
@@ -233,13 +274,11 @@ impl HoverPreview {
         if self.request.get() != request {
             return;
         }
-        if let Some(panel) = self
-            .expanded
-            .borrow()
-            .as_ref()
-            .filter(|panel| panel.isVisible())
-        {
-            panel.render(body, self.table.get());
+        if self.expanded_id() == Some(id) {
+            let panel = self.expanded.borrow().clone();
+            if let Some(panel) = panel {
+                panel.render(body, self.table.get());
+            }
             return;
         }
         if self.entry_id.get() != Some(id) {
@@ -307,7 +346,9 @@ impl HoverPreview {
 
     pub(super) fn close(&self) {
         self.close_hover();
-        if let Some(panel) = self.expanded.take() {
+        self.expanded_id.set(None);
+        let panel = self.expanded.take();
+        if let Some(panel) = panel {
             panel.dismiss();
         }
     }
@@ -325,34 +366,33 @@ impl HoverPreview {
         let size = NSSize::new((width * scale).ceil(), (height * scale).ceil());
         let preview = NSImage::initWithCGImage_size(NSImage::alloc(), image, size);
         self.image.setImage(Some(&preview));
-        self.present(&self.image, size, false, placement);
+        self.present(&self.image, size, false, false, placement);
     }
 
     fn render_text(&self, text: &str, excerpt: bool, placement: &PopoverPlacement) {
         let max_width = (PANEL_WIDTH * self.scale.get()).min(placement.room.width);
-        self.text.setPreferredMaxLayoutWidth(max_width);
         self.text.setStringValue(&NSString::from_str(text));
-        let intrinsic = self.text.intrinsicContentSize();
+        let measured = fitting_label(&self.text, max_width);
         let min_width = if excerpt {
-            self.excerpt.intrinsicContentSize().width
+            fitting_label(&self.excerpt, max_width).width
         } else {
             1.0
         };
-        let width = intrinsic.width.ceil().max(min_width).min(max_width);
-        self.text.setPreferredMaxLayoutWidth(width);
-        let size = NSSize::new(width, self.text.intrinsicContentSize().height.ceil());
-        self.present(&self.text, size, excerpt, placement);
+        let width = measured.width.max(min_width).min(max_width);
+        let size = NSSize::new(width, fitting_label(&self.text, width).height);
+        self.present(&self.text, size, excerpt, true, placement);
     }
 
     fn present(
         &self,
         document: &NSView,
-        size: NSSize,
+        mut size: NSSize,
         excerpt: bool,
+        text: bool,
         placement: &PopoverPlacement,
     ) {
         let padding = placement.padding;
-        let note = self.excerpt.intrinsicContentSize();
+        let note = fitting_label(&self.excerpt, f64::MAX);
         let show_note =
             excerpt && note.width <= size.width && note.height + padding < placement.room.height;
         self.excerpt.setHidden(!show_note);
@@ -367,12 +407,24 @@ impl HoverPreview {
         if let Some(screen) = placement.anchor.window().and_then(|w| w.screen()) {
             max_height = max_height.min(screen.visibleFrame().size.height * 0.7);
         }
-        let viewport = NSSize::new(size.width, size.height.min(max_height - footer));
-        document.setFrame(NSRect::new(NSPoint::ZERO, size));
+        let viewport = NSSize::new(size.width, size.height.min((max_height - footer).max(1.0)));
+        let scrolling = size.height > viewport.height;
+        self.scroll.setHasVerticalScroller(scrolling);
+        self.scroll.setAutohidesScrollers(!scrolling);
         self.scroll.setFrame(NSRect::new(
             NSPoint::new(padding, padding + footer),
             viewport,
         ));
+        let width = self.scroll.contentSize().width.max(1.0);
+        if width < size.width {
+            size.height = if text {
+                fitting_label(&self.text, width).height
+            } else {
+                (size.height * width / size.width).ceil()
+            };
+            size.width = width;
+        }
+        document.setFrame(NSRect::new(NSPoint::ZERO, size));
         self.scroll.setDocumentView(Some(document));
         self.popover.setContentSize(NSSize::new(
             viewport.width + 2.0 * padding,
@@ -390,4 +442,10 @@ impl HoverPreview {
         };
         document.scrollPoint(NSPoint::new(0.0, top.max(0.0)));
     }
+}
+
+fn fitting_label(label: &NSTextField, width: f64) -> NSSize {
+    label.setPreferredMaxLayoutWidth(width);
+    let fit = label.sizeThatFits(NSSize::new(width, f64::MAX));
+    NSSize::new(fit.width.ceil().min(width), fit.height.ceil())
 }

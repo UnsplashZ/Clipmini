@@ -14,6 +14,8 @@ mod clipboard;
 mod config;
 mod macos;
 mod paste;
+mod table;
+mod transform;
 mod ui;
 
 use app::App;
@@ -58,9 +60,9 @@ define_class!(
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
-            // The serialized writer commits transactionally. Dropping the
-            // application graph here does not clear the clipboard or history.
-            *self.ivars().app.borrow_mut() = None;
+            if let Some(app) = self.ivars().app.take() {
+                app.shutdown();
+            }
         }
     }
 );

@@ -4,7 +4,8 @@ use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::MainThreadOnly;
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSImage, NSMenu,
+    NSMenuItem, NSStatusBar, NSStatusItem,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSString};
 
@@ -45,6 +46,7 @@ pub struct StatusMenu {
     file_menu: Retained<NSMenu>,
     open_item: Retained<NSMenuItem>,
     pub pause_item: Retained<NSMenuItem>,
+    skip_item: Retained<NSMenuItem>,
 }
 
 impl StatusMenu {
@@ -88,6 +90,29 @@ impl StatusMenu {
             ns_string!(""),
             actions,
         );
+        let timed_pause = add_submenu(
+            &menu,
+            &NSString::from_str(strings.t("定时暂停", "Pause for")),
+            mtm,
+        );
+        timed_pause.setAutoenablesItems(false);
+        for (title, selector) in [
+            (strings.t("5 分钟", "5 Minutes"), objc2::sel!(pauseFive:)),
+            (
+                strings.t("15 分钟", "15 Minutes"),
+                objc2::sel!(pauseFifteen:),
+            ),
+            (strings.t("1 小时", "1 Hour"), objc2::sel!(pauseHour:)),
+        ] {
+            add_action(&timed_pause, title, selector, ns_string!(""), actions);
+        }
+        let skip_item = add_action(
+            &menu,
+            strings.t("跳过下一次复制", "Skip Next Copy"),
+            objc2::sel!(skipNext:),
+            ns_string!(""),
+            actions,
+        );
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_action(
             &menu,
@@ -104,9 +129,30 @@ impl StatusMenu {
             actions,
         );
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add_action(
+        let clear_menu = add_submenu(
             &menu,
-            strings.t("清空历史…", "Clear History…"),
+            &NSString::from_str(strings.t("清理历史", "Clear History")),
+            mtm,
+        );
+        clear_menu.setAutoenablesItems(false);
+        add_action(
+            &clear_menu,
+            strings.t("最近一小时…", "Last Hour…"),
+            objc2::sel!(clearHour:),
+            ns_string!(""),
+            actions,
+        );
+        add_action(
+            &clear_menu,
+            strings.t("今天…", "Today…"),
+            objc2::sel!(clearToday:),
+            ns_string!(""),
+            actions,
+        );
+        clear_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        add_action(
+            &clear_menu,
+            strings.t("清空全部历史…", "Clear All History…"),
             objc2::sel!(clearHistory:),
             ns_string!(""),
             actions,
@@ -158,6 +204,7 @@ impl StatusMenu {
             file_menu,
             open_item,
             pause_item,
+            skip_item,
         }
     }
 
@@ -183,5 +230,29 @@ impl StatusMenu {
     pub fn set_paused(&self, paused: bool, strings: Strings) {
         self.pause_item
             .setTitle(&NSString::from_str(strings.pause_menu(paused)));
+    }
+
+    pub fn set_pause_state(
+        &self,
+        paused: bool,
+        until: Option<&str>,
+        skip_next: bool,
+        strings: Strings,
+    ) {
+        if let Some(time) = until {
+            let title = if strings.zh() {
+                format!("立即恢复记录（已暂停至 {time}）")
+            } else {
+                format!("Resume Now (Paused until {time})")
+            };
+            self.pause_item.setTitle(&NSString::from_str(&title));
+        } else {
+            self.set_paused(paused, strings);
+        }
+        self.skip_item.setState(if skip_next {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
     }
 }

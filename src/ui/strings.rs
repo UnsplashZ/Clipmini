@@ -135,13 +135,6 @@ impl Strings {
         }
     }
 
-    pub fn panel_help(&self) -> &'static str {
-        self.t(
-            "空格 预览 · ⌘1–9、⌘0 / ↩ 粘贴 · ⌘⇧↩ 纯文本 · Esc 关闭",
-            "Space Preview · ⌘1–9, ⌘0 / ↩ Paste · ⌘⇧↩ Plain · Esc Close",
-        )
-    }
-
     pub fn empty_history(&self) -> &'static str {
         self.t("还没有复制记录", "No copies yet")
     }
@@ -332,6 +325,21 @@ impl Strings {
         self.t("排除并删除历史", "Exclude and Delete History")
     }
 
+    pub fn deleting_source(&self) -> &'static str {
+        self.t("正在删除该应用的历史…", "Deleting history for this app…")
+    }
+
+    pub fn exclude_result(&self, name: &str, deleted: bool) -> String {
+        match (self.zh, deleted) {
+            (true, true) => format!("已排除 {name} 并删除其历史。"),
+            (true, false) => format!("已排除 {name}，历史删除失败。请重新选择该应用重试。"),
+            (false, true) => format!("Excluded {name} and deleted its history."),
+            (false, false) => {
+                format!("Excluded {name}. Deletion failed. Select the app again to retry.")
+            }
+        }
+    }
+
     pub fn exclude_added(&self, name: &str) -> String {
         if self.zh {
             format!("已排除 {name}。")
@@ -504,8 +512,8 @@ impl Strings {
 
     pub fn search_help(&self) -> &'static str {
         self.t(
-            "输入关键词搜索，按 ⌘Y 预览选中的记录。",
-            "Type to search. Press ⌘Y to preview the selected item.",
+            "输入关键词搜索，按 Tab 确认开头的 @来源 或 #筛选条件。按 ⌘Y 预览选中项。",
+            "Type to search. Tab applies a leading @source or #filter. ⌘Y previews the selection.",
         )
     }
 

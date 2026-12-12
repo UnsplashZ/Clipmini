@@ -1,0 +1,338 @@
+use std::collections::VecDeque;
+use std::fmt;
+use std::ops::Range;
+
+use rusqlite::{params, Statement};
+
+use super::{entry_summary_from_row, History, REPRESENTATION_AAD};
+use crate::crypto;
+use crate::model::{
+    self, EntrySummary, UTI_NS_STRING_PBOARD_TYPE, UTI_PLAIN_TEXT, UTI_UTF16_EXTERNAL_PLAIN_TEXT,
+    UTI_UTF16_PLAIN_TEXT, UTI_UTF8_PLAIN_TEXT,
+};
+use crate::Result;
+
+const SEARCH_CANCEL_CHECK_CHARS: usize = 4_096;
+const SNIPPET_CONTEXT_CHARS: usize = 32;
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct SearchHit {
+    pub snippet: String,
+    /// UTF-8 byte range of the first match within `snippet`.
+    pub range: Range<usize>,
+    /// True when the snippet came from the stored application identifier.
+    pub source: bool,
+}
+
+impl fmt::Debug for SearchHit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SearchHit")
+            .field("snippet_len", &self.snippet.len())
+            .field("range", &self.range)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SearchResult {
+    pub summary: EntrySummary,
+    pub hit: Option<SearchHit>,
+}
+
+impl History {
+    /// Searches metadata and full plain-text representations newest first.
+    /// A canceled search returns `None`.
+    pub fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        is_current: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<EntrySummary>>> {
+        Ok(self
+            .search_hits(query, limit, |_| true, is_current)?
+            .map(|results| results.into_iter().map(|result| result.summary).collect()))
+    }
+
+    /// Filters summaries before matching and limiting the newest-first results.
+    /// An empty query returns included summaries with `hit: None`.
+    /// A canceled search discards all results.
+    pub fn search_hits(
+        &self,
+        query: &str,
+        limit: usize,
+        include: impl Fn(&EntrySummary) -> bool,
+        mut is_current: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<SearchResult>>> {
+        if !is_current() {
+            return Ok(None);
+        }
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+
+        let conn = self.reader()?;
+        let mut entries_stmt = conn.prepare(
+            "SELECT id, created_at, source_app, kind, mode,
+                    summary_header, summary, size_bytes, has_text
+             FROM entries WHERE created_at >= ?1 ORDER BY id DESC",
+        )?;
+        let mut text_search = if query.is_empty() {
+            None
+        } else {
+            Some((
+                SearchMatcher::new(query),
+                conn.prepare(
+                    "SELECT uti, header, data FROM representations
+                     WHERE entry_id = ?1 AND uti IN (?2, ?3, ?4, ?5, ?6)
+                     ORDER BY ord",
+                )?,
+            ))
+        };
+        let mut entries = entries_stmt.query([self.cutoff()])?;
+        let mut results = Vec::new();
+
+        while let Some(row) = entries.next()? {
+            if !is_current() {
+                return Ok(None);
+            }
+            let summary = entry_summary_from_row(row, &self.key)?;
+            if !include(&summary) {
+                continue;
+            }
+            if !is_current() {
+                return Ok(None);
+            }
+
+            let hit = if let Some((matcher, representations)) = &mut text_search {
+                match self.entry_hit(&summary, representations, matcher, &mut is_current)? {
+                    Some(Some(hit)) => Some(hit),
+                    Some(None) => continue,
+                    None => return Ok(None),
+                }
+            } else {
+                None
+            };
+            results.push(SearchResult { summary, hit });
+            if results.len() == limit {
+                break;
+            }
+        }
+
+        Ok(is_current().then_some(results))
+    }
+
+    fn entry_hit(
+        &self,
+        summary: &EntrySummary,
+        representations: &mut Statement<'_>,
+        matcher: &mut SearchMatcher,
+        is_current: &mut impl FnMut() -> bool,
+    ) -> Result<Option<Option<SearchHit>>> {
+        let Some(summary_hit) = matcher.find(summary.summary.chars(), false, is_current) else {
+            return Ok(None);
+        };
+        if let Some(hit) = &summary_hit {
+            let may_be_truncated = hit.snippet[hit.range.end..].chars().count()
+                < SNIPPET_CONTEXT_CHARS
+                && summary.summary.chars().count() == model::constants::SUMMARY_MAX_CHARS;
+            if !may_be_truncated {
+                return Ok(Some(summary_hit));
+            }
+        }
+
+        if summary.has_text {
+            let mut rows = representations.query(params![
+                summary.id,
+                UTI_UTF8_PLAIN_TEXT,
+                UTI_UTF16_PLAIN_TEXT,
+                UTI_UTF16_EXTERNAL_PLAIN_TEXT,
+                UTI_PLAIN_TEXT,
+                UTI_NS_STRING_PBOARD_TYPE,
+            ])?;
+            while let Some(row) = rows.next()? {
+                if !is_current() {
+                    return Ok(None);
+                }
+                let uti: String = row.get(0)?;
+                let header: Vec<u8> = row.get(1)?;
+                let data: Vec<u8> = row.get(2)?;
+                let plaintext = crypto::open(&self.key, REPRESENTATION_AAD, &header, data);
+                if !is_current() {
+                    return Ok(None);
+                }
+                let hit = matcher.find_in_representation(&plaintext?, &uti, is_current);
+                if !matches!(hit, Some(None)) {
+                    return Ok(hit);
+                }
+            }
+        }
+
+        if summary_hit.is_some() {
+            return Ok(Some(summary_hit));
+        }
+
+        Ok(match summary.source_app.as_deref() {
+            Some(source) => matcher.find(source.chars(), true, is_current),
+            None => Some(None),
+        })
+    }
+}
+
+struct SearchMatcher {
+    needle: Vec<char>,
+    failure: Vec<usize>,
+    recent: VecDeque<char>,
+}
+
+impl SearchMatcher {
+    fn new(query: &str) -> Self {
+        let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+        let mut failure = vec![0; needle.len()];
+        let mut matched = 0;
+        for index in 1..needle.len() {
+            while matched > 0 && needle[index] != needle[matched] {
+                matched = failure[matched - 1];
+            }
+            if needle[index] == needle[matched] {
+                matched += 1;
+            }
+            failure[index] = matched;
+        }
+        let recent = VecDeque::with_capacity(needle.len() + SNIPPET_CONTEXT_CHARS);
+        Self {
+            needle,
+            failure,
+            recent,
+        }
+    }
+
+    fn find_in_representation(
+        &mut self,
+        data: &[u8],
+        uti: &str,
+        is_current: &mut impl FnMut() -> bool,
+    ) -> Option<Option<SearchHit>> {
+        if let Some(default_big_endian) = model::utf16_default_big_endian(uti) {
+            let (body, big_endian) = model::utf16_byte_order(data, default_big_endian);
+            let pairs = body.chunks_exact(2);
+            let trailing = (!pairs.remainder().is_empty()).then_some(char::REPLACEMENT_CHARACTER);
+            let units = pairs.map(|pair| {
+                if big_endian {
+                    u16::from_be_bytes([pair[0], pair[1]])
+                } else {
+                    u16::from_le_bytes([pair[0], pair[1]])
+                }
+            });
+            let chars = char::decode_utf16(units)
+                .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .chain(trailing);
+            self.find(chars, false, is_current)
+        } else {
+            let body = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+            let chars = body.utf8_chunks().flat_map(|chunk| {
+                chunk
+                    .valid()
+                    .chars()
+                    .chain((!chunk.invalid().is_empty()).then_some(char::REPLACEMENT_CHARACTER))
+            });
+            self.find(chars, false, is_current)
+        }
+    }
+
+    fn find(
+        &mut self,
+        mut chars: impl Iterator<Item = char>,
+        source: bool,
+        is_current: &mut impl FnMut() -> bool,
+    ) -> Option<Option<SearchHit>> {
+        self.recent.clear();
+        let mut matched = 0;
+        for (index, original) in chars.by_ref().enumerate() {
+            if index.is_multiple_of(SEARCH_CANCEL_CHECK_CHARS) && !is_current() {
+                return None;
+            }
+            if self.recent.len() == self.needle.len() + SNIPPET_CONTEXT_CHARS {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(original);
+            for (index, lowercase) in original.to_lowercase().enumerate() {
+                while matched > 0 && self.needle[matched] != lowercase {
+                    matched = self.failure[matched - 1];
+                }
+                if self.needle[matched] == lowercase {
+                    matched += 1;
+                }
+                if matched == self.needle.len() {
+                    return Some(Some(self.snippet(index + 1, chars, source)));
+                }
+            }
+        }
+        Some(None)
+    }
+
+    fn snippet(
+        &self,
+        lowercase_chars_in_last: usize,
+        after: impl Iterator<Item = char>,
+        source: bool,
+    ) -> SearchHit {
+        let mut before_last = self.needle.len().saturating_sub(lowercase_chars_in_last);
+        let mut match_start = self.recent.len() - 1;
+        for &original in self.recent.iter().rev().skip(1) {
+            if before_last == 0 {
+                break;
+            }
+            before_last = before_last.saturating_sub(original.to_lowercase().count());
+            match_start -= 1;
+        }
+
+        let context_start = match_start.saturating_sub(SNIPPET_CONTEXT_CHARS);
+        let mut recent = self.recent.iter().skip(context_start);
+        let mut snippet: String = recent.by_ref().take(match_start - context_start).collect();
+        let start = snippet.len();
+        snippet.extend(recent);
+        let end = snippet.len();
+        snippet.extend(after.take(SNIPPET_CONTEXT_CHARS));
+        SearchHit {
+            snippet,
+            range: start..end,
+            source,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{decode_plain_text, Representation};
+
+    #[test]
+    fn malformed_payloads_have_the_same_text_as_preview() {
+        let representations = [
+            (UTI_UTF8_PLAIN_TEXT, b"\xef\xbb\xbfA\xe2\x82Z\xff".to_vec()),
+            (
+                UTI_UTF16_EXTERNAL_PLAIN_TEXT,
+                vec![0xff, 0xfe, b'A', 0, 0, 0xd8, b'Z', 0, 0xff],
+            ),
+        ];
+        for (uti, data) in representations {
+            let text = decode_plain_text(Representation {
+                uti: uti.to_owned(),
+                data: data.clone(),
+            });
+            let query = "\u{fffd}z\u{fffd}";
+            let hit = SearchMatcher::new(query)
+                .find_in_representation(&data, uti, &mut || true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(hit.snippet, text);
+            assert_eq!(
+                hit.snippet.get(hit.range.clone()),
+                Some("\u{fffd}Z\u{fffd}")
+            );
+            assert!(!format!("{hit:?}").contains(&text));
+        }
+    }
+}

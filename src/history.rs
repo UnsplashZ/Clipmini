@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -19,12 +20,14 @@ use rusqlite::{
 use crate::crypto;
 use crate::model::{
     self, constants, Capture, EntryKind, EntrySummary, Representation, Retention, SaveMode,
-    UTI_NS_STRING_PBOARD_TYPE, UTI_PLAIN_TEXT, UTI_UTF16_EXTERNAL_PLAIN_TEXT, UTI_UTF16_PLAIN_TEXT,
-    UTI_UTF8_PLAIN_TEXT,
 };
 use crate::{Error, Result};
 
-pub const SCHEMA_VERSION: i64 = 1;
+mod search;
+
+pub use search::{SearchHit, SearchResult};
+
+pub const SCHEMA_VERSION: i64 = 2;
 
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const MILLIS_PER_DAY: i64 = 86_400_000;
@@ -32,7 +35,6 @@ const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 
 const SUMMARY_AAD: &[u8] = b"clipmini/entry-summary/v1";
 const REPRESENTATION_AAD: &[u8] = b"clipmini/representation/v1";
-const SEARCH_CANCEL_CHECK_CHARS: usize = 4_096;
 
 const ENTRY_COLUMNS: &[&str] = &[
     "id",
@@ -47,9 +49,9 @@ const ENTRY_COLUMNS: &[&str] = &[
 ];
 const REPRESENTATION_COLUMNS: &[&str] = &["entry_id", "ord", "uti", "header", "data"];
 
-const SCHEMA_SQL: &str = "\
+const ENTRIES_SQL: &str = "\
 CREATE TABLE entries (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at INTEGER NOT NULL,
     kind INTEGER NOT NULL,
     source_app TEXT,
@@ -58,7 +60,8 @@ CREATE TABLE entries (
     summary BLOB NOT NULL,
     size_bytes INTEGER NOT NULL,
     has_text INTEGER NOT NULL
-);
+);";
+const REPRESENTATIONS_SQL: &str = "\
 CREATE TABLE representations (
     entry_id INTEGER NOT NULL,
     ord INTEGER NOT NULL,
@@ -69,10 +72,18 @@ CREATE TABLE representations (
 );
 ";
 
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryUsage {
+    pub entries: usize,
+    pub bytes: u64,
+    pub next_expiration: Option<i64>,
+}
+
 pub struct History {
     path: PathBuf,
     key: [u8; 32],
     writer: Mutex<Connection>,
+    max_age_days: AtomicU32,
 }
 
 impl std::fmt::Debug for History {
@@ -102,9 +113,12 @@ impl History {
         if version == 0 {
             ensure_empty_database(&writer)?;
             init_schema(&mut writer)?;
-        } else if version == SCHEMA_VERSION {
-            validate_schema(&writer)?;
+        } else if version == 1 || version == SCHEMA_VERSION {
+            validate_schema(&writer, version)?;
             verify_key(&writer, &key)?;
+            if version == 1 {
+                migrate_entries(&mut writer)?;
+            }
         } else {
             return Err(Error::UnsupportedSchemaVersion { found: version });
         }
@@ -115,6 +129,7 @@ impl History {
             path: path.to_path_buf(),
             key,
             writer: Mutex::new(writer),
+            max_age_days: AtomicU32::new(Retention::default().max_age_days),
         })
     }
 
@@ -180,6 +195,8 @@ impl History {
                 return Ok(None);
             }
             tx.commit()?;
+            self.max_age_days
+                .store(retention.max_age_days, Ordering::Relaxed);
             return Ok(None);
         }
 
@@ -233,8 +250,17 @@ impl History {
             return Ok(None);
         }
         tx.commit()?;
+        self.max_age_days
+            .store(retention.max_age_days, Ordering::Relaxed);
 
         Ok(if retained { Some(id) } else { None })
+    }
+
+    fn cutoff(&self) -> i64 {
+        age_cutoff(
+            model::now_millis(),
+            self.max_age_days.load(Ordering::Relaxed),
+        )
     }
 
     /// Newest-first metadata, decrypting only the bounded summary column.
@@ -250,9 +276,9 @@ impl History {
         let mut stmt = conn.prepare(
             "SELECT id, created_at, source_app, kind, mode,
                     summary_header, summary, size_bytes, has_text
-             FROM entries ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+             FROM entries WHERE created_at >= ?3 ORDER BY id DESC LIMIT ?1 OFFSET ?2",
         )?;
-        let mut rows = stmt.query(params![limit, offset])?;
+        let mut rows = stmt.query(params![limit, offset, self.cutoff()])?;
 
         let mut summaries = Vec::new();
         while let Some(row) = rows.next()? {
@@ -263,123 +289,20 @@ impl History {
 
     /// Returns whether an entry is still present without decrypting its body.
     pub fn exists(&self, id: i64) -> Result<bool> {
-        let conn = self.reader()?;
-        let found = conn
-            .query_row("SELECT 1 FROM entries WHERE id = ?1", params![id], |_row| {
-                Ok(())
-            })
-            .optional()?;
-        Ok(found.is_some())
+        self.contains_all(&[id])
     }
 
-    /// Searches metadata and full plain-text representations.
-    ///
-    /// Entries are visited newest first; only `limit` completed matches are
-    /// returned. `None` means the supplied cancellation check went false.
-    /// Bodies are decrypted and scanned one at a time; results never carry
-    /// payloads.
-    pub fn search(
-        &self,
-        query: &str,
-        limit: usize,
-        mut is_current: impl FnMut() -> bool,
-    ) -> Result<Option<Vec<EntrySummary>>> {
-        if !is_current() {
-            return Ok(None);
-        }
-        if limit == 0 {
-            return Ok(Some(Vec::new()));
-        }
-        if query.is_empty() {
-            let rows = self.summaries(limit, 0)?;
-            return Ok(if is_current() { Some(rows) } else { None });
-        }
-
-        let mut matcher = SearchMatcher::new(query);
-        let conn = self.reader()?;
-        if !is_current() {
-            return Ok(None);
-        }
-
-        let mut entries_stmt = conn.prepare(
-            "SELECT id, created_at, source_app, kind, mode,
-                    summary_header, summary, size_bytes, has_text
-             FROM entries ORDER BY id DESC",
-        )?;
-        let mut representations_stmt = conn.prepare(
-            "SELECT uti, header, data FROM representations
-             WHERE entry_id = ?1 AND uti IN (?2, ?3, ?4, ?5, ?6)
-             ORDER BY ord",
-        )?;
-        let mut entries = entries_stmt.query([])?;
-        let mut results = Vec::new();
-
-        while let Some(row) = entries.next()? {
-            if !is_current() {
-                return Ok(None);
-            }
-            let summary = entry_summary_from_row(row, &self.key)?;
-            if !is_current() {
-                return Ok(None);
-            }
-
-            let matched = match metadata_matches(&summary, &mut matcher, &mut is_current) {
-                Some(matched) => matched,
-                None => return Ok(None),
-            };
-            let matched = if matched {
-                true
-            } else if summary.has_text {
-                let mut representations = representations_stmt.query(params![
-                    summary.id,
-                    UTI_UTF8_PLAIN_TEXT,
-                    UTI_UTF16_PLAIN_TEXT,
-                    UTI_UTF16_EXTERNAL_PLAIN_TEXT,
-                    UTI_PLAIN_TEXT,
-                    UTI_NS_STRING_PBOARD_TYPE,
-                ])?;
-                let mut found = false;
-                while let Some(row) = representations.next()? {
-                    if !is_current() {
-                        return Ok(None);
-                    }
-                    let uti: String = row.get(0)?;
-                    let header: Vec<u8> = row.get(1)?;
-                    let data: Vec<u8> = row.get(2)?;
-                    let data = crypto::open(&self.key, REPRESENTATION_AAD, &header, data);
-                    if !is_current() {
-                        return Ok(None);
-                    }
-                    let data = data?;
-                    match representation_matches(&data, &uti, &mut matcher, &mut is_current) {
-                        Some(true) => {
-                            found = true;
-                            break;
-                        }
-                        Some(false) => {}
-                        None => return Ok(None),
-                    }
-                }
-                found
-            } else {
-                false
-            };
-
-            if matched {
-                if !is_current() {
-                    return Ok(None);
-                }
-                results.push(summary);
-                if results.len() >= limit {
-                    break;
-                }
+    pub fn contains_all(&self, ids: &[i64]) -> Result<bool> {
+        let mut conn = self.reader()?;
+        let tx = conn.transaction()?;
+        let cutoff = self.cutoff();
+        let mut stmt = tx.prepare("SELECT 1 FROM entries WHERE id = ?1 AND created_at >= ?2")?;
+        for id in ids {
+            if !stmt.exists(params![id, cutoff])? {
+                return Ok(false);
             }
         }
-
-        if !is_current() {
-            return Ok(None);
-        }
-        Ok(Some(results))
+        Ok(true)
     }
 
     /// Loads and decrypts a complete capture.
@@ -391,8 +314,8 @@ impl History {
         let tx = conn.transaction()?;
         let entry: Option<(i64, Option<String>, i64)> = tx
             .query_row(
-                "SELECT created_at, source_app, mode FROM entries WHERE id = ?1",
-                params![id],
+                "SELECT created_at, source_app, mode FROM entries WHERE id = ?1 AND created_at >= ?2",
+                params![id, self.cutoff()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
@@ -434,11 +357,33 @@ impl History {
     }
 
     pub fn delete(&self, id: i64) -> Result<()> {
+        self.delete_ids(&[id], i64::MIN, i64::MAX).map(|_| ())
+    }
+
+    /// Deletes confirmed entries whose current copy time is in `[start, end]`.
+    /// Returns the IDs deleted in the transaction, in input order.
+    pub fn delete_ids(&self, ids: &[i64], start: i64, end: i64) -> Result<Vec<i64>> {
+        if ids.is_empty() || start > end {
+            return Ok(Vec::new());
+        }
+
         let mut writer = self.lock_writer()?;
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        delete_entry(&tx, id)?;
+        let mut deleted = Vec::new();
+        {
+            let mut delete_entry =
+                tx.prepare("DELETE FROM entries WHERE id = ?1 AND created_at BETWEEN ?2 AND ?3")?;
+            let mut delete_representations =
+                tx.prepare("DELETE FROM representations WHERE entry_id = ?1")?;
+            for &id in ids {
+                if delete_entry.execute(params![id, start, end])? != 0 {
+                    delete_representations.execute([id])?;
+                    deleted.push(id);
+                }
+            }
+        }
         tx.commit()?;
-        Ok(())
+        Ok(deleted)
     }
 
     pub fn clear(&self) -> Result<()> {
@@ -451,6 +396,8 @@ impl History {
 
     pub fn prune(&self, retention: &Retention) -> Result<()> {
         let mut writer = self.lock_writer()?;
+        self.max_age_days
+            .store(retention.max_age_days, Ordering::Relaxed);
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         prune_tx(&tx, retention, model::now_millis())?;
         tx.commit()?;
@@ -474,15 +421,26 @@ impl History {
     }
 
     pub fn usage(&self) -> Result<(usize, u64)> {
+        self.usage_and_expiration()
+            .map(|usage| (usage.entries, usage.bytes))
+    }
+
+    pub fn usage_and_expiration(&self) -> Result<HistoryUsage> {
         let conn = self.reader()?;
-        let (count, bytes): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM entries",
+        let (count, bytes, oldest): (i64, i64, Option<i64>) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0), MIN(created_at) FROM entries",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         let count = usize::try_from(count).map_err(|_| Error::Corrupt("negative entry count"))?;
         let bytes = u64::try_from(bytes).map_err(|_| Error::Corrupt("negative history size"))?;
-        Ok((count, bytes))
+        let max_age = age_millis(self.max_age_days.load(Ordering::Relaxed));
+        Ok(HistoryUsage {
+            entries: count,
+            bytes,
+            next_expiration: oldest
+                .map(|created| created.saturating_add(max_age).saturating_add(1)),
+        })
     }
 
     fn lock_writer(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -534,7 +492,7 @@ fn inspect_existing_file(path: &Path) -> Result<()> {
             let version = i64::from(u32::from_be_bytes([
                 header[60], header[61], header[62], header[63],
             ]));
-            if version != SCHEMA_VERSION && version != 0 {
+            if version > SCHEMA_VERSION {
                 return Err(Error::UnsupportedSchemaVersion { found: version });
             }
             Ok(())
@@ -558,13 +516,34 @@ fn ensure_empty_database(conn: &Connection) -> Result<()> {
 
 fn init_schema(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction()?;
-    tx.execute_batch(SCHEMA_SQL)?;
+    tx.execute_batch(ENTRIES_SQL)?;
+    tx.execute_batch(REPRESENTATIONS_SQL)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
 }
 
-fn validate_schema(conn: &Connection) -> Result<()> {
+fn migrate_entries(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    if version != 1 {
+        return Err(Error::UnsupportedSchemaVersion { found: version });
+    }
+    tx.execute_batch("ALTER TABLE entries RENAME TO old_entries;")?;
+    tx.execute_batch(ENTRIES_SQL)?;
+    tx.execute_batch(
+        "INSERT INTO entries SELECT * FROM old_entries;
+         DROP TABLE old_entries;",
+    )?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn validate_schema(conn: &Connection, version: i64) -> Result<()> {
     let objects: Vec<(String, String)> = {
         let mut stmt = conn.prepare(
             "SELECT type, name FROM sqlite_schema
@@ -576,11 +555,14 @@ fn validate_schema(conn: &Connection) -> Result<()> {
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    if objects.len() != 2
-        || objects[0].0 != "table"
-        || objects[0].1 != "entries"
-        || objects[1].0 != "table"
-        || objects[1].1 != "representations"
+    let mut tables = vec!["entries", "representations"];
+    if version == SCHEMA_VERSION {
+        tables.push("sqlite_sequence");
+    }
+    if !objects
+        .iter()
+        .map(|(kind, name)| (kind.as_str(), name.as_str()))
+        .eq(tables.into_iter().map(|name| ("table", name)))
     {
         return Err(Error::Corrupt("unexpected database schema"));
     }
@@ -676,138 +658,12 @@ fn entry_summary_from_row(row: &Row<'_>, key: &[u8; 32]) -> Result<EntrySummary>
     })
 }
 
-struct SearchMatcher {
-    needle: Vec<char>,
-    failure: Vec<usize>,
-    state: usize,
-}
-
-impl SearchMatcher {
-    fn new(query: &str) -> Self {
-        let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-        let mut failure = vec![0usize; needle.len()];
-        let mut matched = 0usize;
-        for index in 1..needle.len() {
-            while matched > 0 && needle[index] != needle[matched] {
-                matched = failure[matched - 1];
-            }
-            if needle[index] == needle[matched] {
-                matched += 1;
-            }
-            failure[index] = matched;
-        }
-        Self {
-            needle,
-            failure,
-            state: 0,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.state = 0;
-    }
-
-    fn push(&mut self, ch: char) -> bool {
-        for lower in ch.to_lowercase() {
-            if self.push_lowercase(lower) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn push_lowercase(&mut self, ch: char) -> bool {
-        while self.state > 0 && self.needle[self.state] != ch {
-            self.state = self.failure[self.state - 1];
-        }
-        if self.needle[self.state] == ch {
-            self.state += 1;
-        }
-        if self.state == self.needle.len() {
-            self.state = self.failure[self.state - 1];
-            true
-        } else {
-            false
-        }
-    }
-}
-
-fn scan_chars<I, F>(chars: I, matcher: &mut SearchMatcher, is_current: &mut F) -> Option<bool>
-where
-    I: Iterator<Item = char>,
-    F: FnMut() -> bool,
-{
-    let mut since_check = 0usize;
-    for ch in chars {
-        if matcher.push(ch) {
-            return Some(true);
-        }
-        since_check += 1;
-        if since_check >= SEARCH_CANCEL_CHECK_CHARS {
-            since_check = 0;
-            if !is_current() {
-                return None;
-            }
-        }
-    }
-    Some(false)
-}
-
-fn metadata_matches<F>(
-    summary: &EntrySummary,
-    matcher: &mut SearchMatcher,
-    is_current: &mut F,
-) -> Option<bool>
-where
-    F: FnMut() -> bool,
-{
-    matcher.reset();
-    if scan_chars(summary.summary.chars(), matcher, is_current)? {
-        return Some(true);
-    }
-    if let Some(source_app) = summary.source_app.as_deref() {
-        matcher.reset();
-        if scan_chars(source_app.chars(), matcher, is_current)? {
-            return Some(true);
-        }
-    }
-    Some(false)
-}
-
-fn representation_matches<F>(
-    data: &[u8],
-    uti: &str,
-    matcher: &mut SearchMatcher,
-    is_current: &mut F,
-) -> Option<bool>
-where
-    F: FnMut() -> bool,
-{
-    matcher.reset();
-    if let Some(default_big_endian) = model::utf16_default_big_endian(uti) {
-        let (body, big_endian) = model::utf16_byte_order(data, default_big_endian);
-        let units = body.chunks_exact(2).map(|pair| {
-            if big_endian {
-                u16::from_be_bytes([pair[0], pair[1]])
-            } else {
-                u16::from_le_bytes([pair[0], pair[1]])
-            }
-        });
-        let chars =
-            char::decode_utf16(units).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER));
-        scan_chars(chars, matcher, is_current)
-    } else {
-        let text = match std::str::from_utf8(data) {
-            Ok(text) => text,
-            Err(error) => std::str::from_utf8(&data[..error.valid_up_to()]).unwrap_or(""),
-        };
-        scan_chars(text.chars(), matcher, is_current)
-    }
+fn age_millis(days: u32) -> i64 {
+    i64::from(days).saturating_mul(MILLIS_PER_DAY)
 }
 
 fn age_cutoff(now_ms: i64, max_age_days: u32) -> i64 {
-    let age_ms = i64::from(max_age_days).saturating_mul(MILLIS_PER_DAY);
-    now_ms.saturating_sub(age_ms)
+    now_ms.saturating_sub(age_millis(max_age_days))
 }
 
 fn latest_duplicate(
@@ -896,12 +752,14 @@ fn entry_exists(tx: &Transaction<'_>, id: i64) -> Result<bool> {
     Ok(exists.is_some())
 }
 
-fn delete_entry(tx: &Transaction<'_>, id: i64) -> Result<()> {
-    tx.execute(
-        "DELETE FROM representations WHERE entry_id = ?1",
-        params![id],
-    )?;
-    tx.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
+fn delete_entries(tx: &Transaction<'_>, ids: impl Iterator<Item = i64>) -> Result<()> {
+    let mut delete_representations =
+        tx.prepare("DELETE FROM representations WHERE entry_id = ?1")?;
+    let mut delete_entry = tx.prepare("DELETE FROM entries WHERE id = ?1")?;
+    for id in ids {
+        delete_representations.execute([id])?;
+        delete_entry.execute([id])?;
+    }
     Ok(())
 }
 
@@ -971,10 +829,7 @@ fn prune_tx(tx: &Transaction<'_>, retention: &Retention, now_ms: i64) -> Result<
         }
     }
 
-    for (id, _) in &entries[keep_count..] {
-        delete_entry(tx, *id)?;
-    }
-    Ok(())
+    delete_entries(tx, entries[keep_count..].iter().map(|&(id, _)| id))
 }
 
 #[cfg(test)]
@@ -1799,22 +1654,143 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_preserves_encrypted_history_and_never_reuses_deleted_ids() {
+        let db = TempDb::new();
+        let legacy = db.raw();
+        legacy
+            .execute_batch(&ENTRIES_SQL.replace(" AUTOINCREMENT", ""))
+            .unwrap();
+        legacy.execute_batch(REPRESENTATIONS_SQL).unwrap();
+        legacy.pragma_update(None, "user_version", 1).unwrap();
+        let policy = Retention::default();
+        let history = History {
+            path: db.path.clone(),
+            key: [0x5A; 32],
+            writer: Mutex::new(legacy),
+            max_age_days: AtomicU32::new(policy.max_age_days),
+        };
+        let save = |store: &History| {
+            store
+                .save(
+                    capture(
+                        model::now_millis(),
+                        None,
+                        SaveMode::TextOnly,
+                        vec![rep(UTI_UTF8_PLAIN_TEXT, b"original".to_vec())],
+                    ),
+                    &policy,
+                    0,
+                    &Default::default(),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let original = save(&history);
+        drop(history);
+        assert!(matches!(
+            History::open(&db.path, [0; 32]),
+            Err(Error::Decryption)
+        ));
+        let mut limited = db.raw();
+        let pages: i64 = limited
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        limited
+            .pragma_update(None, "max_page_count", pages)
+            .unwrap();
+        assert!(matches!(
+            migrate_entries(&mut limited),
+            Err(Error::Sqlite(error)) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
+        ));
+        validate_schema(&limited, 1).unwrap();
+        assert_eq!(
+            limited
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        drop(limited);
+        let history = db.open();
+        let restored = history.load(original).unwrap().unwrap();
+        assert_eq!(restored.representations[0].data, b"original");
+        history.delete(original).unwrap();
+        let replacement = save(&history);
+        assert!(replacement > original);
+        history.clear().unwrap();
+        drop(history);
+        let history = db.open();
+        assert!(save(&history) > replacement);
+        assert!(history.load(original).unwrap().is_none());
+        assert!(history.load(replacement).unwrap().is_none());
+    }
+
+    #[test]
+    fn expired_entries_are_unreadable_before_cleanup() {
+        let db = TempDb::new();
+        let history = db.open();
+        let policy = Retention::default();
+        let created = model::now_millis();
+        let id = history
+            .save(
+                capture(
+                    created,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, b"expired".to_vec())],
+                ),
+                &policy,
+                0,
+                &Default::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let lifetime = age_millis(policy.max_age_days);
+        assert_eq!(
+            history.usage_and_expiration().unwrap().next_expiration,
+            Some(created + lifetime + 1)
+        );
+        db.raw()
+            .execute(
+                "UPDATE entries SET created_at = ?1",
+                [created - lifetime - 1],
+            )
+            .unwrap();
+        assert!(history.summaries(1, 0).unwrap().is_empty());
+        assert!(history
+            .search("expired", 1, || true)
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        assert!(!history.exists(id).unwrap());
+        assert!(history.load(id).unwrap().is_none());
+        assert_eq!(history.usage().unwrap().0, 1);
+        history.prune(&policy).unwrap();
+        assert_eq!(history.usage().unwrap(), (0, 0));
+        assert!(history
+            .usage_and_expiration()
+            .unwrap()
+            .next_expiration
+            .is_none());
+    }
+
+    #[test]
     fn refuses_foreign_and_future_databases_without_writing() {
         let future = TempDb::new();
         {
             let conn = Connection::open(&future.path).expect("open raw");
             conn.execute_batch(
                 "CREATE TABLE foreign_data (value TEXT NOT NULL);
-                 INSERT INTO foreign_data VALUES ('keep');
-                 PRAGMA user_version = 2;",
+                 INSERT INTO foreign_data VALUES ('keep');",
             )
             .expect("create future database");
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
         }
         let before = fs::read(&future.path).expect("read future db");
         let error = History::open(&future.path, [0x5A; 32]).expect_err("future refused");
         assert!(matches!(
             error,
-            Error::UnsupportedSchemaVersion { found: 2 }
+            Error::UnsupportedSchemaVersion { found } if found == SCHEMA_VERSION + 1
         ));
         assert_eq!(fs::read(&future.path).expect("read future db"), before);
         {
@@ -2180,5 +2156,351 @@ mod tests {
             history.search("", 10, || false).expect("empty search"),
             None
         );
+    }
+
+    fn save_search_text(history: &History, source: Option<&str>, text: &str) -> i64 {
+        history
+            .save(
+                capture(
+                    model::now_millis(),
+                    source,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, text.as_bytes().to_vec())],
+                ),
+                &Retention::default(),
+                0,
+                &Default::default(),
+            )
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn search_hits_filters_before_matching_and_limiting() {
+        let db = TempDb::new();
+        let history = db.open();
+        let older = save_search_text(&history, Some("included"), "first match");
+        let middle = save_search_text(&history, Some("included"), "unrelated");
+        let excluded = save_search_text(
+            &history,
+            Some("excluded"),
+            &format!("{}match", "x".repeat(1024)),
+        );
+        db.raw()
+            .execute(
+                "UPDATE representations SET data = X'00' WHERE entry_id = ?1",
+                [excluded],
+            )
+            .unwrap();
+        let include = |summary: &EntrySummary| summary.source_app.as_deref() == Some("included");
+
+        let results = history
+            .search_hits("match", 1, include, || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].summary.id, older);
+        assert!(results[0].hit.is_some());
+
+        db.raw()
+            .execute(
+                "UPDATE representations SET data = X'00' WHERE entry_id = ?1",
+                [middle],
+            )
+            .unwrap();
+        let results = history
+            .search_hits("", 2, include, || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result.summary.id)
+                .collect::<Vec<_>>(),
+            [middle, older]
+        );
+        assert!(results.iter().all(|result| result.hit.is_none()));
+        let limited = history
+            .search_hits("", 1, include, || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(limited, results[..1]);
+        assert!(history
+            .search_hits(
+                "",
+                0,
+                |_| panic!("zero limit should skip the filter"),
+                || true
+            )
+            .unwrap()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn search_hits_keeps_context_past_the_end_of_the_summary() {
+        let db = TempDb::new();
+        let history = db.open();
+        let prefix = "前".repeat(constants::SUMMARY_MAX_CHARS - 2);
+        let id = save_search_text(&history, None, &format!("{prefix}命中后文"));
+
+        let mut results = history
+            .search_hits("命中", 1, |_| true, || true)
+            .unwrap()
+            .unwrap();
+        let result = results.pop().unwrap();
+        assert_eq!(result.summary.id, id);
+        assert!(result.summary.summary.ends_with("命中"));
+        let hit = result.hit.unwrap();
+        assert!(hit.snippet.ends_with("命中后文"));
+        assert_eq!(hit.snippet.get(hit.range), Some("命中"));
+    }
+
+    #[test]
+    fn search_hits_returns_original_utf8_snippets_for_utf8_and_utf16() {
+        let db = TempDb::new();
+        let history = db.open();
+        let matched = "😀Cafe\u{301}\nTAIL";
+        let prefix = "前".repeat(4094);
+        let suffix = "后".repeat(64);
+        let text = format!("{prefix}{matched}{suffix}{matched}");
+        let utf8_id = save_search_text(&history, None, &text);
+        let mut utf16_data = vec![0xff, 0xfe];
+        for unit in text.encode_utf16() {
+            utf16_data.extend_from_slice(&unit.to_le_bytes());
+        }
+        let utf16_id = history
+            .save(
+                capture(
+                    model::now_millis(),
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF16_EXTERNAL_PLAIN_TEXT, utf16_data)],
+                ),
+                &Retention::default(),
+                0,
+                &Default::default(),
+            )
+            .unwrap()
+            .unwrap();
+
+        let results = history
+            .search_hits("😀cafe\u{301}\ntail", 2, |_| true, || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|result| result.summary.id)
+                .collect::<Vec<_>>(),
+            [utf16_id, utf8_id]
+        );
+        for result in results {
+            assert!(!result.summary.summary.contains(matched));
+            let hit = result.hit.unwrap();
+            assert!(!hit.source);
+            assert_eq!(
+                hit.snippet,
+                format!("{}{matched}{}", "前".repeat(32), "后".repeat(32))
+            );
+            assert_eq!(hit.range, 96..96 + matched.len());
+            assert_eq!(hit.snippet.get(hit.range), Some(matched));
+        }
+    }
+
+    #[test]
+    fn search_hits_prefers_body_and_highlights_the_original_source_or_text() {
+        let db = TempDb::new();
+        let history = db.open();
+        let source = "com.example.Notes";
+        let source_only = save_search_text(&history, Some(source), "unrelated");
+        let body = save_search_text(&history, Some(source), &format!("{}NOTES", "x".repeat(600)));
+        let expanded = save_search_text(&history, None, "left İ right");
+
+        let results = history
+            .search_hits("notes", 10, |_| true, || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].summary.id, body);
+        let hit = results[0].hit.as_ref().unwrap();
+        assert!(!hit.source);
+        assert_eq!(hit.snippet.get(hit.range.clone()), Some("NOTES"));
+        assert_eq!(results[1].summary.id, source_only);
+        let hit = results[1].hit.as_ref().unwrap();
+        assert!(hit.source);
+        assert_eq!(hit.snippet, source);
+        assert_eq!(hit.snippet.get(hit.range.clone()), Some("Notes"));
+
+        let results = history
+            .search_hits("\u{307}", 1, |summary| summary.id == expanded, || true)
+            .unwrap()
+            .unwrap();
+        let hit = results[0].hit.as_ref().unwrap();
+        assert_eq!(hit.snippet.get(hit.range.clone()), Some("İ"));
+    }
+
+    #[test]
+    fn search_hits_cancels_a_long_utf16_scan_and_discards_earlier_matches() {
+        let db = TempDb::new();
+        let history = db.open();
+        let large = history
+            .save(
+                capture(
+                    model::now_millis(),
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(
+                        UTI_UTF16_EXTERNAL_PLAIN_TEXT,
+                        [0, b'x'].repeat(128 * 1024),
+                    )],
+                ),
+                &Retention::default(),
+                0,
+                &Default::default(),
+            )
+            .unwrap()
+            .unwrap();
+        save_search_text(&history, None, "match");
+
+        let reached_large_entry = std::cell::Cell::new(false);
+        let mut checks = 0;
+        let results = history
+            .search_hits(
+                "match",
+                2,
+                |summary| {
+                    reached_large_entry.set(summary.id == large);
+                    true
+                },
+                || {
+                    if reached_large_entry.get() {
+                        checks += 1;
+                    }
+                    checks < 16
+                },
+            )
+            .unwrap();
+        assert_eq!(results, None);
+        assert_eq!(checks, 16);
+    }
+
+    #[test]
+    fn delete_ids_deletes_only_confirmed_ids_and_rolls_back_on_failure() {
+        let db = TempDb::new();
+        let history = db.open();
+        let first = save_search_text(&history, None, "first");
+        let kept = save_search_text(&history, None, "kept");
+        let second = save_search_text(&history, None, "second");
+        let confirmed = [first, second];
+        let new = save_search_text(&history, None, "new");
+
+        history
+            .lock_writer()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON entries
+                 WHEN OLD.id = {second} BEGIN SELECT RAISE(ABORT, 'test rollback'); END;"
+            ))
+            .unwrap();
+        assert!(matches!(
+            history.delete_ids(&confirmed, i64::MIN, i64::MAX),
+            Err(Error::Sqlite(_))
+        ));
+        for (id, text) in [
+            (first, "first"),
+            (kept, "kept"),
+            (second, "second"),
+            (new, "new"),
+        ] {
+            let capture = history.load(id).unwrap().unwrap();
+            assert_eq!(capture.representations[0].data, text.as_bytes());
+        }
+
+        history
+            .lock_writer()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_delete")
+            .unwrap();
+        assert_eq!(
+            history.delete_ids(&confirmed, i64::MIN, i64::MAX).unwrap(),
+            confirmed
+        );
+        assert!(history
+            .delete_ids(&[first, first, second], i64::MIN, i64::MAX)
+            .unwrap()
+            .is_empty());
+        assert!(history
+            .delete_ids(&[], i64::MIN, i64::MAX)
+            .unwrap()
+            .is_empty());
+        let ids = history
+            .summaries(10, 0)
+            .unwrap()
+            .into_iter()
+            .map(|summary| summary.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [new, kept]);
+        let connection = db.raw();
+        let mut stmt = connection
+            .prepare("SELECT entry_id FROM representations ORDER BY entry_id")
+            .unwrap();
+        let ids = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(ids, [kept, new]);
+    }
+
+    #[test]
+    fn delete_ids_rechecks_copy_time_and_includes_both_boundaries() {
+        let db = TempDb::new();
+        let history = db.open();
+        let end = model::now_millis() - 1000;
+        let start = end - 1000;
+        let save = |created_at, text: &str| {
+            history
+                .save(
+                    capture(
+                        created_at,
+                        None,
+                        SaveMode::TextOnly,
+                        vec![rep(UTI_UTF8_PLAIN_TEXT, text.as_bytes().to_vec())],
+                    ),
+                    &Retention::default(),
+                    0,
+                    &Default::default(),
+                )
+                .unwrap()
+        };
+        let before = save(start - 1, "before").unwrap();
+        let at_start = save(start, "start").unwrap();
+        let at_end = save(end, "end").unwrap();
+        let copied_again = save(start + 1, "copied again").unwrap();
+        let confirmed = [at_end, copied_again, before, at_start, at_end, i64::MAX];
+
+        assert_eq!(save(end + 1, "copied again"), None);
+        let unconfirmed = save(start + 1, "unconfirmed").unwrap();
+        assert!(history
+            .delete_ids(&confirmed, end, start)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            history.delete_ids(&confirmed, start, end).unwrap(),
+            [at_end, at_start]
+        );
+
+        assert!(history.load(at_start).unwrap().is_none());
+        assert!(history.load(at_end).unwrap().is_none());
+        for (id, created_at, text) in [
+            (before, start - 1, "before"),
+            (copied_again, end + 1, "copied again"),
+            (unconfirmed, start + 1, "unconfirmed"),
+        ] {
+            let kept = history.load(id).unwrap().unwrap();
+            assert_eq!(kept.created_at, created_at);
+            assert_eq!(kept.representations[0].data, text.as_bytes());
+        }
     }
 }

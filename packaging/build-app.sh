@@ -2,15 +2,35 @@
 set -euo pipefail
 
 CLIPMINI_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CLIPMINI_INFO_PLIST="$CLIPMINI_ROOT/packaging/Info.plist"
 CLIPMINI_PROFILE="${CLIPMINI_PROFILE:-release}"
 CLIPMINI_SIGN_IDENTITY="${CLIPMINI_SIGN_IDENTITY:-}"
 CLIPMINI_TARGET="aarch64-apple-darwin"
 CLIPMINI_TARGET_DIR="${CARGO_TARGET_DIR:-$CLIPMINI_ROOT/target}"
+CLIPMINI_BUNDLE_ID="com.clipmini.Clipmini"
+CLIPMINI_OUTPUT_DIR="$CLIPMINI_ROOT/dist"
+CLIPMINI_ISOLATED_OUTPUT=0
 
 fail() {
     printf 'build-app: %s\n' "$*" >&2
     exit 2
 }
+
+if [ "$#" -ne 0 ]; then
+    [ "$#" -eq 2 ] && [ "$1" = "--output-dir" ] && [ -n "$2" ] \
+        || fail "usage: build-app.sh [--output-dir DIR]"
+    case "$2" in
+        /*) CLIPMINI_OUTPUT_DIR="$2" ;;
+        *) CLIPMINI_OUTPUT_DIR="$PWD/$2" ;;
+    esac
+    CLIPMINI_ISOLATED_OUTPUT=1
+fi
+
+CLIPMINI_OUTPUT_APP="$CLIPMINI_OUTPUT_DIR/Clipmini.app"
+if [ "$CLIPMINI_ISOLATED_OUTPUT" -eq 1 ] \
+    && { [ -e "$CLIPMINI_OUTPUT_APP" ] || [ -L "$CLIPMINI_OUTPUT_APP" ]; }; then
+    fail "isolated output already exists: $CLIPMINI_OUTPUT_APP"
+fi
 
 clipmini_signing_identities() {
     local line
@@ -36,20 +56,16 @@ case "$CLIPMINI_PROFILE" in
         ;;
 esac
 
-CLIPMINI_VERSION="$(sed -n '/^\[package\]/,/^\[/p' "$CLIPMINI_ROOT/Cargo.toml" \
+CLIPMINI_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$CLIPMINI_INFO_PLIST")"
+CLIPMINI_CARGO_VERSION="$(sed -n '/^\[package\]/,/^\[/p' "$CLIPMINI_ROOT/Cargo.toml" \
     | awk -F '"' '/^version[[:space:]]*=/ { print $2; exit }')"
-if ! [[ "$CLIPMINI_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
-    printf 'Cargo package version %q is not a numeric X.Y[.Z] bundle version\n' \
-        "$CLIPMINI_VERSION" >&2
-    exit 2
-fi
+[[ "$CLIPMINI_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || fail "Info.plist version must be numeric X.Y.Z: $CLIPMINI_VERSION"
+[ "$CLIPMINI_VERSION" = "$CLIPMINI_CARGO_VERSION" ] \
+    || fail "Info.plist version $CLIPMINI_VERSION differs from Cargo.toml version $CLIPMINI_CARGO_VERSION"
 
 if [ -z "${CLIPMINI_BUILD_NUMBER:-}" ]; then
-    if CLIPMINI_GIT_COUNT="$(git -C "$CLIPMINI_ROOT" rev-list --count HEAD 2>/dev/null)"; then
-        CLIPMINI_BUILD_NUMBER="$CLIPMINI_GIT_COUNT"
-    else
-        CLIPMINI_BUILD_NUMBER=1
-    fi
+    CLIPMINI_BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$CLIPMINI_INFO_PLIST")"
 fi
 if ! [[ "$CLIPMINI_BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
     printf 'Invalid CLIPMINI_BUILD_NUMBER: %s\n' "$CLIPMINI_BUILD_NUMBER" >&2
@@ -119,7 +135,19 @@ else
 fi
 
 CLIPMINI_MINIMUM_OS="$(/usr/libexec/PlistBuddy \
-    -c 'Print :LSMinimumSystemVersion' "$CLIPMINI_ROOT/packaging/Info.plist")"
+    -c 'Print :LSMinimumSystemVersion' "$CLIPMINI_INFO_PLIST")"
+
+CLIPMINI_BUILD_KIND=development
+if [ "$CLIPMINI_SIGN_HARDENED" -eq 1 ] && [ "$CLIPMINI_PROFILE" = release ]; then
+    CLIPMINI_BUILD_KIND=distribution
+fi
+CLIPMINI_SOURCE_REVISION=unknown
+if CLIPMINI_COMMIT="$(git -C "$CLIPMINI_ROOT" rev-parse --short=12 HEAD 2>/dev/null)"; then
+    CLIPMINI_SOURCE_REVISION="$CLIPMINI_COMMIT"
+    if [ -n "$(git --no-optional-locks -C "$CLIPMINI_ROOT" status --porcelain)" ]; then
+        CLIPMINI_SOURCE_REVISION="$CLIPMINI_SOURCE_REVISION-dirty"
+    fi
+fi
 
 cd "$CLIPMINI_ROOT"
 MACOSX_DEPLOYMENT_TARGET="$CLIPMINI_MINIMUM_OS" cargo build --locked \
@@ -138,14 +166,31 @@ if [ "$CLIPMINI_ARCHS" != "arm64" ]; then
     exit 1
 fi
 
-mkdir -p "$CLIPMINI_ROOT/dist"
-CLIPMINI_STAGING="$(mktemp -d "$CLIPMINI_ROOT/dist/.Clipmini.XXXXXX")"
-trap 'rm -rf "$CLIPMINI_STAGING"' EXIT
+if [ "$CLIPMINI_ISOLATED_OUTPUT" -eq 0 ] && [ -L "$CLIPMINI_OUTPUT_DIR" ]; then
+    fail "default output directory is a symbolic link: $CLIPMINI_OUTPUT_DIR"
+fi
+mkdir -p "$CLIPMINI_OUTPUT_DIR"
+CLIPMINI_STAGING="$(mktemp -d "$CLIPMINI_OUTPUT_DIR/.Clipmini.XXXXXX")"
 CLIPMINI_BUNDLE="$CLIPMINI_STAGING/Clipmini.app"
+CLIPMINI_PREVIOUS_DIR="$CLIPMINI_STAGING/previous"
+CLIPMINI_PREVIOUS_APP="$CLIPMINI_PREVIOUS_DIR/Clipmini.app"
+
+cleanup() {
+    if [ -e "$CLIPMINI_PREVIOUS_APP" ] && [ -e "$CLIPMINI_BUNDLE" ]; then
+        if ! mv -n "$CLIPMINI_PREVIOUS_APP" "$CLIPMINI_OUTPUT_DIR/" \
+            || [ -e "$CLIPMINI_PREVIOUS_APP" ]; then
+            printf 'build-app: previous bundle remains at %s\n' "$CLIPMINI_PREVIOUS_APP" >&2
+            return
+        fi
+    fi
+    rm -rf "$CLIPMINI_STAGING"
+}
+
+trap cleanup EXIT
 mkdir -p "$CLIPMINI_BUNDLE/Contents/MacOS" "$CLIPMINI_BUNDLE/Contents/Resources"
 
 cp "$CLIPMINI_BINARY" "$CLIPMINI_BUNDLE/Contents/MacOS/clipmini"
-cp "$CLIPMINI_ROOT/packaging/Info.plist" "$CLIPMINI_BUNDLE/Contents/Info.plist"
+cp "$CLIPMINI_INFO_PLIST" "$CLIPMINI_BUNDLE/Contents/Info.plist"
 cp "$CLIPMINI_ROOT/LICENSE" "$CLIPMINI_BUNDLE/Contents/Resources/LICENSE"
 
 CLIPMINI_ICONSET="$CLIPMINI_STAGING/Clipmini.iconset"
@@ -161,17 +206,16 @@ swift "$CLIPMINI_ROOT/packaging/make-notices.swift" \
     "$CLIPMINI_ROOT/packaging/licenses"
 
 /usr/libexec/PlistBuddy \
-    -c "Set :CFBundleShortVersionString $CLIPMINI_VERSION" \
-    "$CLIPMINI_BUNDLE/Contents/Info.plist"
-/usr/libexec/PlistBuddy \
     -c "Set :CFBundleVersion $CLIPMINI_BUILD_NUMBER" \
+    -c "Set :ClipminiBuildKind $CLIPMINI_BUILD_KIND" \
+    -c "Set :ClipminiSourceRevision $CLIPMINI_SOURCE_REVISION" \
     "$CLIPMINI_BUNDLE/Contents/Info.plist"
 plutil -lint "$CLIPMINI_BUNDLE/Contents/Info.plist" >/dev/null
 
-CLIPMINI_BUNDLE_ID="$(/usr/libexec/PlistBuddy \
+CLIPMINI_BUILT_ID="$(/usr/libexec/PlistBuddy \
     -c 'Print :CFBundleIdentifier' "$CLIPMINI_BUNDLE/Contents/Info.plist")"
-if [ "$CLIPMINI_BUNDLE_ID" != "com.clipmini.Clipmini" ]; then
-    printf 'Unexpected bundle identifier: %s\n' "$CLIPMINI_BUNDLE_ID" >&2
+if [ "$CLIPMINI_BUILT_ID" != "$CLIPMINI_BUNDLE_ID" ]; then
+    printf 'Unexpected bundle identifier: %s\n' "$CLIPMINI_BUILT_ID" >&2
     exit 1
 fi
 
@@ -210,8 +254,22 @@ if [ "$CLIPMINI_SIGN_KIND" = "certificate" ]; then
     esac
 fi
 
-if [ -e "$CLIPMINI_ROOT/dist/Clipmini.app" ]; then
-    rm -rf "$CLIPMINI_ROOT/dist/Clipmini.app"
+if [ -e "$CLIPMINI_OUTPUT_APP" ] || [ -L "$CLIPMINI_OUTPUT_APP" ]; then
+    [ "$CLIPMINI_ISOLATED_OUTPUT" -eq 0 ] \
+        || fail "isolated output already exists: $CLIPMINI_OUTPUT_APP"
+    [ ! -L "$CLIPMINI_OUTPUT_APP" ] && [ -d "$CLIPMINI_OUTPUT_APP" ] \
+        && [ -f "$CLIPMINI_OUTPUT_APP/Contents/Info.plist" ] \
+        && [ -f "$CLIPMINI_OUTPUT_APP/Contents/MacOS/clipmini" ] \
+        || fail "refusing to replace a path that is not a regular app bundle: $CLIPMINI_OUTPUT_APP"
+    CLIPMINI_PREVIOUS_ID="$(/usr/libexec/PlistBuddy \
+        -c 'Print :CFBundleIdentifier' "$CLIPMINI_OUTPUT_APP/Contents/Info.plist" 2>/dev/null)" \
+        || fail "cannot read bundle identifier: $CLIPMINI_OUTPUT_APP"
+    [ "$CLIPMINI_PREVIOUS_ID" = "$CLIPMINI_BUNDLE_ID" ] \
+        || fail "refusing to replace a bundle with identifier $CLIPMINI_PREVIOUS_ID: $CLIPMINI_OUTPUT_APP"
+    mkdir "$CLIPMINI_PREVIOUS_DIR"
+    mv "$CLIPMINI_OUTPUT_APP" "$CLIPMINI_PREVIOUS_DIR/"
 fi
-mv "$CLIPMINI_BUNDLE" "$CLIPMINI_ROOT/dist/Clipmini.app"
-printf '%s\n' "$CLIPMINI_ROOT/dist/Clipmini.app"
+if ! mv -n "$CLIPMINI_BUNDLE" "$CLIPMINI_OUTPUT_DIR/" || [ -e "$CLIPMINI_BUNDLE" ]; then
+    fail "could not place the new bundle at $CLIPMINI_OUTPUT_APP"
+fi
+printf '%s\n' "$CLIPMINI_OUTPUT_APP"

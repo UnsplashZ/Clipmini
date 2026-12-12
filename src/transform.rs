@@ -1,0 +1,293 @@
+//! Text transformations used by the command menu and the compose preview.
+
+mod json;
+
+use std::collections::HashSet;
+
+use crate::table::{Table, MAX_OUTPUT_BYTES};
+use crate::ui::strings::Strings;
+
+pub(crate) const OUTPUT_TOO_LARGE: &str = "Output exceeds the text size limit.";
+pub(crate) const INVALID_TABLE: &str = "A rectangular CSV or TSV table is required.";
+pub(crate) const INVALID_JSON: &str = "The text is not valid JSON.";
+pub(crate) const INVALID_URL_ESCAPE: &str = "Each percent escape must contain two hex digits.";
+pub(crate) const INVALID_URL_UTF8: &str = "The decoded URL text is not valid UTF-8.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transform {
+    Trim,
+    RemoveEmptyLines,
+    DeduplicateLines,
+    NewlinesToComma,
+    Uppercase,
+    Lowercase,
+    FormatJson,
+    UrlEncode,
+    UrlDecode,
+    PlainText,
+    Transpose,
+}
+
+impl Transform {
+    pub const ALL: &[Self] = &[
+        Self::Trim,
+        Self::RemoveEmptyLines,
+        Self::DeduplicateLines,
+        Self::NewlinesToComma,
+        Self::Uppercase,
+        Self::Lowercase,
+        Self::FormatJson,
+        Self::UrlEncode,
+        Self::UrlDecode,
+        Self::PlainText,
+        Self::Transpose,
+    ];
+
+    pub fn label(self, strings: Strings) -> &'static str {
+        match self {
+            Self::Trim => strings.t("去首尾空白", "Trim Whitespace"),
+            Self::RemoveEmptyLines => strings.t("移除空行", "Remove Empty Lines"),
+            Self::DeduplicateLines => strings.t("按行去重", "Deduplicate Lines"),
+            Self::NewlinesToComma => strings.t("换行转逗号", "Replace Line Breaks with Commas"),
+            Self::Uppercase => strings.t("转大写", "Uppercase"),
+            Self::Lowercase => strings.t("转小写", "Lowercase"),
+            Self::FormatJson => strings.t("JSON 格式化", "Format JSON"),
+            Self::UrlEncode => strings.t("URL 编码", "URL Encode"),
+            Self::UrlDecode => strings.t("URL 解码", "URL Decode"),
+            Self::PlainText => strings.t("纯文本粘贴", "Paste as Plain Text"),
+            Self::Transpose => strings.t("行列转置", "Transpose Rows and Columns"),
+        }
+    }
+
+    pub fn apply(self, text: &str) -> Result<String, &'static str> {
+        match self {
+            Self::Trim => copy(text.trim()),
+            Self::RemoveEmptyLines => filter_lines(text, |line| !line.trim().is_empty()),
+            Self::DeduplicateLines => {
+                let mut seen = HashSet::new();
+                filter_lines(text, |line| seen.insert(line))
+            }
+            Self::NewlinesToComma => {
+                let mut output = String::new();
+                for (line, separator) in lines(text) {
+                    append(&mut output, line)?;
+                    if !separator.is_empty() {
+                        append(&mut output, ",")?;
+                    }
+                }
+                Ok(output)
+            }
+            Self::Uppercase => {
+                let bytes = output_len(
+                    text.chars()
+                        .flat_map(char::to_uppercase)
+                        .map(char::len_utf8),
+                )?;
+                let mut output = String::with_capacity(bytes);
+                output.extend(text.chars().flat_map(char::to_uppercase));
+                Ok(output)
+            }
+            Self::Lowercase => {
+                output_len(
+                    text.chars()
+                        .flat_map(char::to_lowercase)
+                        .map(char::len_utf8),
+                )?;
+                Ok(text.to_lowercase())
+            }
+            Self::FormatJson => json::format(text),
+            Self::UrlEncode => url_encode(text),
+            Self::UrlDecode => url_decode(text),
+            Self::PlainText => copy(text),
+            Self::Transpose => {
+                let table = Table::parse(text).ok_or(INVALID_TABLE)?;
+                table
+                    .export(text, 0..table.rows(), 0..table.cols(), true)
+                    .ok_or(OUTPUT_TOO_LARGE)
+            }
+        }
+    }
+}
+
+pub(crate) fn output_len(sizes: impl IntoIterator<Item = usize>) -> Result<usize, &'static str> {
+    sizes.into_iter().try_fold(0, |size, added| {
+        if added > MAX_OUTPUT_BYTES - size {
+            return Err(OUTPUT_TOO_LARGE);
+        }
+        Ok(size + added)
+    })
+}
+
+fn copy(text: &str) -> Result<String, &'static str> {
+    output_len([text.len()])?;
+    Ok(text.to_owned())
+}
+
+fn append(output: &mut String, text: &str) -> Result<(), &'static str> {
+    let needed = output_len([output.len(), text.len()])?;
+    if needed > output.capacity() {
+        let capacity = (2 * output.capacity()).clamp(needed, MAX_OUTPUT_BYTES);
+        output.reserve_exact(capacity - output.len());
+    }
+    output.push_str(text);
+    Ok(())
+}
+
+fn lines(mut remaining: &str) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::from_fn(move || {
+        if remaining.is_empty() {
+            return None;
+        }
+        let end = remaining.find(['\r', '\n']).unwrap_or(remaining.len());
+        let (body, rest) = remaining.split_at(end);
+        let separator_len = if rest.starts_with("\r\n") {
+            2
+        } else {
+            usize::from(!rest.is_empty())
+        };
+        let (separator, rest) = rest.split_at(separator_len);
+        remaining = rest;
+        Some((body, separator))
+    })
+}
+
+fn filter_lines<'a>(
+    text: &'a str,
+    mut keep: impl FnMut(&'a str) -> bool,
+) -> Result<String, &'static str> {
+    let mut output = String::new();
+    let mut previous_separator = "";
+    let mut retained = false;
+    let mut final_separator = "";
+    for (line, separator) in lines(text) {
+        final_separator = separator;
+        if keep(line) {
+            append(&mut output, previous_separator)?;
+            append(&mut output, line)?;
+            previous_separator = separator;
+            retained = true;
+        }
+    }
+    if retained {
+        append(&mut output, final_separator)?;
+    }
+    Ok(output)
+}
+
+fn unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
+fn url_encode(text: &str) -> Result<String, &'static str> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let size = output_len(
+        text.bytes()
+            .map(|byte| if unreserved(byte) { 1 } else { 3 }),
+    )?;
+    let mut output = String::with_capacity(size);
+    for byte in text.bytes() {
+        if unreserved(byte) {
+            output.push(char::from(byte));
+        } else {
+            output.push('%');
+            output.push(char::from(HEX[usize::from(byte >> 4)]));
+            output.push(char::from(HEX[usize::from(byte & 0xf)]));
+        }
+    }
+    Ok(output)
+}
+
+fn url_decode(text: &str) -> Result<String, &'static str> {
+    let mut bytes = text.bytes();
+    let mut output = Vec::new();
+    while let Some(byte) = bytes.next() {
+        if output.len() == MAX_OUTPUT_BYTES {
+            return Err(OUTPUT_TOO_LARGE);
+        }
+        let byte = if byte == b'%' {
+            let [Some(high), Some(low)] = [bytes.next(), bytes.next()]
+                .map(|byte| byte.and_then(|byte| char::from(byte).to_digit(16)))
+            else {
+                return Err(INVALID_URL_ESCAPE);
+            };
+            ((high << 4) | low) as u8
+        } else {
+            byte
+        };
+        output.push(byte);
+    }
+    String::from_utf8(output).map_err(|_| INVALID_URL_UTF8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trims_and_preserves_exact_plain_text_and_unicode_case() {
+        let text = "\u{3000}001 \t\r\n";
+        assert_eq!(Transform::Trim.apply(text), Ok("001".into()));
+        assert_eq!(Transform::PlainText.apply(text), Ok(text.into()));
+        assert_eq!(
+            Transform::Uppercase.apply("groß ı 😺"),
+            Ok("GROSS I 😺".into())
+        );
+        assert_eq!(
+            Transform::Lowercase.apply("ΟΣ İ 中文"),
+            Ok("ος i\u{307} 中文".into())
+        );
+    }
+
+    #[test]
+    fn processes_mixed_line_endings_without_changing_retained_line_contents() {
+        let text = "001 \r\n\t \r002\n001 \n\n003\r";
+        assert_eq!(
+            Transform::RemoveEmptyLines.apply(text),
+            Ok("001 \r\n002\n001 \n003\r".into())
+        );
+        assert_eq!(
+            Transform::DeduplicateLines.apply(text),
+            Ok("001 \r\n\t \r002\n\n003\r".into())
+        );
+        assert_eq!(
+            Transform::NewlinesToComma.apply(text),
+            Ok("001 ,\t ,002,001 ,,003,".into())
+        );
+        assert_eq!(
+            Transform::DeduplicateLines.apply("01\n02\n01"),
+            Ok("01\n02".into())
+        );
+    }
+
+    #[test]
+    fn url_round_trips_a_component_and_reports_bad_escapes() {
+        let text = "a+b 中文/😺~%";
+        let encoded = Transform::UrlEncode.apply(text).unwrap();
+        assert_eq!(encoded, "a%2Bb%20%E4%B8%AD%E6%96%87%2F%F0%9F%98%BA~%25");
+        assert_eq!(Transform::UrlDecode.apply(&encoded), Ok(text.into()));
+        assert_eq!(Transform::UrlDecode.apply("a+%2b"), Ok("a++".into()));
+        assert_eq!(Transform::UrlDecode.apply("%2"), Err(INVALID_URL_ESCAPE));
+        assert_eq!(Transform::UrlDecode.apply("%gg"), Err(INVALID_URL_ESCAPE));
+        assert_eq!(Transform::UrlDecode.apply("%E4"), Err(INVALID_URL_UTF8));
+    }
+
+    #[test]
+    fn transposes_only_rectangular_input_and_checks_output_budget_in_bytes() {
+        assert_eq!(
+            Transform::Transpose.apply("001\t😺\n002\t"),
+            Ok("001\t002\n😺\t".into())
+        );
+        assert_eq!(
+            Transform::Transpose.apply("not a table"),
+            Err(INVALID_TABLE)
+        );
+        assert_eq!(
+            output_len([MAX_OUTPUT_BYTES - 4, "😺".len()]),
+            Ok(MAX_OUTPUT_BYTES)
+        );
+        assert_eq!(
+            output_len([MAX_OUTPUT_BYTES - 3, "😺".len()]),
+            Err(OUTPUT_TOO_LARGE)
+        );
+    }
+}

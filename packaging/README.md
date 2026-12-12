@@ -1,7 +1,7 @@
 # 打包
 
-构建产物写入仓库根目录的 `dist/`（已被 Git 忽略）。本地构建需要 Xcode 或
-Command Line Tools 提供 `swift`、`iconutil`、`codesign` 和 `xcrun`；正式发布
+构建产物默认写入仓库根目录的 `dist/`（已被 Git 忽略）。本地构建需要 Xcode 或
+Command Line Tools 提供 `swift`、`iconutil`、`codesign` 和 `xcrun`。Apple 公证
 还需要完整 Xcode 提供的 `notarytool` 和 `stapler`。
 
 ## 本机安装与更新
@@ -14,25 +14,51 @@ packaging/install-app.sh
 `/Applications/Clipmini.app` 并启动。更新前检查新版是否满足已安装版本的应用身份要求；
 身份不兼容时停止，不覆盖旧版，也不重置系统权限或历史密钥。
 
-首次从 ad hoc 版本切换到证书签名版本时，需要重新授权一次。在钥匙串提示中选择
-“始终允许”，让系统记住新版的应用身份；自动粘贴所需的系统控制权限也需要重新确认。
+从使用数据库版本 1 的旧版升级时，首次启动会把历史库迁移到版本 2。迁移沿用原密钥，保留记录编号和密文。只支持版本 1 的旧程序无法打开升级后的历史库。需要保留回退能力时，先完全退出 Clipmini，备份 `~/Library/Application Support/Clipmini/` 整个目录，并保留原钥匙串条目。恢复旧备份会丢失备份之后的记录。
+
+首次从 ad hoc 版本切换到证书签名版本时，macOS 可能再次询问钥匙串和系统控制权限。
+在钥匙串提示中选择“始终允许”，让系统记住新版的应用身份。
 之后保留同一应用身份更新。如果系统中的 Clipmini 开关已开启，而程序仍显示未允许自动粘贴，
 在“设备控制和数据访问”中移除旧的 Clipmini 条目，再通过加号添加
 `/Applications/Clipmini.app` 并允许，避免旧临时身份的授权条目继续生效。
-公证与本机权限保留是两件事，本机开发使用稳定的 Apple Development 签名即可；
-对外分发仍使用下方的 Developer ID 发布流程。
+本机开发使用稳定的 Apple Development 签名即可。需通过 Gatekeeper 发行评估的应用包使用下方的 Developer ID 发布流程。
 
-只生成应用包、不安装：
+## 构建应用包
+
+生成 `dist/Clipmini.app` 供后续安装或验收。
 
 ```sh
 packaging/build-app.sh
 ```
 
-生成 `dist/Clipmini.app`。默认使用 release、Apple Silicon
-（`aarch64-apple-darwin`）和 Apple Development 签名；版本取自 `Cargo.toml`，构建号默认取
-`git rev-list --count HEAD`（仓库还没有提交时为 1）。没有可用开发证书，或存在多个不同的
+默认使用 release、Apple Silicon（`aarch64-apple-darwin`）和 Apple Development 签名。
+新版签名校验成功后才替换默认路径下已有的 Clipmini 应用包。脚本核对旧包的实际目录结构
+和 Bundle ID，遇到同名符号链接、普通文件或其他应用包时报错。默认 `dist` 为符号链接时也会报错。
+没有可用开发证书，或存在多个不同的
 开发身份时，构建会提示显式选择，不自动退回 ad hoc。同一名称存在多个有效证书时，
 通过完整 SHA-1 指纹确定性地选择，避免 `codesign` 的同名歧义。
+
+### 隔离输出
+
+```sh
+clipmini_out="$(mktemp -d "${TMPDIR:-/tmp}/clipmini-build.XXXXXX")"
+packaging/build-app.sh --output-dir "$clipmini_out"
+```
+
+脚本会在指定目录内生成 `Clipmini.app` 并打印其路径。相对路径以调用脚本时的目录为基准。
+指定目录可以已有其他文件。若 `Clipmini.app` 已存在，即使它是旧测试包或失效的符号链接，
+脚本也会停止。安装与发布入口仍从仓库的 `dist/` 读取产物。要另外隔离 Cargo 编译产物，
+可同时设置 `CARGO_TARGET_DIR`。
+
+### 版本与构建身份
+
+当前默认值为 **0.5.0（构建 8）**。应用版本和默认构建号来自 `packaging/Info.plist`。
+脚本要求 `CFBundleShortVersionString` 与 `Cargo.toml` 中的版本一致。
+`CLIPMINI_BUILD_NUMBER` 可为当次包覆盖 `CFBundleVersion`。源码修订取本地 Git 提交的
+12 位短哈希，工作区有改动时追加 `-dirty`。无法读取提交时省略修订显示。
+
+“关于 Clipmini”读取正在运行的应用包信息。使用 Developer ID 签名的 release 构建显示
+“发行构建”，其余打包产物显示“开发构建”。实际签名与公证状态以系统和发布流程的校验结果为准。
 
 可用环境变量：
 
@@ -57,21 +83,35 @@ Bundle 固定使用 `com.clipmini.Clipmini`，包含 `Contents/MacOS/clipmini`�
 
 Apple Development 签名包用于本机开发，不作为面向普通用户的正式发行包。
 
-## 未公证测试版
+## 手动检查与升级
+
+在“关于 Clipmini”点击“检查更新…”，阅读隐私提示并确认后，应用才会通过 HTTPS
+向 `api.github.com` 请求公开发行信息。正式版与预发布结果分开显示，离线或查询失败时提示无法确认。
+日常使用没有后台检查。应用只比较版本，用户自行下载并完整替换 `.app`。
+请求及访问 IP 对 GitHub 可见，历史、搜索词和设备标识留在本机。详见 [隐私与权限](../docs/PRIVACY.md)。
+构建期间 Cargo 获取依赖、Developer ID 时间戳和 Apple 公证属于开发或发布流程。
+
+## 未公证下载包
+
+GitHub 的正式版和预发布标记用于版本检查。0.5.0 的 GitHub 下载包采用 ad hoc 签名，未经过 Apple 公证。应用的“关于”窗口会显示“开发构建”。
 
 ```sh
-CLIPMINI_SIGN_IDENTITY=- packaging/build-app.sh
-ditto -c -k --keepParent dist/Clipmini.app dist/Clipmini-0.1.2-arm64.zip
+version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' packaging/Info.plist)
+out="dist/v$version"
+CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="--remap-path-prefix=$HOME=~" \
+    CLIPMINI_SIGN_IDENTITY=- packaging/build-app.sh --output-dir "$out"
+(cd "$out" && ditto -c -k --keepParent Clipmini.app "Clipmini-$version-arm64.zip" && \
+    shasum -a 256 "Clipmini-$version-arm64.zip" > SHA256SUMS.txt)
 ```
 
-该 ZIP 可作为 GitHub 预发布版本提供下载。用户解压后将应用移入“应用程序”；
-如被系统拦截，尝试打开后，到“系统设置 → 隐私与安全性”点击“仍要打开”。
+发布时在下载页注明签名和公证状态，并提供 ZIP 的 SHA-256 校验文件。用户解压后将应用移入“应用程序”。
+如被系统拦截，确认下载来源和校验值后，到“系统设置 → 隐私与安全性”点击“仍要打开”。
 ad hoc 签名不提供 Apple 验证的开发者身份；更新时或从证书签名的开发版切换时，
 可能需要重新授予系统权限、确认钥匙串访问。更新前退出应用，用新版完整替换旧的 `.app`，避免保留多个副本。
 
-## 正式发布
+## Developer ID 签名与 Apple 公证
 
-正式发布需要钥匙串中的 `Developer ID Application` 证书及私钥，以及一次创建的
+发布公证包需要钥匙串中的 `Developer ID Application` 证书及私钥，以及一次创建的
 notarytool 钥匙串配置：
 
 ```sh
@@ -95,5 +135,5 @@ stapling 到 `.app`，运行 `stapler validate` 和 Gatekeeper 评估，最后�
 生成包含票据的 `Clipmini-<version>-<build>.zip`。上传和公证只会在显式运行该
 命令时发生。
 
-当前开发机只有 Apple Development 身份，因此没有执行过正式公证；证书、账号和
-notarytool 配置需要发布者提供。
+正式公证及发行升级保权仍待验收。证书、账号和 notarytool 配置需要发布者提供。
+当前验收记录见 [交付方案](../docs/DELIVERY.md)。

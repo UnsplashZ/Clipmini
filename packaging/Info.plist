@@ -15,9 +15,13 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.2</string>
+    <string>0.5.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>8</string>
+    <key>ClipminiBuildKind</key>
+    <string>development</string>
+    <key>ClipminiSourceRevision</key>
+    <string>unknown</string>
     <key>CFBundleIconFile</key>
     <string>Clipmini.icns</string>
     <key>CFBundleDevelopmentRegion</key>
