@@ -26,13 +26,9 @@ Clipmini 常驻 Mac 菜单栏，保存你复制过的文字、图片和表格。
 
 ## 安装
 
-支持 **Apple 芯片 · macOS 27+**。目前需从源码安装，准备好 [Rust](https://www.rust-lang.org/zh-CN/tools/install)、Xcode Command Line Tools 和 [Apple Development 签名证书](packaging/README.md#本机安装与更新)，然后运行：
+支持 **Apple 芯片 · macOS 27+**。下载 [0.1.1 测试版](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.1.1)，解压后将 `Clipmini.app` 放入“应用程序”。
 
-```sh
-git clone https://github.com/UnsplashZ/Clipmini.git
-cd Clipmini
-./packaging/install-app.sh
-```
+测试版未经过 Apple 公证。如被系统拦截，尝试打开后，到“系统设置 → 隐私与安全性”点击“仍要打开”。更新测试版时可能需要重新授权。源码安装与更新见[安装说明](packaging/README.md)。
 
 首次启动时启用剪贴板记录；如需自动粘贴，再按提示授予辅助功能权限。
 

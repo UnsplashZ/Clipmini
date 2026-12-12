@@ -42,8 +42,8 @@ packaging/build-app.sh
   唯一匹配的 `"Apple Development: ..."` 或 `"Developer ID Application: ..."` 名称。
   可通过 `security find-identity -v -p codesigning` 查看有效证书。Developer ID 身份会
   启用 hardened runtime 并请求安全时间戳（需要网络），Apple Development 身份只做本地签名。
-- `CLIPMINI_SIGN_IDENTITY=-`：仅为隔离测试显式生成 ad hoc 包；安装入口拒绝此类包，
-  避免再次造成升级丢失授权。
+- `CLIPMINI_SIGN_IDENTITY=-`：生成 ad hoc 签名包，可用于未公证测试版。源码安装入口拒绝
+  此类包，避免意外替换已有证书签名版本并丢失授权。
 - `CARGO_TARGET_DIR=...`：Cargo 目标目录。
 
 Bundle 固定使用 `com.clipmini.Clipmini`，包含 `Contents/MacOS/clipmini`、
@@ -55,8 +55,19 @@ Bundle 固定使用 `com.clipmini.Clipmini`，包含 `Contents/MacOS/clipmini`�
 文件生成。发布 crate 缺许可文件时，使用 `packaging/licenses/` 中固定上游修订
 的真实文本；仍无法取得则构建报错。Cargo 依赖变化后会在下次构建时自动更新。
 
-ad hoc 或只用 Apple Development 身份签名的 `.app` 仅供本机测试，不能作为可
-分发版本；它们没有经过 Apple 公证。
+Apple Development 签名包用于本机开发，不作为面向普通用户的正式发行包。
+
+## 未公证测试版
+
+```sh
+CLIPMINI_SIGN_IDENTITY=- packaging/build-app.sh
+ditto -c -k --keepParent dist/Clipmini.app dist/Clipmini-0.1.1-arm64.zip
+```
+
+该 ZIP 可作为 GitHub 预发布版本提供下载。用户解压后将应用移入“应用程序”；
+如被系统拦截，尝试打开后，到“系统设置 → 隐私与安全性”点击“仍要打开”。
+ad hoc 签名不提供 Apple 验证的开发者身份；更新时或从证书签名的开发版切换时，
+可能需要重新授予系统权限、确认钥匙串访问。更新前退出应用，用新版完整替换旧的 `.app`，避免保留多个副本。
 
 ## 正式发布
 
