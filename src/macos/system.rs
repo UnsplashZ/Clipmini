@@ -9,9 +9,10 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplicationActivationOptions, NSRunningApplication, NSWorkspace,
+    NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey,
     NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidDeactivateApplicationNotification,
-    NSWorkspaceSessionDidBecomeActiveNotification, NSWorkspaceSessionDidResignActiveNotification,
+    NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceSessionDidBecomeActiveNotification,
+    NSWorkspaceSessionDidResignActiveNotification,
 };
 use objc2_foundation::{
     MainThreadMarker, NSBundle, NSDistributedNotificationCenter, NSNotification,
@@ -121,6 +122,8 @@ pub fn app_name_for_bundle(bundle_id: &str) -> Option<String> {
     })
 }
 
+const SYSTEM_SETTINGS_ID: &str = "com.apple.systempreferences";
+
 pub fn open_settings_url(url: &str) {
     let workspace = NSWorkspace::sharedWorkspace();
     if let Some(url) = NSURL::URLWithString(&NSString::from_str(url)) {
@@ -164,11 +167,29 @@ define_class!(
     impl SystemObserver {
         #[unsafe(method(workspaceActivated:))]
         fn workspace_activated(&self, _notification: &NSNotification) {
+            let runtime = &self.ivars().runtime;
             let frontmost = frontmost_app();
-            if let Ok(mut slot) = self.ivars().runtime.frontmost.write() {
-                *slot = frontmost;
+            let front_pid = frontmost.as_ref().map(|app| app.pid);
+            let previous = runtime.frontmost.write().ok()
+                .and_then(|mut slot| std::mem::replace(&mut *slot, frontmost));
+            if let (Some(previous), Some(front_pid)) = (previous, front_pid) {
+                if previous.bundle_id.as_deref() == Some(SYSTEM_SETTINGS_ID)
+                    && previous.pid != front_pid
+                {
+                    let _ = runtime.ui.send(UiEvent::LeftSystemSettings(previous.pid));
+                }
             }
-            let _ = self.ivars().runtime.ui.send(UiEvent::SystemChanged);
+            let _ = runtime.ui.send(UiEvent::SystemChanged);
+        }
+
+        #[unsafe(method(workspaceTerminated:))]
+        fn workspace_terminated(&self, notification: &NSNotification) {
+            let app = notification.userInfo()
+                .and_then(|info| info.objectForKey(unsafe { NSWorkspaceApplicationKey }))
+                .and_then(|app| app.downcast::<NSRunningApplication>().ok());
+            if app.and_then(|app| app.bundleIdentifier()).is_some_and(|id| id.to_string() == SYSTEM_SETTINGS_ID) {
+                let _ = self.ivars().runtime.ui.send(UiEvent::SystemSettingsTerminated);
+            }
         }
 
         #[unsafe(method(workspaceDeactivated:))]
@@ -229,6 +250,12 @@ impl SystemObserver {
                 observer_object,
                 objc2::sel!(workspaceDeactivated:),
                 Some(NSWorkspaceDidDeactivateApplicationNotification),
+                None,
+            );
+            center.addObserver_selector_name_object(
+                observer_object,
+                objc2::sel!(workspaceTerminated:),
+                Some(NSWorkspaceDidTerminateApplicationNotification),
                 None,
             );
             center.addObserver_selector_name_object(

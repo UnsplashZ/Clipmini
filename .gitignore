@@ -1,6 +1,7 @@
 .DS_Store
 /target/
 /dist/
+/docs/generated-images/
 *.dSYM/
 .env
 .env.*

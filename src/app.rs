@@ -22,27 +22,23 @@ use objc2::runtime::AnyObject;
 use objc2::AllocAnyThread;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSAboutPanelOptionApplicationName, NSAboutPanelOptionApplicationVersion,
-    NSAboutPanelOptionCredits, NSAboutPanelOptionVersion, NSAlert, NSAlertFirstButtonReturn,
-    NSAlertSecondButtonReturn, NSApplication, NSBitmapImageRep, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventType, NSImage, NSModalResponseOK, NSOpenPanel, NSPasteboard,
-    NSWindow,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication, NSBitmapImageRep,
+    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSModalResponseOK,
+    NSOpenPanel, NSPasteboard, NSWindow,
 };
-use objc2_foundation::{
-    ns_string, NSAttributedString, NSData, NSDictionary, NSRunLoop, NSRunLoopCommonModes, NSSize,
-    NSString, NSTimer,
-};
+use objc2_foundation::{NSData, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer};
 
 use crate::clipboard;
 use crate::config::{
-    ClipboardAccess, FrontmostApp, OcrOutcome, PasteOutcome, RowModel, Settings, TargetSnapshot,
-    UiEvent, EMPTY_LIST_HEIGHT, HISTORY_DB_FILE, MAX_VISIBLE_ROWS, MODIFIER_POLL_INTERVAL,
-    PANEL_BOTTOM_MARGIN, PANEL_MIN_WIDTH, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, PANEL_WIDTH,
-    RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES,
-    ROW_HEIGHT, SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION, TOAST_DURATION,
+    ClipboardAccess, FrontmostApp, OcrOutcome, PasteOutcome, RowModel, Settings, Shortcut,
+    TargetSnapshot, UiEvent, HISTORY_DB_FILE, MODIFIER_POLL_INTERVAL, PANEL_BOTTOM_MARGIN,
+    PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES,
+    RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION,
+    TOAST_DURATION,
 };
 use crate::macos::{
-    defaults, image, keychain, keys, login, ocr, pasteboard, screen, system, text_input, window,
+    defaults, hotkey, image, keychain, keys, login, ocr, pasteboard, screen, system, text_input,
+    window,
 };
 use crate::paste::{self, PasteRequest, PasteSource};
 use crate::ui::actions::Actions;
@@ -304,6 +300,25 @@ impl SearchQueue {
     }
 }
 
+const PASTE_DIGITS: [u32; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
+
+fn paste_shortcut_index(key: &str, row_count: usize) -> Option<usize> {
+    if key.len() != 1 {
+        return None;
+    }
+    let digit = key.chars().next()?.to_digit(10)?;
+    PASTE_DIGITS
+        .iter()
+        .take(row_count)
+        .position(|&value| value == digit)
+}
+
+struct Binding {
+    key: Cell<HotKey>,
+    registered: Cell<bool>,
+    down: Cell<bool>,
+}
+
 const THUMBNAIL_QUEUE_LIMIT: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -312,15 +327,26 @@ struct ThumbnailJob {
     generation: u64,
 }
 
+#[derive(Default)]
+struct PendingImages {
+    rows: VecDeque<ThumbnailJob>,
+    preview: Option<(ThumbnailJob, PreviewRequest)>,
+}
+
+struct PreviewRequest {
+    request: u64,
+    max_edge_px: u32,
+}
+
 struct ThumbnailQueue {
-    pending: Mutex<VecDeque<ThumbnailJob>>,
+    pending: Mutex<PendingImages>,
     ready: Condvar,
 }
 
 impl ThumbnailQueue {
     fn new() -> Self {
         Self {
-            pending: Mutex::new(VecDeque::new()),
+            pending: Mutex::default(),
             ready: Condvar::new(),
         }
     }
@@ -332,32 +358,42 @@ impl ThumbnailQueue {
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if pending.iter().any(|queued| queued.id == job.id) {
+        if pending.rows.iter().any(|queued| queued.id == job.id) {
             return true;
         }
-        if pending.len() >= THUMBNAIL_QUEUE_LIMIT {
+        if pending.rows.len() >= THUMBNAIL_QUEUE_LIMIT {
             return false;
         }
-        pending.push_back(job);
+        pending.rows.push_back(job);
         self.ready.notify_one();
         true
     }
 
-    fn clear(&self) {
+    fn preview(&self, job: ThumbnailJob, request: PreviewRequest) {
         self.pending
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+            .unwrap_or_else(|e| e.into_inner())
+            .preview = Some((job, request));
+        self.ready.notify_one();
     }
 
-    fn pop(&self) -> Option<ThumbnailJob> {
+    fn clear(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.rows.clear();
+        pending.preview = None;
+    }
+
+    fn pop(&self) -> (ThumbnailJob, Option<PreviewRequest>) {
         let mut pending = self
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            if let Some(job) = pending.pop_front() {
-                return Some(job);
+            if let Some((job, request)) = pending.preview.take() {
+                return (job, Some(request));
+            }
+            if let Some(job) = pending.rows.pop_front() {
+                return (job, None);
             }
             pending = self
                 .ready
@@ -537,27 +573,38 @@ fn spawn_thumbnail_worker(
 ) -> bool {
     thread::Builder::new()
         .name("clipmini-thumbnail".into())
-        .spawn(move || {
-            while let Some(job) = queue.pop() {
-                if runtime.thumbnail_generation.load(Ordering::SeqCst) != job.generation {
-                    continue;
-                }
-                let png = match history.load(job.id) {
-                    Ok(Some(capture)) => capture
-                        .representations
-                        .into_iter()
-                        .find(|representation| is_image_uti(&representation.uti))
-                        .and_then(|representation| image::thumbnail_png(representation.data)),
-                    _ => None,
-                };
-                if runtime.thumbnail_generation.load(Ordering::SeqCst) != job.generation {
-                    continue;
-                }
-                let _ = ui.send(UiEvent::ThumbnailReady {
-                    id: job.id,
-                    generation: job.generation,
-                    png,
-                });
+        .spawn(move || loop {
+            let (ThumbnailJob { id, generation }, preview) = queue.pop();
+            if runtime.thumbnail_generation.load(Ordering::SeqCst) != generation {
+                continue;
+            }
+            let data = history.load(id).ok().flatten().and_then(|capture| {
+                capture
+                    .representations
+                    .into_iter()
+                    .find(|representation| is_image_uti(&representation.uti))
+                    .map(|representation| representation.data)
+            });
+            let event = match preview {
+                Some(PreviewRequest {
+                    request,
+                    max_edge_px,
+                }) => UiEvent::PreviewReady {
+                    id,
+                    generation,
+                    request,
+                    image: data.and_then(|data| image::hover_preview(data, max_edge_px)),
+                },
+                None => UiEvent::ThumbnailReady {
+                    id,
+                    generation,
+                    png: data.and_then(image::thumbnail_png),
+                },
+            };
+            if runtime.thumbnail_generation.load(Ordering::SeqCst) == generation
+                && ui.send(event).is_err()
+            {
+                break;
             }
         })
         .is_ok()
@@ -672,11 +719,8 @@ pub struct App {
     ui_rx: RefCell<Receiver<UiEvent>>,
     ui_tx: Sender<UiEvent>,
     hotkey_manager: RefCell<Option<GlobalHotKeyManager>>,
-    current_hotkey: Cell<HotKey>,
-    hotkey_registered: Cell<bool>,
-    hotkey_down: Cell<bool>,
-    hotkey_recording: Cell<bool>,
-    hotkey_press_suppressed: Cell<bool>,
+    bindings: [Binding; 2],
+    hotkey_recording: Cell<Option<Shortcut>>,
     command_held: Cell<bool>,
     local_monitor: RefCell<Option<Retained<AnyObject>>>,
     timer: OnceCell<Retained<NSTimer>>,
@@ -711,11 +755,11 @@ pub struct App {
     open_token: Cell<u64>,
     panel_open_since: Cell<Option<Instant>>,
     panel_return_window: Cell<Option<Retained<NSWindow>>>,
+    system_settings_origin: Cell<Option<Retained<NSWindow>>>,
     user_interacted: Cell<bool>,
     transient: RefCell<Option<(String, Instant)>>,
     last_status: RefCell<Option<String>>,
     slow_shown: Cell<bool>,
-    hotkey_reported: Cell<bool>,
     clear_pending: Cell<bool>,
 }
 
@@ -746,7 +790,11 @@ impl App {
         let strings = Strings::new(defaults::preferred_language_is_chinese());
         let (ui_tx, ui_rx) = mpsc::channel();
         let seen_onboarding = settings.has_seen_onboarding;
-        let initial_hotkey = settings.hotkey;
+        let bindings = settings.shortcuts.map(|key| Binding {
+            key: Cell::new(key),
+            registered: Cell::new(false),
+            down: Cell::new(false),
+        });
         let runtime = Arc::new(Runtime::new(
             settings,
             access,
@@ -772,11 +820,8 @@ impl App {
                 ui_rx: RefCell::new(ui_rx),
                 ui_tx,
                 hotkey_manager: RefCell::new(None),
-                current_hotkey: Cell::new(initial_hotkey),
-                hotkey_registered: Cell::new(false),
-                hotkey_down: Cell::new(false),
-                hotkey_recording: Cell::new(false),
-                hotkey_press_suppressed: Cell::new(false),
+                bindings,
+                hotkey_recording: Cell::new(None),
                 command_held: Cell::new(false),
                 local_monitor: RefCell::new(None),
                 timer: OnceCell::new(),
@@ -811,11 +856,11 @@ impl App {
                 open_token: Cell::new(0),
                 panel_open_since: Cell::new(None),
                 panel_return_window: Cell::new(None),
+                system_settings_origin: Cell::new(None),
                 user_interacted: Cell::new(false),
                 transient: RefCell::new(None),
                 last_status: RefCell::new(None),
                 slow_shown: Cell::new(false),
-                hotkey_reported: Cell::new(false),
                 clear_pending: Cell::new(false),
             }
         })
@@ -825,16 +870,11 @@ impl App {
     /// observers and the main-thread timer. Safe to call once after launch.
     pub fn start(self: &Rc<Self>) {
         self.ui.menu.set_paused(false, self.ui.strings);
-        let hotkey = self.current_hotkey.get();
-        self.ui.menu.set_shortcut(hotkey, self.ui.strings);
-
-        match crate::macos::hotkey::register(hotkey) {
-            Ok((manager, _id)) => {
-                *self.hotkey_manager.borrow_mut() = Some(manager);
-                self.hotkey_registered.set(true);
-            }
-            Err(_) => {
-                let _ = self.ui_tx.send(UiEvent::HotkeyUnavailable);
+        self.ui.panel.set_scale(defaults::panel_scale());
+        for action in Shortcut::ALL {
+            let key = self.bindings[action as usize].key.get();
+            if self.register_shortcut(action, key).is_err() {
+                let _ = self.ui_tx.send(UiEvent::HotkeyUnavailable(key));
             }
         }
 
@@ -926,7 +966,10 @@ impl App {
                 event.as_ptr()
             }
         });
-        let mask = NSEventMask::KeyDown | NSEventMask::FlagsChanged | NSEventMask::RightMouseDown;
+        let mask = NSEventMask::KeyDown
+            | NSEventMask::FlagsChanged
+            | NSEventMask::RightMouseDown
+            | NSEventMask::LeftMouseDown;
         let token = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
         *self.local_monitor.borrow_mut() = token;
     }
@@ -1016,29 +1059,25 @@ impl App {
     }
 
     fn handle_hotkey_event(&self, event: GlobalHotKeyEvent) {
-        if event.id != self.current_hotkey.get().id() {
+        let Some(action) = Shortcut::ALL.into_iter().find(|&action| {
+            let binding = &self.bindings[action as usize];
+            binding.registered.get() && binding.key.get().id() == event.id
+        }) else {
+            return;
+        };
+        let binding = &self.bindings[action as usize];
+        let pressed = event.state == HotKeyState::Pressed;
+        if binding.down.replace(pressed) || !pressed {
             return;
         }
-        match event.state {
-            HotKeyState::Pressed => {
-                if self.hotkey_recording.get() {
-                    self.hotkey_down.set(true);
-                    self.stop_hotkey_recording(false);
-                    self.set_shortcut_feedback(self.ui.strings.hotkey_same());
-                    return;
-                }
-                if self.hotkey_press_suppressed.replace(false) {
-                    self.hotkey_down.set(true);
-                    return;
-                }
-                if !self.hotkey_down.replace(true) {
-                    self.toggle_panel();
-                }
-            }
-            HotKeyState::Released => {
-                self.hotkey_down.set(false);
-                self.hotkey_press_suppressed.set(false);
-            }
+        // Registered chords are delivered by Carbon instead of the local key monitor.
+        if let Some(target) = self.hotkey_recording.get() {
+            self.record_shortcut(target, binding.key.get());
+            return;
+        }
+        match action {
+            Shortcut::Panel => self.toggle_panel(),
+            Shortcut::Pause => self.pause_resume(),
         }
     }
 
@@ -1130,6 +1169,16 @@ impl App {
                 query,
                 rows,
             } => self.handle_search_result(token, version, &query, rows),
+            UiEvent::PreviewReady {
+                id,
+                generation,
+                request,
+                image,
+            } => {
+                if generation == self.runtime.thumbnail_generation.load(Ordering::SeqCst) {
+                    self.ui.panel.set_image_preview(id, request, image);
+                }
+            }
             UiEvent::ThumbnailReady {
                 id,
                 generation,
@@ -1183,8 +1232,38 @@ impl App {
                     self.set_transient(self.ui.strings.recording_enabled());
                 }
             }
+            UiEvent::LeftSystemSettings(pid) => {
+                // Switching apps keeps the settings window alive. Closing it
+                // activates another regular app before termination completes.
+                if let Some(origin) = self.system_settings_origin.take() {
+                    if !system::running_app(pid).is_some_and(|app| app.isHidden())
+                        && window::front_window(pid).is_none()
+                    {
+                        self.system_settings_origin.set(Some(origin));
+                    }
+                }
+            }
+            UiEvent::SystemSettingsTerminated => {
+                if let Some(origin) = self.system_settings_origin.take() {
+                    if origin.isVisible()
+                        && origin.isOnActiveSpace()
+                        && !self.ui.panel.window.isVisible()
+                    {
+                        // Accessory apps can order a window without gaining key
+                        // focus after another app quits. Ask Launch Services to
+                        // activate the existing bundle in that case.
+                        origin.makeKeyAndOrderFront(None);
+                        if !NSApplication::sharedApplication(self.mtm).isActive() {
+                            let url = objc2_foundation::NSBundle::mainBundle().bundleURL();
+                            objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
+                        }
+                    }
+                }
+            }
             UiEvent::SystemChanged => {
-                self.update_permission_windows();
+                if NSApplication::sharedApplication(self.mtm).isActive() {
+                    self.update_permission_windows();
+                }
                 self.refresh_status();
             }
             UiEvent::SlowCaptureFinished => {
@@ -1205,11 +1284,8 @@ impl App {
                 self.refresh_status();
             }
             UiEvent::PasteOutcome(outcome) => self.handle_paste_outcome(outcome),
-            UiEvent::HotkeyUnavailable => {
-                if !self.hotkey_reported.replace(true) {
-                    let display = crate::macos::hotkey::display(&self.current_hotkey.get());
-                    self.show_toast(&self.ui.strings.hotkey_unavailable(&display));
-                }
+            UiEvent::HotkeyUnavailable(key) => {
+                self.show_toast(&self.ui.strings.hotkey_unavailable(&hotkey::display(&key)));
             }
         }
     }
@@ -1532,6 +1608,19 @@ impl App {
         }
     }
 
+    pub(crate) fn request_image_preview(&self, id: i64, request: u64, max_edge_px: u32) {
+        if let Some(queue) = self.thumbnail_queue.borrow().as_ref() {
+            let generation = self.runtime.thumbnail_generation.load(Ordering::SeqCst);
+            queue.preview(
+                ThumbnailJob { id, generation },
+                PreviewRequest {
+                    request,
+                    max_edge_px,
+                },
+            );
+        }
+    }
+
     fn ensure_thumbnail(&self, row: &RowModel) {
         if row.summary.kind != EntryKind::Image
             || self.thumbnail_cache.borrow().get(row.summary.id).is_some()
@@ -1632,7 +1721,6 @@ impl App {
         let rows = self.row_models();
         self.ui.panel.set_rows(rows);
         self.ui.panel.reset_search();
-        self.ui.panel.set_help(self.ui.strings.panel_help());
         self.update_empty_label();
         self.layout_panel();
         self.refresh_status();
@@ -1753,7 +1841,7 @@ impl App {
                     source_name,
                     mode_label,
                     time_label,
-                    (index < 9).then_some(index as u32 + 1),
+                    PASTE_DIGITS.get(index).copied(),
                 );
                 if summary.kind == EntryKind::Image {
                     row.thumbnail = self.thumbnail_cache.borrow().get(summary.id);
@@ -1823,12 +1911,11 @@ impl App {
         };
         let visible = screen.visibleFrame();
         let available_width = (visible.size.width - PANEL_SIDE_MARGIN * 2.0).max(240.0);
-        let width = PANEL_WIDTH
-            .min(available_width)
-            .max(PANEL_MIN_WIDTH.min(available_width));
-        let height = panel_height(self.ui.panel.row_count())
-            .min((visible.size.height - PANEL_TOP_MARGIN - PANEL_BOTTOM_MARGIN).max(120.0))
-            .max(120.0);
+        let available_height =
+            (visible.size.height - PANEL_TOP_MARGIN - PANEL_BOTTOM_MARGIN).max(120.0);
+        let preferred = self.ui.panel.preferred_size(available_height);
+        let width = preferred.width.min(available_width);
+        let height = preferred.height;
         let x = visible.origin.x + (visible.size.width - width) / 2.0;
         let y = (visible.origin.y + visible.size.height - PANEL_TOP_MARGIN - height)
             .max(visible.origin.y + PANEL_BOTTOM_MARGIN);
@@ -2034,12 +2121,15 @@ impl App {
         self.runtime.set_paused_and_reset_baseline_current(paused);
         self.runtime.cancel_paste_tasks();
         self.ui.menu.set_paused(paused, self.ui.strings);
-        self.set_transient(if paused {
+        let message = if paused {
             self.ui.strings.paused()
         } else {
             self.ui.strings.resumed()
-        });
-        self.refresh_status();
+        };
+        self.set_transient(message);
+        if !self.ui.panel.window.isVisible() {
+            self.show_toast(message);
+        }
     }
 
     pub fn request_clear_history(&self) {
@@ -2148,35 +2238,13 @@ impl App {
     }
 
     pub fn show_about(&self) {
-        self.ui.panel.close_preview();
-        let application = NSApplication::sharedApplication(self.mtm);
-        let developer = self.ui.strings.t(
-            concat!("开发者：", env!("CARGO_PKG_AUTHORS")),
-            concat!("Developer: ", env!("CARGO_PKG_AUTHORS")),
-        );
-        let credits = NSAttributedString::initWithString(
-            NSAttributedString::alloc(),
-            &NSString::from_str(developer),
-        );
-        // Supply credits and an empty build version to override bundle defaults.
-        unsafe {
-            let options = NSDictionary::<NSString, AnyObject>::from_slices(
-                &[
-                    NSAboutPanelOptionApplicationName,
-                    NSAboutPanelOptionApplicationVersion,
-                    NSAboutPanelOptionVersion,
-                    NSAboutPanelOptionCredits,
-                ],
-                &[
-                    ns_string!("Clipmini"),
-                    ns_string!(env!("CARGO_PKG_VERSION")),
-                    ns_string!(""),
-                    &credits,
-                ],
-            );
-            application.activate();
-            application.orderFrontStandardAboutPanelWithOptions(&options);
+        if self.ui.panel.window.isVisible() {
+            self.hide_panel_only();
         }
+        let mut about = self.ui.about.borrow_mut();
+        let window = about
+            .get_or_insert_with(|| crate::ui::about::new(self.mtm, &self.actions, self.ui.strings));
+        crate::ui::settings::present(window, self.mtm);
     }
 
     pub(crate) fn close_key_window(&self, sender: Option<&AnyObject>) {
@@ -2207,29 +2275,23 @@ impl App {
     // --- Settings ---------------------------------------------------------
 
     pub fn show_settings(&self) {
-        self.stop_hotkey_recording(false);
-        self.hide_panel_only();
+        if self.ui.panel.window.isVisible() {
+            self.hide_panel_only();
+        }
         if let Some(onboarding) = self.ui.onboarding.borrow().as_ref() {
             onboarding.window.orderOut(None);
         }
         let mut slot = self.ui.settings.borrow_mut();
-        let window = if let Some(existing) = slot.as_ref() {
-            existing
-        } else {
-            let created = SettingsWindow::new(self.mtm, &self.actions, self.ui.strings);
-            *slot = Some(created);
-            slot.as_ref().expect("settings window just created")
-        };
-        self.populate_settings(window);
+        let first_open = slot.is_none();
+        let window = slot
+            .get_or_insert_with(|| SettingsWindow::new(self.mtm, &self.actions, self.ui.strings));
+        let was_visible = window.window.isVisible();
+        crate::ui::settings::present(&window.window, self.mtm);
+        if was_visible {
+            return;
+        }
         window.set_status(None);
-        window.show(self.mtm);
-        drop(slot);
-        self.request_usage();
-    }
-
-    fn populate_settings(&self, window: &SettingsWindow) {
-        let access = self.runtime.access();
-        window.update_permissions(access, system::ax_trusted(), self.ui.strings);
+        window.update_permissions(self.runtime.access(), system::ax_trusted(), self.ui.strings);
         let settings = self
             .runtime
             .settings
@@ -2242,63 +2304,71 @@ impl App {
             self.usage.get(),
             self.ui.strings,
         );
-        window.update_exclusions(&settings.excluded_apps, self.ui.strings);
-        let display = crate::macos::hotkey::display(&self.current_hotkey.get());
-        window.update_shortcut(&display, self.ui.strings);
+        if first_open {
+            window.update_exclusions(&settings.excluded_apps, self.ui.strings);
+        }
+        window.set_shortcut_feedback("");
+        for action in Shortcut::ALL {
+            let binding = &self.bindings[action as usize];
+            let display = hotkey::display(&binding.key.get());
+            window.update_shortcut(action, &display, false);
+            if !binding.registered.get() {
+                window.set_shortcut_feedback(&self.ui.strings.hotkey_unavailable(&display));
+            }
+        }
         window.update_login(login::status(), self.ui.strings);
+        self.request_usage();
     }
 
     fn update_permission_windows(&self) {
         let access = self.runtime.access();
-        let ax = system::ax_trusted();
         if let Some(settings) = self.ui.settings.borrow().as_ref() {
-            settings.update_permissions(access, ax, self.ui.strings);
-            settings.update_login(login::status(), self.ui.strings);
-        }
-        if let Some(onboarding) = self.ui.onboarding.borrow().as_ref() {
-            onboarding.update(access, ax, self.ui.strings);
-        }
-        if self.authorizing.get() {
-            if let Some(onboarding) = self.ui.onboarding.borrow().as_ref() {
-                onboarding.update(access, ax, self.ui.strings);
+            if settings.window.isVisible() {
+                settings.update_permissions(access, system::ax_trusted(), self.ui.strings);
+                settings.update_login(login::status(), self.ui.strings);
             }
         }
+        if let Some(onboarding) = self.ui.onboarding.borrow().as_ref() {
+            if onboarding.window.isVisible() {
+                onboarding.update(access, system::ax_trusted(), self.ui.strings);
+            }
+        }
+    }
+
+    pub(crate) fn open_system_settings(&self, open: fn()) {
+        self.system_settings_origin
+            .set(NSApplication::sharedApplication(self.mtm).keyWindow());
+        open();
     }
 
     // --- Shortcut recording and login item --------------------------------
 
     pub(crate) fn settings_will_close(&self) {
-        self.stop_hotkey_recording(true);
+        self.system_settings_origin.take();
+        self.stop_hotkey_recording();
     }
 
-    pub fn toggle_hotkey_recording(&self) {
-        if self.hotkey_recording.get() {
-            self.stop_hotkey_recording(true);
+    pub fn toggle_hotkey_recording(&self, action: Shortcut) {
+        let cancel = self.hotkey_recording.get() == Some(action);
+        self.stop_hotkey_recording();
+        if cancel {
             return;
         }
-        let has_window = self.ui.settings.borrow().is_some();
-        if !has_window {
-            return;
-        }
-        self.hotkey_recording.set(true);
-        self.hotkey_press_suppressed.set(false);
-        let strings = self.ui.strings;
         if let Some(window) = self.ui.settings.borrow().as_ref() {
-            window.set_recording(true, strings);
-            window.set_shortcut_feedback(strings.hotkey_recording());
+            self.hotkey_recording.set(Some(action));
+            window.update_shortcut(action, self.ui.strings.hotkey_record(), true);
+            window.set_shortcut_feedback(self.ui.strings.hotkey_recording());
         }
     }
 
-    fn stop_hotkey_recording(&self, canceled: bool) {
-        if !self.hotkey_recording.replace(false) {
+    pub(crate) fn stop_hotkey_recording(&self) {
+        let Some(action) = self.hotkey_recording.take() else {
             return;
-        }
-        let strings = self.ui.strings;
+        };
         if let Some(window) = self.ui.settings.borrow().as_ref() {
-            window.set_recording(false, strings);
-            if canceled {
-                window.set_shortcut_feedback(strings.hotkey_canceled());
-            }
+            let key = self.bindings[action as usize].key.get();
+            window.update_shortcut(action, &hotkey::display(&key), false);
+            window.set_shortcut_feedback("");
         }
     }
 
@@ -2308,9 +2378,9 @@ impl App {
         }
     }
 
-    fn capture_hotkey(&self, event: &NSEvent) {
+    fn capture_hotkey(&self, action: Shortcut, event: &NSEvent) {
         if event.keyCode() == 53 {
-            self.stop_hotkey_recording(true);
+            self.stop_hotkey_recording();
             return;
         }
         let recorded = match crate::macos::hotkey::from_event(event) {
@@ -2324,67 +2394,68 @@ impl App {
                 return;
             }
         };
-        let current = self.current_hotkey.get();
-        if recorded.mods == current.mods
-            && recorded.key == current.key
-            && self.hotkey_registered.get()
-        {
-            self.hotkey_press_suppressed.set(true);
-            self.stop_hotkey_recording(false);
-            self.set_shortcut_feedback(self.ui.strings.hotkey_same());
+        self.record_shortcut(action, recorded);
+    }
+
+    fn record_shortcut(&self, action: Shortcut, key: HotKey) {
+        let binding = &self.bindings[action as usize];
+        if binding.registered.get() && key == binding.key.get() {
+            self.stop_hotkey_recording();
             return;
         }
-        match self.apply_hotkey(recorded) {
-            Ok(()) => {
-                self.stop_hotkey_recording(false);
-                let display = crate::macos::hotkey::display(&recorded);
-                let text = self.ui.strings.hotkey_updated(&display);
-                self.set_shortcut_feedback(&text);
+        if self
+            .bindings
+            .iter()
+            .any(|other| other.registered.get() && other.key.get() == key)
+            || self.register_shortcut(action, key).is_err()
+        {
+            self.set_shortcut_feedback(&self.ui.strings.hotkey_conflict(&hotkey::display(&key)));
+            return;
+        }
+        defaults::save_hotkey(action, key);
+        self.stop_hotkey_recording();
+    }
+
+    fn register_shortcut(&self, action: Shortcut, key: HotKey) -> Result<(), global_hotkey::Error> {
+        let binding = &self.bindings[action as usize];
+        let mut slot = self.hotkey_manager.borrow_mut();
+        let manager = match slot.as_ref() {
+            Some(manager) => manager,
+            None => slot.insert(GlobalHotKeyManager::new()?),
+        };
+        manager.register(key)?;
+        if binding.registered.get() {
+            if let Err(error) = manager.unregister(binding.key.get()) {
+                let _ = manager.unregister(key);
+                return Err(error);
             }
-            Err(_) => {
-                let display = crate::macos::hotkey::display(&recorded);
-                let text = self.ui.strings.hotkey_conflict(&display);
-                self.set_shortcut_feedback(&text);
-            }
+        }
+        binding.key.set(key);
+        binding.registered.set(true);
+        binding.down.set(false);
+        self.ui.menu.set_shortcut(action, key);
+        Ok(())
+    }
+
+    pub fn change_visible_rows(&self, rows: usize) {
+        self.ui.panel.set_visible_rows(rows);
+        defaults::save_visible_rows(rows);
+        if self.ui.panel.window.isVisible() {
+            self.layout_panel();
         }
     }
 
-    fn apply_hotkey(&self, hotkey: HotKey) -> Result<(), String> {
-        let missing = self.hotkey_manager.borrow().is_none();
-        if missing {
-            let manager = GlobalHotKeyManager::new().map_err(|error| error.to_string())?;
-            *self.hotkey_manager.borrow_mut() = Some(manager);
+    pub fn change_panel_scale(&self, percent: isize) {
+        if !self.ui.panel.set_scale(percent) {
+            return;
         }
-        let old = self.current_hotkey.get();
-        let was_registered = self.hotkey_registered.get();
-        {
-            let slot = self.hotkey_manager.borrow();
-            let manager = slot
-                .as_ref()
-                .ok_or_else(|| "no hotkey manager".to_owned())?;
-            manager
-                .register(hotkey)
-                .map_err(|error| error.to_string())?;
-            if was_registered {
-                if let Err(error) = manager.unregister(old) {
-                    let _ = manager.unregister(hotkey);
-                    return Err(error.to_string());
-                }
-            }
-        }
-        self.current_hotkey.set(hotkey);
-        self.hotkey_registered.set(true);
-        self.hotkey_down.set(false);
-        if let Ok(mut settings) = self.runtime.settings.write() {
-            settings.hotkey = hotkey;
-        }
-        defaults::save_hotkey(hotkey);
-        self.ui.menu.set_shortcut(hotkey, self.ui.strings);
-        let display = crate::macos::hotkey::display(&hotkey);
         if let Some(window) = self.ui.settings.borrow().as_ref() {
-            window.update_shortcut(&display, self.ui.strings);
+            window.update_scale(percent);
         }
-        Ok(())
+        defaults::save_panel_scale(percent);
+        if self.ui.panel.window.isVisible() {
+            self.layout_panel();
+        }
     }
 
     pub fn set_login_item(&self, enabled: bool) {
@@ -2483,7 +2554,7 @@ impl App {
         self.refresh_status();
     }
 
-    pub fn refresh_permissions(&self) {
+    fn refresh_permissions(&self) {
         let access = pasteboard::access_behavior(&self.runtime.board());
         let old = self.runtime.access();
         self.runtime
@@ -2508,12 +2579,11 @@ impl App {
                 }
                 clipboard::request_authorization(Arc::clone(&self.runtime));
             }
-            ClipboardAccess::Ask | ClipboardAccess::AlwaysDeny | ClipboardAccess::Unknown => {
-                system::open_clipboard_settings();
+            ClipboardAccess::Ask | ClipboardAccess::AlwaysDeny => {
+                self.open_system_settings(system::open_clipboard_settings);
             }
-            ClipboardAccess::AlwaysAllow => {
-                self.refresh_permissions();
-            }
+            ClipboardAccess::Unknown => self.refresh_permissions(),
+            ClipboardAccess::AlwaysAllow => {}
         }
     }
 
@@ -2892,10 +2962,18 @@ impl App {
 
     fn handle_local_event(&self, event: &NSEvent) -> bool {
         let event_type = event.r#type();
-        if event_type != NSEventType::KeyDown
-            && event_type != NSEventType::FlagsChanged
-            && event_type != NSEventType::RightMouseDown
-        {
+        if event_type == NSEventType::LeftMouseDown {
+            if let Some(action) = self.hotkey_recording.get() {
+                let inside = self
+                    .ui
+                    .settings
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|window| window.hits_shortcut(action, event));
+                if !inside {
+                    self.stop_hotkey_recording();
+                }
+            }
             return false;
         }
         let Some(event_window) = event.window(self.mtm) else {
@@ -2909,16 +2987,17 @@ impl App {
             {
                 return true;
             }
-            if self.hotkey_recording.get()
-                && self
+            if let Some(action) = self.hotkey_recording.get() {
+                if self
                     .ui
                     .settings
                     .borrow()
                     .as_ref()
                     .is_some_and(|settings| std::ptr::eq(&*event_window, &*settings.window))
-            {
-                self.capture_hotkey(event);
-                return true;
+                {
+                    self.capture_hotkey(action, event);
+                    return true;
+                }
             }
         }
         let ocr_window = self
@@ -2983,14 +3062,13 @@ impl App {
 
         if command && !shift && !option && !control {
             if let Some(chars) = event.charactersIgnoringModifiers() {
-                let text = chars.to_string();
-                if text.len() == 1 {
-                    if let Some(digit) = text.chars().next().and_then(|c| c.to_digit(10)) {
-                        if (1..=9).contains(&digit) {
-                            self.paste_index(digit as usize - 1);
-                            return true;
-                        }
-                    }
+                if let Some(index) =
+                    paste_shortcut_index(&chars.to_string(), self.ui.panel.row_count())
+                {
+                    self.user_interacted.set(true);
+                    self.ui.panel.select_index(index);
+                    self.paste_selected(false);
+                    return true;
                 }
             }
             if key_code == 43 {
@@ -3033,15 +3111,6 @@ impl App {
         }
     }
 
-    fn paste_index(&self, index: usize) {
-        if self.ui.panel.row_at(index).is_none() {
-            return;
-        }
-        self.user_interacted.set(true);
-        self.ui.panel.select_index(index);
-        self.paste_selected(false);
-    }
-
     fn handle_context_menu(&self, event: &NSEvent) -> bool {
         let point = self
             .ui
@@ -3071,16 +3140,6 @@ impl App {
         }
         true
     }
-}
-
-fn panel_height(rows: usize) -> f64 {
-    let table_height = if rows == 0 {
-        EMPTY_LIST_HEIGHT
-    } else {
-        rows.min(MAX_VISIBLE_ROWS) as f64 * ROW_HEIGHT
-    };
-    // Matches Panel::layout: table_bottom = 44, table_top = height - 56.
-    table_height + 100.0
 }
 
 fn storage_thread(runtime: Arc<Runtime>) {
@@ -3188,11 +3247,9 @@ fn spawn_writer(receiver: Receiver<WriterMsg>, runtime: Arc<Runtime>, history: A
 #[cfg(test)]
 mod tests {
     use super::{
-        panel_height, summary_result_state, SearchJob, SearchQueue, SummaryRequest,
-        SummaryResultState, ThumbnailCache, ThumbnailJob, ThumbnailQueue, THUMBNAIL_CACHE_BYTES,
-        THUMBNAIL_QUEUE_LIMIT,
+        summary_result_state, SearchJob, SearchQueue, SummaryRequest, SummaryResultState,
+        ThumbnailCache, ThumbnailJob, ThumbnailQueue, THUMBNAIL_CACHE_BYTES, THUMBNAIL_QUEUE_LIMIT,
     };
-    use crate::config::{EMPTY_LIST_HEIGHT, MAX_VISIBLE_ROWS, ROW_HEIGHT};
     use clipmini::{EntryKind, EntrySummary, SaveMode};
     use std::collections::HashSet;
 
@@ -3207,6 +3264,16 @@ mod tests {
             size_bytes: 1,
             has_text: true,
         }
+    }
+
+    #[test]
+    fn command_zero_targets_only_the_tenth_result() {
+        use super::paste_shortcut_index;
+        assert_eq!(paste_shortcut_index("0", 9), None);
+        assert_eq!(paste_shortcut_index("0", 10), Some(9));
+        assert_eq!(paste_shortcut_index("0", 50), Some(9));
+        assert_eq!(paste_shortcut_index("1", 10), Some(0));
+        assert_eq!(paste_shortcut_index("9", 10), Some(8));
     }
 
     #[test]
@@ -3261,7 +3328,19 @@ mod tests {
             id: 7,
             generation: 2
         }));
-        assert_eq!(queue.pop().expect("queued thumbnail").id, 7);
+        for id in [8, 9] {
+            queue.preview(
+                ThumbnailJob { id, generation: 2 },
+                super::PreviewRequest {
+                    request: id as u64,
+                    max_edge_px: 800,
+                },
+            );
+        }
+        let (job, preview) = queue.pop();
+        assert_eq!(job.id, 9);
+        assert_eq!(preview.unwrap().request, 9);
+        assert_eq!(queue.pop().0.id, 7);
     }
 
     #[test]
@@ -3298,15 +3377,5 @@ mod tests {
             SummaryResultState::Current
         );
         assert_eq!(summary_result_state(None, 7, 3), SummaryResultState::Ignore);
-    }
-
-    #[test]
-    fn panel_height_handles_empty_and_full_rows() {
-        assert!(panel_height(0) >= EMPTY_LIST_HEIGHT);
-        let full = panel_height(MAX_VISIBLE_ROWS);
-        let more = panel_height(MAX_VISIBLE_ROWS + 20);
-        assert_eq!(full, more);
-        assert!(full > panel_height(1));
-        assert!(panel_height(1) - panel_height(0) == ROW_HEIGHT - EMPTY_LIST_HEIGHT);
     }
 }

@@ -7,7 +7,6 @@ use crate::config::{
     ClipboardAccess, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS,
     RETENTION_MIN_ENTRIES,
 };
-use crate::macos::login::LoginStatus;
 
 #[derive(Clone, Copy)]
 pub struct Strings {
@@ -102,23 +101,32 @@ impl Strings {
         }
     }
 
+    pub fn clipboard_action(&self, access: ClipboardAccess) -> Option<&'static str> {
+        match access {
+            ClipboardAccess::Default => {
+                Some(self.t("启用剪贴板记录", "Enable clipboard recording"))
+            }
+            ClipboardAccess::Ask | ClipboardAccess::AlwaysDeny => {
+                Some(self.t("从其他 App 粘贴…", "Paste from Other Apps…"))
+            }
+            ClipboardAccess::Unknown => Some(self.t("重新检查", "Check Again")),
+            ClipboardAccess::AlwaysAllow => None,
+        }
+    }
+
     pub fn clipboard_guidance(&self, access: ClipboardAccess) -> &'static str {
         match access {
             ClipboardAccess::Default => self.t(
                 "允许 Clipmini 读取剪贴板，用于保存复制历史。",
                 "Allow Clipmini to read the clipboard to save your copy history.",
             ),
-            ClipboardAccess::Ask => self.t(
-                "在系统剪贴板权限中，将 Clipmini 设为“始终允许”，即可自动记录。",
-                "Choose Always Allow for Clipmini in Clipboard Permissions to save copies automatically.",
+            ClipboardAccess::Ask | ClipboardAccess::AlwaysDeny => self.t(
+                "在“从其他 App 粘贴”中将 Clipmini 设为“始终允许”，即可自动记录复制内容。",
+                "In Paste from Other Apps, choose Always Allow for Clipmini to save copies automatically.",
             ),
             ClipboardAccess::AlwaysAllow => self.t(
                 "可随时从菜单栏暂停记录。",
                 "Pause recording at any time from the menu bar.",
-            ),
-            ClipboardAccess::AlwaysDeny => self.t(
-                "在系统剪贴板权限中允许 Clipmini 读取，即可恢复记录。",
-                "Allow Clipmini to read the clipboard in Clipboard Permissions to resume recording.",
             ),
             ClipboardAccess::Unknown => self.t(
                 "无法检查读取权限，暂不记录新内容。",
@@ -129,8 +137,8 @@ impl Strings {
 
     pub fn panel_help(&self) -> &'static str {
         self.t(
-            "⌘1–9 / ↩ 粘贴 · ⌘⇧↩ 纯文本 · Esc 关闭",
-            "⌘1–9 / ↩ Paste · ⌘⇧↩ Plain · Esc Close",
+            "⌘1–9、⌘0 / ↩ 粘贴 · ⌘⇧↩ 纯文本 · Esc 关闭",
+            "⌘1–9, ⌘0 / ↩ Paste · ⌘⇧↩ Plain · Esc Close",
         )
     }
 
@@ -342,9 +350,9 @@ impl Strings {
 
     pub fn hotkey_unavailable(&self, display: &str) -> String {
         if self.zh {
-            format!("{display} 已被其他应用占用；仍可从菜单栏打开历史。")
+            format!("{display} 不可用，请在设置中更换快捷键。")
         } else {
-            format!("{display} is already in use; open history from the menu bar instead.")
+            format!("{display} is unavailable. Choose another shortcut in Settings.")
         }
     }
 
@@ -438,10 +446,6 @@ impl Strings {
         self.t("录制快捷键…", "Record Shortcut…")
     }
 
-    pub fn hotkey_stop_recording(&self) -> &'static str {
-        self.t("取消录制", "Cancel Recording")
-    }
-
     pub fn hotkey_recording(&self) -> &'static str {
         self.t(
             "请按下新的组合键；按 Esc 取消。",
@@ -465,64 +469,14 @@ impl Strings {
 
     pub fn hotkey_conflict(&self, display: &str) -> String {
         if self.zh {
-            format!("无法使用 {display}，可能已被其他应用占用；仍使用原快捷键。")
+            format!("{display} 不可用，请换一个组合或按 Esc 取消。")
         } else {
-            format!(
-                "Couldn't use {display}; it may be taken by another app. The previous shortcut is still active."
-            )
+            format!("{display} is unavailable. Try another shortcut or press Esc to cancel.")
         }
-    }
-
-    pub fn hotkey_same(&self) -> &'static str {
-        self.t(
-            "这已是当前快捷键。",
-            "That is already the current shortcut.",
-        )
-    }
-
-    pub fn hotkey_updated(&self, display: &str) -> String {
-        if self.zh {
-            format!("已更新为 {display}。")
-        } else {
-            format!("Shortcut updated to {display}.")
-        }
-    }
-
-    pub fn hotkey_canceled(&self) -> &'static str {
-        self.t("已取消录制。", "Shortcut recording cancelled.")
-    }
-
-    pub fn shortcut_note(&self, _display: &str) -> String {
-        self.t(
-            "在任何应用中打开或关闭历史面板。",
-            "Open or close history from any app.",
-        )
-        .to_owned()
     }
 
     pub fn login_title(&self) -> &'static str {
         self.t("开机启动", "Launch at Login")
-    }
-
-    pub fn login_checkbox(&self) -> &'static str {
-        self.t("登录时打开 Clipmini", "Open Clipmini at login")
-    }
-
-    pub fn login_status(&self, status: LoginStatus) -> &'static str {
-        match status {
-            LoginStatus::Disabled => {
-                self.t("登录时不会自动打开。", "Clipmini does not open at login.")
-            }
-            LoginStatus::Enabled => self.t("已设为登录时打开。", "Clipmini opens at login."),
-            LoginStatus::RequiresApproval => self.t(
-                "需要在系统设置中允许后才会生效。",
-                "Allow it in System Settings to finish enabling it.",
-            ),
-            LoginStatus::NotFound => self.t(
-                "开机启动暂不可用。",
-                "Launch at login is currently unavailable.",
-            ),
-        }
     }
 
     pub fn login_open_settings(&self) -> &'static str {
@@ -557,13 +511,5 @@ impl Strings {
 
     pub fn history_list_accessibility(&self) -> &'static str {
         self.t("剪贴板历史列表", "Clipboard history list")
-    }
-
-    pub fn open_history_help(&self, display: &str) -> String {
-        if self.zh {
-            format!("打开剪贴板历史（{display}）")
-        } else {
-            format!("Open clipboard history ({display})")
-        }
     }
 }

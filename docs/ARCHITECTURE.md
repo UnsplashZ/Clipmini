@@ -8,7 +8,7 @@ Rust + AppKit，单进程、单 crate。优先验证 Excel 几十列 × 几千�
 | --- | --- |
 | 界面 | objc2 + AppKit 原生控件，NSGlassEffectView 承载面板外壳 |
 | 剪贴板 | NSPasteboard，changeCount 增量触发，按 item 读取，表格文本优先 |
-| 全局快捷键 | global-hotkey，只注册面板开关 |
+| 全局快捷键 | global-hotkey，注册面板开关和暂停或继续记录 |
 | 自动粘贴 | CoreGraphics 发送 Command + V |
 | 历史 | rusqlite + 系统 SQLite，内容用 AES-256-GCM 加密 |
 | 设置 | NSUserDefaults，保存排除应用、快捷键和保留天数 |

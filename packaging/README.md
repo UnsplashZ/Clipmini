@@ -48,7 +48,8 @@ packaging/build-app.sh
 
 Bundle 固定使用 `com.clipmini.Clipmini`，包含 `Contents/MacOS/clipmini`、
 `Contents/Info.plist`、`Contents/Resources/Clipmini.icns`、`LICENSE` 和
-`THIRD-PARTY-NOTICES.txt`。`make-icon.swift` 绘制原创的叠放历史卡片图标；
+`THIRD-PARTY-NOTICES.txt`。打包时从 [Clipmini.png](Clipmini.png) 生成各尺寸的图标，
+再用 `iconutil` 合成 `Clipmini.icns`。应用和“关于 Clipmini”窗口共用这份图标。
 第三方许可与版权声明由 `make-notices.swift`
 从按 `aarch64-apple-darwin` 过滤后的 `cargo metadata` 和已解析 crate 的许可
 文件生成。发布 crate 缺许可文件时，使用 `packaging/licenses/` 中固定上游修订

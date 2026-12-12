@@ -57,7 +57,7 @@ macOS 没有可靠提供每次复制的真实写入者；浏览器中的密码�
 
 返回设置后重新查询；运行中观察可用状态并在每次正文读取前复查。系统请求后转入 ask 并不意味着下一次后台读取已被永久允许。受控授权访问同样可能等待源应用，因此走有界后台读取入口，不阻塞引导窗口。
 
-“系统剪贴板权限…”打开“隐私与安全性 → 从其他App粘贴”，使用 `x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Pasteboard`。“系统控制权限…”打开“隐私与安全性 → 设备控制和数据访问”，使用 `x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility`。这两个目的地已在当前系统点击核对；返回后重新检查权限。首次请求前不假定应用已经列出。
+系统询问或拒绝读取时，“从其他 App 粘贴…”打开“隐私与安全性 → 从其他 App 粘贴”。系统允许读取时只显示权限状态，即使该页没有列出 Clipmini 也无需操作。无法获取状态时可点“重新检查”。“系统控制权限…”打开“隐私与安全性 → 设备控制和数据访问”。返回后自动刷新权限状态。
 
 不申请屏幕录制、全盘访问或管理员权限；普通热键不额外申请输入监听。
 

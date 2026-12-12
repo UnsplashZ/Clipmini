@@ -96,20 +96,6 @@ impl OnboardingWindow {
         enable_button.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
         enable_button.setKeyEquivalent(ns_string!("\r"));
 
-        let clipboard_button = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(strings.t("系统剪贴板权限…", "Clipboard Permissions…")),
-                Some(as_any(actions)),
-                Some(objc2::sel!(openClipboardSettings:)),
-                mtm,
-            )
-        };
-        clipboard_button.setFrame(NSRect::new(
-            NSPoint::new(22.0, 16.0),
-            NSSize::new(190.0, 28.0),
-        ));
-        clipboard_button.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
-
         let later_button = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str(strings.t("稍后", "Later")),
@@ -154,7 +140,6 @@ impl OnboardingWindow {
         content.addSubview(&enable_button);
         content.addSubview(&accessibility_status);
         content.addSubview(&accessibility_button);
-        content.addSubview(&clipboard_button);
         content.addSubview(&later_button);
         window.center();
 
@@ -173,13 +158,14 @@ impl OnboardingWindow {
             .setStringValue(&NSString::from_str(strings.clipboard_access_label(access)));
         self.guidance
             .setStringValue(&NSString::from_str(strings.clipboard_guidance(access)));
-        let later_title = if access == ClipboardAccess::AlwaysAllow {
+        let action = strings.clipboard_action(access);
+        let allowed = action.is_none();
+        let later_title = if allowed {
             strings.t("开始使用", "Start Using")
         } else {
             strings.t("稍后", "Later")
         };
         self.later_button.setTitle(&NSString::from_str(later_title));
-        let allowed = access == ClipboardAccess::AlwaysAllow;
         self.enable_button.setHidden(allowed);
         self.enable_button.setKeyEquivalent(if allowed {
             ns_string!("")
@@ -191,25 +177,8 @@ impl OnboardingWindow {
         } else {
             ns_string!("")
         });
-        match access {
-            ClipboardAccess::Default => {
-                self.enable_button.setTitle(&NSString::from_str(
-                    strings.t("启用剪贴板记录", "Enable clipboard recording"),
-                ));
-                self.enable_button.setEnabled(true);
-            }
-            ClipboardAccess::Ask | ClipboardAccess::AlwaysDeny | ClipboardAccess::Unknown => {
-                self.enable_button.setTitle(&NSString::from_str(
-                    strings.t("系统剪贴板权限…", "Clipboard Permissions…"),
-                ));
-                self.enable_button.setEnabled(true);
-            }
-            ClipboardAccess::AlwaysAllow => {
-                self.enable_button.setTitle(&NSString::from_str(
-                    strings.t("已允许读取", "Reading allowed"),
-                ));
-                self.enable_button.setEnabled(false);
-            }
+        if let Some(title) = action {
+            self.enable_button.setTitle(&NSString::from_str(title));
         }
         self.accessibility_status
             .setStringValue(&NSString::from_str(if ax_trusted {
@@ -226,7 +195,6 @@ impl OnboardingWindow {
     }
 
     pub fn show(&self, mtm: MainThreadMarker) {
-        self.window.makeKeyAndOrderFront(None);
-        objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
+        super::settings::present(&self.window, mtm);
     }
 }

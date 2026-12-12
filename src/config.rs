@@ -30,14 +30,14 @@ pub const RETENTION_MAX_DAYS: u32 = 365;
 pub const SNAPSHOT_LIMIT: usize = RETENTION_MAX_ENTRIES;
 
 pub const PANEL_WIDTH: f64 = 480.0;
-pub const PANEL_MIN_WIDTH: f64 = 380.0;
 pub const PANEL_TOP_MARGIN: f64 = 64.0;
 pub const PANEL_BOTTOM_MARGIN: f64 = 32.0;
 pub const PANEL_SIDE_MARGIN: f64 = 24.0;
 pub const PANEL_HORIZONTAL_INSET: f64 = 18.0;
 pub const SEARCH_HEIGHT: f64 = 30.0;
-pub const ROW_HEIGHT: f64 = 58.0;
-pub const MAX_VISIBLE_ROWS: usize = 9;
+pub const ROW_HEIGHT: f64 = 68.0;
+pub const DEFAULT_VISIBLE_ROWS: usize = 7;
+pub const VISIBLE_ROWS: std::ops::RangeInclusive<usize> = 4..=10;
 pub const EMPTY_LIST_HEIGHT: f64 = 132.0;
 pub const FOOTER_HEIGHT: f64 = 20.0;
 pub const CONTENT_VERTICAL_PADDING: f64 = 16.0;
@@ -48,7 +48,10 @@ pub const PREVIEW_TEXT_MAX_HEIGHT: f64 = 208.0;
 pub const TOAST_DURATION: Duration = Duration::from_secs(3);
 pub const ONBOARDING_WIDTH: f64 = 520.0;
 pub const SETTINGS_WIDTH: f64 = 560.0;
-pub const SETTINGS_HEIGHT: f64 = 500.0;
+pub const SETTINGS_HEIGHT: f64 = 444.0;
+pub const SCALE_MIN: isize = 85;
+pub const SCALE_MAX: isize = 135;
+pub const SCALE_STEP: isize = 5;
 pub const STATUS_TRANSIENT_DURATION: Duration = Duration::from_secs(6);
 
 pub const OCR_WIDTH: f64 = 480.0;
@@ -82,13 +85,23 @@ impl TableMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    Panel,
+    Pause,
+}
+
+impl Shortcut {
+    pub const ALL: [Self; 2] = [Self::Panel, Self::Pause];
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub excluded_apps: Vec<String>,
     pub retention: Retention,
     pub table_mode: TableMode,
     pub has_seen_onboarding: bool,
-    pub hotkey: HotKey,
+    pub shortcuts: [HotKey; 2],
 }
 
 impl Default for Settings {
@@ -98,7 +111,7 @@ impl Default for Settings {
             retention: Retention::default(),
             table_mode: TableMode::TextFirst,
             has_seen_onboarding: false,
-            hotkey: crate::macos::hotkey::default_hotkey(),
+            shortcuts: Shortcut::ALL.map(crate::macos::hotkey::default_hotkey),
         }
     }
 }
@@ -227,6 +240,12 @@ pub enum UiEvent {
         query: String,
         rows: Result<Vec<EntrySummary>, ()>,
     },
+    PreviewReady {
+        id: i64,
+        request: u64,
+        generation: u64,
+        image: Option<objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>>,
+    },
     ThumbnailReady {
         id: i64,
         generation: u64,
@@ -244,11 +263,13 @@ pub enum UiEvent {
     },
     PermissionChanged,
     AuthorizationFinished(ClipboardAccess),
+    LeftSystemSettings(i32),
+    SystemSettingsTerminated,
     SystemChanged,
     SlowCaptureFinished,
     CaptureProblem(CaptureProblem),
     PasteOutcome(PasteOutcome),
-    HotkeyUnavailable,
+    HotkeyUnavailable(HotKey),
 }
 
 /// Localized-ish display data for a history row; the UI owns actual strings.

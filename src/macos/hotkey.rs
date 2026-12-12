@@ -1,21 +1,15 @@
-//! The single global shortcut binding: native chord recording, persistence
-//! help, and the one owner that registers/unregisters with global-hotkey.
+//! Native shortcut recording and key equivalents for the menu bar.
 
+use crate::config::Shortcut;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::GlobalHotKeyManager;
 use objc2_app_kit::{NSEvent, NSEventModifierFlags};
 
-/// Default binding: Command-Shift-V.
-pub fn default_hotkey() -> HotKey {
-    HotKey::new(Some(Modifiers::META | Modifiers::SHIFT), Code::KeyV)
-}
-
-pub fn register(hotkey: HotKey) -> Result<(GlobalHotKeyManager, u32), String> {
-    let manager = GlobalHotKeyManager::new().map_err(|error| error.to_string())?;
-    manager
-        .register(hotkey)
-        .map_err(|error| error.to_string())?;
-    Ok((manager, hotkey.id()))
+pub fn default_hotkey(action: Shortcut) -> HotKey {
+    let modifiers = match action {
+        Shortcut::Panel => Modifiers::META | Modifiers::SHIFT,
+        Shortcut::Pause => Modifiers::CONTROL | Modifiers::ALT | Modifiers::META,
+    };
+    HotKey::new(Some(modifiers), Code::KeyV)
 }
 
 /// A recorded chord that cannot become a global shortcut.
@@ -156,9 +150,6 @@ fn code_from_key_code(key_code: u16) -> Option<Code> {
 
 fn modifier_prefix(modifiers: Modifiers) -> String {
     let mut prefix = String::new();
-    if modifiers.contains(Modifiers::META) {
-        prefix.push('⌘');
-    }
     if modifiers.contains(Modifiers::CONTROL) {
         prefix.push('⌃');
     }
@@ -167,6 +158,9 @@ fn modifier_prefix(modifiers: Modifiers) -> String {
     }
     if modifiers.contains(Modifiers::SHIFT) {
         prefix.push('⇧');
+    }
+    if modifiers.contains(Modifiers::META) {
+        prefix.push('⌘');
     }
     prefix
 }

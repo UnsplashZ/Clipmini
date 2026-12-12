@@ -10,6 +10,7 @@ use objc2_foundation::{ns_string, MainThreadMarker, NSString};
 
 use global_hotkey::hotkey::HotKey;
 
+use crate::config::Shortcut;
 use crate::ui::actions::Actions;
 use crate::ui::strings::Strings;
 
@@ -166,17 +167,17 @@ impl StatusMenu {
         self.file_menu.performKeyEquivalent(event)
     }
 
-    pub fn set_shortcut(&self, hotkey: HotKey, strings: Strings) {
-        let display = crate::macos::hotkey::display(&hotkey);
+    pub fn set_shortcut(&self, action: Shortcut, hotkey: HotKey) {
+        let item = match action {
+            Shortcut::Panel => &self.open_item,
+            Shortcut::Pause => &self.pause_item,
+        };
         if let Some((key, mask)) = crate::macos::hotkey::menu_key_equivalent(&hotkey) {
-            self.open_item.setKeyEquivalent(&NSString::from_str(&key));
-            self.open_item.setKeyEquivalentModifierMask(mask);
+            item.setKeyEquivalent(&NSString::from_str(&key));
+            item.setKeyEquivalentModifierMask(mask);
         } else {
-            self.open_item.setKeyEquivalent(ns_string!(""));
+            item.setKeyEquivalent(ns_string!(""));
         }
-        self.open_item.setToolTip(Some(&NSString::from_str(
-            &strings.open_history_help(&display),
-        )));
     }
 
     pub fn set_paused(&self, paused: bool, strings: Strings) {

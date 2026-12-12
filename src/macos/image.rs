@@ -1,22 +1,16 @@
-//! Bounded ImageIO decoding shared by thumbnails and text recognition.
-//!
-//! The caller loads one stored representation, then this module validates the
-//! source pixel count and asks ImageIO for a thumbnail with a bounded maximum
-//! edge. Thumbnails are encoded as PNG; OCR borrows the bounded image only for
-//! the duration of its closure. Full decoded pixels are never kept by
-//! Clipmini.
+//! Bounded ImageIO decoding for list thumbnails, hover previews and OCR.
 
 use objc2_core_foundation::{
-    CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFNumberType, CFRange, CFString,
-    CFType,
+    CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFNumberType, CFRange, CFRetained,
+    CFString, CFType,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::NSData;
 use objc2_image_io::{
     kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth,
     kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailFromImageIfAbsent,
-    kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize,
-    CGImageDestination, CGImageSource,
+    kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceShouldCacheImmediately,
+    kCGImageSourceThumbnailMaxPixelSize, CGImageDestination, CGImageSource,
 };
 
 use clipmini::constants::{MAX_IMAGE_PIXELS, THUMBNAIL_MAX_EDGE_PX};
@@ -42,13 +36,14 @@ fn dimensions(source: &CGImageSource) -> Option<(usize, usize)> {
 fn thumbnail_options(
     max_edge: u32,
     reuse_embedded: bool,
-) -> Option<objc2_core_foundation::CFRetained<CFDictionary<CFString, CFType>>> {
-    let fallback = CFBoolean::new(true);
-    let transform = CFBoolean::new(true);
+    cache_immediately: bool,
+) -> Option<CFRetained<CFDictionary<CFString, CFType>>> {
+    let enabled = CFBoolean::new(true);
+    let cache = CFBoolean::new(cache_immediately);
     let mut edge = i64::from(max_edge);
     let edge_ptr: *const std::ffi::c_void = (&mut edge as *mut i64).cast();
     let max = unsafe { CFNumber::new(None, CFNumberType::SInt64Type, edge_ptr) }?;
-    let keys: [&CFString; 3] = unsafe {
+    let keys: [&CFString; 4] = unsafe {
         let source_key = if reuse_embedded {
             kCGImageSourceCreateThumbnailFromImageIfAbsent
         } else {
@@ -58,9 +53,10 @@ fn thumbnail_options(
             source_key,
             kCGImageSourceCreateThumbnailWithTransform,
             kCGImageSourceThumbnailMaxPixelSize,
+            kCGImageSourceShouldCacheImmediately,
         ]
     };
-    let values: [&CFType; 3] = [fallback, transform, &max];
+    let values: [&CFType; 4] = [enabled, enabled, &max, cache];
     Some(CFDictionary::<CFString, CFType>::from_slices(
         &keys, &values,
     ))
@@ -74,23 +70,12 @@ pub(crate) enum BoundedImageError {
     TooLarge,
 }
 
-/// Runs `decode` with one ImageIO thumbnail whose longest edge is at most
-/// `max_edge` pixels.
-///
-/// `reuse_embedded` keeps the thumbnail panel's fast path, where an embedded
-/// preview is acceptable. OCR passes `false` so the bounded image is always
-/// rendered from the original pixels instead of a small embedded preview.
-/// The compressed body is moved into `NSData` without a second copy and stays
-/// alive, together with its ImageIO source, for the duration of `decode`. The
-/// pixel-count budget is checked from metadata before decoding, so no
-/// full-resolution image is ever produced. The decoded image is not retained
-/// after the closure returns.
-pub(crate) fn with_bounded_image<T>(
+fn decode_bounded_image(
     data: Vec<u8>,
     max_edge: u32,
     reuse_embedded: bool,
-    decode: impl FnOnce(&CGImage) -> T,
-) -> Result<T, BoundedImageError> {
+    cache_immediately: bool,
+) -> Result<CFRetained<CGImage>, BoundedImageError> {
     if data.is_empty() {
         return Err(BoundedImageError::Empty);
     }
@@ -111,8 +96,9 @@ pub(crate) fn with_bounded_image<T>(
         return Err(BoundedImageError::TooLarge);
     }
 
-    let options =
-        thumbnail_options(max_edge, reuse_embedded).ok_or(BoundedImageError::Unreadable)?;
+    let max_edge = (max_edge as usize).min(width.max(height)) as u32;
+    let options = thumbnail_options(max_edge, reuse_embedded, cache_immediately)
+        .ok_or(BoundedImageError::Unreadable)?;
     let image = unsafe { source.thumbnail_at_index(0, Some(options.as_opaque())) }
         .ok_or(BoundedImageError::Unreadable)?;
     let image_ref: &CGImage = &image;
@@ -121,7 +107,25 @@ pub(crate) fn with_bounded_image<T>(
     if image_width == 0 || image_height == 0 || image_width.max(image_height) > max_edge as usize {
         return Err(BoundedImageError::Unreadable);
     }
-    Ok(decode(image_ref))
+    Ok(image)
+}
+
+/// Runs `decode` with a thumbnail after checking the source's pixel budget.
+/// List rows can use the embedded thumbnail. OCR uses the original pixels.
+pub(crate) fn with_bounded_image<T>(
+    data: Vec<u8>,
+    max_edge: u32,
+    reuse_embedded: bool,
+    decode: impl FnOnce(&CGImage) -> T,
+) -> Result<T, BoundedImageError> {
+    let image = decode_bounded_image(data, max_edge, reuse_embedded, false)?;
+    Ok(decode(&image))
+}
+
+/// Decodes a display-sized preview from the original pixels on the worker.
+/// AppKit can wrap the retained bitmap directly when the hovered row still matches.
+pub(crate) fn hover_preview(data: Vec<u8>, max_edge_px: u32) -> Option<CFRetained<CGImage>> {
+    decode_bounded_image(data, max_edge_px, false, true).ok()
 }
 
 fn png_from_image(image: &CGImage) -> Option<Vec<u8>> {

@@ -27,6 +27,13 @@ define_class!(
 
     // SAFETY: Only the settings window uses this main-thread delegate.
     unsafe impl NSWindowDelegate for Actions {
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.stop_hotkey_recording();
+            }
+        }
+
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             if let Some(app) = self.ivars().app.upgrade() {
@@ -73,16 +80,21 @@ define_class!(
 
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&AnyObject>) {
-            if let Some(app) = self.ivars().app.upgrade() {
-                app.show_settings();
-            }
+            self.show_window_after_menu(App::show_settings);
         }
 
         #[unsafe(method(showAbout:))]
         fn show_about(&self, _sender: Option<&AnyObject>) {
-            if let Some(app) = self.ivars().app.upgrade() {
-                app.show_about();
-            }
+            self.show_window_after_menu(App::show_about);
+        }
+
+        #[unsafe(method(openAboutRepository:))]
+        fn open_about_repository(&self, _sender: Option<&AnyObject>) {
+            let url = objc2_foundation::NSURL::URLWithString(objc2_foundation::ns_string!(
+                "https://github.com/UnsplashZ/Clipmini"
+            ))
+            .expect("valid Clipmini repository URL");
+            objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
         }
 
         #[unsafe(method(quitApp:))]
@@ -127,14 +139,11 @@ define_class!(
             }
         }
 
-        #[unsafe(method(openClipboardSettings:))]
-        fn open_clipboard_settings(&self, _sender: Option<&AnyObject>) {
-            crate::macos::system::open_clipboard_settings();
-        }
-
         #[unsafe(method(openAccessibilitySettings:))]
         fn open_accessibility_settings(&self, _sender: Option<&AnyObject>) {
-            crate::macos::system::open_accessibility_settings();
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.open_system_settings(crate::macos::system::open_accessibility_settings);
+            }
         }
 
         #[unsafe(method(onboardingLater:))]
@@ -172,13 +181,6 @@ define_class!(
             }
         }
 
-        #[unsafe(method(refreshPermissions:))]
-        fn refresh_permissions(&self, _sender: Option<&AnyObject>) {
-            if let Some(app) = self.ivars().app.upgrade() {
-                app.refresh_permissions();
-            }
-        }
-
         #[unsafe(method(ocrSelected:))]
         fn ocr_selected(&self, _sender: Option<&AnyObject>) {
             if let Some(app) = self.ivars().app.upgrade() {
@@ -210,7 +212,35 @@ define_class!(
         #[unsafe(method(recordHotkey:))]
         fn record_hotkey(&self, _sender: Option<&AnyObject>) {
             if let Some(app) = self.ivars().app.upgrade() {
-                app.toggle_hotkey_recording();
+                app.toggle_hotkey_recording(crate::config::Shortcut::Panel);
+            }
+        }
+
+        #[unsafe(method(recordPauseHotkey:))]
+        fn record_pause_hotkey(&self, _sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.toggle_hotkey_recording(crate::config::Shortcut::Pause);
+            }
+        }
+
+        #[unsafe(method(slidePanelScale:))]
+        fn slide_panel_scale(&self, sender: &objc2_app_kit::NSSlider) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.change_panel_scale(sender.integerValue());
+            }
+        }
+
+        #[unsafe(method(chooseVisibleRows:))]
+        fn choose_visible_rows(&self, sender: &objc2_app_kit::NSPopUpButton) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.change_visible_rows(sender.selectedTag() as usize);
+            }
+        }
+
+        #[unsafe(method(choosePanelScale:))]
+        fn choose_panel_scale(&self, sender: &objc2_app_kit::NSPopUpButton) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.change_panel_scale(sender.selectedTag());
             }
         }
 
@@ -227,12 +257,27 @@ define_class!(
 
         #[unsafe(method(openLoginItemsSettings:))]
         fn open_login_items_settings(&self, _sender: Option<&AnyObject>) {
-            crate::macos::login::open_settings();
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.open_system_settings(crate::macos::login::open_settings);
+            }
         }
     }
 );
 
 impl Actions {
+    fn show_window_after_menu(&self, show_window: fn(&App)) {
+        // Present after the status menu finishes tracking and relinquishes focus.
+        let app = self.ivars().app.clone();
+        let show = block2::RcBlock::new(move || {
+            if let Some(app) = app.upgrade() {
+                show_window(&app);
+            }
+        });
+        // SAFETY: The main run loop copies the block and invokes it on
+        // the same main thread that owns the weak application reference.
+        unsafe { objc2_foundation::NSRunLoop::mainRunLoop().performBlock(&show) };
+    }
+
     pub fn new(mtm: MainThreadMarker, app: Weak<App>) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ActionsIvars { app });
         unsafe { msg_send![super(this), init] }

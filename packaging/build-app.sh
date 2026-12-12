@@ -149,7 +149,7 @@ cp "$CLIPMINI_ROOT/packaging/Info.plist" "$CLIPMINI_BUNDLE/Contents/Info.plist"
 cp "$CLIPMINI_ROOT/LICENSE" "$CLIPMINI_BUNDLE/Contents/Resources/LICENSE"
 
 CLIPMINI_ICONSET="$CLIPMINI_STAGING/Clipmini.iconset"
-swift "$CLIPMINI_ROOT/packaging/make-icon.swift" "$CLIPMINI_ICONSET"
+swift "$CLIPMINI_ROOT/packaging/make-icon.swift" "$CLIPMINI_ROOT/packaging/Clipmini.png" "$CLIPMINI_ICONSET"
 iconutil --convert icns \
     --output "$CLIPMINI_BUNDLE/Contents/Resources/Clipmini.icns" "$CLIPMINI_ICONSET"
 

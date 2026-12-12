@@ -8,7 +8,7 @@ use clipmini::Retention;
 use global_hotkey::hotkey::HotKey;
 
 use crate::config::{
-    Settings, TableMode, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS,
+    Settings, Shortcut, TableMode, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS,
     RETENTION_MIN_ENTRIES,
 };
 
@@ -53,10 +53,12 @@ pub fn load_settings() -> Settings {
         .stringForKey(ns_string!("tableMode"))
         .map(|value| TableMode::from_setting(Some(value.to_string().as_str())))
         .unwrap_or(TableMode::TextFirst);
-    let hotkey = defaults
-        .stringForKey(ns_string!("toggleShortcut"))
-        .and_then(|value| value.to_string().parse::<HotKey>().ok())
-        .unwrap_or_else(crate::macos::hotkey::default_hotkey);
+    let shortcuts = Shortcut::ALL.map(|action| {
+        defaults
+            .stringForKey(shortcut_key(action))
+            .and_then(|value| value.to_string().parse::<HotKey>().ok())
+            .unwrap_or_else(|| crate::macos::hotkey::default_hotkey(action))
+    });
 
     Settings {
         excluded_apps,
@@ -67,7 +69,7 @@ pub fn load_settings() -> Settings {
         },
         table_mode,
         has_seen_onboarding: defaults.boolForKey(ns_string!("hasSeenOnboarding")),
-        hotkey,
+        shortcuts,
     }
 }
 
@@ -104,12 +106,55 @@ pub fn save_table_mode(mode: TableMode) {
     }
 }
 
-pub fn save_hotkey(hotkey: HotKey) {
+fn shortcut_key(action: Shortcut) -> &'static NSString {
+    match action {
+        Shortcut::Panel => ns_string!("toggleShortcut"),
+        Shortcut::Pause => ns_string!("pauseShortcut"),
+    }
+}
+
+pub fn save_hotkey(action: Shortcut, hotkey: HotKey) {
     let defaults = NSUserDefaults::standardUserDefaults();
     let value = as_object(NSString::from_str(&hotkey.to_string()));
     unsafe {
-        defaults.setObject_forKey(Some(&value), ns_string!("toggleShortcut"));
+        defaults.setObject_forKey(Some(&value), shortcut_key(action));
     }
+}
+
+pub fn visible_rows() -> usize {
+    use crate::config::{DEFAULT_VISIBLE_ROWS, VISIBLE_ROWS};
+    let rows = NSUserDefaults::standardUserDefaults().integerForKey(ns_string!("panelVisibleRows"))
+        as usize;
+    if VISIBLE_ROWS.contains(&rows) {
+        rows
+    } else {
+        DEFAULT_VISIBLE_ROWS
+    }
+}
+
+pub fn save_visible_rows(rows: usize) {
+    NSUserDefaults::standardUserDefaults()
+        .setInteger_forKey(rows as isize, ns_string!("panelVisibleRows"));
+}
+
+pub fn panel_scale() -> isize {
+    use crate::config::{SCALE_MAX, SCALE_MIN, SCALE_STEP};
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let percent = defaults.integerForKey(ns_string!("panelScalePercent"));
+    if (SCALE_MIN..=SCALE_MAX).contains(&percent) && (percent - SCALE_MIN) % SCALE_STEP == 0 {
+        return percent;
+    }
+    // Preserve the previous smaller/larger choices relative to the 13 pt system font.
+    match defaults.integerForKey(ns_string!("panelFontOffset")) {
+        -2 => 85,
+        2 => 115,
+        _ => 100,
+    }
+}
+
+pub fn save_panel_scale(percent: isize) {
+    NSUserDefaults::standardUserDefaults()
+        .setInteger_forKey(percent, ns_string!("panelScalePercent"));
 }
 
 pub fn save_seen_onboarding(seen: bool) {
