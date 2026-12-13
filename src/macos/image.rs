@@ -4,7 +4,11 @@ use objc2_core_foundation::{
     CFBoolean, CFData, CFDictionary, CFMutableData, CFNumber, CFNumberType, CFRange, CFRetained,
     CFString, CFType,
 };
-use objc2_core_graphics::CGImage;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize, Type};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
+    CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality,
+};
 use objc2_foundation::NSData;
 use objc2_image_io::{
     kCGImagePropertyOrientation, kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth,
@@ -13,6 +17,7 @@ use objc2_image_io::{
     kCGImageSourceThumbnailMaxPixelSize, CGImageDestination, CGImageSource,
 };
 
+use crate::config::SizedImage;
 use clipmini::constants::{MAX_IMAGE_PIXELS, THUMBNAIL_MAX_EDGE_PX};
 
 fn number(dict: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<i64> {
@@ -54,10 +59,8 @@ pub(crate) fn pixel_size(data: &[u8]) -> Option<(usize, usize)> {
 fn thumbnail_options(
     max_edge: u32,
     reuse_embedded: bool,
-    cache_immediately: bool,
 ) -> Option<CFRetained<CFDictionary<CFString, CFType>>> {
     let enabled = CFBoolean::new(true);
-    let cache = CFBoolean::new(cache_immediately);
     let mut edge = i64::from(max_edge);
     let edge_ptr: *const std::ffi::c_void = (&mut edge as *mut i64).cast();
     let max = unsafe { CFNumber::new(None, CFNumberType::SInt64Type, edge_ptr) }?;
@@ -74,7 +77,7 @@ fn thumbnail_options(
             kCGImageSourceShouldCacheImmediately,
         ]
     };
-    let values: [&CFType; 4] = [enabled, enabled, &max, cache];
+    let values: [&CFType; 4] = [enabled, enabled, &max, enabled];
     Some(CFDictionary::<CFString, CFType>::from_slices(
         &keys, &values,
     ))
@@ -99,6 +102,8 @@ fn hover_edge(width: usize, height: usize, width_px: u32, height_px: u32) -> usi
     // width, bounding both bitmap memory (~32 MiB at 4 B/px) and extreme strips.
     const PIXELS: f64 = 8_000_000.0;
     const MAX_EDGE: usize = 16_384;
+    let width_px = width_px.max(1);
+    let height_px = height_px.max(1);
     let (long, short) = (width.max(height), width.min(height));
     let requested = if height > width {
         (height * width_px as usize).div_ceil(width)
@@ -109,10 +114,35 @@ fn hover_edge(width: usize, height: usize, width_px: u32, height_px: u32) -> usi
     requested.min(budget).min(MAX_EDGE).min(long)
 }
 
+fn bounded_thumbnail(
+    max_edge: usize,
+    reuse_embedded: bool,
+    mut decode: impl FnMut(bool) -> Option<CFRetained<CGImage>>,
+) -> Result<CFRetained<CGImage>, BoundedImageError> {
+    let mut embedded = reuse_embedded;
+    loop {
+        let image = decode(embedded).ok_or(BoundedImageError::Unreadable)?;
+        let width = CGImage::width(Some(&image));
+        let height = CGImage::height(Some(&image));
+        if width == 0 || height == 0 {
+            return Err(BoundedImageError::Unreadable);
+        }
+        if width.max(height) <= max_edge {
+            return Ok(image);
+        }
+        // An embedded preview may ignore the requested size. Retry from
+        // the original pixels once, retaining the same ImageIO source.
+        if !embedded {
+            return Err(BoundedImageError::Unreadable);
+        }
+        embedded = false;
+    }
+}
+
 fn decode_bounded_image(
     data: Vec<u8>,
     target: DecodeTarget,
-) -> Result<CFRetained<CGImage>, BoundedImageError> {
+) -> Result<SizedImage<CFRetained<CGImage>>, BoundedImageError> {
     if data.is_empty() {
         return Err(BoundedImageError::Empty);
     }
@@ -134,48 +164,85 @@ fn decode_bounded_image(
     }
 
     let source_edge = width.max(height);
-    let (max_edge, reuse_embedded, cache_immediately) = match target {
+    let (max_edge, reuse_embedded) = match target {
         DecodeTarget::Thumbnail {
             max_edge,
             reuse_embedded,
-        } => (source_edge.min(max_edge as usize), reuse_embedded, false),
+        } => (source_edge.min(max_edge as usize), reuse_embedded),
         DecodeTarget::Hover {
             width_px,
             height_px,
-        } => (hover_edge(width, height, width_px, height_px), false, true),
-        DecodeTarget::Expanded => (source_edge, false, true),
+        } => (hover_edge(width, height, width_px, height_px), false),
+        DecodeTarget::Expanded => (source_edge, false),
     };
-    let options = thumbnail_options(max_edge as u32, reuse_embedded, cache_immediately)
-        .ok_or(BoundedImageError::Unreadable)?;
-    let image = unsafe { source.thumbnail_at_index(0, Some(options.as_opaque())) }
-        .ok_or(BoundedImageError::Unreadable)?;
-    let image_ref: &CGImage = &image;
-    let image_width = CGImage::width(Some(image_ref));
-    let image_height = CGImage::height(Some(image_ref));
-    if image_width == 0 || image_height == 0 || image_width.max(image_height) > max_edge {
+    let image = bounded_thumbnail(max_edge, reuse_embedded, |embedded| {
+        let options = thumbnail_options(max_edge as u32, embedded)?;
+        unsafe { source.thumbnail_at_index(0, Some(options.as_opaque())) }
+    })?;
+    if matches!(target, DecodeTarget::Expanded)
+        && (CGImage::width(Some(&image)), CGImage::height(Some(&image))) != (width, height)
+    {
         return Err(BoundedImageError::Unreadable);
     }
-    if matches!(target, DecodeTarget::Expanded) && (image_width, image_height) != (width, height) {
-        return Err(BoundedImageError::Unreadable);
-    }
-    Ok(image)
+    Ok(SizedImage {
+        image,
+        pixels: (width, height),
+    })
 }
 
-/// Runs `decode` with a thumbnail after checking the source's pixel budget.
+/// Reuse an already bounded crop, or render it once at the OCR input size.
+pub(super) fn scaled_to_fit(image: &CGImage, max_edge: u32) -> Option<CFRetained<CGImage>> {
+    let width = CGImage::width(Some(image));
+    let height = CGImage::height(Some(image));
+    let edge = width.max(height);
+    if edge <= max_edge as usize {
+        return Some(image.retain());
+    }
+    let scale = f64::from(max_edge) / edge as f64;
+    let width = ((width as f64 * scale).round() as usize).max(1);
+    let height = ((height as f64 * scale).round() as usize).max(1);
+    let color = CGColorSpace::new_device_rgb()?;
+    let context = unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            width,
+            height,
+            8,
+            width * 4,
+            Some(&color),
+            CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+        )
+    }?;
+    let rect = CGRect::new(CGPoint::default(), CGSize::new(width as f64, height as f64));
+    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+    CGContext::draw_image(Some(&context), rect, Some(image));
+    CGBitmapContextCreateImage(Some(&context))
+}
+
+/// Returns an eagerly decoded bitmap after checking the source's pixel budget.
 /// List rows can use the embedded thumbnail. OCR uses the original pixels.
+pub(crate) fn decode_thumbnail_cgimage(
+    data: Vec<u8>,
+    max_edge: u32,
+    reuse_embedded: bool,
+) -> Result<CFRetained<CGImage>, BoundedImageError> {
+    decode_bounded_image(
+        data,
+        DecodeTarget::Thumbnail {
+            max_edge,
+            reuse_embedded,
+        },
+    )
+    .map(|decoded| decoded.image)
+}
+
 pub(crate) fn with_bounded_image<T>(
     data: Vec<u8>,
     max_edge: u32,
     reuse_embedded: bool,
     decode: impl FnOnce(&CGImage) -> T,
 ) -> Result<T, BoundedImageError> {
-    let image = decode_bounded_image(
-        data,
-        DecodeTarget::Thumbnail {
-            max_edge,
-            reuse_embedded,
-        },
-    )?;
+    let image = decode_thumbnail_cgimage(data, max_edge, reuse_embedded)?;
     Ok(decode(&image))
 }
 
@@ -194,11 +261,14 @@ pub(crate) fn hover_preview(
         },
     )
     .ok()
+    .map(|decoded| decoded.image)
 }
 
 /// Explicit previews need the original pixels at 1:1. Decode once on the worker.
 pub(crate) fn expanded_preview(data: Vec<u8>) -> Option<CFRetained<CGImage>> {
-    decode_bounded_image(data, DecodeTarget::Expanded).ok()
+    decode_bounded_image(data, DecodeTarget::Expanded)
+        .ok()
+        .map(|decoded| decoded.image)
 }
 
 /// Encodes the supplied bitmap at its current pixel dimensions.
@@ -221,24 +291,32 @@ pub fn encode_png(image: &CGImage) -> Option<Vec<u8>> {
     Some(png_bytes)
 }
 
-/// Produces one bounded PNG thumbnail from a stored PNG/TIFF body.
-///
-/// Images over the pixel budget or without an ImageIO-readable source return
-/// `None`; the original body remains untouched for replay.
-pub fn thumbnail_png(data: Vec<u8>) -> Option<Vec<u8>> {
-    with_bounded_image(data, THUMBNAIL_MAX_EDGE_PX, true, encode_png)
-        .ok()
-        .flatten()
+/// Returns the decoded list bitmap and orientation-adjusted source dimensions.
+pub fn thumbnail_cgimage(data: Vec<u8>) -> Option<SizedImage<CFRetained<CGImage>>> {
+    decode_bounded_image(
+        data,
+        DecodeTarget::Thumbnail {
+            max_edge: THUMBNAIL_MAX_EDGE_PX,
+            reuse_embedded: true,
+        },
+    )
+    .ok()
+}
+
+/// Produces one bounded PNG thumbnail, keeping the original pixel dimensions.
+#[cfg(test)]
+pub fn thumbnail_png(data: Vec<u8>) -> Option<SizedImage<Vec<u8>>> {
+    let decoded = thumbnail_cgimage(data)?;
+    Some(SizedImage {
+        image: encode_png(&decoded.image)?,
+        pixels: decoded.pixels,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_core_graphics::{
-        CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetData, CGColorSpace,
-        CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
-    };
+    use objc2_core_graphics::CGBitmapContextGetData;
 
     fn bitmap(width: usize, height: usize) -> CFRetained<CGContext> {
         let color = CGColorSpace::new_device_rgb().unwrap();
@@ -291,6 +369,61 @@ mod tests {
         assert_eq!(pixel(&source, 6.0, 4.0), [255, 0, 0, 255]);
         assert_eq!(pixel(&source, 6.0, 32.0), [0, 0, 255, 255]);
         assert_eq!(pixel_size(&encode_png(&source).unwrap()), Some((80, 40)));
+    }
+
+    #[test]
+    fn thumbnail_keeps_original_dimensions_after_resizing() {
+        let edge = THUMBNAIL_MAX_EDGE_PX as usize;
+        let source = CGBitmapContextCreateImage(Some(&bitmap(edge * 2, edge))).unwrap();
+        let thumbnail = thumbnail_png(encode_png(&source).unwrap()).unwrap();
+        assert_eq!(thumbnail.pixels, (edge * 2, edge));
+        assert_eq!(pixel_size(&thumbnail.image), Some((edge, edge / 2)));
+        let direct = thumbnail_cgimage(encode_png(&source).unwrap()).unwrap();
+        assert_eq!(direct.pixels, thumbnail.pixels);
+        assert_eq!(CGImage::width(Some(&direct.image)), edge);
+        assert_eq!(CGImage::height(Some(&direct.image)), edge / 2);
+    }
+
+    #[test]
+    fn oversized_embedded_thumbnail_retries_once_from_original_pixels() {
+        let mut attempts = Vec::new();
+        let image = bounded_thumbnail(40, true, |embedded| {
+            attempts.push(embedded);
+            if embedded {
+                Some(two_bands())
+            } else {
+                CGBitmapContextCreateImage(Some(&bitmap(40, 20)))
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, [true, false]);
+        assert_eq!(CGImage::width(Some(&image)), 40);
+        attempts.clear();
+        let result = bounded_thumbnail(40, true, |embedded| {
+            attempts.push(embedded);
+            Some(two_bands())
+        });
+        assert!(matches!(result, Err(BoundedImageError::Unreadable)));
+        assert_eq!(attempts, [true, false]);
+    }
+
+    #[test]
+    fn zero_hover_bounds_still_request_pixels() {
+        assert_eq!(hover_edge(80, 40, 0, 0), 1);
+        assert_eq!(hover_edge(80, 40, 80, 0), 2);
+        assert_eq!(hover_edge(40, 80, 0, 0), 2);
+    }
+
+    #[test]
+    fn bounded_crops_reuse_the_bitmap_and_larger_crops_keep_orientation() {
+        let source = two_bands();
+        let same = scaled_to_fit(&source, 80).unwrap();
+        assert!(std::ptr::eq(&*source, &*same));
+        let scaled = scaled_to_fit(&source, 40).unwrap();
+        assert_eq!(CGImage::width(Some(&scaled)), 40);
+        assert_eq!(CGImage::height(Some(&scaled)), 20);
+        assert_eq!(pixel(&scaled, 5.0, 2.0), [255, 0, 0, 255]);
+        assert_eq!(pixel(&scaled, 5.0, 17.0), [0, 0, 255, 255]);
     }
 
     #[test]

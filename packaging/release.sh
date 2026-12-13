@@ -11,10 +11,11 @@ fail() {
 }
 
 [ -n "$CLIPMINI_SIGN_IDENTITY" ] \
-    || fail "set CLIPMINI_SIGN_IDENTITY to a 'Developer ID Application: ...' identity"
+    || fail "set CLIPMINI_SIGN_IDENTITY to a Developer ID Application name or SHA-1"
 case "$CLIPMINI_SIGN_IDENTITY" in
     "Developer ID Application:"*) ;;
-    *) fail "CLIPMINI_SIGN_IDENTITY must name a Developer ID Application identity" ;;
+    *) [[ "$CLIPMINI_SIGN_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]] \
+        || fail "CLIPMINI_SIGN_IDENTITY must be a Developer ID Application name or SHA-1" ;;
 esac
 [ -n "$CLIPMINI_NOTARY_PROFILE" ] \
     || fail "set CLIPMINI_NOTARY_PROFILE to a notarytool keychain profile"
@@ -23,9 +24,21 @@ xcrun --find notarytool >/dev/null 2>&1 \
 xcrun --find stapler >/dev/null 2>&1 \
     || fail "stapler is unavailable; install the Xcode command line tools"
 
-CLIPMINI_PROFILE=release \
-    CLIPMINI_SIGN_IDENTITY="$CLIPMINI_SIGN_IDENTITY" \
-    "$CLIPMINI_ROOT/packaging/build-app.sh"
+(
+    # Cargo uses only the highest-priority source of rustflags.
+    CLIPMINI_REMAP="--remap-path-prefix=$HOME=~"
+    if [ -n "${CARGO_ENCODED_RUSTFLAGS+x}" ]; then
+        export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}$CLIPMINI_REMAP"
+    elif [ -n "${RUSTFLAGS+x}" ]; then
+        export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$CLIPMINI_REMAP"
+    else
+        CLIPMINI_FLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-${CARGO_BUILD_RUSTFLAGS:-}}"
+        export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="${CLIPMINI_FLAGS:+$CLIPMINI_FLAGS }$CLIPMINI_REMAP"
+    fi
+    CLIPMINI_PROFILE=release \
+        CLIPMINI_SIGN_IDENTITY="$CLIPMINI_SIGN_IDENTITY" \
+        "$CLIPMINI_ROOT/packaging/build-app.sh"
+)
 
 CLIPMINI_APP="$CLIPMINI_ROOT/dist/Clipmini.app"
 CLIPMINI_VERSION="$(/usr/libexec/PlistBuddy \
@@ -71,4 +84,9 @@ codesign --verify --strict --verbose=2 "$CLIPMINI_APP"
 
 rm -f "$CLIPMINI_ARCHIVE"
 ditto -c -k --keepParent "$CLIPMINI_APP" "$CLIPMINI_ARCHIVE"
+(
+    cd "$CLIPMINI_ROOT/dist"
+    shasum -a 256 "${CLIPMINI_ARCHIVE##*/}" > "$CLIPMINI_WORK/SHA256SUMS.txt"
+    mv "$CLIPMINI_WORK/SHA256SUMS.txt" SHA256SUMS.txt
+)
 printf '%s\n' "$CLIPMINI_ARCHIVE"

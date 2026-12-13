@@ -2,7 +2,9 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_foundation::{ns_string, NSArray, NSLocale, NSString, NSUserDefaults};
+use objc2_foundation::{
+    ns_string, NSArray, NSLocale, NSNotificationCenter, NSString, NSUserDefaults,
+};
 
 use clipmini::Retention;
 use global_hotkey::hotkey::HotKey;
@@ -36,18 +38,7 @@ pub fn load_settings() -> Settings {
         .unwrap_or_default();
 
     let raw_entries = defaults.integerForKey(ns_string!("retentionMaxEntries"));
-    let max_entries = if raw_entries <= 0 {
-        Retention::default().max_entries
-    } else {
-        (raw_entries as usize).clamp(RETENTION_MIN_ENTRIES, RETENTION_MAX_ENTRIES)
-    };
     let raw_days = defaults.integerForKey(ns_string!("retentionMaxDays"));
-    let max_age_days = if raw_days <= 0 {
-        Retention::default().max_age_days
-    } else {
-        (raw_days as u32).clamp(RETENTION_MIN_DAYS, RETENTION_MAX_DAYS)
-    };
-    let max_bytes = Retention::default().max_bytes;
 
     let table_mode = defaults
         .stringForKey(ns_string!("tableMode"))
@@ -62,15 +53,26 @@ pub fn load_settings() -> Settings {
 
     Settings {
         excluded_apps,
-        retention: Retention {
-            max_entries,
-            max_age_days,
-            max_bytes,
-        },
+        retention: retention_limits(raw_entries, raw_days),
         table_mode,
         has_seen_onboarding: defaults.boolForKey(ns_string!("hasSeenOnboarding")),
         shortcuts,
     }
+}
+
+fn retention_limits(raw_entries: isize, raw_days: isize) -> Retention {
+    let mut limits = Retention::default();
+    if raw_entries > 0 {
+        limits.max_entries = usize::try_from(raw_entries)
+            .unwrap_or(RETENTION_MAX_ENTRIES)
+            .clamp(RETENTION_MIN_ENTRIES, RETENTION_MAX_ENTRIES);
+    }
+    if raw_days > 0 {
+        limits.max_age_days = u32::try_from(raw_days)
+            .unwrap_or(RETENTION_MAX_DAYS)
+            .clamp(RETENTION_MIN_DAYS, RETENTION_MAX_DAYS);
+    }
+    limits
 }
 
 pub fn save_exclusions(bundle_ids: &[String]) {
@@ -167,6 +169,10 @@ pub fn recording_pause() -> (bool, Option<i64>) {
     )
 }
 
+pub(super) fn pause_changed() -> &'static NSString {
+    ns_string!("ClipminiRecordingPauseChanged")
+}
+
 pub fn save_recording_pause(paused: bool, until: Option<i64>) {
     let defaults = NSUserDefaults::standardUserDefaults();
     defaults.setBool_forKey(paused && until.is_none(), ns_string!("manualPause"));
@@ -176,6 +182,10 @@ pub fn save_recording_pause(paused: bool, until: Option<i64>) {
     } else {
         defaults.removeObjectForKey(key);
     }
+    // App updates the live gate and clipboard baseline before persisting the pause.
+    unsafe {
+        NSNotificationCenter::defaultCenter().postNotificationName_object(pause_changed(), None)
+    };
 }
 
 pub fn save_seen_onboarding(seen: bool) {
@@ -183,11 +193,70 @@ pub fn save_seen_onboarding(seen: bool) {
     defaults.setBool_forKey(seen, ns_string!("hasSeenOnboarding"));
 }
 
+pub fn auto_check_updates() -> bool {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = ns_string!("autoCheckUpdates");
+    defaults.objectForKey(key).is_none() || defaults.boolForKey(key)
+}
+
+#[allow(dead_code, reason = "Called by the update preference action")]
+pub fn save_auto_check_updates(enabled: bool) {
+    NSUserDefaults::standardUserDefaults().setBool_forKey(enabled, ns_string!("autoCheckUpdates"));
+}
+
+#[allow(dead_code, reason = "Called by the app's automatic update scheduler")]
+pub fn last_update_check_ms() -> Option<i64> {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = ns_string!("lastUpdateCheckMs");
+    defaults
+        .objectForKey(key)
+        .map(|_| defaults.integerForKey(key) as i64)
+}
+
+pub fn save_last_update_check_ms(timestamp_ms: i64) {
+    NSUserDefaults::standardUserDefaults()
+        .setInteger_forKey(timestamp_ms as isize, ns_string!("lastUpdateCheckMs"));
+}
+
 pub fn preferred_language_is_chinese() -> bool {
     let languages = NSLocale::preferredLanguages();
-    if languages.count() == 0 {
-        return false;
+    prefers_chinese((0..languages.count()).map(|index| languages.objectAtIndex(index).to_string()))
+}
+
+fn prefers_chinese(languages: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    for language in languages {
+        let Some(prefix) = language.as_ref().get(..2) else {
+            continue;
+        };
+        if prefix.eq_ignore_ascii_case("zh") {
+            return true;
+        }
+        if prefix.eq_ignore_ascii_case("en") {
+            return false;
+        }
     }
-    let first = languages.objectAtIndex(0);
-    first.to_string().to_ascii_lowercase().starts_with("zh")
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_days_saturate_instead_of_wrapping() {
+        assert_eq!(retention_limits(-1, 0), Retention::default());
+        let limits = retention_limits(isize::MAX, u32::MAX as isize + 2);
+        assert_eq!(limits.max_entries, RETENTION_MAX_ENTRIES);
+        assert_eq!(limits.max_age_days, RETENTION_MAX_DAYS);
+        assert_eq!(retention_limits(1, 14).max_entries, RETENTION_MIN_ENTRIES);
+        assert_eq!(retention_limits(100, 14).max_age_days, 14);
+    }
+
+    #[test]
+    fn first_supported_language_wins() {
+        assert!(prefers_chinese(["fr", "ZH-Hant", "en-US"]));
+        assert!(!prefers_chinese(["ja", "en-GB", "zh-Hans"]));
+        assert!(!prefers_chinese(["de", "fr"]));
+        assert!(!prefers_chinese(std::iter::empty::<&str>()));
+    }
 }

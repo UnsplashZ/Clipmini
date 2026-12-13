@@ -15,7 +15,13 @@
 
 Clipmini 常驻 Mac 菜单栏，保存你复制过的文字、图片和表格。按 `⌘⇧V` 打开历史，搜索后即可粘贴到当前应用。
 
-## 0.5.0 新功能
+## 0.5.1 更新内容
+
+- 新增自动检查更新与应用内下载安装：默认每 24 小时静默检查新正式版并在菜单栏提示；关于页支持直接下载、SHA-256 与签名校验及重启替换，本机开发签名版本可自动重签以保留原有权限与钥匙串授权。
+- 补齐标准 Edit 菜单（`⌘A/C/V/X/Z`）、修复浏览器右键“复制图片”保留原图、Retina 悬停预览 2× 放大、点击列表行搜索框失焦、OCR 浮窗复制及多项键盘与多选交互细节。
+- 设置历史页移除“保存设置”按钮，改为失焦/回车/切换选项自动保存；菜单栏下拉菜单按语义重排；优化搜索预过滤、大表格流式渲染、后台休眠与主线程空闲唤醒。
+
+## 0.5.0 功能亮点
 
 - 通栏搜索会高亮命中片段。用筛选按钮或 `⌘F` 按来源、类型和日期缩小范围。输入 `@wps 订单` 或 `#昨天 合同` 后按 `Tab` 应用筛选，保留关键词。
 - 悬停查看摘要，按空格放大，搜索时用 `⌘Y`。预览中 `⌘F` 查找，`⌘G` 和 `⌘⇧G` 前后定位。可复制或粘贴选区，也能框选图片局部复制或在本机识别文字。
@@ -26,9 +32,9 @@ Clipmini 常驻 Mac 菜单栏，保存你复制过的文字、图片和表格。
 
 ## 安装
 
-支持 **Apple 芯片 · macOS 27+**。[下载 Clipmini 0.5.0](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.0/Clipmini-0.5.0-arm64.zip) · [发行说明和 SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.0)
+支持 **Apple 芯片 · macOS 27+**。[下载 Clipmini 0.5.1](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.1/Clipmini-0.5.1-arm64.zip) · [发行说明和 SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.1)
 
-**从 0.1.x 升级前**，请先退出 Clipmini，备份 `~/Library/Application Support/Clipmini/` 整个目录并保留原钥匙串条目。首次启动 0.5.0 会升级历史库，旧版无法直接打开升级后的数据库。
+**从 0.1.x 升级前**，请先退出 Clipmini，备份 `~/Library/Application Support/Clipmini/` 整个目录并保留原钥匙串条目。首次启动 0.5.x 会升级历史库，旧版无法直接打开升级后的数据库。
 
 下载包使用 ad hoc 签名，**未经 Apple 公证**。解压后将 `Clipmini.app` 放入“应用程序”，更新时完整替换旧应用。macOS 可能阻止首次打开，确认下载来源和校验值后可在“系统设置 → 隐私与安全性”中选择“仍要打开”。更新后可能需要重新授权。使用本机开发证书安装的用户请沿用[源码安装方式](packaging/README.md#本机安装与更新)。
 

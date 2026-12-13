@@ -27,7 +27,7 @@ use crate::config::{
     CaptureProblem, ClipboardAccess, FrontmostApp, Settings, TableMode, UiEvent, POLL_INTERVAL,
     SLOW_READ_THRESHOLD,
 };
-use crate::macos::{pasteboard, system};
+use crate::macos::{bridge, pasteboard, system};
 
 const TYPED_TEXT_ORDER: &[&str] = &[
     UTI_UTF8_PLAIN_TEXT,
@@ -47,6 +47,8 @@ struct CaptureJob {
 pub(crate) struct CaptureQueue {
     pending: Mutex<Option<CaptureJob>>,
     ready: Condvar,
+    monitor_wake: Mutex<bool>,
+    monitor_changed: Condvar,
     stopped: AtomicBool,
 }
 
@@ -55,18 +57,66 @@ impl CaptureQueue {
         Self {
             pending: Mutex::new(None),
             ready: Condvar::new(),
+            monitor_wake: Mutex::new(true),
+            monitor_changed: Condvar::new(),
             stopped: AtomicBool::new(false),
         }
     }
 
     fn push(&self, job: CaptureJob) {
-        if self.stopped.load(Ordering::SeqCst) {
-            return;
-        }
         if let Ok(mut slot) = self.pending.lock() {
+            if self.stopped.load(Ordering::SeqCst) {
+                return;
+            }
             *slot = Some(job);
             self.ready.notify_one();
         }
+    }
+
+    pub(crate) fn stop(&self) {
+        let mut slot = self.pending.lock().unwrap_or_else(|err| err.into_inner());
+        self.stopped.store(true, Ordering::SeqCst);
+        *slot = None;
+        self.ready.notify_all();
+        drop(slot);
+        self.wake_monitor();
+    }
+
+    pub(crate) fn wake_monitor(&self) {
+        let mut wake = self
+            .monitor_wake
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *wake = true;
+        self.monitor_changed.notify_one();
+    }
+
+    fn wait_for_poll(&self, suspended: impl Fn() -> bool) -> bool {
+        // Latch notifications that arrive during an active poll. Only gates
+        // with explicit wakeups can sleep indefinitely (secure input cannot).
+        let mut wake = self
+            .monitor_wake
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        while !self.stopped.load(Ordering::SeqCst) {
+            if suspended() {
+                wake = self
+                    .monitor_changed
+                    .wait(wake)
+                    .unwrap_or_else(|err| err.into_inner());
+            } else if *wake {
+                *wake = false;
+                return true;
+            } else {
+                let (guard, timeout) = self
+                    .monitor_changed
+                    .wait_timeout(wake, POLL_INTERVAL)
+                    .unwrap_or_else(|err| err.into_inner());
+                wake = guard;
+                *wake |= timeout.timed_out();
+            }
+        }
+        false
     }
 
     fn observe(&self, coord: &mut CoordInner, job: CaptureJob) {
@@ -137,128 +187,101 @@ pub fn observe_before_activation(runtime: &Runtime, source: Option<FrontmostApp>
 }
 
 fn spawn_monitor(runtime: Arc<Runtime>) {
+    let mut last_baseline = runtime.coord.lock().baseline_generation;
     thread::Builder::new()
         .name("clipmini-clipboard-monitor".into())
         .spawn(move || {
-            let board = runtime.board();
+            let board = bridge::pool(|| runtime.board());
             let mut last_access = ClipboardAccess::Unknown;
             let mut last_secure: Option<bool> = None;
             let mut last_allowed: Option<bool> = None;
-            let mut last_baseline: Option<u64> = None;
-            let mut first_tick = true;
-            loop {
-                let access = pasteboard::access_behavior(&board);
-                let secure = system::secure_input_enabled();
-                let mut coord = runtime.coord.lock();
-                let Some(count) = pasteboard::change_count(&board) else {
-                    drop(coord);
-                    thread::sleep(POLL_INTERVAL);
-                    continue;
-                };
-                let observed_epoch = runtime.epoch.load(Ordering::SeqCst);
-                let baseline_before = coord.baseline_generation;
-                let explicit_baseline = last_baseline != Some(baseline_before);
-                last_baseline = Some(baseline_before);
-                let access_changed = access != last_access;
-                let secure_changed = last_secure != Some(secure);
-                runtime.secure_input.store(secure, Ordering::SeqCst);
-                let allowed = runtime.capture_gate_open_for(access);
-                let gate_changed = last_allowed != Some(allowed);
+            while runtime.capture_queue.wait_for_poll(|| {
+                runtime.paused.load(Ordering::SeqCst)
+                    || runtime.locked.load(Ordering::SeqCst)
+                    || !runtime.session_active.load(Ordering::SeqCst)
+            }) {
+                bridge::pool(|| {
+                    let access = pasteboard::access_behavior(&board);
+                    let secure = system::secure_input_enabled();
+                    let mut coord = runtime.coord.lock();
+                    let Some(count) = pasteboard::change_count(&board) else {
+                        return;
+                    };
+                    let observed_epoch = runtime.epoch.load(Ordering::SeqCst);
+                    let explicit_baseline = last_baseline != coord.baseline_generation;
+                    last_baseline = coord.baseline_generation;
+                    let first_tick = last_secure.is_none();
+                    let access_changed = access != last_access;
+                    let secure_changed = last_secure != Some(secure);
+                    runtime.secure_input.store(secure, Ordering::SeqCst);
+                    let allowed = runtime.capture_gate_open_for(access);
+                    let gate_changed = last_allowed != Some(allowed);
 
-                if first_tick {
-                    runtime
-                        .access
-                        .store(access.atomic_value(), Ordering::SeqCst);
-                    runtime.epoch.fetch_add(1, Ordering::SeqCst);
-                    coord.last_seen = count;
-                    coord.self_write = None;
-                    coord.baseline_generation = coord.baseline_generation.wrapping_add(1);
-                    last_baseline = Some(coord.baseline_generation);
-                    last_access = access;
-                    last_secure = Some(secure);
-                    last_allowed = Some(allowed);
-                    first_tick = false;
-                    drop(coord);
-                    thread::sleep(POLL_INTERVAL);
-                    continue;
-                }
+                    if access_changed || secure_changed {
+                        runtime
+                            .access
+                            .store(access.atomic_value(), Ordering::SeqCst);
+                    }
 
-                let mut permission_event = false;
-                let mut system_event = false;
-                if access_changed || secure_changed {
-                    runtime
-                        .access
-                        .store(access.atomic_value(), Ordering::SeqCst);
-                    permission_event = access_changed;
-                    system_event = true;
-                }
+                    if access_changed || secure_changed || gate_changed {
+                        if baseline_on_gate_transition(explicit_baseline) {
+                            runtime.epoch.fetch_add(1, Ordering::SeqCst);
+                            coord.last_seen = count;
+                            coord.self_write = None;
+                            coord.baseline_generation = coord.baseline_generation.wrapping_add(1);
+                        }
+                        last_access = access;
+                        last_secure = Some(secure);
+                        last_allowed = Some(allowed);
+                        last_baseline = coord.baseline_generation;
+                        if !first_tick && access_changed {
+                            let _ = runtime.ui.send(UiEvent::PermissionChanged);
+                        }
+                        if !first_tick && (access_changed || secure_changed) {
+                            let _ = runtime.ui.send(UiEvent::SystemChanged);
+                        }
+                    }
 
-                if access_changed || secure_changed || gate_changed {
-                    if baseline_on_gate_transition(explicit_baseline) {
-                        runtime.epoch.fetch_add(1, Ordering::SeqCst);
+                    if !allowed {
                         coord.last_seen = count;
                         coord.self_write = None;
-                        coord.baseline_generation = coord.baseline_generation.wrapping_add(1);
+                        return;
                     }
-                    last_access = access;
-                    last_secure = Some(secure);
-                    last_allowed = Some(allowed);
-                    last_baseline = Some(coord.baseline_generation);
-                    if permission_event {
-                        let _ = runtime.ui.send(UiEvent::PermissionChanged);
+
+                    if count == coord.last_seen {
+                        return;
                     }
-                    if system_event {
-                        let _ = runtime.ui.send(UiEvent::SystemChanged);
-                    }
-                }
-
-                if !allowed {
-                    coord.last_seen = count;
-                    coord.self_write = None;
+                    let candidate_baseline = coord.baseline_generation;
                     drop(coord);
-                    thread::sleep(POLL_INTERVAL);
-                    continue;
-                }
 
-                if count == coord.last_seen {
-                    drop(coord);
-                    thread::sleep(POLL_INTERVAL);
-                    continue;
-                }
-                let candidate_baseline = coord.baseline_generation;
-                drop(coord);
+                    let source = runtime.frontmost.read().ok().and_then(|slot| slot.clone());
 
-                let source = runtime.frontmost.read().ok().and_then(|slot| slot.clone());
-
-                // Revalidate under the same coordination lock used by
-                // invalidation and baseline changes before replacing the one
-                // pending metadata slot.
-                let mut coord = runtime.coord.lock();
-                let current = observation_current(
-                    runtime.epoch.load(Ordering::SeqCst),
-                    observed_epoch,
-                    coord.baseline_generation,
-                    candidate_baseline,
-                    pasteboard::change_count(&board),
-                    count,
-                ) && runtime
-                    .capture_gate_open_for(pasteboard::access_behavior(&board))
-                    && !system::secure_input_enabled();
-                if !current {
-                    drop(coord);
-                    thread::sleep(POLL_INTERVAL);
-                    continue;
-                }
-                runtime.capture_queue.observe(
-                    &mut coord,
-                    CaptureJob {
+                    // Revalidate under the same coordination lock used by
+                    // invalidation and baseline changes before replacing the one
+                    // pending metadata slot.
+                    let mut coord = runtime.coord.lock();
+                    let current = observation_current(
+                        runtime.epoch.load(Ordering::SeqCst),
+                        observed_epoch,
+                        coord.baseline_generation,
+                        candidate_baseline,
+                        pasteboard::change_count(&board),
                         count,
-                        epoch: observed_epoch,
-                        source,
-                    },
-                );
-                drop(coord);
-                thread::sleep(POLL_INTERVAL);
+                    ) && runtime
+                        .capture_gate_open_for(pasteboard::access_behavior(&board))
+                        && !system::secure_input_enabled();
+                    if !current {
+                        return;
+                    }
+                    runtime.capture_queue.observe(
+                        &mut coord,
+                        CaptureJob {
+                            count,
+                            epoch: observed_epoch,
+                            source,
+                        },
+                    );
+                });
             }
         })
         .expect("clipboard monitor thread");
@@ -284,32 +307,34 @@ fn spawn_worker(runtime: Arc<Runtime>) {
         .name("clipmini-capture".into())
         .spawn(move || {
             while let Some(job) = runtime.capture_queue.pop() {
-                let CaptureJob {
-                    count,
-                    epoch,
-                    source,
-                } = job;
-                let capture = {
-                    // The activity guard covers native reads only, so a slow
-                    // database commit is never reported as a slow provider.
-                    let _activity = CaptureActivity {
-                        runtime: Arc::clone(&runtime),
+                bridge::pool(|| {
+                    let CaptureJob {
+                        count,
+                        epoch,
+                        source,
+                    } = job;
+                    let capture = {
+                        // The activity guard covers native reads only, so a slow
+                        // database commit is never reported as a slow provider.
+                        let _activity = CaptureActivity {
+                            runtime: Arc::clone(&runtime),
+                        };
+                        let serial = runtime.capture_serial.fetch_add(1, Ordering::SeqCst) + 1;
+                        runtime.capture_serial_last.store(serial, Ordering::SeqCst);
+                        runtime
+                            .capture_started_ms
+                            .store(now_millis().max(0) as u64, Ordering::SeqCst);
+                        runtime.capture_busy.store(true, Ordering::SeqCst);
+                        capture_job(&runtime, count, epoch, source)
                     };
-                    let serial = runtime.capture_serial.fetch_add(1, Ordering::SeqCst) + 1;
-                    runtime.capture_serial_last.store(serial, Ordering::SeqCst);
-                    runtime
-                        .capture_started_ms
-                        .store(now_millis().max(0) as u64, Ordering::SeqCst);
-                    runtime.capture_busy.store(true, Ordering::SeqCst);
-                    capture_job(&runtime, count, epoch, source)
-                };
-                let Some(capture) = capture else {
-                    continue;
-                };
-                let Some(writer) = runtime.writer.get() else {
-                    continue;
-                };
-                save_and_wait(writer, capture, epoch);
+                    let Some(capture) = capture else {
+                        return;
+                    };
+                    let Some(writer) = runtime.writer.get() else {
+                        return;
+                    };
+                    save_and_wait(writer, capture, epoch);
+                });
             }
         })
         .expect("capture worker thread");
@@ -383,6 +408,13 @@ struct Reader<'a> {
     board: &'a NSPasteboard,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureError {
+    Skipped,
+    Missing,
+    OverBudget,
+}
+
 impl<'a> Reader<'a> {
     fn still_current(&self) -> bool {
         if self.runtime.epoch.load(Ordering::SeqCst) != self.job.epoch {
@@ -400,26 +432,22 @@ impl<'a> Reader<'a> {
         pasteboard::change_count(self.board) == Some(self.job.count)
     }
 
-    fn read(&self, uti: &str, max_bytes: u64) -> Option<Representation> {
+    fn read(&self, uti: &str, max_bytes: u64) -> Result<Representation, CaptureError> {
         if !self.still_current() {
-            return None;
+            return Err(CaptureError::Skipped);
         }
         let read = pasteboard::read_type_bytes(self.board, uti, max_bytes);
         if !self.still_current() {
-            return None;
+            return Err(CaptureError::Skipped);
         }
-        let problem = match read {
-            pasteboard::ReadBytes::Data(data) => {
-                return Some(Representation {
-                    uti: uti.to_owned(),
-                    data,
-                });
-            }
-            pasteboard::ReadBytes::Missing => CaptureProblem::ReadFailed,
-            pasteboard::ReadBytes::OverBudget => CaptureProblem::TooLarge,
-        };
-        let _ = self.runtime.ui.send(UiEvent::CaptureProblem(problem));
-        None
+        match read {
+            pasteboard::ReadBytes::Data(data) => Ok(Representation {
+                uti: uti.to_owned(),
+                data,
+            }),
+            pasteboard::ReadBytes::Missing => Err(CaptureError::Missing),
+            pasteboard::ReadBytes::OverBudget => Err(CaptureError::OverBudget),
+        }
     }
 }
 
@@ -514,18 +542,64 @@ pub fn capture_from_board(
         return None;
     }
 
-    let source_hint = pasteboard::read_source_hint(board);
-    if !reader.still_current() {
-        return None;
-    }
+    let source_hint = if meta
+        .types
+        .iter()
+        .any(|uti| uti == pasteboard::SOURCE_HINT_TYPE)
+    {
+        let hint = pasteboard::read_source_hint(board);
+        if !reader.still_current() {
+            return None;
+        }
+        hint
+    } else {
+        None
+    };
     let hint = hint_bundle(source_hint.as_deref());
-    capture_from_types(
+    let problem = match capture_from_types(
         &settings,
         job.source.as_ref(),
         hint,
         &meta.types,
         |uti, limit| reader.read(uti, limit),
-    )
+    ) {
+        Ok(capture) => return Some(capture),
+        Err(CaptureError::Skipped) => return None,
+        Err(CaptureError::Missing) => CaptureProblem::ReadFailed,
+        Err(CaptureError::OverBudget) => CaptureProblem::TooLarge,
+    };
+    let _ = runtime.ui.send(UiEvent::CaptureProblem(problem));
+    None
+}
+
+fn image_copy_text(text: &Representation) -> bool {
+    let decoded;
+    let value = match text.uti.as_str() {
+        UTI_UTF16_PLAIN_TEXT | UTI_UTF16_EXTERNAL_PLAIN_TEXT => {
+            decoded = clipmini::model::decode_plain_text(Representation {
+                uti: text.uti.clone(),
+                data: text.data.clone(),
+            });
+            &decoded
+        }
+        _ => {
+            let Ok(value) = std::str::from_utf8(&text.data) else {
+                return false;
+            };
+            value.trim_start_matches('\u{feff}')
+        }
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return true;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !rest.is_empty()
+        && !rest.starts_with(['/', '?', '#'])
+        && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn capture_from_types(
@@ -533,12 +607,12 @@ fn capture_from_types(
     source: Option<&FrontmostApp>,
     hint: Option<&str>,
     types: &[String],
-    mut read: impl FnMut(&str, u64) -> Option<Representation>,
-) -> Option<Capture> {
+    mut read: impl FnMut(&str, u64) -> Result<Representation, CaptureError>,
+) -> Result<Capture, CaptureError> {
     let text_uti = choose_text_uti(types);
     let wps_source = wps_table_source(types, text_uti);
     if source_excluded(settings, source, hint, wps_source) {
-        return None;
+        return Err(CaptureError::Skipped);
     }
     let source_app = wps_source
         .or_else(|| source.and_then(|app| app.bundle_id.as_deref()))
@@ -547,15 +621,11 @@ fn capture_from_types(
     let table_source = wps_source.is_some() || source_is_table(source, hint);
 
     let rich_utis = choose_rich_utis(types);
-    let image_uti = if text_uti.is_none() && rich_utis.is_empty() {
-        choose_image_uti(types)
-    } else {
-        None
-    };
+    let image_uti = choose_image_uti(types);
     if text_uti.is_none() && rich_utis.is_empty() && image_uti.is_none() {
         // Unsupported stage-one content is skipped without touching history
         // or the clipboard.
-        return None;
+        return Err(CaptureError::Skipped);
     }
 
     let mut representations = Vec::new();
@@ -575,17 +645,44 @@ fn capture_from_types(
     } else {
         None
     };
-    let mode = capture_mode(table_source, settings.table_mode, text_len);
+    let mut mode = capture_mode(table_source, settings.table_mode, text_len);
     if mode == SaveMode::Standard {
-        let mut remaining = capture_budget(mode) - text_len.unwrap_or_default() as u64;
-        for uti in rich_utis.into_iter().chain(image_uti) {
-            let representation = read(uti, remaining)?;
-            remaining -= representation.data.len() as u64;
-            representations.push(representation);
+        // Browser image copies can advertise HTML and a URL. Office often
+        // supplies the same image flavors as a snapshot of the text selection.
+        let office = table_source
+            || matches!(
+                source_app.as_deref(),
+                Some("com.microsoft.Word" | "com.apple.iWork.Pages" | "com.kingsoft.wpsoffice.mac")
+            );
+        let image = image_uti.filter(|_| {
+            (text_uti.is_none() && rich_utis.is_empty())
+                || (!office
+                    && !rich_utis.contains(&UTI_RTF)
+                    && representations.first().is_none_or(image_copy_text))
+        });
+        if let Some(uti) = image {
+            representations.clear();
+            representations.push(read(uti, capture_budget(mode))?);
+        } else {
+            let mut remaining = capture_budget(mode) - text_len.unwrap_or_default() as u64;
+            for uti in rich_utis {
+                match read(uti, remaining) {
+                    Ok(representation) => {
+                        remaining -= representation.data.len() as u64;
+                        representations.push(representation);
+                    }
+                    Err(CaptureError::Missing) if text_uti.is_some() => {
+                        representations.truncate(1);
+                        mode = SaveMode::TextOnly;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
     }
 
-    Some(Capture {
+    Ok(Capture {
         created_at: now_millis(),
         source_app,
         mode,
@@ -620,24 +717,6 @@ fn save_and_wait(writer: &Sender<WriterMsg>, capture: Capture, expected_epoch: u
     {
         let _ = done.recv();
     }
-}
-
-/// User-initiated one-time authorization read. Runs on its own bounded thread,
-/// never uses the capture worker, and never stores any pasteboard content.
-pub fn request_authorization(runtime: Arc<Runtime>) {
-    thread::Builder::new()
-        .name("clipmini-authorization".into())
-        .spawn(move || {
-            let board = runtime.board();
-            pasteboard::authorization_probe(&board);
-            let access = pasteboard::access_behavior(&board);
-            runtime
-                .access
-                .store(access.atomic_value(), Ordering::SeqCst);
-            runtime.reset_clipboard_baseline_current();
-            let _ = runtime.ui.send(UiEvent::AuthorizationFinished(access));
-        })
-        .expect("authorization probe thread");
 }
 
 pub fn slow_read_elapsed(runtime: &Runtime) -> Option<Duration> {
@@ -737,6 +816,134 @@ mod tests {
         assert_eq!(choose_image_uti(&["public.jpeg".to_owned()]), None);
     }
 
+    fn read_fixture(uti: &str, bytes: &[u8]) -> Representation {
+        Representation {
+            uti: uti.into(),
+            data: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn browser_copy_image_skips_html_and_keeps_the_image_budget() {
+        for (image, text, html) in [
+            (UTI_PNG, None, true),
+            (UTI_TIFF, Some(" https://example.org/image?a=1 "), true),
+            (UTI_PNG, Some("http://example.org/img"), false),
+            (UTI_TIFF, Some(" \t\n"), true),
+        ] {
+            let mut types = vec![image.to_owned()];
+            if html {
+                types.push(UTI_HTML.into());
+            }
+            if text.is_some() {
+                types.push(UTI_UTF8_PLAIN_TEXT.into());
+            }
+            let capture = capture_from_types(
+                &Settings::default(),
+                None,
+                Some("com.apple.Safari"),
+                &types,
+                |uti, budget| {
+                    if uti == UTI_UTF8_PLAIN_TEXT {
+                        return Ok(read_fixture(uti, text.unwrap().as_bytes()));
+                    }
+                    assert_eq!(uti, image);
+                    assert_eq!(budget, MAX_STANDARD_CAPTURE_BYTES);
+                    Ok(read_fixture(uti, b"bitmap"))
+                },
+            )
+            .unwrap();
+            assert_eq!(capture.mode, SaveMode::Standard);
+            assert_eq!(capture.representations.len(), 1);
+            assert_eq!(capture.representations[0].uti, image);
+        }
+    }
+
+    #[test]
+    fn image_copy_requires_empty_text_or_one_http_url() {
+        for text in [
+            "https://example.com caption",
+            "https://",
+            "https:///a",
+            "ftp://host",
+            "a\tb",
+        ] {
+            assert!(!image_copy_text(&read_fixture(
+                UTI_UTF8_PLAIN_TEXT,
+                text.as_bytes()
+            )));
+        }
+        let url: Vec<_> = "https://example.org"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        assert!(image_copy_text(&read_fixture(
+            UTI_UTF16_EXTERNAL_PLAIN_TEXT,
+            &url
+        )));
+    }
+
+    #[test]
+    fn rich_text_and_office_snapshots_do_not_become_images() {
+        for (source, rich, text) in [
+            (Some("com.microsoft.Word"), UTI_RTF, "paragraph"),
+            (
+                Some("com.apple.iWork.Pages"),
+                UTI_HTML,
+                "https://example.org",
+            ),
+            (Some("com.microsoft.Excel"), UTI_HTML, "https://example.org"),
+            (None, UTI_RTF, "https://example.org"),
+            (None, UTI_HTML, "article text"),
+        ] {
+            let types = [UTI_UTF8_PLAIN_TEXT, rich, UTI_PNG].map(str::to_owned);
+            let settings = Settings {
+                table_mode: TableMode::RichText,
+                ..Settings::default()
+            };
+            let capture = capture_from_types(&settings, None, source, &types, |uti, _| {
+                assert_ne!(uti, UTI_PNG);
+                Ok(read_fixture(uti, text.as_bytes()))
+            })
+            .unwrap();
+            assert_eq!(capture.representations.len(), 2);
+            assert_eq!(capture.representations[1].uti, rich);
+        }
+    }
+
+    #[test]
+    fn only_missing_rich_data_after_plain_text_allows_fallback() {
+        let types = [UTI_UTF8_PLAIN_TEXT, UTI_RTF, UTI_HTML].map(str::to_owned);
+        for missing in [UTI_RTF, UTI_HTML] {
+            let capture = capture_from_types(&Settings::default(), None, None, &types, |uti, _| {
+                if uti == missing {
+                    return Err(CaptureError::Missing);
+                }
+                Ok(read_fixture(uti, b"body"))
+            })
+            .unwrap();
+            assert_eq!(capture.mode, SaveMode::TextOnly);
+            assert_eq!(capture.representations.len(), 1);
+            assert_eq!(capture.representations[0].uti, UTI_UTF8_PLAIN_TEXT);
+            assert_eq!(capture.representations[0].data, b"body");
+        }
+        for error in [CaptureError::Skipped, CaptureError::OverBudget] {
+            let result = capture_from_types(&Settings::default(), None, None, &types, |uti, _| {
+                if uti == UTI_UTF8_PLAIN_TEXT {
+                    return Ok(read_fixture(uti, b"body"));
+                }
+                Err(error)
+            });
+            assert_eq!(result.err(), Some(error));
+        }
+        for declared in [&types[..], &types[1..]] {
+            let result = capture_from_types(&Settings::default(), None, None, declared, |_, _| {
+                Err(CaptureError::Missing)
+            });
+            assert_eq!(result.err(), Some(CaptureError::Missing));
+        }
+    }
+
     #[test]
     fn unknown_or_conflicting_source_metadata_uses_general_capture() {
         let wps_id = "com.kingsoft.wpsoffice.mac";
@@ -834,7 +1041,7 @@ mod tests {
                         }
                         _ => panic!("unexpected read of {uti}"),
                     };
-                    Some(Representation {
+                    Ok(Representation {
                         uti: uti.to_owned(),
                         data: vec![b'x'; length],
                     })
@@ -862,7 +1069,7 @@ mod tests {
             capture_from_types(&settings, Some(&codex), None, &declared, |_, _| {
                 panic!("excluded WPS source should be rejected before reading formats")
             })
-            .is_none()
+            .is_err()
         );
     }
 
@@ -892,7 +1099,7 @@ mod tests {
                 |uti, _| {
                     reads += 1;
                     assert_eq!(uti, expected_uti);
-                    Some(Representation {
+                    Ok(Representation {
                         uti: uti.to_owned(),
                         data: b"A\tB\n1\t2".to_vec(),
                     })
@@ -941,6 +1148,42 @@ mod tests {
             epoch: 0,
             source: None,
         }
+    }
+
+    #[test]
+    fn suspended_monitor_wakes_on_resume_and_stop_releases_both_waiters() {
+        let queue = CaptureQueue::new();
+        let suspended = AtomicBool::new(true);
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let monitor = scope.spawn(|| {
+                assert!(queue.wait_for_poll(|| {
+                    let paused = suspended.load(Ordering::SeqCst);
+                    tx.send(paused).unwrap();
+                    paused
+                }));
+                queue.wait_for_poll(|| {
+                    tx.send(true).unwrap();
+                    true
+                })
+            });
+            let worker = scope.spawn(|| queue.pop());
+            assert!(rx.recv().unwrap());
+            assert!(matches!(
+                rx.recv_timeout(POLL_INTERVAL * 2),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            suspended.store(false, Ordering::SeqCst);
+            queue.wake_monitor();
+            assert!(!rx.recv().unwrap());
+            assert!(rx.recv().unwrap());
+            queue.stop();
+            assert!(!monitor.join().unwrap());
+            assert!(worker.join().unwrap().is_none());
+        });
+        queue.stop();
+        queue.push(test_job(1));
+        assert!(queue.pending.lock().unwrap().is_none());
     }
 
     #[test]

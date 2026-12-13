@@ -1,11 +1,11 @@
 //! Encrypted, WAL-backed history storage.
 //!
-//! One serialized writer connection handles all mutations. Reads open their
-//! own `query_only` connections so the panel and paste paths never wait on a
+//! One serialized writer connection handles all mutations. Reads reuse
+//! independent read-only connections so the panel and paste paths never wait on a
 //! capture write. Content and summaries are encrypted with AES-256-GCM;
 //! metadata remains queryable without decrypting bodies.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU32;
@@ -17,7 +17,7 @@ use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
 };
 
-use crate::crypto;
+use crate::crypto::Cipher;
 use crate::model::{
     self, constants, Capture, EntryKind, EntrySummary, Representation, Retention, SaveMode,
 };
@@ -25,7 +25,7 @@ use crate::{Error, Result};
 
 mod search;
 
-pub use search::{SearchHit, SearchResult};
+pub use search::{SearchHit, SearchResult, SourceNameResolver};
 
 pub const SCHEMA_VERSION: i64 = 2;
 
@@ -81,7 +81,8 @@ pub struct HistoryUsage {
 
 pub struct History {
     path: PathBuf,
-    key: [u8; 32],
+    cipher: Cipher,
+    readers: Mutex<Vec<Connection>>,
     writer: Mutex<Connection>,
     max_age_days: AtomicU32,
 }
@@ -96,10 +97,11 @@ impl History {
     /// Opens or creates the history database.
     ///
     /// The parent directory must already exist. Existing databases are never
-    /// migrated or rewritten on refusal. A non-empty version-1 database
-    /// verifies `key` against its newest summary before WAL is enabled.
+    /// migrated or rewritten on refusal. Non-empty databases must have an
+    /// authenticated summary before migration or enabling WAL.
     pub fn open(path: &Path, key: [u8; 32]) -> Result<Self> {
         inspect_existing_file(path)?;
+        let cipher = Cipher::new(&key);
 
         let mut writer = Connection::open_with_flags(
             path,
@@ -115,7 +117,7 @@ impl History {
             init_schema(&mut writer)?;
         } else if version == 1 || version == SCHEMA_VERSION {
             validate_schema(&writer, version)?;
-            verify_key(&writer, &key)?;
+            verify_key(&writer, &cipher)?;
             if version == 1 {
                 migrate_entries(&mut writer)?;
             }
@@ -127,7 +129,8 @@ impl History {
 
         Ok(Self {
             path: path.to_path_buf(),
-            key,
+            cipher,
+            readers: Mutex::new(Vec::new()),
             writer: Mutex::new(writer),
             max_age_days: AtomicU32::new(Retention::default().max_age_days),
         })
@@ -178,7 +181,8 @@ impl History {
 
         if let Some(existing_id) = latest_duplicate(
             &tx,
-            &self.key,
+            &self.cipher,
+            age_cutoff(now, retention.max_age_days),
             source_app.as_deref(),
             mode,
             meta.kind,
@@ -205,7 +209,7 @@ impl History {
         let size_bytes = i64::try_from(meta.charged_bytes)
             .map_err(|_| Error::InvalidCapture("capture exceeds storage limits"))?;
         let has_text = if meta.has_text { 1i64 } else { 0i64 };
-        let sealed_summary = crypto::seal(&self.key, SUMMARY_AAD, meta.summary.into_bytes())?;
+        let sealed_summary = self.cipher.seal(SUMMARY_AAD, meta.summary.into_bytes())?;
 
         tx.execute(
             "INSERT INTO entries
@@ -224,11 +228,10 @@ impl History {
         )?;
         let id = tx.last_insert_rowid();
 
-        for (ord, mut rep) in representations.into_iter().enumerate() {
+        for (ord, rep) in representations.into_iter().enumerate() {
             let ord = i64::try_from(ord)
                 .map_err(|_| Error::InvalidCapture("too many representations"))?;
-            let sealed =
-                crypto::seal(&self.key, REPRESENTATION_AAD, std::mem::take(&mut rep.data))?;
+            let sealed = self.cipher.seal(REPRESENTATION_AAD, rep.data)?;
             tx.execute(
                 "INSERT INTO representations (entry_id, ord, uti, header, data)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -270,19 +273,27 @@ impl History {
         }
 
         let conn = self.reader()?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
-
         let mut stmt = conn.prepare(
             "SELECT id, created_at, source_app, kind, mode,
                     summary_header, summary, size_bytes, has_text
-             FROM entries WHERE created_at >= ?3 ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+             FROM entries WHERE created_at >= ?1 ORDER BY id DESC",
         )?;
-        let mut rows = stmt.query(params![limit, offset, self.cutoff()])?;
+        let mut rows = stmt.query([self.cutoff()])?;
 
         let mut summaries = Vec::new();
+        let mut skip = offset;
         while let Some(row) = rows.next()? {
-            summaries.push(entry_summary_from_row(row, &self.key)?);
+            let Some(summary) = readable(entry_summary_from_row(row, &self.cipher))? else {
+                continue;
+            };
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            summaries.push(summary);
+            if summaries.len() == limit {
+                break;
+            }
         }
         Ok(summaries)
     }
@@ -339,7 +350,7 @@ impl History {
         let mut representations = Vec::new();
         for row in rows {
             let (uti, header, data) = row?;
-            let data = crypto::open(&self.key, REPRESENTATION_AAD, &header, data)?;
+            let data = self.cipher.open(REPRESENTATION_AAD, &header, data)?;
             representations.push(Representation { uti, data });
         }
         if representations.is_empty() {
@@ -391,16 +402,17 @@ impl History {
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         delete_all(&tx)?;
         tx.commit()?;
+        truncate_wal(&writer);
         Ok(())
     }
 
     pub fn prune(&self, retention: &Retention) -> Result<()> {
         let mut writer = self.lock_writer()?;
-        self.max_age_days
-            .store(retention.max_age_days, Ordering::Relaxed);
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         prune_tx(&tx, retention, model::now_millis())?;
         tx.commit()?;
+        self.max_age_days
+            .store(retention.max_age_days, Ordering::Relaxed);
         Ok(())
     }
 
@@ -417,6 +429,7 @@ impl History {
             params![source_app],
         )?;
         tx.commit()?;
+        truncate_wal(&writer);
         Ok(())
     }
 
@@ -449,18 +462,61 @@ impl History {
             .map_err(|_| Error::Corrupt("history writer lock poisoned"))
     }
 
-    fn reader(&self) -> Result<Connection> {
-        // READ_WRITE (without CREATE) lets SQLite attach the WAL shared memory
-        // even when this is the first connection in the process. query_only
-        // makes content writes impossible on read paths.
-        let conn = Connection::open_with_flags(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
-        conn.execute_batch("PRAGMA query_only = ON;")?;
-        Ok(conn)
+    fn reader(&self) -> Result<Reader<'_>> {
+        // Never hold the pool lock during a scan or a caller's search callback.
+        let cached = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let conn = match cached {
+            Some(conn) => conn,
+            None => {
+                let conn = open_read_only(&self.path)?;
+                conn.execute_batch("PRAGMA query_only = ON;")?;
+                conn
+            }
+        };
+        Ok(Reader {
+            conn: Some(conn),
+            pool: &self.readers,
+        })
     }
+}
+
+struct Reader<'a> {
+    conn: Option<Connection>,
+    pool: &'a Mutex<Vec<Connection>>,
+}
+
+impl std::ops::Deref for Reader<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("checked-out reader")
+    }
+}
+
+impl std::ops::DerefMut for Reader<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn.as_mut().expect("checked-out reader")
+    }
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        if self.is_autocommit() {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < 2 {
+                pool.push(self.conn.take().expect("checked-out reader"));
+            }
+        }
+    }
+}
+
+fn open_read_only(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+    Ok(conn)
 }
 
 fn inspect_existing_file(path: &Path) -> Result<()> {
@@ -495,11 +551,50 @@ fn inspect_existing_file(path: &Path) -> Result<()> {
             if version > SCHEMA_VERSION {
                 return Err(Error::UnsupportedSchemaVersion { found: version });
             }
+            let version = read_existing_version(path)?;
+            if version > SCHEMA_VERSION {
+                return Err(Error::UnsupportedSchemaVersion { found: version });
+            }
             Ok(())
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(Error::Io(error)),
     }
+}
+
+fn read_existing_version(path: &Path) -> Result<i64> {
+    fn read(path: &Path) -> Result<i64> {
+        Ok(open_read_only(path)?.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    match fs::metadata(&wal) {
+        Ok(metadata) if metadata.len() > 0 => {}
+        Ok(_) => return read(path),
+        Err(error) if error.kind() == ErrorKind::NotFound => return read(path),
+        Err(error) => return Err(error.into()),
+    }
+
+    // Even a read-only WAL reader can create or update the shared-memory index.
+    // Let SQLite replay committed frames privately. user_version needs only
+    // page one of the main file (at most 64 KiB), even for a large history.
+    let dir = std::env::temp_dir().join(format!("clipmini-version-{:016x}", getrandom::u64()?));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir)?;
+    let version = (|| {
+        let probe = dir.join("probe.db");
+        std::io::copy(
+            &mut File::open(path)?.take(64 * constants::KIB),
+            &mut File::create(&probe)?,
+        )?;
+        fs::copy(wal, dir.join("probe.db-wal"))?;
+        read(&probe)
+    })();
+    fs::remove_dir_all(dir)?;
+    version
 }
 
 fn ensure_empty_database(conn: &Connection) -> Result<()> {
@@ -591,18 +686,29 @@ fn validate_columns(conn: &Connection, table: &str, expected: &[&str]) -> Result
     Ok(())
 }
 
-fn verify_key(conn: &Connection, key: &[u8; 32]) -> Result<()> {
-    let sample: Option<(Vec<u8>, Vec<u8>)> = conn
-        .query_row(
-            "SELECT summary_header, summary FROM entries ORDER BY id DESC LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if let Some((header, summary)) = sample {
-        decrypt_summary(key, &header, summary)?;
+fn verify_key(conn: &Connection, cipher: &Cipher) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT summary_header, summary FROM entries ORDER BY id DESC")?;
+    let mut rows = stmt.query([])?;
+    let mut failure = None;
+    while let Some(row) = rows.next()? {
+        let header: Vec<u8> = row.get(0)?;
+        match decrypt_summary(cipher, &header, row.get(1)?) {
+            Ok(_) => return Ok(()),
+            Err(error @ (Error::Decryption | Error::Corrupt(_))) => failure = Some(error),
+            Err(error) => return Err(error),
+        }
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
+}
+
+// Browsing and duplicate detection can skip a damaged record. Opening the
+// store still requires key verification, and explicit loads report the error.
+fn readable<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::Decryption | Error::Corrupt(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn enable_wal(conn: &Connection) -> Result<()> {
@@ -610,21 +716,31 @@ fn enable_wal(conn: &Connection) -> Result<()> {
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(Error::Corrupt("could not enable WAL journal mode"));
     }
+    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;")?;
+    // Attach the WAL on the writer before the first read-only connection.
+    conn.query_row("PRAGMA user_version", [], |_| Ok(()))?;
     Ok(())
 }
 
-fn decrypt_summary(key: &[u8; 32], header: &[u8], ciphertext: Vec<u8>) -> Result<String> {
+fn truncate_wal(conn: &Connection) {
+    // Deletion is already committed. Active snapshots may defer truncation.
+    if let Err(error) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+        eprintln!("Clipmini WAL checkpoint failed: {error}");
+    }
+}
+
+fn decrypt_summary(cipher: &Cipher, header: &[u8], ciphertext: Vec<u8>) -> Result<String> {
     if ciphertext.len() > constants::SUMMARY_PREFIX_BYTES {
         return Err(Error::Corrupt("summary exceeds its bound"));
     }
-    let plaintext = crypto::open(key, SUMMARY_AAD, header, ciphertext)?;
+    let plaintext = cipher.open(SUMMARY_AAD, header, ciphertext)?;
     if plaintext.len() > constants::SUMMARY_PREFIX_BYTES {
         return Err(Error::Corrupt("summary exceeds its bound"));
     }
     String::from_utf8(plaintext).map_err(|_| Error::Corrupt("summary is not valid UTF-8"))
 }
 
-fn entry_summary_from_row(row: &Row<'_>, key: &[u8; 32]) -> Result<EntrySummary> {
+fn entry_summary_from_row(row: &Row<'_>, cipher: &Cipher) -> Result<EntrySummary> {
     let id: i64 = row.get(0)?;
     let created_at: i64 = row.get(1)?;
     let source_app: Option<String> = row.get(2)?;
@@ -644,7 +760,7 @@ fn entry_summary_from_row(row: &Row<'_>, key: &[u8; 32]) -> Result<EntrySummary>
         1 => true,
         _ => return Err(Error::Corrupt("invalid has_text flag")),
     };
-    let summary = decrypt_summary(key, &header, summary)?;
+    let summary = decrypt_summary(cipher, &header, summary)?;
 
     Ok(EntrySummary {
         id,
@@ -668,29 +784,34 @@ fn age_cutoff(now_ms: i64, max_age_days: u32) -> i64 {
 
 fn latest_duplicate(
     tx: &Transaction<'_>,
-    key: &[u8; 32],
+    cipher: &Cipher,
+    cutoff: i64,
     source_app: Option<&str>,
     mode: SaveMode,
     kind: EntryKind,
     representations: &[Representation],
 ) -> Result<Option<i64>> {
-    let latest: Option<(i64, i64, Option<String>, i64)> = tx
-        .query_row(
-            "SELECT id, kind, source_app, mode FROM entries ORDER BY id DESC LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
-
-    let Some((id, latest_kind, latest_source, latest_mode)) = latest else {
-        return Ok(None);
+    let id = {
+        let mut stmt = tx.prepare(
+            "SELECT id, kind, source_app, mode, summary_header, summary
+             FROM entries WHERE created_at >= ?1 ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query([cutoff])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        if row.get::<_, i64>(1)? != kind.code()
+            || row.get::<_, i64>(3)? != mode.code()
+            || row.get::<_, Option<String>>(2)?.as_deref() != source_app
+        {
+            return Ok(None);
+        }
+        let header: Vec<u8> = row.get(4)?;
+        if readable(decrypt_summary(cipher, &header, row.get(5)?))?.is_none() {
+            return Ok(None);
+        }
+        row.get::<_, i64>(0)?
     };
-    if latest_kind != kind.code()
-        || latest_mode != mode.code()
-        || latest_source.as_deref() != source_app
-    {
-        return Ok(None);
-    }
 
     let metadata: Vec<(String, i64)> = {
         let mut stmt = tx.prepare(
@@ -730,8 +851,8 @@ fn latest_duplicate(
         if uti != rep.uti {
             return Ok(None);
         }
-        let plaintext = crypto::open(key, REPRESENTATION_AAD, &header, data)?;
-        if plaintext != rep.data {
+        let plaintext = readable(cipher.open(REPRESENTATION_AAD, &header, data))?;
+        if plaintext.as_ref() != Some(&rep.data) {
             return Ok(None);
         }
         index += 1;
@@ -1665,7 +1786,8 @@ mod tests {
         let policy = Retention::default();
         let history = History {
             path: db.path.clone(),
-            key: [0x5A; 32],
+            cipher: Cipher::new(&[0x5A; 32]),
+            readers: Mutex::new(Vec::new()),
             writer: Mutex::new(legacy),
             max_age_days: AtomicU32::new(policy.max_age_days),
         };
@@ -1771,6 +1893,208 @@ mod tests {
             .unwrap()
             .next_expiration
             .is_none());
+    }
+
+    #[test]
+    fn failed_prune_commit_does_not_publish_the_new_retention_policy() {
+        let db = TempDb::new();
+        let history = db.open();
+        let id = save_search_text(&history, None, "keep");
+        history
+            .lock_writer()
+            .unwrap()
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+             CREATE TABLE guard (id INTEGER REFERENCES entries(id) DEFERRABLE INITIALLY DEFERRED);
+             INSERT INTO guard SELECT id FROM entries;",
+            )
+            .unwrap();
+        let before = history.usage_and_expiration().unwrap().next_expiration;
+        let policy = Retention {
+            max_age_days: 0,
+            ..Retention::default()
+        };
+        assert!(matches!(history.prune(&policy), Err(Error::Sqlite(error))
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)));
+        assert_eq!(
+            history.usage_and_expiration().unwrap().next_expiration,
+            before
+        );
+        assert!(history.exists(id).unwrap());
+    }
+
+    #[test]
+    fn duplicate_detection_ignores_expired_and_damaged_entries() {
+        let db = TempDb::new();
+        let history = db.open();
+        let save = || save_search_text(&history, None, "same");
+        let expired = save();
+        let raw = db.raw();
+        raw.execute("UPDATE entries SET created_at = 0", [])
+            .unwrap();
+        let damaged = save();
+        assert!(damaged > expired);
+        assert_eq!(history.usage().unwrap().0, 1);
+        raw.execute(
+            "UPDATE representations SET data = zeroblob(length(data))",
+            [],
+        )
+        .unwrap();
+        let next = save();
+        assert!(next > damaged);
+        assert!(matches!(history.load(damaged), Err(Error::Decryption)));
+        raw.execute(
+            "UPDATE entries SET summary_header = X'00' WHERE id = ?1",
+            [next],
+        )
+        .unwrap();
+        let good = save();
+        assert!(good > next);
+        assert_eq!(
+            history.load(good).unwrap().unwrap().representations[0].data,
+            b"same"
+        );
+    }
+
+    #[test]
+    fn corrupted_records_do_not_hide_readable_pages_or_search_hits() {
+        let db = TempDb::new();
+        let history = db.open();
+        let first = save_search_text(&history, None, "first match");
+        let middle = save_search_text(&history, None, "second match");
+        let body = save_search_text(&history, None, &"x".repeat(1000));
+        let last = save_search_text(&history, None, "last match");
+        drop(history);
+        let raw = db.raw();
+        raw.execute(
+            "UPDATE entries SET summary = X'00' WHERE id IN (?1, ?2)",
+            [last, middle],
+        )
+        .unwrap();
+        raw.execute(
+            "UPDATE representations SET header = X'00' WHERE entry_id = ?1",
+            [body],
+        )
+        .unwrap();
+        assert!(matches!(
+            History::open(&db.path, [1; 32]),
+            Err(Error::Decryption)
+        ));
+        let history = db.open();
+        assert_eq!(history.summaries(1, 0).unwrap()[0].id, body);
+        assert_eq!(history.summaries(1, 1).unwrap()[0].id, first);
+        let found = history.search("match", 2, || true).unwrap().unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, first);
+        raw.execute("UPDATE entries SET summary = X'00'", [])
+            .unwrap();
+        assert!(matches!(
+            History::open(&db.path, [0x5a; 32]),
+            Err(Error::Decryption)
+        ));
+    }
+
+    #[test]
+    fn reuses_independent_read_only_connections_without_pinning_snapshots() {
+        let db = TempDb::new();
+        let history = db.open();
+        let first = history.reader().unwrap();
+        assert!(first.is_readonly("main").unwrap());
+        assert!(first.execute("DELETE FROM entries", []).is_err());
+        first.execute_batch("PRAGMA cache_size = 1234").unwrap();
+        let second = history.reader().unwrap();
+        assert!(history.readers.lock().unwrap().is_empty());
+        drop(first);
+        let reused = history.reader().unwrap();
+        assert_eq!(
+            reused
+                .query_row("PRAGMA cache_size", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1234
+        );
+        drop((second, reused));
+        assert_eq!(history.readers.lock().unwrap().len(), 2);
+        let id = save_search_text(&history, None, "first");
+        let results = history
+            .search_hits("first", 1, |s| history.exists(s.id).unwrap(), || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(results[0].summary.id, id);
+        history.delete(id).unwrap();
+        assert!(!history.exists(id).unwrap());
+    }
+
+    #[test]
+    fn privacy_deletions_truncate_wal_and_tolerate_a_busy_reader() {
+        let db = TempDb::new();
+        let history = db.open();
+        {
+            let writer = history.lock_writer().unwrap();
+            for pragma in ["PRAGMA synchronous", "PRAGMA secure_delete"] {
+                assert_eq!(
+                    writer
+                        .query_row(pragma, [], |row| row.get::<_, i64>(0))
+                        .unwrap(),
+                    1
+                );
+            }
+            writer.busy_timeout(Duration::ZERO).unwrap();
+        }
+        let wal_len = || fs::metadata(db.dir.join("history.db-wal")).unwrap().len();
+        save_search_text(&history, Some("one"), "a");
+        let keep = save_search_text(&history, Some("two"), "b");
+        assert!(wal_len() > 0);
+        history.delete_source("one").unwrap();
+        assert_eq!(wal_len(), 0);
+        assert!(history.exists(keep).unwrap());
+        save_search_text(&history, Some("two"), "c");
+        let mut reader = history.reader().unwrap();
+        let tx = reader.transaction().unwrap();
+        assert!(entry_exists(&tx, keep).unwrap());
+        history.clear().unwrap();
+        assert!(!history.exists(keep).unwrap());
+        assert!(entry_exists(&tx, keep).unwrap());
+        tx.commit().unwrap();
+        save_search_text(&history, None, "d");
+        history.clear().unwrap();
+        assert_eq!(wal_len(), 0);
+    }
+
+    #[test]
+    fn refuses_future_wal_without_changing_live_or_orphaned_sidecars() {
+        let live = TempDb::new();
+        let conn = live.raw();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE future (data BLOB);
+             INSERT INTO future VALUES (zeroblob(131072));
+             PRAGMA user_version = 2;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        let orphan = TempDb::new();
+        for name in ["history.db", "history.db-wal"] {
+            fs::copy(live.dir.join(name), orphan.dir.join(name)).unwrap();
+        }
+        for db in [&live, &orphan] {
+            let snapshot = || {
+                ["history.db", "history.db-wal", "history.db-shm"].map(|name| {
+                    let path = db.dir.join(name);
+                    path.exists().then(|| fs::read(path).unwrap())
+                })
+            };
+            let before = snapshot();
+            assert_eq!(&before[0].as_ref().unwrap()[60..64], &2u32.to_be_bytes());
+            let error = History::open(&db.path, [0x5a; 32]).unwrap_err();
+            assert!(
+                matches!(error, Error::UnsupportedSchemaVersion { found } if found == SCHEMA_VERSION + 1),
+                "{error}"
+            );
+            assert_eq!(snapshot(), before);
+        }
     }
 
     #[test]
@@ -2173,6 +2497,202 @@ mod tests {
             )
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn search_filters_raw_ids_and_uses_only_resolved_names_when_requested() {
+        let db = TempDb::new();
+        let history = db.open();
+        let notes = save_search_text(&history, Some("com.apple.Notes"), "first");
+        let chat = save_search_text(&history, Some("com.tencent.xin"), "second");
+        let excluded = save_search_text(&history, Some("excluded"), "third");
+        // Decoding this column would raise a SQLite type error before decryption.
+        db.raw()
+            .execute(
+                "UPDATE entries SET summary = 'wrong type' WHERE id = ?1",
+                [excluded],
+            )
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut resolve = |id: &str| match id {
+            "com.apple.Notes" => Some("备忘录".into()),
+            "com.tencent.xin" => Some("微信".into()),
+            _ => panic!("excluded source"),
+        };
+        let results = history
+            .search_hits_filtered(
+                "忘录",
+                1,
+                |id| {
+                    seen.push(id);
+                    id != excluded
+                },
+                Some(&mut resolve),
+                || true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(seen, [excluded, chat, notes]);
+        assert_eq!(
+            results[0].summary.source_app.as_deref(),
+            Some("com.apple.Notes")
+        );
+        let hit = results[0].hit.as_ref().unwrap();
+        assert!(hit.source);
+        assert_eq!(hit.snippet, "备忘录");
+        assert_eq!(&hit.snippet[hit.range.clone()], "忘录");
+        let include = |id| id != excluded;
+        for query in ["com", "apple"] {
+            assert!(history
+                .search_hits_filtered(query, 2, include, Some(&mut resolve), || true)
+                .unwrap()
+                .unwrap()
+                .is_empty());
+        }
+        let raw = history
+            .search_hits_filtered("apple", 1, include, None, || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(raw[0].summary.id, notes);
+        assert!(history
+            .search_hits_filtered("apple", 1, include, Some(&mut |_| None), || true)
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        let newest = history
+            .search_hits_filtered("", 1, include, Some(&mut |_| panic!()), || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(newest[0].summary.id, chat);
+        assert_eq!(newest[0].hit, None);
+        assert_eq!(
+            history
+                .search_hits_filtered("x", 1, |_| panic!(), None, || false)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn short_misses_do_not_execute_representation_queries() {
+        let db = TempDb::new();
+        let history = db.open();
+        for (mode, text) in [
+            (SaveMode::TextOnly, "short text"),
+            (SaveMode::TableText, "a\tb"),
+            (SaveMode::Standard, "abc😀"),
+        ] {
+            history
+                .save(
+                    capture(
+                        model::now_millis(),
+                        Some("notes"),
+                        mode,
+                        vec![rep(UTI_UTF8_PLAIN_TEXT, text.as_bytes().to_vec())],
+                    ),
+                    &Retention::default(),
+                    0,
+                    &Default::default(),
+                )
+                .unwrap();
+        }
+        let boundary = save_search_text(&history, None, &"x".repeat(constants::SUMMARY_MAX_CHARS));
+        // SQLite evaluates the overflowing expression only if it reads a body.
+        db.raw()
+            .execute_batch(
+                "ALTER TABLE representations RENAME TO bodies;
+             CREATE VIEW representations AS
+             SELECT entry_id, ord, uti, header, abs(-9223372036854775808) AS data FROM bodies;",
+            )
+            .unwrap();
+        let search = |query: &str, at_boundary| {
+            history.search_hits_filtered(
+                query,
+                10,
+                |id| (id == boundary) == at_boundary,
+                None,
+                || true,
+            )
+        };
+        assert!(search("absent", false).unwrap().unwrap().is_empty());
+        assert_eq!(search("notes", false).unwrap().unwrap().len(), 3);
+        assert!(matches!(search("absent", true), Err(Error::Sqlite(_))));
+    }
+
+    #[test]
+    fn search_checks_other_formats_and_legacy_truncated_summaries() {
+        let db = TempDb::new();
+        let history = db.open();
+        let save = |mode, reps| {
+            history
+                .save(
+                    capture(model::now_millis(), None, mode, reps),
+                    &Retention::default(),
+                    0,
+                    &Default::default(),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let plain = |text: &str| rep(UTI_UTF8_PLAIN_TEXT, text.as_bytes().to_vec());
+        let utf16 = |text: &str| {
+            rep(
+                UTI_UTF16_EXTERNAL_PLAIN_TEXT,
+                text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+            )
+        };
+        let multiple = save(SaveMode::TextOnly, vec![plain("a"), utf16("needle")]);
+        let rich = save(
+            SaveMode::Standard,
+            vec![
+                rep(model::UTI_RTF, b"{rtf}".to_vec()),
+                plain("b"),
+                rep(UTI_HTML, b"<b>b</b>".to_vec()),
+                plain("needle"),
+            ],
+        );
+        // '中' costs two bytes in UTF-16 and three in UTF-8. A second one-byte
+        // payload makes the charge exactly twice the summary length.
+        let ambiguous = save(SaveMode::TableText, vec![utf16("中"), plain("z")]);
+        let malformed = save(
+            SaveMode::TextOnly,
+            vec![rep(UTI_UTF8_PLAIN_TEXT, vec![0xff]), plain("zz")],
+        );
+        let legacy = save(
+            SaveMode::TextOnly,
+            vec![rep(UTI_UTF8_PLAIN_TEXT, b"before\xffneedle".to_vec())],
+        );
+        let odd = save(
+            SaveMode::TextOnly,
+            vec![rep(UTI_UTF16_EXTERNAL_PLAIN_TEXT, vec![0, b'c', 1])],
+        );
+        let raw = db.raw();
+        for (id, old) in [(legacy, "before"), (odd, "c")] {
+            let sealed = history
+                .cipher
+                .seal(SUMMARY_AAD, old.as_bytes().to_vec())
+                .unwrap();
+            raw.execute(
+                "UPDATE entries SET size_bytes = size_bytes - length(summary) + length(?2),
+                    summary_header = ?1, summary = ?2 WHERE id = ?3",
+                params![sealed.header, sealed.ciphertext, id],
+            )
+            .unwrap();
+        }
+        let ids = |query| {
+            history
+                .search(query, 20, || true)
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .map(|summary| summary.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("needle"), [legacy, rich, multiple]);
+        assert_eq!(ids("z"), [malformed, ambiguous]);
+        assert_eq!(ids("c�"), [odd]);
+        assert_eq!(ids("before�needle"), [legacy]);
+        assert!(ids("rtf").is_empty());
     }
 
     #[test]

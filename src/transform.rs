@@ -69,11 +69,11 @@ impl Transform {
             }
             Self::NewlinesToComma => {
                 let mut output = String::new();
-                for (line, separator) in lines(text) {
-                    append(&mut output, line)?;
-                    if !separator.is_empty() {
+                for (index, (line, _)) in lines(text).enumerate() {
+                    if index > 0 {
                         append(&mut output, ",")?;
                     }
+                    append(&mut output, line)?;
                 }
                 Ok(output)
             }
@@ -157,19 +157,15 @@ fn filter_lines<'a>(
 ) -> Result<String, &'static str> {
     let mut output = String::new();
     let mut previous_separator = "";
-    let mut retained = false;
-    let mut final_separator = "";
     for (line, separator) in lines(text) {
-        final_separator = separator;
         if keep(line) {
             append(&mut output, previous_separator)?;
             append(&mut output, line)?;
             previous_separator = separator;
-            retained = true;
         }
     }
-    if retained {
-        append(&mut output, final_separator)?;
+    if text.ends_with(['\r', '\n']) {
+        append(&mut output, previous_separator)?;
     }
     Ok(output)
 }
@@ -251,12 +247,37 @@ mod tests {
         );
         assert_eq!(
             Transform::NewlinesToComma.apply(text),
-            Ok("001 ,\t ,002,001 ,,003,".into())
+            Ok("001 ,\t ,002,001 ,,003".into())
         );
         assert_eq!(
             Transform::DeduplicateLines.apply("01\n02\n01"),
             Ok("01\n02".into())
         );
+    }
+
+    #[test]
+    fn discarded_tail_does_not_override_the_retained_line_ending() {
+        assert_eq!(
+            Transform::RemoveEmptyLines.apply("a\r\n  \n\r"),
+            Ok("a\r\n".into())
+        );
+        assert_eq!(
+            Transform::DeduplicateLines.apply("a\nb\ra\r\n"),
+            Ok("a\nb\r".into())
+        );
+        assert_eq!(
+            Transform::RemoveEmptyLines.apply("\r\n \n"),
+            Ok(String::new())
+        );
+        for (input, expected) in [
+            ("a\nb\nc\n", "a,b,c"),
+            ("\ra\r\n\r\nb\r", ",a,,b"),
+            ("a\n\n", "a,"),
+            ("\n", ""),
+            ("", ""),
+        ] {
+            assert_eq!(Transform::NewlinesToComma.apply(input).unwrap(), expected);
+        }
     }
 
     #[test]

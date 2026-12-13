@@ -4,7 +4,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::MainThreadOnly;
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSColor, NSFont, NSTextField, NSWindow, NSWindowStyleMask,
+    NSBackingStoreType, NSButton, NSColor, NSFont, NSTextField, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
@@ -21,6 +22,7 @@ pub struct OnboardingWindow {
     status: Retained<NSTextField>,
     guidance: Retained<NSTextField>,
     accessibility_status: Retained<NSTextField>,
+    accessibility_button: Retained<NSButton>,
     enable_button: Retained<NSButton>,
     later_button: Retained<NSButton>,
 }
@@ -38,6 +40,10 @@ impl OnboardingWindow {
             )
         };
         unsafe { window.setReleasedWhenClosed(false) };
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::MoveToActiveSpace
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
         window.setTitle(ns_string!("Clipmini"));
 
         let content = window.contentView().expect("onboarding content view");
@@ -54,8 +60,8 @@ impl OnboardingWindow {
 
         let body = NSTextField::wrappingLabelWithString(
             &NSString::from_str(strings.t(
-                "读取剪贴板用于保存历史；控制其他应用用于自动粘贴。按 ⌘⇧V 打开历史。",
-                "Clipboard access saves copies; system control pastes them into other apps. Press ⌘⇧V to open history.",
+                "剪贴板权限用于保存复制历史，辅助功能权限用于自动粘贴。按 ⌘⇧V 打开历史。",
+                "Clipboard access saves copies. Accessibility lets Clipmini paste into other apps. Press ⌘⇧V to open history.",
             )),
             mtm,
         );
@@ -121,7 +127,7 @@ impl OnboardingWindow {
 
         let accessibility_button = unsafe {
             NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(strings.t("系统控制权限…", "System Control Permissions…")),
+                &NSString::from_str(strings.t("打开辅助功能设置…", "Open Accessibility Settings…")),
                 Some(as_any(actions)),
                 Some(objc2::sel!(openAccessibilitySettings:)),
                 mtm,
@@ -148,6 +154,7 @@ impl OnboardingWindow {
             status,
             guidance,
             accessibility_status,
+            accessibility_button,
             enable_button,
             later_button,
         }
@@ -180,16 +187,17 @@ impl OnboardingWindow {
         if let Some(title) = action {
             self.enable_button.setTitle(&NSString::from_str(title));
         }
+        self.accessibility_button.setHidden(ax_trusted);
         self.accessibility_status
             .setStringValue(&NSString::from_str(if ax_trusted {
                 strings.t(
-                    "系统控制已允许，可自动粘贴",
-                    "System control allowed for automatic paste",
+                    "已授权辅助功能，可自动粘贴。",
+                    "Accessibility enabled for automatic paste.",
                 )
             } else {
                 strings.t(
-                    "自动粘贴需要系统控制权限；也可手动粘贴",
-                    "Automatic paste needs system control; manual paste is available",
+                    "自动粘贴需要辅助功能权限，也可手动粘贴。",
+                    "Allow Accessibility for automatic paste, or paste manually.",
                 )
             }));
     }

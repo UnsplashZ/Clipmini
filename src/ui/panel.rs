@@ -10,16 +10,15 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath,
-    NSBorderType, NSButton, NSColor, NSControlSize, NSControlTextEditingDelegate, NSEvent,
-    NSEventModifierFlags, NSEventType, NSFont, NSGlassEffectView, NSGlassEffectViewStyle, NSImage,
-    NSImageScaling, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSPanel, NSResponder,
-    NSScrollView, NSScroller, NSScrollerStyle, NSSearchField, NSSearchFieldDelegate, NSTableColumn,
-    NSTableRowView, NSTableView, NSTableViewColumnAutoresizingStyle, NSTableViewDataSource,
-    NSTableViewDelegate, NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle,
-    NSTableViewStyle, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewBoundsDidChangeNotification, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
-    NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
+    NSBorderType, NSButton, NSColor, NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags,
+    NSEventType, NSFont, NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageScaling,
+    NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSPanel, NSResponder, NSScrollView,
+    NSSearchField, NSSearchFieldDelegate, NSTableColumn, NSTableRowView, NSTableView,
+    NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewGridLineStyle, NSTableViewSelectionHighlightStyle, NSTableViewStyle,
+    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSViewBoundsDidChangeNotification, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSMouseInRect, NSNotification, NSNotificationCenter, NSNumber,
@@ -28,7 +27,8 @@ use objc2_foundation::{
 
 use crate::app::App;
 use crate::config::{
-    PreviewBody, RowModel, EMPTY_LIST_HEIGHT, PANEL_CORNER_RADIUS, PANEL_WIDTH, ROW_HEIGHT,
+    PreviewBody, RowModel, Thumbnail, EMPTY_LIST_HEIGHT, PANEL_CORNER_RADIUS, PANEL_WIDTH,
+    ROW_HEIGHT,
 };
 use crate::macos::glass;
 use crate::ui::preview::HoverPreview;
@@ -36,8 +36,10 @@ use crate::ui::strings::Strings;
 
 mod chrome;
 mod row_content;
+mod style;
 
 use chrome::{button, centered, filter_symbol, SearchCell, SearchColumns, SearchHeader};
+use style::{Palette, PanelSurface};
 
 const HEADER_HEIGHT: f64 = 52.0;
 const FOOTER_HEIGHT: f64 = 42.0;
@@ -45,8 +47,10 @@ const SECTION_GAP: f64 = 6.0;
 const HORIZONTAL_INSET: f64 = 10.0;
 const ICON_LEADING: f64 = 14.0;
 const ICON_SIZE: f64 = 30.0;
+const SYMBOL_SIZE: f64 = 23.0;
 const TEXT_LEADING: f64 = 56.0;
 const TRAILING_BUTTON_WIDTH: f64 = 32.0;
+const TRAILING_INSET: f64 = 6.0;
 
 fn frame(x: f64, y: f64, width: f64, height: f64) -> NSRect {
     NSRect::new(
@@ -83,6 +87,22 @@ impl PanelLayout {
 
     fn table_top(self, height: f64) -> f64 {
         height - self.header - self.scaled(SECTION_GAP)
+    }
+
+    fn text_origin(self, label: &NSTextField) -> f64 {
+        self.scaled(TEXT_LEADING) - label.alignmentRectInsets().left
+    }
+
+    fn control_right(self, list_width: f64) -> f64 {
+        (list_width - self.scaled(TRAILING_INSET)).max(0.0)
+    }
+
+    fn text_width(self, list_width: f64) -> f64 {
+        (self.control_right(list_width)
+            - self.scaled(TRAILING_BUTTON_WIDTH)
+            - self.scaled(TEXT_LEADING)
+            - self.scaled(TRAILING_INSET))
+        .max(0.0)
     }
 
     fn preferred_size(self, rows: usize, limit: usize, available_height: f64) -> NSSize {
@@ -141,6 +161,7 @@ struct PanelFonts {
     scale: f64,
     body: Retained<NSFont>,
     secondary: Retained<NSFont>,
+    shortcut: Retained<NSFont>,
     summary_height: f64,
     secondary_height: f64,
 }
@@ -152,13 +173,18 @@ fn line_height(font: &NSFont) -> f64 {
 impl PanelFonts {
     fn new(scale: f64) -> Self {
         let body = NSFont::systemFontOfSize((NSFont::systemFontSize() + 1.0) * scale);
-        let secondary = NSFont::systemFontOfSize(NSFont::smallSystemFontSize() * scale);
-        let summary_height = 2.0 * line_height(&body) + 2.0;
+        let secondary = NSFont::systemFontOfSize((NSFont::smallSystemFontSize() + 0.5) * scale);
+        let shortcut = NSFont::monospacedDigitSystemFontOfSize_weight(
+            (NSFont::systemFontSize() - 1.0) * scale,
+            unsafe { objc2_app_kit::NSFontWeightRegular },
+        );
+        let summary_height = line_height(&body);
         let secondary_height = line_height(&secondary);
         Self {
             scale,
             body,
             secondary,
+            shortcut,
             summary_height,
             secondary_height,
         }
@@ -166,6 +192,7 @@ impl PanelFonts {
 }
 
 struct RowIvars {
+    colors: Rc<Palette>,
     icon: Retained<NSImageView>,
     summary: Retained<NSTextField>,
     source: Retained<NSTextField>,
@@ -194,14 +221,13 @@ define_class!(
                 return;
             };
             let metrics = controller.ivars().metrics.get();
+            let width = controller.ivars().list_width.get().min(size.width);
             if self.ivars().selected.get() {
                 let inset = metrics.scaled(2.0);
-                let right = (controller.ivars().list_right.get() + metrics.scaled(4.0)).min(size.width);
-                let rect = frame(1.0, inset, right - 2.0, size.height - 2.0 * inset);
+                let rect = frame(0.0, inset, width, size.height - 2.0 * inset);
                 let radius = 10.0 * metrics.scale;
                 let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius);
-                let accent = NSColor::selectedContentBackgroundColor();
-                accent.colorWithAlphaComponent(0.18).setFill();
+                self.ivars().colors.selection.setFill();
                 path.fill();
                 if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldIncreaseContrast() {
                     NSColor::labelColor().setStroke();
@@ -210,9 +236,9 @@ define_class!(
                 }
             } else if self.ivars().divider.get() {
                 let start = metrics.scaled(TEXT_LEADING);
-                let right = controller.ivars().list_right.get().min(size.width);
-                NSColor::separatorColor().setFill();
-                NSBezierPath::fillRect(frame(start, 0.0, right - start, 0.5));
+                let right = width - metrics.scaled(12.0);
+                self.ivars().colors.rule.setFill();
+                NSBezierPath::fillRect(frame(start, 0.0, right - start, 1.0));
             }
         }
 
@@ -271,37 +297,33 @@ define_class!(
 
 impl ClipRowView {
     fn new(mtm: MainThreadMarker, controller: &PanelDataSource) -> Retained<Self> {
+        let colors = controller.ivars().colors.clone();
         let icon = NSImageView::initWithFrame(NSImageView::alloc(mtm), NSRect::ZERO);
         icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-        icon.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        icon.setWantsLayer(true);
+        icon.setAccessibilityElement(false);
 
-        let summary = NSTextField::labelWithString(ns_string!(""), mtm);
-        summary.setTextColor(Some(&NSColor::labelColor()));
-        summary.setMaximumNumberOfLines(2);
-        summary.setUsesSingleLineMode(false);
-        summary.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        if let Some(cell) = summary.cell() {
-            cell.setWraps(true);
-        }
-        summary.setSelectable(false);
-
-        let muted = || {
+        let single_line = || {
             let label = NSTextField::labelWithString(ns_string!(""), mtm);
-            label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            label.setTextColor(Some(&colors.text));
             label.setMaximumNumberOfLines(1);
             label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
             label
         };
-        let source = muted();
-        let meta = muted();
+        let summary = single_line();
+        summary.setUsesSingleLineMode(true);
+        summary.setSelectable(false);
+        let source = single_line();
+        let meta = single_line();
 
-        let digit = muted();
+        let digit = single_line();
         digit.setAlignment(NSTextAlignment::Center);
         digit.setAccessibilityElement(false);
 
         let check = row_content::checkbox(mtm);
 
         let this = Self::alloc(mtm).set_ivars(RowIvars {
+            colors,
             icon,
             summary,
             source,
@@ -391,19 +413,20 @@ impl ClipRowView {
         ivars.summary.setFont(Some(&fonts.body));
         ivars.source.setFont(Some(&fonts.secondary));
         ivars.meta.setFont(Some(&fonts.secondary));
-        ivars.digit.setFont(Some(&fonts.secondary));
+        ivars.digit.setFont(Some(&fonts.shortcut));
         ivars
             .text_heights
             .set((fonts.summary_height, fonts.secondary_height));
     }
 
-    fn configure(&self, row: &RowModel, strings: &Strings, selected: bool) {
+    fn configure(&self, row: &RowModel, data: &PanelIvars, selected: bool) {
         let ivars = self.ivars();
+        let strings = &data.strings;
         if ivars.entry_id.get() != Some(row.summary.id) {
             self.close_preview();
             ivars.entry_id.set(Some(row.summary.id));
         }
-        let original = if row.summary.summary.is_empty() {
+        let original = if row.summary.summary.trim().is_empty() {
             match row.summary.kind {
                 clipmini::EntryKind::Image => strings.t("图片", "Image"),
                 clipmini::EntryKind::RichText => strings.t("富文本", "Rich text"),
@@ -413,28 +436,18 @@ impl ClipRowView {
             row.summary.summary.as_str()
         };
         let body_hit = row.hit.as_ref().filter(|hit| !hit.source);
-        let snippet = body_hit.map(|hit| hit.snippet.replace(['\r', '\n', '\t'], " "));
-        let preview = snippet.as_deref().unwrap_or(original);
-        row_content::set_label(
-            &ivars.summary,
-            preview,
-            body_hit.map(|hit| hit.range.clone()),
-        );
+        let (preview, highlight) = row_content::title(original, body_hit);
+        let width = data.metrics.get().text_width(data.list_width.get());
+        row_content::set_label(&ivars.summary, &preview, highlight, width, &data.colors);
         let source_hit = row.hit.as_ref().is_some_and(|hit| hit.source);
         row_content::set_label(
             &ivars.source,
             &row.source_name,
             source_hit.then_some(0..row.source_name.len()),
+            width,
+            &data.colors,
         );
-        let image_summary = row.summary.kind == clipmini::EntryKind::Image
-            && (original == row.mode_label || original == "Image");
-        let plain = (row.summary.kind, row.summary.mode)
-            == (clipmini::EntryKind::Text, clipmini::SaveMode::Standard);
-        let meta = if plain || image_summary {
-            format!("· {}", row.time_label)
-        } else {
-            format!("· {} · {}", row.time_label, row.mode_label)
-        };
+        let meta = row_content::metadata(row, strings, original);
         ivars.meta.setStringValue(&NSString::from_str(&meta));
         ivars.digit.setHidden(row.checked.is_some());
         ivars.check.setHidden(row.checked.is_none());
@@ -464,25 +477,21 @@ impl ClipRowView {
         }
 
         if let Some(thumbnail) = &row.thumbnail {
-            ivars.icon.setImage(Some(thumbnail));
+            ivars.icon.setImage(Some(&thumbnail.image));
             ivars.icon.setHidden(false);
             ivars.icon.setContentTintColor(None);
         } else {
-            let symbol = match (row.summary.kind, row.summary.mode) {
-                (clipmini::EntryKind::Image, _) => "photo",
-                (clipmini::EntryKind::RichText, _) => "doc.richtext",
-                (_, clipmini::SaveMode::TableText) => "tablecells",
-                _ => "text.alignleft",
+            let image = match (row.summary.kind, row.summary.mode) {
+                (clipmini::EntryKind::Image, _) => &data.photo,
+                (clipmini::EntryKind::RichText, _) => &data.rich_text,
+                (_, clipmini::SaveMode::TableText) => &data.table_cells,
+                _ => &data.plain_text,
             };
-            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &NSString::from_str(symbol),
-                Some(ns_string!("History item")),
-            );
             ivars.icon.setImage(image.as_deref());
             ivars.icon.setHidden(image.is_none());
             ivars
                 .icon
-                .setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                .setContentTintColor(Some(&ivars.colors.secondary));
         }
 
         self.set_selected(selected);
@@ -508,12 +517,13 @@ impl ClipRowView {
         if self.ivars().selected.replace(selected) != selected {
             self.setNeedsDisplay(true);
         }
+        let colors = &self.ivars().colors;
         let color = if selected {
-            NSColor::labelColor()
+            &colors.text
         } else {
-            NSColor::secondaryLabelColor()
+            &colors.secondary
         };
-        self.ivars().digit.setTextColor(Some(&color));
+        self.ivars().digit.setTextColor(Some(color));
     }
 
     fn arrange(&self) {
@@ -526,17 +536,32 @@ impl ClipRowView {
         let height = bounds.size.height;
         let ivars = self.ivars();
 
-        let icon_size = metrics.scaled(ICON_SIZE);
-        ivars.icon.setFrame(frame(
-            metrics.scaled(ICON_LEADING),
-            (height - icon_size) / 2.0,
-            icon_size,
+        let slot = metrics.scaled(ICON_SIZE);
+        let (icon_size, radius) =
+            if let Some(image) = ivars.icon.image().filter(|image| !image.isTemplate()) {
+                let size = image.size();
+                let scale = slot / size.width.max(size.height);
+                (
+                    NSSize::new(size.width * scale, size.height * scale),
+                    metrics.scaled(3.0),
+                )
+            } else {
+                let symbol = metrics.scaled(SYMBOL_SIZE);
+                (NSSize::new(symbol, symbol), 0.0)
+            };
+        if let Some(layer) = ivars.icon.layer() {
+            layer.setCornerRadius(radius);
+            layer.setMasksToBounds(radius > 0.0);
+        }
+        ivars.icon.setFrame(centered(
+            frame(metrics.scaled(ICON_LEADING), 0.0, slot, height),
             icon_size,
         ));
 
         let (summary_height, secondary_height) = ivars.text_heights.get();
         let trailing = metrics.scaled(TRAILING_BUTTON_WIDTH);
-        let right = data.list_right.get().min(bounds.size.width);
+        let list_width = data.list_width.get().min(bounds.size.width);
+        let right = metrics.control_right(list_width);
         let controls = frame(right - trailing, 0.0, trailing, height);
         ivars
             .digit
@@ -546,17 +571,9 @@ impl ClipRowView {
             NSSize::new(trailing, metrics.scaled(row_content::CHECKBOX_HEIGHT)),
         ));
 
-        let text_x = metrics.scaled(TEXT_LEADING);
-        let text_width = (controls.origin.x - text_x - metrics.scaled(6.0)).max(0.0);
+        let text_x = metrics.text_origin(&ivars.summary);
+        let text_width = metrics.text_width(list_width);
         let gap = metrics.scaled(3.0);
-        let summary_height = summary_height.min((height - secondary_height - gap).max(0.0));
-        let summary_height = ivars.summary.cell().map_or(summary_height, |cell| {
-            let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(text_width, summary_height));
-            cell.cellSizeForBounds(bounds)
-                .height
-                .ceil()
-                .min(summary_height)
-        });
         let text_y = ((height - secondary_height - gap - summary_height) / 2.0).floor();
         let meta_width = ivars
             .meta
@@ -564,21 +581,20 @@ impl ClipRowView {
             .width
             .ceil()
             .min(text_width * 0.64);
-        let source_gap = metrics.scaled(4.0);
         let source_width = ivars
             .source
             .cell()
             .map_or(0.0, |cell| cell.cellSize().width)
             .ceil()
-            .min((text_width - meta_width - source_gap).max(0.0));
-        let meta_x = text_x + source_width + source_gap;
+            .min((text_width - meta_width).max(0.0));
+        let meta_x = text_x + source_width;
         ivars
             .source
             .setFrame(frame(text_x, text_y, source_width, secondary_height));
         ivars.meta.setFrame(frame(
             meta_x,
             text_y,
-            text_width - source_width - source_gap,
+            text_width - source_width,
             secondary_height,
         ));
         ivars.summary.setFrame(frame(
@@ -592,6 +608,11 @@ impl ClipRowView {
 }
 
 pub struct PanelIvars {
+    photo: Option<Retained<NSImage>>,
+    rich_text: Option<Retained<NSImage>>,
+    table_cells: Option<Retained<NSImage>>,
+    plain_text: Option<Retained<NSImage>>,
+    colors: Rc<Palette>,
     app: Weak<App>,
     rows: RefCell<Vec<RowModel>>,
     strings: Strings,
@@ -599,7 +620,7 @@ pub struct PanelIvars {
     preview: Rc<HoverPreview>,
     fonts: RefCell<PanelFonts>,
     metrics: Cell<PanelLayout>,
-    list_right: Cell<f64>,
+    list_width: Cell<f64>,
     header: ObjcWeak<SearchHeader>,
 }
 
@@ -656,6 +677,9 @@ define_class!(
         fn accessibility_changed(&self, _notification: &NSNotification) {
             if let Some(header) = self.ivars().header.load() {
                 header.setNeedsDisplay(true);
+                if let Some(surface) = unsafe { header.superview() } {
+                    surface.setNeedsDisplay(true);
+                }
             }
             if let Some(table) = self.ivars().table.load() {
                 self.for_each_row(&table, |row, _| row.setNeedsDisplay(true));
@@ -800,7 +824,7 @@ define_class!(
                 let model = rows.get(row as usize)?;
                 let selected = table_view.selectedRow() == row;
                 view.set_fonts(&self.ivars().fonts.borrow());
-                view.configure(model, &self.ivars().strings, selected);
+                view.configure(model, self.ivars(), selected);
                 Self::set_divider(&view, row, table_view.selectedRow(), rows.len());
                 Some(view.into_super())
             })()
@@ -830,6 +854,18 @@ define_class!(
     unsafe impl NSSearchFieldDelegate for PanelDataSource {}
 );
 
+impl Drop for PanelDataSource {
+    fn drop(&mut self) {
+        // Both registrations use this instance as their selector receiver.
+        unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver(self);
+            NSWorkspace::sharedWorkspace()
+                .notificationCenter()
+                .removeObserver(self);
+        }
+    }
+}
+
 impl PanelDataSource {
     fn new(
         mtm: MainThreadMarker,
@@ -839,7 +875,13 @@ impl PanelDataSource {
         preview: Rc<HoverPreview>,
         header: &SearchHeader,
     ) -> Retained<Self> {
+        let symbol = |name| NSImage::imageWithSystemSymbolName_accessibilityDescription(name, None);
         let this = Self::alloc(mtm).set_ivars(PanelIvars {
+            photo: symbol(ns_string!("photo")),
+            rich_text: symbol(ns_string!("doc.text")),
+            table_cells: symbol(ns_string!("tablecells")),
+            plain_text: symbol(ns_string!("text.alignleft")),
+            colors: Palette::new(),
             app,
             rows: RefCell::new(Vec::new()),
             strings,
@@ -847,7 +889,7 @@ impl PanelDataSource {
             preview,
             fonts: RefCell::new(PanelFonts::new(1.0)),
             metrics: Cell::new(PanelLayout::new(1.0, 0.0, 0.0)),
-            list_right: Cell::new(0.0),
+            list_width: Cell::new(0.0),
             header: ObjcWeak::new(header),
         });
         unsafe { msg_send![super(this), init] }
@@ -873,7 +915,7 @@ impl PanelDataSource {
     fn set_thumbnail(
         &self,
         id: i64,
-        thumbnail: Retained<NSImage>,
+        thumbnail: Thumbnail,
     ) -> Option<(usize, crate::config::RowModel)> {
         let mut rows = self.ivars().rows.borrow_mut();
         let index = rows.iter().position(|row| row.summary.id == id)?;
@@ -955,6 +997,12 @@ impl PanelDataSource {
             .get(index as usize)
             .map(|row| row.summary.id);
         if let (Some(id), Some(app)) = (id, self.ivars().app.upgrade()) {
+            if let Some(table) = self.ivars().table.load() {
+                table.selectRowIndexes_byExtendingSelection(
+                    &objc2_foundation::NSIndexSet::indexSetWithIndex(index as usize),
+                    false,
+                );
+            }
             app.toggle_multi(id, extend);
         }
     }
@@ -972,7 +1020,7 @@ pub struct Panel {
     mode: Cell<PanelMode>,
     status: RefCell<Option<String>>,
     pub window: Retained<ClipPanel>,
-    pub content: Retained<NSView>,
+    content: Retained<PanelSurface>,
     pub search: Retained<NSSearchField>,
     pub table: Retained<NSTableView>,
     pub scroll: Retained<NSScrollView>,
@@ -982,7 +1030,6 @@ pub struct Panel {
     header: Retained<SearchHeader>,
     filter: Retained<NSButton>,
     clear_filters: Retained<NSButton>,
-    footer_rule: Retained<objc2_app_kit::NSBox>,
     preview_button: Retained<NSButton>,
     paste_button: Retained<NSButton>,
     actions_button: Retained<NSButton>,
@@ -1132,15 +1179,6 @@ impl Panel {
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
 
-        let content = NSView::initWithFrame(NSView::alloc(mtm), content_rect);
-        content.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
-        glass.setContentView(Some(&content));
-        glass::set_rounded_window_content(mtm, &window, &glass);
-
-        search.setPlaceholderString(Some(&NSString::from_str(strings.search_placeholder())));
         search.setAccessibilityLabel(Some(&NSString::from_str(strings.search_accessibility())));
         search.setAccessibilityHelp(Some(&NSString::from_str(strings.search_help())));
         set_identifier(&search, "ClipSearch");
@@ -1170,6 +1208,15 @@ impl Panel {
         )));
 
         let controller = PanelDataSource::new(mtm, app, strings, &table, preview, &header);
+        let colors = &controller.ivars().colors;
+        let content = PanelSurface::new(mtm, content_rect, colors.clone());
+        content.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        glass.setContentView(Some(&content));
+        glass::set_rounded_window_content(mtm, &window, &glass);
+        search.setTextColor(Some(&colors.text));
         *table.ivars().borrow_mut() = ObjcWeak::new(&controller);
         let table = table.into_super();
         let data_source: &ProtocolObject<dyn NSTableViewDataSource> =
@@ -1215,12 +1262,12 @@ impl Panel {
             &NSString::from_str(strings.t("还没有复制记录", "No copies yet")),
             mtm,
         );
-        empty_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        empty_label.setTextColor(Some(&colors.secondary));
         empty_label.setMaximumNumberOfLines(2);
         empty_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
 
         let status_label = NSTextField::labelWithString(ns_string!(""), mtm);
-        status_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        status_label.setTextColor(Some(&colors.secondary));
         status_label.setMaximumNumberOfLines(1);
         status_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
 
@@ -1273,16 +1320,11 @@ impl Panel {
         multi_label.setMaximumNumberOfLines(1);
         multi_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         multi_label.setAllowsExpansionToolTips(true);
-        let footer_rule =
-            objc2_app_kit::NSBox::initWithFrame(objc2_app_kit::NSBox::alloc(mtm), NSRect::ZERO);
-        footer_rule.setBoxType(objc2_app_kit::NSBoxType::Separator);
-        footer_rule.setAccessibilityElement(false);
 
         content.addSubview(&header);
         content.addSubview(&scroll);
         content.addSubview(&empty_label);
         content.addSubview(&clear_filters);
-        content.addSubview(&footer_rule);
         content.addSubview(&status_label);
         content.addSubview(&multi_label);
         for control in [
@@ -1366,7 +1408,6 @@ impl Panel {
             header,
             filter,
             clear_filters,
-            footer_rule,
             preview_button,
             paste_button,
             actions_button,
@@ -1461,7 +1502,8 @@ impl Panel {
         self.close_preview();
         *self.controller.ivars().fonts.borrow_mut() = PanelFonts::new(scale);
         self.apply_fonts();
-        self.refresh_rows();
+        // The next layout must remeasure highlights even on a width-constrained screen.
+        self.controller.ivars().list_width.set(0.0);
         true
     }
 
@@ -1473,6 +1515,13 @@ impl Panel {
         let data = self.controller.ivars();
         let fonts = data.fonts.borrow();
         self.search.setFont(Some(&fonts.body));
+        self.search_cell.set_icon_scale(fonts.scale);
+        self.search
+            .setPlaceholderAttributedString(Some(&chrome::styled_text(
+                &NSString::from_str(data.strings.search_placeholder()),
+                &fonts.body,
+                &data.colors.secondary,
+            )));
         if let Some(editor) = self.search.currentEditor() {
             editor.setFont(Some(&fonts.body));
         }
@@ -1483,9 +1532,17 @@ impl Panel {
             button.setFont(Some(&fonts.secondary));
         }
         self.header.set_scale(fonts.scale);
-        filter_symbol(&self.filter, fonts.scale, self.mode.get().filter);
-        data.preview
-            .set_fonts(&fonts.body, &fonts.secondary, fonts.scale);
+        filter_symbol(
+            &self.filter,
+            fonts.scale,
+            self.mode.get().filter,
+            &data.colors,
+        );
+        data.preview.set_fonts(
+            &NSFont::systemFontOfSize(fonts.body.pointSize()),
+            &NSFont::systemFontOfSize(NSFont::smallSystemFontSize() * fonts.scale),
+            fonts.scale,
+        );
         let metrics = PanelLayout::new(
             fonts.scale,
             self.search.intrinsicContentSize().height,
@@ -1498,7 +1555,11 @@ impl Panel {
         self.table.setRowHeight(metrics.row_height);
     }
 
-    pub fn set_rows(&self, rows: Vec<crate::config::RowModel>) {
+    pub fn set_rows(&self, rows: Vec<RowModel>) {
+        self.set_rows_selecting(rows, 0);
+    }
+
+    pub fn set_rows_selecting(&self, rows: Vec<RowModel>, index: usize) {
         self.close_preview();
         let is_empty = rows.is_empty();
         self.controller.set_rows(rows);
@@ -1510,15 +1571,10 @@ impl Panel {
         } else {
             self.empty_label.setHidden(true);
             self.scroll.setHidden(false);
-            self.table.selectRowIndexes_byExtendingSelection(
-                &objc2_foundation::NSIndexSet::indexSetWithIndex(0),
-                false,
-            );
-            self.table.scrollRowToVisible(0);
+            self.select_index(index);
         }
         self.controller.refresh_selection(&self.table);
         self.update_controls();
-        self.layout();
     }
 
     pub fn update_rows(&self, rows: Vec<RowModel>) {
@@ -1535,19 +1591,19 @@ impl Panel {
             self.refresh_rows();
         } else {
             self.set_rows(rows);
+            self.layout();
         }
     }
 
     pub fn refresh_rows(&self) {
         let data = self.controller.ivars();
-        let strings = &data.strings;
         let fonts = data.fonts.borrow();
         let rows = data.rows.borrow();
         let selected = self.table.selectedRow();
         self.controller.for_each_row(&self.table, |view, index| {
             if let Some(row) = rows.get(index as usize) {
                 view.set_fonts(&fonts);
-                view.configure(row, strings, index == selected);
+                view.configure(row, data, index == selected);
                 PanelDataSource::set_divider(view, index, selected, rows.len());
             }
         });
@@ -1556,7 +1612,7 @@ impl Panel {
     /// Updates one visible row in place. Row ids, order and digit labels stay
     /// untouched; rows outside the visible viewport update their stored model
     /// only and are configured on reuse.
-    pub fn set_row_thumbnail(&self, id: i64, thumbnail: Retained<NSImage>) {
+    pub fn set_row_thumbnail(&self, id: i64, thumbnail: Thumbnail) {
         let Some((index, model)) = self.controller.set_thumbnail(id, thumbnail) else {
             return;
         };
@@ -1605,7 +1661,7 @@ impl Panel {
         };
         row_view.configure(
             model,
-            &self.controller.ivars().strings,
+            self.controller.ivars(),
             self.table.selectedRow() == index as isize,
         );
     }
@@ -1632,10 +1688,16 @@ impl Panel {
             return;
         }
         if filter != previous.filter {
-            filter_symbol(&self.filter, self.metrics().scale, filter);
+            filter_symbol(
+                &self.filter,
+                self.metrics().scale,
+                filter,
+                &self.controller.ivars().colors,
+            );
         }
         self.update_controls();
-        self.layout();
+        self.layout_footer();
+        self.layout_empty();
     }
 
     pub fn set_empty_message(&self, text: &str) {
@@ -1769,7 +1831,7 @@ impl Panel {
         };
         let metrics = self.metrics();
         let inset = metrics.scaled(HORIZONTAL_INSET);
-        let left = inset + metrics.scaled(6.0);
+        let left = inset + metrics.scaled(TRAILING_INSET);
         let mut right = self.content.bounds().size.width - left;
         let mode = self.mode.get();
         let controls = if mode.multi.is_some() {
@@ -1785,9 +1847,9 @@ impl Panel {
                 &self.preview_button,
             ]
         };
-        let gap = metrics.scaled(2.0);
+        let gap = metrics.scaled(SECTION_GAP);
         let data = self.controller.ivars();
-        let font = data.fonts.borrow().secondary.clone();
+        let mut font = data.fonts.borrow().shortcut.clone();
         let strings = &data.strings;
         let selected = mode.multi.map(|count| {
             if strings.zh() {
@@ -1802,37 +1864,59 @@ impl Panel {
                 .setStringValue(&NSString::from_str(selected));
             available = (available - label_width(&self.multi_label) - gap).max(0.0);
         }
+        let style_controls = |font: &NSFont| {
+            for (index, control) in controls.iter().enumerate() {
+                control.setFont(Some(font));
+                if mode.multi.is_none() {
+                    chrome::style_shortcut(control, font, &data.colors, index == 0);
+                }
+            }
+        };
         for control in controls {
-            control.setBordered(true);
-            control.setFont(Some(&font));
+            control.setBordered(mode.multi.is_some());
         }
+        style_controls(&font);
         let fitted_width = || {
             controls
                 .iter()
                 .map(|control| control.fittingSize().width.ceil())
                 .sum::<f64>()
         };
-        if fitted_width() > available {
+        if mode.multi.is_some() && fitted_width() > available {
             for control in controls {
                 control.setBordered(false);
             }
         }
+        let padding = if mode.multi.is_some() {
+            0.0
+        } else {
+            metrics.scaled(5.0)
+        };
+        let action_gap = if mode.multi.is_some() {
+            0.0
+        } else {
+            metrics.scaled(10.0)
+        };
+        available -= controls.len() as f64 * 2.0 * padding + action_gap;
         let title_width = fitted_width();
         if title_width > available && title_width > 0.0 {
-            let font =
-                NSFont::systemFontOfSize((font.pointSize() * available / title_width).max(9.0));
-            for control in controls {
-                control.setFont(Some(&font));
-            }
+            font = NSFont::systemFontOfSize((font.pointSize() * available / title_width).max(9.0));
+            style_controls(&font);
         }
-        for control in controls {
+        let mut actions_start = None;
+        for (index, control) in controls.iter().enumerate() {
             let size = control.fittingSize();
-            let width = size.width.ceil();
+            let width = size.width.ceil() + 2.0 * padding;
             right -= width;
             let height = size.height.max(metrics.scaled(24.0));
             control.setFrame(frame(right, (metrics.footer - height) / 2.0, width, height));
+            if index == 0 && mode.multi.is_none() {
+                actions_start = Some(right - (action_gap + gap) / 2.0);
+                right -= action_gap;
+            }
             right -= gap;
         }
+        self.content.layout_rules(metrics, actions_start);
 
         let label_height = self.status_label.intrinsicContentSize().height.ceil();
         let y = (metrics.footer - label_height) / 2.0;
@@ -1898,29 +1982,17 @@ impl Panel {
         let width = (width - 2.0 * inset).max(0.0);
         let table_height = (metrics.table_top(height) - metrics.footer).max(0.0);
         self.scroll
-            .setFrame(frame(inset, metrics.footer, width, table_height));
+            .setFrame(frame(inset, metrics.footer, width + inset, table_height));
         self.scroll.tile();
 
-        let gutter = [NSScrollerStyle::Legacy, NSScrollerStyle::Overlay]
-            .map(|style| {
-                NSScroller::scrollerWidthForControlSize_scrollerStyle(
-                    NSControlSize::Regular,
-                    style,
-                    self.scroll.mtm(),
-                )
-            })
-            .into_iter()
-            .fold(0.0_f64, f64::max);
         let table_width = self.scroll.contentSize().width;
-        let list_right = (width - gutter - metrics.scaled(8.0))
-            .min(table_width)
-            .max(0.0);
-        self.controller.ivars().list_right.set(list_right);
+        let list_width = width.min(table_width);
+        let old_width = self.controller.ivars().list_width.replace(list_width);
         let header_y = height - metrics.header;
         self.header
             .setFrame(frame(inset, header_y, width, metrics.header));
         let filter_width = metrics.scaled(TRAILING_BUTTON_WIDTH);
-        let filter_x = (list_right - filter_width).max(0.0);
+        let filter_x = (metrics.control_right(list_width) - filter_width).max(0.0);
         let filter_height = self.filter.fittingSize().height.max(metrics.scaled(28.0));
         self.filter.setFrame(frame(
             filter_x,
@@ -1930,7 +2002,7 @@ impl Panel {
         ));
         self.search_cell.set_columns(SearchColumns {
             icon_center: metrics.scaled(ICON_LEADING) + metrics.scaled(ICON_SIZE) / 2.0,
-            text_start: metrics.scaled(TEXT_LEADING),
+            text_start: metrics.text_origin(&self.empty_label),
         });
         let search_height = self
             .search
@@ -1950,10 +2022,12 @@ impl Panel {
         self.table
             .setFrame(frame(0.0, 0.0, table_width, content_height));
         self.table.sizeLastColumnToFit();
-        self.controller
-            .for_each_row(&self.table, |row, _| row.arrange());
-        self.footer_rule
-            .setFrame(frame(inset, metrics.footer - 1.0, width, 1.0));
+        if old_width != list_width {
+            self.refresh_rows();
+        } else {
+            self.controller
+                .for_each_row(&self.table, |row, _| row.arrange());
+        }
         self.layout_footer();
         self.layout_empty();
     }
@@ -1968,10 +2042,10 @@ impl Panel {
         self.clear_filters.setHidden(!has_clear);
         let bounds = self.content.bounds();
         let list_height = (metrics.table_top(bounds.size.height) - metrics.footer).max(0.0);
-        let x = metrics.scaled(HORIZONTAL_INSET) + metrics.scaled(TEXT_LEADING);
-        let available =
-            (metrics.scaled(HORIZONTAL_INSET) + self.controller.ivars().list_right.get() - x)
-                .max(0.0);
+        let inset = metrics.scaled(HORIZONTAL_INSET);
+        let x = inset + metrics.text_origin(&self.empty_label);
+        let right = metrics.control_right(self.controller.ivars().list_width.get());
+        let available = (inset + right - x).max(0.0);
         let label_height = self
             .empty_label
             .cell()

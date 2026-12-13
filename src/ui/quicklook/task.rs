@@ -23,13 +23,34 @@ impl<T: Send + 'static> Task<T> {
         }
     }
 
-    pub(super) fn poll(&self) -> Option<T> {
-        self.receiver.try_recv().ok()
+    pub(super) fn poll(&self) -> Option<Result<T, mpsc::TryRecvError>> {
+        match self.receiver.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(mpsc::TryRecvError::Disconnected)),
+            Ok(result) => Some(Ok(result)),
+        }
     }
 }
 
 impl<T> Drop for Task<T> {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnected_worker_finishes_polling() {
+        let (sender, receiver) = mpsc::channel::<()>();
+        let task = Task {
+            receiver,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        assert_eq!(task.poll(), None);
+        drop(sender);
+        assert_eq!(task.poll(), Some(Err(mpsc::TryRecvError::Disconnected)));
     }
 }

@@ -15,9 +15,7 @@ impl App {
         let armed = coord.skip_once.is_none();
         if armed {
             if let Some(count) = pasteboard::change_count(&self.runtime.board()) {
-                coord.last_seen = count;
-                coord.self_write = None;
-                coord.baseline_generation = coord.baseline_generation.wrapping_add(1);
+                coord.reset_baseline(Some(count));
             }
         }
         coord.skip_once = armed.then(|| self.ui_tx.clone());
@@ -43,6 +41,9 @@ impl App {
             )
             .to_string()
         });
+        self.ui
+            .menu
+            .set_status_indicator(paused, skip, self.sequence.borrow().is_some());
         self.ui
             .menu
             .set_pause_state(paused, time.as_deref(), skip, self.ui.strings);
@@ -104,8 +105,10 @@ impl App {
             strings.t("删除后无法恢复。", "This cannot be undone.")
         )));
         alert.addButtonWithTitle(&NSString::from_str(strings.cancel()));
-        alert.addButtonWithTitle(&NSString::from_str(strings.t("删除", "Delete")));
-        if alert.runModal() == NSAlertSecondButtonReturn
+        alert
+            .addButtonWithTitle(&NSString::from_str(strings.t("删除", "Delete")))
+            .setHasDestructiveAction(true);
+        if self.run_alert(&alert) == NSAlertSecondButtonReturn
             && self.submit_history(HistoryAction::DeleteRange { ids, start, end })
         {
             self.runtime.cancel_paste_tasks();

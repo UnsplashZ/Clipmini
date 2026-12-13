@@ -63,16 +63,46 @@ pub(super) enum Filter {
     Source(String),
 }
 
-impl Filter {
-    fn name(&self, strings: Strings) -> String {
-        match self {
-            Self::Kind(kind) => kind.label(strings).into(),
-            Self::Day(day) => day.label(strings).into(),
-            Self::Source(bundle) => {
-                system::app_name_for_bundle(bundle).unwrap_or_else(|| bundle.clone())
-            }
+fn named_filter(name: &str) -> Option<Filter> {
+    if ["rich", "richtext", "rich-text"]
+        .iter()
+        .any(|alias| name.eq_ignore_ascii_case(alias))
+    {
+        return Some(Filter::Kind(Kind::Rich));
+    }
+    for language in [Strings::new(true), Strings::new(false)] {
+        if let Some(kind) = KINDS
+            .into_iter()
+            .find(|kind| kind.label(language).eq_ignore_ascii_case(name))
+        {
+            return Some(Filter::Kind(kind));
+        }
+        if let Some(day) = DAYS
+            .into_iter()
+            .find(|day| day.label(language).eq_ignore_ascii_case(name))
+        {
+            return Some(Filter::Day(day));
         }
     }
+    None
+}
+
+fn source_filter(name: &str, sources: Vec<(String, Filter)>) -> Option<Filter> {
+    let name = name.to_lowercase();
+    let mut exact = None;
+    let mut partial = None;
+    let mut ambiguous = false;
+    for (display, filter) in sources {
+        let display = display.to_lowercase();
+        if display == name {
+            if exact.replace(filter).is_some() {
+                return None;
+            }
+        } else if display.contains(&name) && partial.replace(filter).is_some() {
+            ambiguous = true;
+        }
+    }
+    exact.or(if ambiguous { None } else { partial })
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -101,20 +131,19 @@ impl Filters {
         }
     }
 
-    fn toggle(&mut self, filter: Filter, strings: Strings) {
+    fn toggle(&mut self, filter: Filter, strings: Strings, app_name: impl Fn(&str) -> String) {
         match filter {
             Filter::Kind(kind) => toggle(&mut self.kind, kind),
             Filter::Day(day) => toggle(&mut self.day, day),
             Filter::Source(source) => toggle(&mut self.source, source),
         }
         let labels = [
-            self.kind.map(Filter::Kind),
-            self.day.map(Filter::Day),
-            self.source.clone().map(Filter::Source),
+            self.kind.map(|kind| kind.label(strings).to_owned()),
+            self.day.map(|day| day.label(strings).to_owned()),
+            self.source.as_deref().map(app_name),
         ]
         .into_iter()
         .flatten()
-        .map(|item| item.name(strings))
         .collect::<Vec<_>>();
         self.label = (!labels.is_empty()).then(|| labels.join(" · "));
     }
@@ -138,10 +167,13 @@ impl App {
         if filters.is_empty() {
             return self.search_candidates.borrow().clone();
         }
-        let today = start_of_day(clipmini::now_millis());
+        let today = || start_of_day(clipmini::now_millis());
         let dates = match filters.day {
-            Some(Day::Today) => today..i64::MAX,
-            Some(Day::Yesterday) => start_of_day(today - 1)..today,
+            Some(Day::Today) => today()..i64::MAX,
+            Some(Day::Yesterday) => {
+                let today = today();
+                start_of_day(today - 1)..today
+            }
             None => i64::MIN..i64::MAX,
         };
         self.fixed_history
@@ -163,7 +195,7 @@ impl App {
         {
             if seen.insert(bundle) {
                 let filter = Filter::Source(bundle.clone());
-                sources.push((filter.name(self.ui.strings), filter));
+                sources.push((self.app_name(bundle), filter));
             }
         }
         sources.sort_by(|left, right| left.0.cmp(&right.0));
@@ -180,20 +212,17 @@ impl App {
             true,
             filters.is_empty(),
         );
-        for group in [
-            KINDS.map(Filter::Kind).to_vec(),
-            DAYS.map(Filter::Day).to_vec(),
-        ] {
-            menu.separator();
-            for filter in group {
-                let checked = filters.contains(&filter);
-                menu.add(
-                    &filter.name(strings),
-                    Command::Filter(filter),
-                    true,
-                    checked,
-                );
-            }
+        menu.separator();
+        for kind in KINDS {
+            let filter = Filter::Kind(kind);
+            let checked = filters.contains(&filter);
+            menu.add(kind.label(strings), Command::Filter(filter), true, checked);
+        }
+        menu.separator();
+        for day in DAYS {
+            let filter = Filter::Day(day);
+            let checked = filters.contains(&filter);
+            menu.add(day.label(strings), Command::Filter(filter), true, checked);
         }
         let sources = self.sources();
         if !sources.is_empty() {
@@ -234,39 +263,31 @@ impl App {
     }
 
     pub(super) fn toggle_filter(&self, filter: Filter) {
-        self.filters.borrow_mut().toggle(filter, self.ui.strings);
+        self.filters
+            .borrow_mut()
+            .toggle(filter, self.ui.strings, |bundle| self.app_name(bundle));
         self.filters_changed();
     }
 
     fn filters_changed(&self) {
         self.cancel_search_requests();
-        self.search_failed.set(false);
-        self.search_typed();
+        let query = if text_input::responder_has_marked_text(
+            self.ui.panel.window.firstResponder().as_deref(),
+        ) {
+            self.search_query.borrow().clone()
+        } else {
+            self.ui.panel.search.stringValue().to_string()
+        };
+        self.update_search(query);
         self.ui.panel.focus_search();
     }
 
     fn shortcut_filter(&self, token: &str) -> Option<Filter> {
         if let Some(name) = token.strip_prefix('#') {
-            return KINDS
-                .into_iter()
-                .map(Filter::Kind)
-                .chain(DAYS.into_iter().map(Filter::Day))
-                .find(|filter| {
-                    [Strings::new(true), Strings::new(false)]
-                        .iter()
-                        .any(|&language| filter.name(language).eq_ignore_ascii_case(name))
-                });
+            return named_filter(name);
         }
-        let name = token.strip_prefix('@')?.to_lowercase();
-        if name.is_empty() {
-            return None;
-        }
-        let sources = self.sources();
-        let mut matches = sources
-            .iter()
-            .filter(|(display, _)| display.to_lowercase().contains(&name));
-        let (_, filter) = matches.next()?;
-        matches.next().is_none().then(|| filter.clone())
+        let name = token.strip_prefix('@').filter(|name| !name.is_empty())?;
+        source_filter(name, self.sources())
     }
 
     pub(super) fn accept_filter(&self) -> bool {
@@ -282,10 +303,11 @@ impl App {
             .panel
             .search
             .setStringValue(&NSString::from_str(keyword));
-        if !self.filters.borrow().contains(&filter) {
-            self.filters.borrow_mut().toggle(filter, self.ui.strings);
+        if self.filters.borrow().contains(&filter) {
+            self.filters_changed();
+        } else {
+            self.toggle_filter(filter);
         }
-        self.filters_changed();
         true
     }
 }
@@ -293,6 +315,29 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rich_shortcuts_accept_single_word_aliases() {
+        for name in ["rich", "RichText", "rich-text", "富文本"] {
+            assert!(named_filter(name) == Some(Filter::Kind(Kind::Rich)));
+        }
+    }
+
+    #[test]
+    fn exact_source_beats_partial_but_duplicates_are_ambiguous() {
+        let sources = || {
+            vec![
+                ("Xcode".into(), Filter::Source("x".into())),
+                ("Code".into(), Filter::Source("c".into())),
+            ]
+        };
+        assert!(source_filter("CODE", sources()) == Some(Filter::Source("c".into())));
+        assert!(source_filter("xc", sources()) == Some(Filter::Source("x".into())));
+        assert!(source_filter("ode", sources()).is_none());
+        let mut duplicate = sources();
+        duplicate.push(("code".into(), Filter::Source("another".into())));
+        assert!(source_filter("code", duplicate).is_none());
+    }
+
     #[test]
     fn type_source_and_calendar_intersect() {
         let mut filters = Filters::default();
@@ -307,13 +352,13 @@ mod tests {
             size_bytes: 1,
             has_text: true,
         };
-        filters.toggle(Filter::Kind(Kind::Table), strings);
+        filters.toggle(Filter::Kind(Kind::Table), strings, str::to_owned);
         filters.source = row.source_app.clone();
         assert!(filters.matches(&row, &(42..43)));
         assert!(!filters.matches(&row, &(41..42)));
         row.kind = EntryKind::RichText;
         assert!(!filters.matches(&row, &(42..43)));
-        filters.toggle(Filter::Kind(Kind::Table), strings);
+        filters.toggle(Filter::Kind(Kind::Table), strings, str::to_owned);
         row.source_app = None;
         assert!(!filters.matches(&row, &(42..43)));
     }

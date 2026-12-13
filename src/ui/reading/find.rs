@@ -77,22 +77,35 @@ impl Pattern {
     }
 
     pub(in crate::ui) fn matches(&self, text: &str, cancelled: &AtomicBool) -> bool {
+        self.count_up_to(text, cancelled, 1) > 0
+    }
+
+    pub(in crate::ui) fn count(&self, text: &str, cancelled: &AtomicBool) -> usize {
+        self.count_up_to(text, cancelled, usize::MAX)
+    }
+
+    fn count_up_to(&self, text: &str, cancelled: &AtomicBool, limit: usize) -> usize {
         if self.needle.is_empty() {
-            return false;
+            return 0;
         }
+        let mut count = 0;
         let mut matched = 0;
         for (index, ch) in text.chars().enumerate() {
             if index.is_multiple_of(4096) && cancelled.load(Ordering::Relaxed) {
-                return false;
+                return 0;
             }
             for scalar in ch.to_lowercase() {
                 matched = self.advance(matched, scalar);
                 if matched == self.needle.len() {
-                    return true;
+                    count += 1;
+                    if count == limit {
+                        return count;
+                    }
+                    matched = self.failure[matched - 1];
                 }
             }
         }
-        false
+        count
     }
 
     fn advance(&self, mut matched: usize, scalar: char) -> usize {
@@ -152,6 +165,7 @@ mod tests {
         let previous = Pattern::new(query, Direction::Previous);
         let first = next.find(text, None, &cancelled).unwrap();
         let second = next.find(text, Some(&first), &cancelled).unwrap();
+        assert_eq!(next.count(text, &cancelled), 2);
         assert_eq!(&text[first.clone()], "😀\r\nİx");
         assert_eq!(&text[second.clone()], "😀\r\ni\u{307}X");
         assert_eq!(
@@ -170,6 +184,7 @@ mod tests {
         let next = Pattern::new("aa", Direction::Next);
         let previous = Pattern::new("aa", Direction::Previous);
         let cancelled = AtomicBool::new(false);
+        assert_eq!(next.count("aaa a", &cancelled), 2);
         assert_eq!(next.find("aaa a", Some(&(0..2)), &cancelled), Some(1..3));
         assert_eq!(
             previous.find("aaa a", Some(&(1..3)), &cancelled),

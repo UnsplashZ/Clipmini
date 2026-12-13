@@ -187,16 +187,19 @@ define_class!(
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
             if let Some(drag) = self.ivars().drag.take() {
-                if drag.moved {
-                    self.set_selection(selection_rect(drag.start, self.event_pixel(event)));
-                }
+                let selection = if drag.moved {
+                    selection_rect(drag.start, self.event_pixel(event))
+                } else {
+                    None
+                };
+                self.set_selection(selection);
                 self.refresh_selection_bar();
             }
         }
 
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
-            self.addCursorRect_cursor(self.visibleRect(), &NSCursor::crosshairCursor());
+            self.addCursorRect_cursor(self.bounds(), &NSCursor::crosshairCursor());
         }
 
         #[unsafe(method(drawRect:))]
@@ -365,6 +368,7 @@ fn toggle_fit_at(view: &NSScrollView, point: Option<NSPoint>) {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ZoomView {
     pub(super) view: Retained<NSScrollView>,
     container: Retained<NSView>,
@@ -484,6 +488,22 @@ impl ZoomView {
 
     pub(super) fn cancel_selection(&self) -> bool {
         self.document.cancel_selection()
+    }
+
+    pub(super) fn copy_image(&self) {
+        let ui = self.document.ivars();
+        if ui.drag.get().is_some() {
+            return;
+        }
+        if ui.selection.get().is_some() {
+            self.document.use_selection(false);
+        } else if let Some(app) = ui.app.borrow().upgrade() {
+            app.copy_selected();
+        }
+    }
+
+    pub(super) fn reset_zoom(&self) {
+        self.view.setMagnification(self.view.minMagnification());
     }
 
     pub(super) fn zoom_in(&self) {

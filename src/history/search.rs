@@ -4,8 +4,7 @@ use std::ops::Range;
 
 use rusqlite::{params, Statement};
 
-use super::{entry_summary_from_row, History, REPRESENTATION_AAD};
-use crate::crypto;
+use super::{entry_summary_from_row, readable, History, REPRESENTATION_AAD};
 use crate::model::{
     self, EntrySummary, UTI_NS_STRING_PBOARD_TYPE, UTI_PLAIN_TEXT, UTI_UTF16_EXTERNAL_PLAIN_TEXT,
     UTI_UTF16_PLAIN_TEXT, UTI_UTF8_PLAIN_TEXT,
@@ -14,13 +13,18 @@ use crate::Result;
 
 const SEARCH_CANCEL_CHECK_CHARS: usize = 4_096;
 const SNIPPET_CONTEXT_CHARS: usize = 32;
+const TEXT_SQL: &str = "SELECT uti, header, data FROM representations
+                        WHERE entry_id = ?1 AND uti IN (?2, ?3, ?4, ?5, ?6)
+                        ORDER BY ord";
+
+pub type SourceNameResolver<'a> = dyn FnMut(&str) -> Option<String> + 'a;
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct SearchHit {
     pub snippet: String,
     /// UTF-8 byte range of the first match within `snippet`.
     pub range: Range<usize>,
-    /// True when the snippet came from the stored application identifier.
+    /// True when the snippet came from the application name or identifier.
     pub source: bool,
 }
 
@@ -63,6 +67,39 @@ impl History {
         query: &str,
         limit: usize,
         include: impl Fn(&EntrySummary) -> bool,
+        is_current: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<SearchResult>>> {
+        self.search_impl(query, limit, |_| true, include, None, is_current)
+    }
+
+    /// Checks candidate IDs before decrypting summaries. Without a resolver
+    /// the stored identifier is searchable. With one, only its returned name
+    /// is searchable; returning `None` suppresses source matching for that ID.
+    pub fn search_hits_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        include_id: impl FnMut(i64) -> bool,
+        resolve_source: Option<&mut SourceNameResolver<'_>>,
+        is_current: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<SearchResult>>> {
+        self.search_impl(
+            query,
+            limit,
+            include_id,
+            |_| true,
+            resolve_source,
+            is_current,
+        )
+    }
+
+    fn search_impl(
+        &self,
+        query: &str,
+        limit: usize,
+        mut include_id: impl FnMut(i64) -> bool,
+        include: impl Fn(&EntrySummary) -> bool,
+        mut resolve_source: Option<&mut SourceNameResolver<'_>>,
         mut is_current: impl FnMut() -> bool,
     ) -> Result<Option<Vec<SearchResult>>> {
         if !is_current() {
@@ -81,14 +118,7 @@ impl History {
         let mut text_search = if query.is_empty() {
             None
         } else {
-            Some((
-                SearchMatcher::new(query),
-                conn.prepare(
-                    "SELECT uti, header, data FROM representations
-                     WHERE entry_id = ?1 AND uti IN (?2, ?3, ?4, ?5, ?6)
-                     ORDER BY ord",
-                )?,
-            ))
+            Some((SearchMatcher::new(query), conn.prepare(TEXT_SQL)?))
         };
         let mut entries = entries_stmt.query([self.cutoff()])?;
         let mut results = Vec::new();
@@ -97,7 +127,12 @@ impl History {
             if !is_current() {
                 return Ok(None);
             }
-            let summary = entry_summary_from_row(row, &self.key)?;
+            if !include_id(row.get::<_, i64>(0)?) {
+                continue;
+            }
+            let Some(summary) = readable(entry_summary_from_row(row, &self.cipher))? else {
+                continue;
+            };
             if !include(&summary) {
                 continue;
             }
@@ -106,7 +141,13 @@ impl History {
             }
 
             let hit = if let Some((matcher, representations)) = &mut text_search {
-                match self.entry_hit(&summary, representations, matcher, &mut is_current)? {
+                match self.entry_hit(
+                    &summary,
+                    representations,
+                    matcher,
+                    &mut resolve_source,
+                    &mut is_current,
+                )? {
                     Some(Some(hit)) => Some(hit),
                     Some(None) => continue,
                     None => return Ok(None),
@@ -128,6 +169,7 @@ impl History {
         summary: &EntrySummary,
         representations: &mut Statement<'_>,
         matcher: &mut SearchMatcher,
+        resolve_source: &mut Option<&mut SourceNameResolver<'_>>,
         is_current: &mut impl FnMut() -> bool,
     ) -> Result<Option<Option<SearchHit>>> {
         let Some(summary_hit) = matcher.find(summary.summary.chars(), false, is_current) else {
@@ -142,7 +184,7 @@ impl History {
             }
         }
 
-        if summary.has_text {
+        if summary.has_text && !complete_summary(summary) {
             let mut rows = representations.query(params![
                 summary.id,
                 UTI_UTF8_PLAIN_TEXT,
@@ -158,11 +200,14 @@ impl History {
                 let uti: String = row.get(0)?;
                 let header: Vec<u8> = row.get(1)?;
                 let data: Vec<u8> = row.get(2)?;
-                let plaintext = crypto::open(&self.key, REPRESENTATION_AAD, &header, data);
+                let plaintext = self.cipher.open(REPRESENTATION_AAD, &header, data);
                 if !is_current() {
                     return Ok(None);
                 }
-                let hit = matcher.find_in_representation(&plaintext?, &uti, is_current);
+                let Some(plaintext) = readable(plaintext)? else {
+                    continue;
+                };
+                let hit = matcher.find_in_representation(&plaintext, &uti, is_current);
                 if !matches!(hit, Some(None)) {
                     return Ok(hit);
                 }
@@ -173,11 +218,38 @@ impl History {
             return Ok(Some(summary_hit));
         }
 
-        Ok(match summary.source_app.as_deref() {
-            Some(source) => matcher.find(source.chars(), true, is_current),
-            None => Some(None),
-        })
+        let Some(source) = summary.source_app.as_deref() else {
+            return Ok(Some(None));
+        };
+        if let Some(resolve) = resolve_source {
+            return Ok(resolve(source).map_or(Some(None), |name| {
+                matcher.find(name.chars(), true, is_current)
+            }));
+        }
+        Ok(matcher.find(source.chars(), true, is_current))
     }
+}
+
+fn complete_summary(entry: &EntrySummary) -> bool {
+    // All modes allow multiple representations. The charge includes the UTF-8
+    // summary plus every payload. If the payload equals the minimum encoding
+    // cost, there is no room for a BOM, a legacy truncated suffix, or another
+    // nonempty representation. A replacement character can cost just one byte.
+    let text = &entry.summary;
+    if entry.kind != model::EntryKind::Text
+        || entry.size_bytes > model::constants::SUMMARY_PREFIX_BYTES as u64
+        || text.chars().count() >= model::constants::SUMMARY_MAX_CHARS
+    {
+        return false;
+    }
+    if text.is_ascii() {
+        return entry.size_bytes == (text.len() * 2) as u64;
+    }
+    if text.contains(char::REPLACEMENT_CHARACTER) {
+        return false;
+    }
+    let min_bytes = text.len().min(text.encode_utf16().count() * 2);
+    entry.size_bytes == (text.len() + min_bytes) as u64
 }
 
 struct SearchMatcher {
@@ -215,29 +287,13 @@ impl SearchMatcher {
         is_current: &mut impl FnMut() -> bool,
     ) -> Option<Option<SearchHit>> {
         if let Some(default_big_endian) = model::utf16_default_big_endian(uti) {
-            let (body, big_endian) = model::utf16_byte_order(data, default_big_endian);
-            let pairs = body.chunks_exact(2);
-            let trailing = (!pairs.remainder().is_empty()).then_some(char::REPLACEMENT_CHARACTER);
-            let units = pairs.map(|pair| {
-                if big_endian {
-                    u16::from_be_bytes([pair[0], pair[1]])
-                } else {
-                    u16::from_le_bytes([pair[0], pair[1]])
-                }
-            });
-            let chars = char::decode_utf16(units)
-                .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
-                .chain(trailing);
-            self.find(chars, false, is_current)
+            self.find(
+                model::utf16_chars(data, default_big_endian),
+                false,
+                is_current,
+            )
         } else {
-            let body = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
-            let chars = body.utf8_chunks().flat_map(|chunk| {
-                chunk
-                    .valid()
-                    .chars()
-                    .chain((!chunk.invalid().is_empty()).then_some(char::REPLACEMENT_CHARACTER))
-            });
-            self.find(chars, false, is_current)
+            self.find(model::utf8_chars(data, false), false, is_current)
         }
     }
 

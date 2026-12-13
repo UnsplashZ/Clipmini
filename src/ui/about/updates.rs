@@ -1,24 +1,28 @@
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, ClassType, Message};
+use objc2::{define_class, msg_send, AnyThread, ClassType, DefinedClass, Message};
 use objc2_foundation::{
-    ns_string, NSArray, NSData, NSDictionary, NSError, NSHTTPURLResponse, NSJSONReadingOptions,
-    NSJSONSerialization, NSMutableURLRequest, NSNumber, NSObject, NSObjectProtocol, NSString,
-    NSURLAuthenticationChallenge, NSURLAuthenticationMethodServerTrust, NSURLCredential,
-    NSURLRequest, NSURLResponse, NSURLSession, NSURLSessionAuthChallengeDisposition,
-    NSURLSessionConfiguration, NSURLSessionDelegate, NSURLSessionTask, NSURLSessionTaskDelegate,
-    NSURL,
+    ns_string, NSArray, NSBundle, NSData, NSDictionary, NSError, NSHTTPURLResponse,
+    NSJSONReadingOptions, NSJSONSerialization, NSMutableURLRequest, NSNumber, NSObject,
+    NSObjectProtocol, NSString, NSURLAuthenticationChallenge, NSURLAuthenticationMethodServerTrust,
+    NSURLCredential, NSURLErrorDomain, NSURLErrorNotConnectedToInternet, NSURLRequest,
+    NSURLResponse, NSURLSession, NSURLSessionAuthChallengeDisposition, NSURLSessionConfiguration,
+    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
+    NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate, NSURL, NSUUID,
 };
 
-const RELEASES_API: &str = concat!(
-    "https://api.github.com/repos/",
-    env!("CARGO_PKG_AUTHORS"),
-    "/Clipmini/releases"
-);
+const RELEASES_API: &str = "https://api.github.com/repos/UnsplashZ/Clipmini/releases";
+const DOWNLOAD_PREFIX: &str = "https://github.com/UnsplashZ/Clipmini/releases/download/";
+const MAX_ZIP_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES: u64 = 1024 * 1024;
 const MAX_PAGES: u8 = 10;
 const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -35,7 +39,7 @@ enum Stage {
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) struct Version {
+pub(crate) struct Version {
     core: [u64; 3],
     stage: Stage,
 }
@@ -60,7 +64,7 @@ fn has_leading_zero(text: &str) -> bool {
 }
 
 impl Version {
-    pub(super) fn parse(tag: &str) -> Option<Self> {
+    pub(crate) fn parse(tag: &str) -> Option<Self> {
         let tag = tag.strip_prefix('v').unwrap_or(tag);
         let tag = match tag.split_once('+') {
             Some((tag, build)) => {
@@ -98,19 +102,148 @@ impl Version {
     }
 }
 
+pub(crate) fn installed_version() -> Option<Version> {
+    super::bundle_string(
+        &NSBundle::mainBundle(),
+        ns_string!("CFBundleShortVersionString"),
+    )
+    .and_then(|value| Version::parse(&value.to_string()))
+    .or_else(|| Version::parse(env!("CARGO_PKG_VERSION")))
+}
+
 #[derive(Clone, Debug)]
-pub(super) struct Release {
-    pub(super) tag: String,
-    pub(super) version: Version,
+pub(crate) struct Release {
+    pub(crate) tag: String,
+    pub(crate) version: Version,
+    pub(crate) download_url: Option<String>,
+    pub(crate) download_name: Option<String>,
+    pub(crate) download_size: Option<u64>,
+    pub(crate) checksums_url: Option<String>,
+    invalid_checksums: bool,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct Releases {
-    pub(super) stable: Option<Release>,
-    pub(super) preview: Option<Release>,
+pub(crate) struct Releases {
+    pub(crate) stable: Option<Release>,
+    pub(crate) preview: Option<Release>,
+}
+
+impl Release {
+    pub(crate) fn html_url(&self) -> String {
+        // Version::parse admits only ASCII version tags with no path components.
+        format!(
+            "https://github.com/UnsplashZ/Clipmini/releases/tag/{}",
+            self.tag
+        )
+    }
+
+    fn from_entry(tag: String, version: Version, entry: &NSDictionary) -> Self {
+        let mut release = Self {
+            tag,
+            version,
+            download_url: None,
+            download_name: None,
+            download_size: None,
+            checksums_url: None,
+            invalid_checksums: false,
+        };
+        let Some(assets) = entry
+            .objectForKey(ns_string!("assets"))
+            .and_then(|value| value.downcast::<NSArray<AnyObject>>().ok())
+        else {
+            return release;
+        };
+        let mut best = 0;
+        for asset in &assets {
+            let Some(asset) = asset.downcast_ref::<NSDictionary>() else {
+                continue;
+            };
+            let string = |key: &NSString| {
+                asset
+                    .objectForKey(key)
+                    .and_then(|value| value.downcast::<NSString>().ok())
+                    .map(|value| value.to_string())
+            };
+            let Some(name) = string(ns_string!("name")) else {
+                continue;
+            };
+            let url = string(ns_string!("browser_download_url"))
+                .filter(|url| url.starts_with(DOWNLOAD_PREFIX));
+            if name == "SHA256SUMS.txt" {
+                // A broken manifest link must never downgrade a checked download.
+                release.invalid_checksums |= url.is_none() || release.checksums_url.is_some();
+                release.checksums_url = url;
+                continue;
+            }
+            let Some(url) = url else { continue };
+            let rank = archive_rank(&name);
+            if rank > best {
+                best = rank;
+                release.download_name = Some(name);
+                release.download_url = Some(url);
+                release.download_size = asset
+                    .objectForKey(ns_string!("size"))
+                    .and_then(|value| value.downcast::<NSNumber>().ok())
+                    .and_then(|number| number.to_string().parse().ok());
+            }
+        }
+        release
+    }
+}
+
+fn archive_rank(name: &str) -> u8 {
+    if !name.ends_with(".zip") || name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+        return 0;
+    }
+    let lower = name.to_ascii_lowercase();
+    if ["x86_64", "amd64", "intel", "x64"]
+        .iter()
+        .any(|arch| lower.contains(arch))
+        && !lower.contains("arm64")
+    {
+        return 0;
+    }
+    if name.starts_with("Clipmini-") && name.ends_with("-arm64.zip") {
+        4
+    } else if lower.contains("arm64") {
+        3
+    } else if name.starts_with("Clipmini-") {
+        2
+    } else {
+        1
+    }
 }
 
 impl Releases {
+    pub(crate) fn stable_update(&self, installed: Option<&Version>) -> Option<&Release> {
+        let installed = installed?;
+        self.stable
+            .as_ref()
+            .filter(|release| release.version > *installed)
+    }
+
+    pub(crate) fn update(&self, installed: Option<&Version>) -> Option<&Release> {
+        self.stable_update(installed).or_else(|| {
+            let installed = installed?;
+            self.preview
+                .as_ref()
+                .filter(|release| release.version > *installed)
+        })
+    }
+
+    fn needs_page(&self, page: u8, next: bool, installed: Option<&Version>) -> bool {
+        next && page < MAX_PAGES
+            && !installed.is_some_and(|version| {
+                self.stable
+                    .as_ref()
+                    .is_some_and(|release| release.version > *version)
+                    && self
+                        .preview
+                        .as_ref()
+                        .is_some_and(|release| release.version > *version)
+            })
+    }
+
     fn add_page(&mut self, data: &NSData) -> Result<(), ()> {
         if data.length() > MAX_PAGE_BYTES {
             return Err(());
@@ -156,7 +289,7 @@ impl Releases {
                 .as_ref()
                 .is_none_or(|current| version > current.version)
             {
-                *channel = Some(Release { tag, version });
+                *channel = Some(Release::from_entry(tag, version, &entry));
             }
         }
         Ok(())
@@ -223,14 +356,29 @@ fn answer_challenge(
     completion.call((disposition, ptr::null_mut()));
 }
 
-type Completion = dyn Fn(Result<Releases, ()>) + Send + Sync;
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CheckError {
+    Offline,
+    RateLimited,
+    Failed,
+}
 
-pub(super) fn check(complete: impl Fn(Result<Releases, ()>) + Send + Sync + 'static) {
+type Completion = dyn Fn(Result<Releases, CheckError>) + Send + Sync;
+
+fn session_config() -> Retained<NSURLSessionConfiguration> {
     let config = NSURLSessionConfiguration::ephemeralSessionConfiguration();
     config.setHTTPShouldSetCookies(false);
     config.setHTTPCookieStorage(None);
     config.setURLCredentialStorage(None);
     config.setURLCache(None);
+    config
+}
+
+pub(crate) fn check(
+    installed: Option<Version>,
+    complete: impl Fn(Result<Releases, CheckError>) + Send + Sync + 'static,
+) {
+    let config = session_config();
     config.setTimeoutIntervalForRequest(10.0);
     config.setTimeoutIntervalForResource(15.0);
     let delegate: Retained<ReleaseSessionDelegate> =
@@ -242,7 +390,13 @@ pub(super) fn check(complete: impl Fn(Result<Releases, ()>) + Send + Sync + 'sta
             None,
         )
     };
-    fetch_page(&session, 1, Releases::default(), Arc::new(complete));
+    fetch_page(
+        &session,
+        1,
+        Releases::default(),
+        installed,
+        Arc::new(complete),
+    );
 }
 
 fn releases_url(page: u8) -> String {
@@ -262,21 +416,50 @@ fn page_request(page: u8) -> Retained<NSMutableURLRequest> {
     request
 }
 
-fn fetch_page(session: &NSURLSession, page: u8, releases: Releases, complete: Arc<Completion>) {
+fn check_response(response: &NSHTTPURLResponse) -> Result<(), CheckError> {
+    match response.statusCode() {
+        200 => Ok(()),
+        429 => Err(CheckError::RateLimited),
+        403 if response
+            .valueForHTTPHeaderField(ns_string!("X-RateLimit-Remaining"))
+            .as_deref()
+            == Some(ns_string!("0"))
+            || response
+                .valueForHTTPHeaderField(ns_string!("Retry-After"))
+                .is_some() =>
+        {
+            Err(CheckError::RateLimited)
+        }
+        _ => Err(CheckError::Failed),
+    }
+}
+
+fn fetch_page(
+    session: &NSURLSession,
+    page: u8,
+    releases: Releases,
+    installed: Option<Version>,
+    complete: Arc<Completion>,
+) {
     let active_session = session.retain();
     let handler = RcBlock::new(
         move |data: *mut NSData, response: *mut NSURLResponse, error: *mut NSError| {
             let mut releases = releases.clone();
             let result = (|| {
-                if !error.is_null() {
-                    return Err(());
+                if let Some(error) = unsafe { error.as_ref() } {
+                    if &*error.domain() == unsafe { NSURLErrorDomain }
+                        && error.code() == NSURLErrorNotConnectedToInternet
+                    {
+                        return Err(CheckError::Offline);
+                    }
+                    return Err(CheckError::Failed);
                 }
-                let data = unsafe { data.as_ref() }.ok_or(())?;
                 let response = unsafe { response.as_ref() }
                     .and_then(|value| value.downcast_ref::<NSHTTPURLResponse>())
-                    .filter(|value| value.statusCode() == 200)
-                    .ok_or(())?;
-                releases.add_page(data)?;
+                    .ok_or(CheckError::Failed)?;
+                check_response(response)?;
+                let data = unsafe { data.as_ref() }.ok_or(CheckError::Failed)?;
+                releases.add_page(data).map_err(|_| CheckError::Failed)?;
                 let next = response
                     .valueForHTTPHeaderField(ns_string!("Link"))
                     .is_some_and(|link| {
@@ -284,20 +467,19 @@ fn fetch_page(session: &NSURLSession, page: u8, releases: Releases, complete: Ar
                             .split(',')
                             .any(|part| part.contains("rel=\"next\""))
                     });
-                Ok(next)
+                Ok(releases.needs_page(page, next, installed.as_ref()))
             })();
-            match result {
-                Ok(true) if page < MAX_PAGES => {
-                    fetch_page(&active_session, page + 1, releases, Arc::clone(&complete));
-                }
-                Ok(false) => {
-                    active_session.finishTasksAndInvalidate();
-                    complete(Ok(releases));
-                }
-                _ => {
-                    active_session.finishTasksAndInvalidate();
-                    complete(Err(()));
-                }
+            if matches!(result, Ok(true)) {
+                fetch_page(
+                    &active_session,
+                    page + 1,
+                    releases,
+                    installed.clone(),
+                    Arc::clone(&complete),
+                );
+            } else {
+                active_session.finishTasksAndInvalidate();
+                complete(result.map(|_| releases));
             }
         },
     );
@@ -305,9 +487,564 @@ fn fetch_page(session: &NSURLSession, page: u8, releases: Releases, complete: Ar
         .resume();
 }
 
+fn trusted_download_url(url: &NSURL) -> bool {
+    url.scheme()
+        .is_some_and(|scheme| scheme.to_string().eq_ignore_ascii_case("https"))
+        && url.user().is_none()
+        && url.password().is_none()
+        && url.port().is_none_or(|port| port.integerValue() == 443)
+        && url.host().is_some_and(|host| {
+            matches!(
+                host.to_string().to_ascii_lowercase().as_str(),
+                "github.com"
+                    | "api.github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+                    | "github-releases.githubusercontent.com"
+            )
+        })
+}
+
+#[derive(Debug)]
+pub(crate) enum DownloadError {
+    Cancelled,
+    InvalidAsset,
+    TooLarge,
+    Network,
+    Storage,
+    Checksum,
+}
+
+// Keep the directory private and tie cleanup to the last consumer, including
+// results discarded by the UI after a cancellation.
+#[derive(Debug)]
+pub(crate) struct TempDir(PathBuf);
+
+impl TempDir {
+    pub(super) fn new(parent: &Path) -> io::Result<Self> {
+        let path = parent.join(format!(".Clipmini-update-{}", NSUUID::UUID().UUIDString()));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(super) fn keep(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            if let Err(error) = fs::remove_dir_all(&self.0) {
+                eprintln!("Could not remove update directory: {error}");
+            }
+        }
+    }
+}
+
+pub(crate) struct DownloadedRelease {
+    pub(crate) temp_dir: TempDir,
+    pub(crate) zip_path: PathBuf,
+    pub(crate) zip_name: String,
+    pub(crate) checksums: Option<String>,
+}
+
+pub(crate) struct DownloadHandle {
+    session: Option<Retained<NSURLSession>>,
+    cancelled: Arc<Mutex<bool>>,
+}
+
+impl DownloadHandle {
+    pub(crate) fn cancel(&self) {
+        *self.cancelled.lock().unwrap() = true;
+        if let Some(session) = &self.session {
+            session.invalidateAndCancel();
+        }
+    }
+}
+
+type DownloadCompletion = Box<dyn FnOnce(Result<DownloadedRelease, DownloadError>) + Send>;
+
+struct Transfer {
+    download: DownloadedRelease,
+    zip: File,
+    manifest_url: Option<Retained<NSURL>>,
+    manifest: Option<Vec<u8>>,
+    received: u64,
+    expected: Option<u64>,
+    complete: DownloadCompletion,
+}
+
+impl Transfer {
+    fn fail(self, error: DownloadError) {
+        drop(self.zip);
+        drop(self.download);
+        (self.complete)(Err(error));
+    }
+
+    fn limit(&self) -> u64 {
+        if self.manifest.is_some() {
+            MAX_CHECKSUM_BYTES
+        } else {
+            MAX_ZIP_BYTES
+        }
+    }
+
+    fn response(&mut self, response: &NSURLResponse) -> Result<(), DownloadError> {
+        let response = response
+            .downcast_ref::<NSHTTPURLResponse>()
+            .ok_or(DownloadError::Network)?;
+        if response.statusCode() != 200
+            || !response.URL().is_some_and(|url| trusted_download_url(&url))
+        {
+            return Err(DownloadError::Network);
+        }
+        let length = u64::try_from(response.expectedContentLength()).ok();
+        if length.is_some_and(|size| size > self.limit()) {
+            return Err(DownloadError::TooLarge);
+        }
+        self.expected = self.expected.or(length);
+        Ok(())
+    }
+
+    fn receive(&mut self, data: &NSData) -> Result<(), DownloadError> {
+        let next = self.received + data.length() as u64;
+        if next > self.limit() {
+            return Err(DownloadError::TooLarge);
+        }
+        if self.expected.is_some_and(|size| next > size) {
+            return Err(DownloadError::Network);
+        }
+        // NSURLSession owns the immutable bytes for the duration of this callback.
+        let bytes = unsafe { data.as_bytes_unchecked() };
+        if let Some(manifest) = &mut self.manifest {
+            manifest.extend_from_slice(bytes);
+        } else {
+            self.zip
+                .write_all(bytes)
+                .map_err(|_| DownloadError::Storage)?;
+        }
+        self.received = next;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), DownloadError> {
+        if self.received == 0 || self.expected.is_some_and(|size| size != self.received) {
+            return Err(DownloadError::Network);
+        }
+        if let Some(bytes) = self.manifest.take() {
+            self.download.checksums =
+                Some(String::from_utf8(bytes).map_err(|_| DownloadError::Checksum)?);
+        }
+        Ok(())
+    }
+}
+
+struct DownloadIvars {
+    transfer: Mutex<Option<Transfer>>,
+    progress: Box<dyn Fn(u64, u64) + Send + Sync>,
+    cancelled: Arc<Mutex<bool>>,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[ivars = DownloadIvars]
+    struct DownloadDelegate;
+
+    unsafe impl NSObjectProtocol for DownloadDelegate {}
+    unsafe impl NSURLSessionDelegate for DownloadDelegate {
+        #[unsafe(method(URLSession:didReceiveChallenge:completionHandler:))]
+        unsafe fn session_challenge(
+            &self,
+            _session: &NSURLSession,
+            challenge: &NSURLAuthenticationChallenge,
+            completion: &DynBlock<
+                dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
+            >,
+        ) {
+            answer_challenge(challenge, completion);
+        }
+
+        #[unsafe(method(URLSession:didBecomeInvalidWithError:))]
+        fn invalidated(&self, _session: &NSURLSession, _error: Option<&NSError>) {
+            let pending = self.ivars().transfer.lock().unwrap().take();
+            if let Some(transfer) = pending {
+                transfer.fail(self.failure());
+            }
+        }
+    }
+
+    unsafe impl NSURLSessionTaskDelegate for DownloadDelegate {
+        #[unsafe(method(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:))]
+        unsafe fn redirect(
+            &self,
+            _session: &NSURLSession,
+            _task: &NSURLSessionTask,
+            _response: &NSHTTPURLResponse,
+            request: &NSURLRequest,
+            completion: &DynBlock<dyn Fn(*mut NSURLRequest)>,
+        ) {
+            let allowed = request.URL().is_some_and(|url| trusted_download_url(&url));
+            completion.call((if allowed {
+                ptr::from_ref(request).cast_mut()
+            } else {
+                ptr::null_mut()
+            },));
+        }
+
+        #[unsafe(method(URLSession:task:didReceiveChallenge:completionHandler:))]
+        unsafe fn task_challenge(
+            &self,
+            _session: &NSURLSession,
+            _task: &NSURLSessionTask,
+            challenge: &NSURLAuthenticationChallenge,
+            completion: &DynBlock<
+                dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
+            >,
+        ) {
+            answer_challenge(challenge, completion);
+        }
+
+        #[unsafe(method(URLSession:task:didCompleteWithError:))]
+        fn finished(
+            &self,
+            session: &NSURLSession,
+            _task: &NSURLSessionTask,
+            error: Option<&NSError>,
+        ) {
+            let Some(mut transfer) = self.ivars().transfer.lock().unwrap().take() else {
+                return;
+            };
+            // Do not create a manifest task after cancel() invalidates this session.
+            let cancelled = self.ivars().cancelled.lock().unwrap();
+            let result = if *cancelled {
+                Err(DownloadError::Cancelled)
+            } else if error.is_some() {
+                Err(DownloadError::Network)
+            } else {
+                transfer.finish()
+            };
+            if result.is_ok() {
+                if let Some(url) = transfer.manifest_url.take() {
+                    transfer.manifest = Some(Vec::new());
+                    transfer.received = 0;
+                    transfer.expected = None;
+                    *self.ivars().transfer.lock().unwrap() = Some(transfer);
+                    session.dataTaskWithURL(&url).resume();
+                    return;
+                }
+            }
+            drop(cancelled);
+            session.finishTasksAndInvalidate();
+            match result {
+                Ok(()) => (transfer.complete)(Ok(transfer.download)),
+                Err(error) => transfer.fail(error),
+            }
+        }
+    }
+
+    unsafe impl NSURLSessionDataDelegate for DownloadDelegate {
+        #[unsafe(method(URLSession:dataTask:didReceiveResponse:completionHandler:))]
+        unsafe fn response(
+            &self,
+            session: &NSURLSession,
+            _task: &NSURLSessionDataTask,
+            response: &NSURLResponse,
+            completion: &DynBlock<dyn Fn(NSURLSessionResponseDisposition)>,
+        ) {
+            let Some(mut transfer) = self.ivars().transfer.lock().unwrap().take() else {
+                completion.call((NSURLSessionResponseDisposition::Cancel,));
+                return;
+            };
+            if let Err(error) = transfer.response(response) {
+                completion.call((NSURLSessionResponseDisposition::Cancel,));
+                session.finishTasksAndInvalidate();
+                transfer.fail(error);
+            } else {
+                *self.ivars().transfer.lock().unwrap() = Some(transfer);
+                completion.call((NSURLSessionResponseDisposition::Allow,));
+            }
+        }
+
+        #[unsafe(method(URLSession:dataTask:didReceiveData:))]
+        fn received(&self, session: &NSURLSession, _task: &NSURLSessionDataTask, data: &NSData) {
+            let mut current = self.ivars().transfer.lock().unwrap();
+            let Some(transfer) = current.as_mut() else {
+                return;
+            };
+            if let Err(error) = transfer.receive(data) {
+                let failed = current.take().unwrap();
+                drop(current);
+                session.invalidateAndCancel();
+                failed.fail(error);
+            } else if transfer.manifest.is_none() {
+                let progress = (transfer.received, transfer.expected.unwrap_or(0));
+                drop(current);
+                (self.ivars().progress)(progress.0, progress.1);
+            }
+        }
+    }
+);
+
+impl DownloadDelegate {
+    fn failure(&self) -> DownloadError {
+        if *self.ivars().cancelled.lock().unwrap() {
+            DownloadError::Cancelled
+        } else {
+            DownloadError::Network
+        }
+    }
+}
+
+fn asset_url(value: &str) -> Result<Retained<NSURL>, DownloadError> {
+    NSURL::URLWithString(&NSString::from_str(value))
+        .filter(|url| value.starts_with(DOWNLOAD_PREFIX) && trusted_download_url(url))
+        .ok_or(DownloadError::InvalidAsset)
+}
+
+/// Progress reports zero expected bytes when neither GitHub nor HTTP supplies a size.
+pub(crate) fn download_release(
+    release: &Release,
+    progress: impl Fn(u64, u64) + Send + Sync + 'static,
+    complete: impl FnOnce(Result<DownloadedRelease, DownloadError>) + Send + 'static,
+) -> DownloadHandle {
+    let setup = (|| {
+        let name = release
+            .download_name
+            .as_ref()
+            .filter(|name| archive_rank(name) > 0)
+            .ok_or(DownloadError::InvalidAsset)?;
+        let url = asset_url(
+            release
+                .download_url
+                .as_deref()
+                .ok_or(DownloadError::InvalidAsset)?,
+        )?;
+        if release.invalid_checksums {
+            return Err(DownloadError::Checksum);
+        }
+        let manifest_url = release
+            .checksums_url
+            .as_deref()
+            .map(asset_url)
+            .transpose()?;
+        if release
+            .download_size
+            .is_some_and(|size| size > MAX_ZIP_BYTES)
+        {
+            return Err(DownloadError::TooLarge);
+        }
+        let temp_dir = TempDir::new(&std::env::temp_dir()).map_err(|_| DownloadError::Storage)?;
+        let zip_path = temp_dir.path().join(name);
+        let zip = File::create_new(&zip_path).map_err(|_| DownloadError::Storage)?;
+        let download = DownloadedRelease {
+            temp_dir,
+            zip_path,
+            zip_name: name.clone(),
+            checksums: None,
+        };
+        Ok((url, manifest_url, download, zip))
+    })();
+    let (url, manifest_url, download, zip) = match setup {
+        Ok(values) => values,
+        Err(error) => {
+            complete(Err(error));
+            return DownloadHandle {
+                session: None,
+                cancelled: Arc::default(),
+            };
+        }
+    };
+    let transfer = Transfer {
+        download,
+        zip,
+        manifest_url,
+        manifest: None,
+        received: 0,
+        expected: release.download_size,
+        complete: Box::new(complete),
+    };
+    let cancelled = Arc::new(Mutex::new(false));
+    let session = download_session(transfer, progress, Arc::clone(&cancelled));
+    session.dataTaskWithURL(&url).resume();
+    DownloadHandle {
+        session: Some(session),
+        cancelled,
+    }
+}
+
+fn download_session(
+    transfer: Transfer,
+    progress: impl Fn(u64, u64) + Send + Sync + 'static,
+    cancelled: Arc<Mutex<bool>>,
+) -> Retained<NSURLSession> {
+    let delegate = DownloadDelegate::alloc().set_ivars(DownloadIvars {
+        transfer: Mutex::new(Some(transfer)),
+        progress: Box::new(progress),
+        cancelled,
+    });
+    let delegate: Retained<DownloadDelegate> = unsafe { msg_send![super(delegate), init] };
+    let config = session_config();
+    config.setTimeoutIntervalForRequest(30.0);
+    config.setTimeoutIntervalForResource(600.0);
+    unsafe {
+        NSURLSession::sessionWithConfiguration_delegate_delegateQueue(
+            &config,
+            Some(objc2::runtime::ProtocolObject::from_ref(&*delegate)),
+            None,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_limits_truncation_and_cancelled_session_cleanup() {
+        let temp_dir = TempDir::new(&std::env::temp_dir()).unwrap();
+        let root = temp_dir.path().to_owned();
+        let zip_path = root.join("test.zip");
+        let zip = File::create_new(&zip_path).unwrap();
+        let download = DownloadedRelease {
+            temp_dir,
+            zip_path,
+            zip_name: "test.zip".into(),
+            checksums: None,
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut transfer = Transfer {
+            download,
+            zip,
+            manifest_url: None,
+            manifest: None,
+            received: 0,
+            expected: Some(4),
+            complete: Box::new(move |result| sender.send(result.err()).unwrap()),
+        };
+        let chunk = NSData::with_bytes(b"ab");
+        transfer.receive(&chunk).unwrap();
+        assert!(matches!(transfer.finish(), Err(DownloadError::Network)));
+        transfer.receive(&chunk).unwrap();
+        transfer.finish().unwrap();
+        assert_eq!(fs::read(&transfer.download.zip_path).unwrap(), b"abab");
+        transfer.expected = None;
+        transfer.received = MAX_ZIP_BYTES - 1;
+        assert!(matches!(
+            transfer.receive(&chunk),
+            Err(DownloadError::TooLarge)
+        ));
+        transfer.manifest = Some(Vec::new());
+        transfer.received = MAX_CHECKSUM_BYTES;
+        assert!(matches!(
+            transfer.receive(&chunk),
+            Err(DownloadError::TooLarge)
+        ));
+        let cancelled = Arc::new(Mutex::new(false));
+        let session = download_session(
+            transfer,
+            |_, _| panic!("unexpected progress"),
+            Arc::clone(&cancelled),
+        );
+        let handle = DownloadHandle {
+            session: Some(session),
+            cancelled,
+        };
+        handle.cancel();
+        assert!(matches!(
+            receiver.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(Some(DownloadError::Cancelled))
+        ));
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn only_https_github_download_hosts_are_trusted() {
+        let allowed = |text: &str| {
+            NSURL::URLWithString(&NSString::from_str(text))
+                .is_some_and(|url| trusted_download_url(&url))
+        };
+        for host in [
+            "github.com",
+            "api.github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "github-releases.githubusercontent.com",
+        ] {
+            assert!(allowed(&format!("https://{host}/asset?sig=123")));
+            assert!(!allowed(&format!("http://{host}/asset")));
+            assert!(!allowed(&format!("https://{host}.example.org/asset")));
+        }
+        for url in [
+            "https://evil.example",
+            "https://evil.example@github.com/test",
+            "https://github.com@evil.example/",
+            "https://github.com:8888/file",
+            "file:///tmp/archive",
+            "https://raw.githubusercontent.com/file",
+        ] {
+            assert!(!allowed(url), "{url}");
+        }
+        assert!(
+            asset_url("https://github.com/another/project/releases/download/v1/a.zip").is_err()
+        );
+    }
+
+    #[test]
+    fn release_assets_prefer_clipmini_arm64_and_keep_manifest_on_same_release() {
+        let mut releases = Releases::default();
+        let json = r#"[
+            {"tag_name":"v1.1.0","draft":false,"prerelease":false,"assets":[
+                {"name":"fallback.zip","browser_download_url":"PREFIXv1.1.0/fallback.zip"},
+                {"name":"Clipmini-1.1.0-arm64.zip","size":12345,"browser_download_url":"PREFIXv1.1.0/Clipmini-1.1.0-arm64.zip"},
+                {"name":"Clipmini-1.1.0-9.zip","browser_download_url":"PREFIXv1.1.0/Clipmini-1.1.0-9.zip"},
+                {"name":"SHA256SUMS.txt","browser_download_url":"PREFIXv1.1.0/SHA256SUMS.txt"}]},
+            {"tag_name":"v1.2.0","draft":false,"prerelease":true,"assets":[
+                {"name":"Clipmini-1.2.0-arm64.zip","browser_download_url":"https://example.org/evil.zip"},
+                {"name":"../escape.zip","browser_download_url":"PREFIXv1.2.0/escape.zip"},
+                {"name":"Clipmini-1.2.0-x86_64.zip","browser_download_url":"PREFIXv1.2.0/intel.zip"},
+                {"name":"release.zip","browser_download_url":"PREFIXv1.2.0/release.zip"},
+                {"name":"SHA256SUMS.txt","browser_download_url":"https://example.org/SHA256SUMS.txt"}]}
+        ]"#.replace("PREFIX", DOWNLOAD_PREFIX);
+        releases
+            .add_page(&NSData::with_bytes(json.as_bytes()))
+            .unwrap();
+        let stable = releases
+            .stable_update(Version::parse("1.0.0").as_ref())
+            .unwrap();
+        assert_eq!(
+            stable.download_name.as_deref(),
+            Some("Clipmini-1.1.0-arm64.zip")
+        );
+        assert_eq!(stable.download_size, Some(12345));
+        assert_eq!(
+            stable.checksums_url,
+            Some(format!("{DOWNLOAD_PREFIX}v1.1.0/SHA256SUMS.txt"))
+        );
+        assert!(releases.stable_update(None).is_none());
+        let installed = Version::parse("1.1.0");
+        assert!(releases.stable_update(installed.as_ref()).is_none());
+        let preview = releases.update(installed.as_ref()).unwrap();
+        assert_eq!(preview.download_name.as_deref(), Some("release.zip"));
+        assert!(preview.download_size.is_none() && preview.checksums_url.is_none());
+        assert!(preview.invalid_checksums);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        download_release(
+            preview,
+            |_, _| panic!("unexpected download"),
+            move |result| {
+                sender.send(result.err()).unwrap();
+            },
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Some(DownloadError::Checksum))
+        ));
+    }
 
     #[test]
     fn versions_follow_semver_precedence() {
@@ -369,9 +1106,69 @@ mod tests {
     }
 
     #[test]
+    fn bounded_pagination_keeps_results_and_prefers_newer_stable_downloads() {
+        let mut releases = Releases::default();
+        let installed = Version::parse("1.0.0");
+        assert!(!releases.needs_page(1, false, installed.as_ref()));
+        releases
+            .add_page(&NSData::with_bytes(
+                br#"[
+            {"tag_name":"v1.0.0","draft":false,"prerelease":false},
+            {"tag_name":"v1.2.0-beta.1","draft":false,"prerelease":true}
+        ]"#,
+            ))
+            .unwrap();
+        assert!(releases.needs_page(1, true, installed.as_ref()));
+        assert!(!releases.needs_page(MAX_PAGES, true, installed.as_ref()));
+        assert_eq!(
+            releases.update(installed.as_ref()).unwrap().tag,
+            "v1.2.0-beta.1"
+        );
+        releases
+            .add_page(&NSData::with_bytes(
+                br#"[{"tag_name":"v1.1.0","draft":false,"prerelease":false}]"#,
+            ))
+            .unwrap();
+        assert!(!releases.needs_page(2, true, installed.as_ref()));
+        assert_eq!(
+            releases.update(installed.as_ref()).unwrap().html_url(),
+            "https://github.com/UnsplashZ/Clipmini/releases/tag/v1.1.0"
+        );
+        assert!(releases.update(Version::parse("1.2.0").as_ref()).is_none());
+        assert!(releases.update(None).is_none());
+    }
+
+    #[test]
+    fn rate_limits_are_distinct_from_other_http_errors() {
+        use objc2::AnyThread;
+        let url = page_request(1).URL().unwrap();
+        let check = |status, headers| {
+            let response = NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
+                NSHTTPURLResponse::alloc(),
+                &url,
+                status,
+                None,
+                headers,
+            )
+            .unwrap();
+            check_response(&response)
+        };
+        let headers =
+            NSDictionary::from_slices(&[ns_string!("X-RateLimit-Remaining")], &[ns_string!("0")]);
+        assert_eq!(check(200, None), Ok(()));
+        assert_eq!(check(403, Some(&headers)), Err(CheckError::RateLimited));
+        assert_eq!(check(403, None), Err(CheckError::Failed));
+        assert_eq!(check(429, None), Err(CheckError::RateLimited));
+    }
+
+    #[test]
     fn request_contains_only_the_fixed_public_endpoint_and_page() {
         let request = page_request(2);
         let url = request.URL().unwrap();
+        assert_eq!(
+            releases_url(2),
+            "https://api.github.com/repos/UnsplashZ/Clipmini/releases?per_page=100&page=2"
+        );
         assert_eq!(url.scheme().unwrap().to_string(), "https");
         assert_eq!(url.host().unwrap().to_string(), "api.github.com");
         assert!(url

@@ -333,15 +333,26 @@ fn summarize(representations: &[Representation]) -> String {
 }
 
 fn decode_utf8_prefix(data: &[u8]) -> String {
-    let mut prefix = &data[..data.len().min(constants::SUMMARY_PREFIX_BYTES)];
-    if let Some(rest) = prefix.strip_prefix(&b"\xEF\xBB\xBF"[..]) {
-        prefix = rest;
-    }
-    let text = match std::str::from_utf8(prefix) {
-        Ok(text) => text,
-        Err(error) => std::str::from_utf8(&prefix[..error.valid_up_to()]).unwrap_or(""),
-    };
-    text.chars().take(constants::SUMMARY_MAX_CHARS).collect()
+    let prefix = &data[..data.len().min(constants::SUMMARY_PREFIX_BYTES)];
+    utf8_chars(prefix, prefix.len() < data.len())
+        .take(constants::SUMMARY_MAX_CHARS)
+        .collect()
+}
+
+pub(crate) fn utf8_chars(data: &[u8], capped: bool) -> impl Iterator<Item = char> + '_ {
+    let body = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+    let mut remaining = body.len();
+    body.utf8_chunks().flat_map(move |chunk| {
+        let invalid = chunk.invalid();
+        remaining -= chunk.valid().len() + invalid.len();
+        let split = capped
+            && remaining == 0
+            && std::str::from_utf8(invalid).is_err_and(|error| error.error_len().is_none());
+        chunk
+            .valid()
+            .chars()
+            .chain((!invalid.is_empty() && !split).then_some(char::REPLACEMENT_CHARACTER))
+    })
 }
 
 /// Decode one complete plain-text representation on the preview worker.
@@ -350,9 +361,6 @@ pub fn decode_plain_text(rep: Representation) -> String {
     if let Some(default) = utf16_default_big_endian(&rep.uti) {
         let mut text = String::with_capacity(rep.data.len() / 2);
         text.extend(utf16_chars(&rep.data, default));
-        if !rep.data.len().is_multiple_of(2) {
-            text.push(char::REPLACEMENT_CHARACTER);
-        }
         return text;
     }
     let mut bytes = rep.data;
@@ -372,7 +380,10 @@ fn decode_utf16_prefix(data: &[u8], default_big_endian: bool) -> String {
         .collect()
 }
 
-fn utf16_chars(data: &[u8], default_big_endian: bool) -> impl Iterator<Item = char> + '_ {
+pub(crate) fn utf16_chars(
+    data: &[u8],
+    default_big_endian: bool,
+) -> impl Iterator<Item = char> + '_ {
     let (body, big_endian) = utf16_byte_order(data, default_big_endian);
     let units = body.chunks_exact(2).map(move |pair| {
         if big_endian {
@@ -381,7 +392,9 @@ fn utf16_chars(data: &[u8], default_big_endian: bool) -> impl Iterator<Item = ch
             u16::from_le_bytes([pair[0], pair[1]])
         }
     });
-    char::decode_utf16(units).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+    char::decode_utf16(units)
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .chain((!body.len().is_multiple_of(2)).then_some(char::REPLACEMENT_CHARACTER))
 }
 
 #[cfg(test)]
@@ -405,6 +418,50 @@ mod tests {
             });
         }
         bytes
+    }
+
+    #[test]
+    fn malformed_short_summaries_match_full_preview() {
+        for (uti, data, expected) in [
+            (
+                UTI_UTF8_PLAIN_TEXT,
+                b"\xef\xbb\xbfA\xffB\xe2\x82Z\xf0\x9f".to_vec(),
+                "A�B�Z�",
+            ),
+            (
+                UTI_UTF16_PLAIN_TEXT,
+                vec![0xff, 0xfe, b'A', 0, 0, 0xd8, 1],
+                "A��",
+            ),
+            (UTI_UTF16_EXTERNAL_PLAIN_TEXT, vec![0, b'B', 0], "B�"),
+            (UTI_UTF16_EXTERNAL_PLAIN_TEXT, vec![0], "�"),
+        ] {
+            let rep = text_rep(uti, data);
+            assert_eq!(summarize(std::slice::from_ref(&rep)), expected);
+            assert_eq!(decode_plain_text(rep), expected);
+        }
+    }
+
+    #[test]
+    fn only_a_split_final_utf8_sequence_is_omitted_at_the_byte_cap() {
+        let mut data = vec![b'a'; constants::SUMMARY_PREFIX_BYTES - 3];
+        data.push(0xff);
+        data.extend_from_slice("😀".as_bytes());
+        let prefix = &data[..constants::SUMMARY_PREFIX_BYTES];
+        assert_eq!(utf8_chars(prefix, true).last(), Some('�'));
+        assert_eq!(
+            utf8_chars(prefix, true).count(),
+            constants::SUMMARY_PREFIX_BYTES - 2
+        );
+        assert_eq!(
+            utf8_chars(prefix, false).count(),
+            constants::SUMMARY_PREFIX_BYTES - 1
+        );
+        assert_eq!(utf8_chars(b"x\xff", true).collect::<String>(), "x�");
+        assert_eq!(
+            decode_utf8_prefix(&data),
+            "a".repeat(constants::SUMMARY_MAX_CHARS)
+        );
     }
 
     #[test]

@@ -1,20 +1,74 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
+use clipmini::{constants::SUMMARY_MAX_CHARS, history::SearchHit, EntryKind, SaveMode};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, AnyThread, MainThreadOnly};
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityCheckBoxRole, NSBackgroundColorAttributeName, NSBezierPath,
-    NSButton, NSButtonType, NSCellImagePosition, NSColor, NSControlStateValueOn,
-    NSForegroundColorAttributeName, NSTextField,
+    NSAccessibility, NSAccessibilityCheckBoxRole, NSAttributedStringNSStringDrawing,
+    NSBackgroundColorAttributeName, NSBezierPath, NSButton, NSButtonType, NSCellImagePosition,
+    NSColor, NSControlStateValueOn, NSForegroundColorAttributeName, NSTextField,
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize,
     NSString,
 };
 
-use super::{as_any, centered};
+use super::{as_any, centered, Palette, RowModel, Strings};
+use crate::table::Table;
 
 pub(super) const CHECKBOX_HEIGHT: f64 = 24.0;
+
+pub(super) fn title<'a>(
+    original: &'a str,
+    hit: Option<&'a SearchHit>,
+) -> (Cow<'a, str>, Option<Range<usize>>) {
+    if let Some(hit) = hit {
+        return (
+            Cow::Owned(hit.snippet.replace(['\r', '\n', '\t'], " ")),
+            Some(hit.range.clone()),
+        );
+    }
+    let text = original.trim();
+    let line = text.split_once(['\r', '\n']).map_or(text, |(line, _)| line);
+    let text = if line.contains('\t') {
+        Cow::Owned(line.replace('\t', "　"))
+    } else {
+        Cow::Borrowed(line)
+    };
+    (text, None)
+}
+
+fn table_dimensions(summary: &str, strings: &Strings) -> Option<String> {
+    if summary.chars().count() == SUMMARY_MAX_CHARS {
+        return None;
+    }
+    let table = Table::parse(summary)?;
+    let (rows, cols) = (table.rows(), table.cols());
+    Some(if strings.zh() {
+        format!("{rows} 行 × {cols} 列")
+    } else {
+        format!("{rows} × {cols}")
+    })
+}
+
+pub(super) fn metadata(row: &RowModel, strings: &Strings, original: &str) -> String {
+    let detail = match (row.summary.kind, row.summary.mode) {
+        (EntryKind::Image, _) => row.thumbnail.as_ref().map(|thumbnail| {
+            let (width, height) = thumbnail.pixels;
+            format!("{width} × {height}")
+        }),
+        (_, SaveMode::TableText) => table_dimensions(&row.summary.summary, strings)
+            .map(|size| format!("{} · {size}", row.mode_label)),
+        _ => None,
+    };
+    let detail = detail.as_deref().unwrap_or(&row.mode_label);
+    if detail == original && row.summary.kind == EntryKind::Image {
+        format!("· {}", row.time_label)
+    } else {
+        format!("· {} · {detail}", row.time_label)
+    }
+}
 
 define_class!(
     #[unsafe(super = NSButton)]
@@ -85,7 +139,13 @@ pub(super) fn checkbox(mtm: MainThreadMarker) -> Retained<NSButton> {
     button.into_super()
 }
 
-pub(super) fn set_label(label: &NSTextField, text: &str, hit: Option<Range<usize>>) {
+pub(super) fn set_label(
+    label: &NSTextField,
+    text: &str,
+    hit: Option<Range<usize>>,
+    width: f64,
+    colors: &Palette,
+) {
     label.setStringValue(&NSString::from_str(text));
     let Some(range) = hit.filter(|range| !range.is_empty()) else {
         return;
@@ -99,14 +159,31 @@ pub(super) fn set_label(label: &NSTextField, text: &str, hit: Option<Range<usize
     unsafe {
         highlighted.addAttribute_value_range(
             NSBackgroundColorAttributeName,
-            as_any(&*NSColor::findHighlightColor()),
+            as_any(&*colors.highlight),
             range,
         );
         highlighted.addAttribute_value_range(
             NSForegroundColorAttributeName,
-            as_any(&*NSColor::blackColor()),
+            as_any(&*colors.highlight_text),
             range,
         );
+    }
+    if range.location > 0 && plain.size().width > width {
+        let string = plain.string();
+        let mut start = 0;
+        while start < range.location {
+            let prefix = NSRange::new(start, range.location - start);
+            if plain.attributedSubstringFromRange(prefix).size().width <= width / 2.0 {
+                break;
+            }
+            let middle = start + prefix.length / 2;
+            let cluster = string.rangeOfComposedCharacterSequenceAtIndex(middle);
+            start = (cluster.location + cluster.length).min(range.location);
+        }
+        if start > 0 {
+            highlighted
+                .replaceCharactersInRange_withString(NSRange::new(0, start), ns_string!("…"));
+        }
     }
     label.setAttributedStringValue(&highlighted);
 }
@@ -121,6 +198,33 @@ fn utf16_range(text: &str, hit: Range<usize>) -> NSRange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_title_is_one_line_and_preserves_hit_offsets() {
+        let body = "编号\t渠道\r\n0001\t中文";
+        assert_eq!(title(body, None).0, "编号　渠道");
+        assert_eq!(title("\n  订单\r明细", None).0, "订单");
+        assert_eq!(title("（未公证）", None).0, "（未公证）");
+        let hit = SearchHit {
+            snippet: body.into(),
+            range: body.find("中文").unwrap()..body.len(),
+            source: false,
+        };
+        let (text, highlight) = title(body, Some(&hit));
+        assert_eq!(&text[highlight.unwrap()], "中文");
+        assert!(!text.contains(['\n', '\r', '\t']));
+    }
+
+    #[test]
+    fn table_size_requires_a_complete_summary() {
+        let strings = Strings::new(true);
+        assert_eq!(
+            table_dimensions("甲\t乙\n1\t2", &strings).as_deref(),
+            Some("2 行 × 2 列")
+        );
+        let prefix = format!("甲\t{}", "乙".repeat(SUMMARY_MAX_CHARS - 2));
+        assert_eq!(table_dimensions(&prefix, &strings), None);
+    }
 
     #[test]
     fn panel_hit_range_maps_utf8_to_utf16() {

@@ -1,16 +1,21 @@
-//! Three-page native settings window. Values are written to NSUserDefaults by
-//! the application layer when the user applies them.
+//! Three-page native settings window. The application validates and saves edits.
+
+use std::cell::Cell;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AllocAnyThread, MainThreadOnly};
+use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAccessibility, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType, NSColor,
-    NSControlStateValueOff, NSControlStateValueOn, NSFont, NSMenuItem, NSPopUpButton, NSSlider,
-    NSTabView, NSTabViewItem, NSTextAlignment, NSTextField, NSView, NSWindow,
+    NSAccessibility, NSApplication, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType,
+    NSColor, NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
+    NSEventType, NSFont, NSMenuItem, NSPopUpButton, NSSlider, NSTabView, NSTabViewDelegate,
+    NSTabViewItem, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSView, NSWindow,
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
+    NSSize, NSString,
+};
 
 use clipmini::constants::{DEFAULT_MAX_BYTES, MIB};
 use clipmini::Retention;
@@ -41,7 +46,7 @@ impl Page {
     const CONTROL: f64 = 224.0;
     const ROW: f64 = 38.0;
     const FIRST: f64 = 58.0;
-    const SECOND: f64 = 202.0;
+    const SECOND: f64 = 248.0;
 
     fn new(tabs: &NSTabView, first: &str, second: &str) -> Self {
         let size = tabs.contentRect().size;
@@ -165,7 +170,7 @@ fn value_field(page: &Page, y: f64, title: &str, range: String) -> Retained<NSTe
 }
 
 pub(crate) fn present(window: &NSWindow, mtm: MainThreadMarker) {
-    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let app = NSApplication::sharedApplication(mtm);
     app.activate();
     window.makeKeyAndOrderFront(None);
     if !app.isActive() {
@@ -173,6 +178,126 @@ pub(crate) fn present(window: &NSWindow, mtm: MainThreadMarker) {
         window.orderFrontRegardless();
     }
 }
+
+struct HistoryFields {
+    entries: Retained<NSTextField>,
+    days: Retained<NSTextField>,
+    mode: Retained<NSPopUpButton>,
+    actions: Retained<Actions>,
+    status: Retained<NSTextField>,
+    saved: Cell<Option<(Retention, TableMode)>>,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = HistoryFields]
+    struct HistoryEditor;
+
+    unsafe impl NSObjectProtocol for HistoryEditor {}
+    unsafe impl NSTextFieldDelegate for HistoryEditor {}
+    unsafe impl NSControlTextEditingDelegate for HistoryEditor {
+        #[unsafe(method(controlTextDidChange:))]
+        fn text_changed(&self, _notification: &NSNotification) {
+            self.ivars().status.setStringValue(ns_string!(""));
+        }
+
+        #[unsafe(method(controlTextDidEndEditing:))]
+        fn editing_ended(&self, _notification: &NSNotification) {
+            self.apply_if_changed(&self.ivars().actions);
+        }
+    }
+
+    unsafe impl NSTabViewDelegate for HistoryEditor {
+        #[unsafe(method(tabView:willSelectTabViewItem:))]
+        fn tab_will_change(&self, tabs: &NSTabView, _item: Option<&NSTabViewItem>) {
+            if let (Some(_), Some(window)) = (self.active_field(), tabs.window()) {
+                window.makeFirstResponder(None);
+            }
+        }
+    }
+);
+
+fn field_value(field: &NSTextField) -> String {
+    field
+        .currentEditor()
+        .map_or_else(|| field.stringValue(), |editor| editor.string())
+        .to_string()
+}
+
+impl HistoryEditor {
+    fn mode(&self) -> TableMode {
+        if self.ivars().mode.indexOfSelectedItem() == 1 {
+            TableMode::RichText
+        } else {
+            TableMode::TextFirst
+        }
+    }
+
+    fn active_field(&self) -> Option<&NSTextField> {
+        let fields = self.ivars();
+        [&*fields.entries, &*fields.days]
+            .into_iter()
+            .find(|field| field.currentEditor().is_some())
+    }
+
+    fn changed(&self) -> bool {
+        let fields = self.ivars();
+        let Some((retention, mode)) = fields.saved.get() else {
+            return false;
+        };
+        field_value(&fields.entries).trim().parse() != Ok(retention.max_entries)
+            || field_value(&fields.days).trim().parse() != Ok(retention.max_age_days)
+            || self.mode() != mode
+    }
+
+    fn apply_if_changed(&self, actions: &Actions) {
+        if self.changed() {
+            // Actions validates synchronously and updates `saved` only on success.
+            unsafe {
+                NSApplication::sharedApplication(self.mtm()).sendAction_to_from(
+                    objc2::sel!(applyHistorySettings:),
+                    Some(actions),
+                    Some(self),
+                );
+            }
+        }
+    }
+
+    fn display(&self, retention: Retention, mode: TableMode) {
+        let fields = self.ivars();
+        fields
+            .entries
+            .setStringValue(&NSString::from_str(&retention.max_entries.to_string()));
+        fields
+            .days
+            .setStringValue(&NSString::from_str(&retention.max_age_days.to_string()));
+        fields.mode.selectItemAtIndex(mode as isize);
+    }
+}
+
+define_class!(
+    #[unsafe(super = NSWindow)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Retained<HistoryEditor>]
+    struct ClipSettingsWindow;
+
+    impl ClipSettingsWindow {
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            // Clicking a label or empty space doesn't normally move AppKit's field editor.
+            if event.r#type() == NSEventType::LeftMouseDown {
+                if let Some(field) = self.ivars().active_field() {
+                    let point = field.convertPoint_fromView(event.locationInWindow(), None);
+                    if !objc2_foundation::NSMouseInRect(point, field.bounds(), field.isFlipped()) {
+                        self.makeFirstResponder(None);
+                    }
+                }
+            }
+            unsafe { msg_send![super(self), sendEvent: event] }
+        }
+    }
+);
 
 pub struct SettingsWindow {
     pub window: Retained<NSWindow>,
@@ -184,51 +309,24 @@ pub struct SettingsWindow {
     login_checkbox: Retained<NSButton>,
     login_button: Retained<NSButton>,
     login_status: Retained<NSTextField>,
+    auto_check_updates: Retained<NSButton>,
     scale_slider: Retained<NSSlider>,
     scale_popup: Retained<NSPopUpButton>,
-    entries_field: Retained<NSTextField>,
-    days_field: Retained<NSTextField>,
+    history: Retained<HistoryEditor>,
     usage_label: Retained<NSTextField>,
-    mode_popup: Retained<NSPopUpButton>,
     exclusions_popup: Retained<NSPopUpButton>,
     remove_button: Retained<NSButton>,
     exclusions_status: Retained<NSTextField>,
-    settings_status: Retained<NSTextField>,
 }
 
 impl SettingsWindow {
     pub fn new(mtm: MainThreadMarker, actions: &Actions, strings: Strings) -> Self {
-        let rect = NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            NSSize::new(SETTINGS_WIDTH, SETTINGS_HEIGHT),
-        );
-        let window = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                rect,
-                NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
-                NSBackingStoreType::Buffered,
-                false,
-            )
-        };
-        unsafe { window.setReleasedWhenClosed(false) };
-        window.setDelegate(Some(ProtocolObject::from_ref(actions)));
-        window.setCollectionBehavior(
-            NSWindowCollectionBehavior::Auxiliary
-                | NSWindowCollectionBehavior::MoveToActiveSpace
-                | NSWindowCollectionBehavior::FullScreenAuxiliary,
-        );
-        window.setAutorecalculatesKeyViewLoop(true);
-        window.setTitle(&NSString::from_str(
-            strings.t("Clipmini 设置", "Clipmini Settings"),
-        ));
-        let content = window.contentView().expect("settings content view");
-
+        let height = SETTINGS_HEIGHT + Page::ROW + Page::INSET;
         let tab_view = NSTabView::initWithFrame(
             NSTabView::alloc(mtm),
             NSRect::new(
                 NSPoint::new(16.0, 16.0),
-                NSSize::new(SETTINGS_WIDTH - 32.0, SETTINGS_HEIGHT - 32.0),
+                NSSize::new(SETTINGS_WIDTH - 32.0, height - 32.0),
             ),
         );
 
@@ -258,8 +356,22 @@ impl SettingsWindow {
             actions,
             general.control(first),
         );
-        let login_status = general.note("", first + row + 34.0);
-        let access_y = first + row;
+        let login_status = general.note("", first + 32.0);
+        let updates_y = first + 66.0;
+        let auto_check_updates = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                &NSString::from_str(strings.t("自动检查更新", "Automatically check for updates")),
+                Some(actions),
+                Some(objc2::sel!(toggleAutoCheckUpdates:)),
+                mtm,
+            )
+        };
+        auto_check_updates.setFrame(general.leading(updates_y, general.width, 24.0));
+        auto_check_updates.setAccessibilityHelp(Some(&NSString::from_str(strings.t(
+            "定期静默查询 GitHub 公开发行版本，发现新正式版时在菜单栏提示。",
+            "Periodically check public GitHub releases and notify in the menu bar when a new stable version is available.",
+        ))));
+        let access_y = updates_y + row;
         general.row(access_y, strings.t("辅助功能权限", "Accessibility"));
         let accessibility_status = general.label("", general.trailing(access_y, 110.0, 18.0));
         accessibility_status.setAlignment(NSTextAlignment::Right);
@@ -278,6 +390,7 @@ impl SettingsWindow {
         for view in [
             &login_checkbox as &NSView,
             &login_button,
+            &auto_check_updates,
             &accessibility_button,
         ] {
             general.view.addSubview(view);
@@ -370,7 +483,7 @@ impl SettingsWindow {
             strings.t("保留天数", "Days to keep"),
             format!("{RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}"),
         );
-        let usage_label = history.note("", first + row + 34.0);
+        let usage_label = history.note("", first + 2.0 * row);
         let mode_title = strings.t("记录方式", "Save as");
         history.row(second, mode_title);
         let mode_popup = history.popup(mode_title, history.control(second));
@@ -385,23 +498,36 @@ impl SettingsWindow {
             ),
             second + row,
         );
-        let apply_button = button(
-            mtm,
-            strings.t("保存设置", "Save"),
-            objc2::sel!(applyHistorySettings:),
-            actions,
-            history.trailing(second + 2.0 * row, 120.0, 28.0),
-        );
         let clear_button = button(
             mtm,
             strings.t("清空历史…", "Clear History…"),
             objc2::sel!(clearFromSettings:),
             actions,
-            history.leading(second + 2.0 * row, 120.0, 28.0),
+            history.leading(second + 2.0 * row + 6.0, 130.0, 28.0),
         );
         history.view.addSubview(&clear_button);
-        history.view.addSubview(&apply_button);
-        let settings_status = history.note("", second + 2.0 * row + 36.0);
+        let settings_status = history.note("", second + 3.0 * row + 6.0);
+
+        let editor = HistoryEditor::alloc(mtm).set_ivars(HistoryFields {
+            entries: entries_field,
+            days: days_field,
+            mode: mode_popup,
+            actions: actions.retain(),
+            status: settings_status,
+            saved: Cell::new(None),
+        });
+        let editor: Retained<HistoryEditor> = unsafe { msg_send![super(editor), init] };
+        tab_view.setDelegate(Some(ProtocolObject::from_ref(&*editor)));
+        unsafe {
+            let fields = editor.ivars();
+            let delegate = ProtocolObject::from_ref(&*editor);
+            fields.entries.setDelegate(Some(delegate));
+            fields.days.setDelegate(Some(delegate));
+            fields.mode.setTarget(Some(actions));
+            fields
+                .mode
+                .setAction(Some(objc2::sel!(applyHistorySettings:)));
+        }
 
         let privacy = Page::new(
             &tab_view,
@@ -429,7 +555,7 @@ impl SettingsWindow {
         );
         privacy.view.addSubview(&add_button);
         privacy.view.addSubview(&remove_button);
-        let exclusions_status = privacy.note("", first + row + 34.0);
+        let exclusions_status = privacy.note("", first + 2.0 * row);
         privacy.row(second, strings.t("历史记录", "History"));
         let storage = privacy.label(
             strings.t("仅在这台 Mac 上加密保存", "Encrypted on this Mac only"),
@@ -473,6 +599,30 @@ impl SettingsWindow {
             item.setView(Some(view));
             tab_view.addTabViewItem(&item);
         }
+        let rect = NSRect::new(NSPoint::ZERO, NSSize::new(SETTINGS_WIDTH, height));
+        let this = ClipSettingsWindow::alloc(mtm).set_ivars(editor.clone());
+        let window: Retained<ClipSettingsWindow> = unsafe {
+            msg_send![
+                super(this),
+                initWithContentRect: rect,
+                styleMask: NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        };
+        let window = window.into_super();
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setDelegate(Some(ProtocolObject::from_ref(actions)));
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::Auxiliary
+                | NSWindowCollectionBehavior::MoveToActiveSpace
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        window.setAutorecalculatesKeyViewLoop(true);
+        window.setTitle(&NSString::from_str(
+            strings.t("Clipmini 设置", "Clipmini Settings"),
+        ));
+        let content = window.contentView().expect("settings content view");
         content.addSubview(&tab_view);
         window.center();
 
@@ -488,15 +638,14 @@ impl SettingsWindow {
             login_checkbox,
             login_button,
             login_status,
-            entries_field,
-            days_field,
+            auto_check_updates,
+            history: editor,
             usage_label,
-            mode_popup,
             exclusions_popup,
             remove_button,
             exclusions_status,
-            settings_status,
         };
+        settings.update_auto_check_updates(crate::macos::defaults::auto_check_updates());
         settings.update_scale(crate::macos::defaults::panel_scale());
         settings
     }
@@ -579,6 +728,28 @@ impl SettingsWindow {
         });
     }
 
+    pub fn update_auto_check_updates(&self, enabled: bool) {
+        self.auto_check_updates.setState(if enabled {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+    }
+
+    #[allow(dead_code, reason = "Called by App::settings_will_close when wired")]
+    pub fn commit_pending_history_edits(&self, actions: &Actions) {
+        if self.history.active_field().is_some() {
+            self.window.makeFirstResponder(None);
+        } else {
+            self.history.apply_if_changed(actions);
+        }
+        // A rejected edit still differs from the last saved values after dispatch.
+        if let Some((retention, mode)) = self.history.ivars().saved.get() {
+            self.history.display(retention, mode);
+            self.set_status(None);
+        }
+    }
+
     pub fn update_history(
         &self,
         retention: Retention,
@@ -586,31 +757,35 @@ impl SettingsWindow {
         usage: Option<(usize, u64)>,
         strings: Strings,
     ) {
-        self.entries_field
-            .setStringValue(&NSString::from_str(&retention.max_entries.to_string()));
-        self.days_field
-            .setStringValue(&NSString::from_str(&retention.max_age_days.to_string()));
+        self.history.ivars().saved.set(Some((retention, mode)));
+        self.history.display(retention, mode);
         self.update_usage(usage, strings);
-        self.mode_popup.selectItemAtIndex(match mode {
-            TableMode::TextFirst => 0,
-            TableMode::RichText => 1,
-        });
     }
 
     pub fn update_usage(&self, usage: Option<(usize, u64)>, strings: Strings) {
-        let text = match usage {
+        let limit = self
+            .history
+            .ivars()
+            .saved
+            .get()
+            .map_or(DEFAULT_MAX_BYTES, |(retention, _)| retention.max_bytes)
+            / MIB;
+        let usage = match usage {
             Some((entries, bytes)) => {
                 let mib = bytes as f64 / MIB as f64;
-                let limit = DEFAULT_MAX_BYTES / MIB;
                 if strings.zh() {
-                    format!("已保存 {entries} 条，使用 {mib:.1} MiB，容量上限 {limit} MiB。")
+                    format!("已保存 {entries} 条记录，占用 {mib:.1} MiB。")
                 } else {
-                    format!("{entries} entries saved, using {mib:.1} MiB of {limit} MiB.")
+                    let unit = if entries == 1 { "entry" } else { "entries" };
+                    format!("{entries} {unit} saved, using {mib:.1} MiB.")
                 }
             }
-            None => strings
-                .t("当前占用：读取中…", "Currently using: reading…")
-                .to_owned(),
+            None => strings.t("正在读取用量…", "Reading usage…").to_owned(),
+        };
+        let text = if strings.zh() {
+            format!("{usage}\n历史内容总量上限为 {limit} MiB，超出时会清理最早的记录。")
+        } else {
+            format!("{usage}\nOlder entries are removed when saved content exceeds {limit} MiB.")
         };
         self.usage_label.setStringValue(&NSString::from_str(&text));
     }
@@ -660,19 +835,15 @@ impl SettingsWindow {
     }
 
     pub fn entries_value(&self) -> String {
-        self.entries_field.stringValue().to_string()
+        field_value(&self.history.ivars().entries)
     }
 
     pub fn days_value(&self) -> String {
-        self.days_field.stringValue().to_string()
+        field_value(&self.history.ivars().days)
     }
 
     pub fn selected_table_mode(&self) -> TableMode {
-        if self.mode_popup.indexOfSelectedItem() == 1 {
-            TableMode::RichText
-        } else {
-            TableMode::TextFirst
-        }
+        self.history.mode()
     }
 
     pub fn selected_exclusion(&self) -> Option<usize> {
@@ -684,12 +855,10 @@ impl SettingsWindow {
     }
 
     pub fn set_status(&self, text: Option<&str>) {
-        match text {
-            Some(text) => self
-                .settings_status
-                .setStringValue(&NSString::from_str(text)),
-            None => self.settings_status.setStringValue(ns_string!("")),
-        }
+        self.history
+            .ivars()
+            .status
+            .setStringValue(&NSString::from_str(text.unwrap_or_default()));
     }
 
     pub fn set_exclusions_status(&self, text: Option<&str>) {

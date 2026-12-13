@@ -203,7 +203,7 @@ impl HoverPreview {
         self.close_hover();
         let panel = {
             let mut expanded = self.expanded.borrow_mut();
-            if expanded.is_none() {
+            if expanded.as_ref().is_none_or(|panel| !panel.isVisible()) {
                 *expanded = QuickPanel::new(parent, self.scale.get(), self.strings);
             }
             expanded.clone()?
@@ -354,16 +354,11 @@ impl HoverPreview {
     }
 
     fn render_image(&self, image: &CGImage, placement: &PopoverPlacement) {
-        let width = CGImage::width(Some(image)) as f64;
-        let height = CGImage::height(Some(image)) as f64;
-        let room = placement.room;
-        let fit_width = (room.width / width).min(1.0);
-        let scale = if height > width && height * fit_width > room.height {
-            fit_width
-        } else {
-            fit_width.min(room.height / height)
-        };
-        let size = NSSize::new((width * scale).ceil(), (height * scale).ceil());
+        let pixels = NSSize::new(
+            CGImage::width(Some(image)) as f64,
+            CGImage::height(Some(image)) as f64,
+        );
+        let size = image_size(pixels, placement.backing_scale, placement.room);
         let preview = NSImage::initWithCGImage_size(NSImage::alloc(), image, size);
         self.image.setImage(Some(&preview));
         self.present(&self.image, size, false, false, placement);
@@ -448,4 +443,39 @@ fn fitting_label(label: &NSTextField, width: f64) -> NSSize {
     label.setPreferredMaxLayoutWidth(width);
     let fit = label.sizeThatFits(NSSize::new(width, f64::MAX));
     NSSize::new(fit.width.ceil().min(width), fit.height.ceil())
+}
+
+fn image_size(pixels: NSSize, backing_scale: f64, room: NSSize) -> NSSize {
+    let backing_scale = backing_scale.max(1.0);
+    let width = pixels.width / backing_scale;
+    let height = pixels.height / backing_scale;
+    let fit_width = (room.width / width).min(1.0);
+    // Keep portrait screenshots readable by scrolling vertically.
+    let scale = if height > width {
+        fit_width
+    } else {
+        fit_width.min(room.height / height)
+    };
+    NSSize::new((width * scale).ceil(), (height * scale).ceil())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_fits_logical_points_without_upscaling_or_squashing_tall_images() {
+        let room = NSSize::new(600.0, 400.0);
+        let pixels = NSSize::new(400.0, 200.0);
+        assert_eq!(image_size(pixels, 2.0, room), NSSize::new(200.0, 100.0));
+        assert_eq!(image_size(pixels, 0.0, room), pixels);
+        assert_eq!(
+            image_size(NSSize::new(1600.0, 1200.0), 2.0, room),
+            NSSize::new(534.0, 400.0)
+        );
+        assert_eq!(
+            image_size(NSSize::new(800.0, 2200.0), 2.0, room),
+            NSSize::new(400.0, 1100.0)
+        );
+    }
 }

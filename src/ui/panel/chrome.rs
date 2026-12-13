@@ -1,17 +1,20 @@
 use std::cell::Cell;
 
 use objc2::rc::Retained;
-use objc2::runtime::Sel;
-use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
+use objc2::runtime::{AnyObject, Sel};
+use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSBezelStyle, NSBezierPath, NSButton, NSCellImagePosition,
-    NSColor, NSFocusRingPlacement, NSFocusRingType, NSGraphicsContext, NSImage,
-    NSImageSymbolConfiguration, NSSearchField, NSSearchFieldCell, NSSetFocusRingStyle, NSView,
-    NSWorkspace,
+    NSColor, NSFocusRingPlacement, NSFocusRingType, NSFont, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSImageSymbolConfiguration,
+    NSSearchField, NSSearchFieldCell, NSSetFocusRingStyle, NSView, NSWorkspace,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSDictionary, NSMutableAttributedString, NSPoint, NSRange, NSRect,
+    NSSize, NSString,
+};
 
-use super::{as_any, frame, line_height, PanelDataSource};
+use super::{as_any, frame, line_height, style::Palette, PanelDataSource};
 
 #[derive(Default)]
 pub(super) struct SearchColumns {
@@ -80,6 +83,21 @@ impl SearchCell {
     pub(super) fn set_columns(&self, columns: SearchColumns) {
         self.ivars().set((columns.icon_center, columns.text_start));
     }
+
+    pub(super) fn set_icon_scale(&self, scale: f64) {
+        let config =
+            NSImageSymbolConfiguration::configurationWithPointSize_weight(16.0 * scale, unsafe {
+                objc2_app_kit::NSFontWeightRegular
+            });
+        if let Some(button) = self.searchButtonCell() {
+            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                ns_string!("magnifyingglass"),
+                None,
+            )
+            .and_then(|image| image.imageWithSymbolConfiguration(&config));
+            button.setImage(image.as_deref());
+        }
+    }
 }
 
 pub(super) struct HeaderIvars {
@@ -96,7 +114,6 @@ define_class!(
     impl SearchHeader {
         #[unsafe(method(drawRect:))]
         fn draw_header(&self, _dirty: NSRect) {
-            let bounds = self.bounds();
             let focused = self.window().is_some_and(|window| {
                 window.isKeyWindow() && search_has_focus(&self.ivars().search)
             });
@@ -104,14 +121,6 @@ define_class!(
                 NSWorkspace::sharedWorkspace().accessibilityDisplayShouldIncreaseContrast();
             let full_keyboard = NSApplication::sharedApplication(self.mtm())
                 .isFullKeyboardAccessEnabled();
-            let stroke = if focused { 1.5 } else { 0.5 };
-            let color = if focused {
-                NSColor::controlAccentColor()
-            } else {
-                NSColor::separatorColor()
-            };
-            color.setFill();
-            NSBezierPath::fillRect(frame(0.0, 0.0, bounds.size.width, stroke));
             if focused && (contrast || full_keyboard) {
                 let field = self.ivars().search.frame();
                 let scale = self.ivars().scale.get();
@@ -177,15 +186,56 @@ pub(super) fn button(
     button
 }
 
-pub(super) fn filter_symbol(button: &NSButton, scale: f64, active: bool) {
+pub(super) fn styled_text(
+    text: &NSString,
+    font: &NSFont,
+    color: &NSColor,
+) -> Retained<NSMutableAttributedString> {
+    unsafe {
+        let attributes = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[NSFontAttributeName, NSForegroundColorAttributeName],
+            &[font, color],
+        );
+        NSMutableAttributedString::initWithString_attributes(
+            NSMutableAttributedString::alloc(),
+            text,
+            Some(&attributes),
+        )
+    }
+}
+
+pub(super) fn style_shortcut(button: &NSButton, font: &NSFont, colors: &Palette, primary: bool) {
+    let title = button.title();
+    let color = if primary {
+        &colors.text
+    } else {
+        &colors.secondary
+    };
+    let styled = styled_text(&title, font, color);
+    if let Some((key, _)) = title.to_string().split_once(' ') {
+        let range = NSRange::new(0, key.encode_utf16().count());
+        let medium = NSFont::systemFontOfSize(font.pointSize());
+        unsafe {
+            styled.addAttribute_value_range(NSFontAttributeName, as_any(&*medium), range);
+            styled.addAttribute_value_range(
+                NSForegroundColorAttributeName,
+                as_any(&*colors.text),
+                range,
+            );
+        }
+    }
+    button.setAttributedTitle(&styled);
+}
+
+pub(super) fn filter_symbol(button: &NSButton, scale: f64, active: bool, colors: &Palette) {
     let symbol = if active {
         ns_string!("line.3.horizontal.decrease.circle.fill")
     } else {
         ns_string!("line.3.horizontal.decrease")
     };
     let config =
-        NSImageSymbolConfiguration::configurationWithPointSize_weight(16.0 * scale, unsafe {
-            objc2_app_kit::NSFontWeightMedium
+        NSImageSymbolConfiguration::configurationWithPointSize_weight(15.0 * scale, unsafe {
+            objc2_app_kit::NSFontWeightRegular
         });
     let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         symbol,
@@ -193,13 +243,14 @@ pub(super) fn filter_symbol(button: &NSButton, scale: f64, active: bool) {
     )
     .and_then(|image| image.imageWithSymbolConfiguration(&config));
     button.setImage(image.as_deref());
+    button.setBordered(false);
     button.setImagePosition(NSCellImagePosition::ImageOnly);
     let tint = if active {
-        NSColor::controlAccentColor()
+        &colors.accent
     } else {
-        NSColor::secondaryLabelColor()
+        &colors.secondary
     };
-    button.setContentTintColor(Some(&tint));
+    button.setContentTintColor(Some(tint));
 }
 
 pub(super) fn centered(rect: NSRect, size: NSSize) -> NSRect {

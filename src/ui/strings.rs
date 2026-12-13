@@ -84,7 +84,10 @@ impl Strings {
     }
 
     pub fn search_failed(&self) -> &'static str {
-        self.t("搜索失败，请重试", "Search failed; try again")
+        self.t(
+            "搜索失败，按回车重试。",
+            "Search failed. Press Return to retry.",
+        )
     }
 
     pub fn clipboard_access_label(&self, access: ClipboardAccess) -> &'static str {
@@ -180,17 +183,23 @@ impl Strings {
     }
 
     pub fn locked(&self) -> &'static str {
-        self.t("屏幕已锁定，暂不记录", "Screen locked; not recording")
+        self.t(
+            "屏幕已锁定，暂不记录。",
+            "Recording paused while the screen is locked.",
+        )
     }
 
     pub fn session_inactive(&self) -> &'static str {
-        self.t("已切换到其他用户，暂不记录", "Another user; not recording")
+        self.t(
+            "已切换到其他用户，暂不记录。",
+            "Recording paused after switching users.",
+        )
     }
 
     pub fn secure_input(&self) -> &'static str {
         self.t(
-            "安全输入已开启，暂不记录",
-            "Secure input is on; not recording",
+            "安全输入已开启，暂不记录。",
+            "Recording paused during secure input.",
         )
     }
 
@@ -203,37 +212,49 @@ impl Strings {
     }
 
     pub fn paste_copied(&self) -> &'static str {
-        self.t("已复制；请按 ⌘V 手动粘贴。", "Copied; press ⌘V to paste.")
+        self.t("已复制，请按 ⌘V 手动粘贴。", "Copied. Press ⌘V to paste.")
     }
 
     pub fn paste_no_text(&self) -> &'static str {
-        self.t("无纯文本；按 Return 粘贴。", "No plain text; press Return.")
+        self.t(
+            "没有纯文本，请按 ↩ 粘贴。",
+            "No plain text. Press ↩ to paste.",
+        )
     }
 
     pub fn paste_target_changed(&self) -> &'static str {
-        self.t("已取消：目标应用已变化。", "Cancelled: target app changed.")
+        self.t(
+            "已取消，目标应用已变化。",
+            "Canceled because the target app changed.",
+        )
     }
 
     pub fn paste_target_exited(&self) -> &'static str {
-        self.t("已取消：目标应用已退出。", "Cancelled: target app quit.")
+        self.t(
+            "已取消，目标应用已退出。",
+            "Canceled because the target app quit.",
+        )
     }
 
     pub fn paste_clipboard_changed(&self) -> &'static str {
         self.t(
-            "已取消：剪贴板内容已变化。",
-            "Cancelled: clipboard changed.",
+            "已取消，剪贴板内容已变化。",
+            "Canceled because the clipboard changed.",
         )
     }
 
     pub fn paste_modifiers_held(&self) -> &'static str {
         self.t(
-            "按键仍未松开，已取消；请重试。",
-            "Keys held; cancelled. Try again.",
+            "按键仍未松开，已取消。请重试。",
+            "Canceled. Release the keys and try again.",
         )
     }
 
     pub fn paste_stale(&self) -> &'static str {
-        self.t("已取消：记录或历史已变化。", "Cancelled: history changed.")
+        self.t(
+            "已取消，记录或历史已变化。",
+            "Canceled because history changed.",
+        )
     }
 
     pub fn paste_failed(&self) -> &'static str {
@@ -252,7 +273,7 @@ impl Strings {
     }
 
     pub fn deleted(&self) -> &'static str {
-        self.t("已删除该项", "Entry deleted")
+        self.t("已删除这条记录", "Entry deleted")
     }
 
     pub fn clear_title(&self) -> &'static str {
@@ -281,7 +302,7 @@ impl Strings {
     pub fn settings_invalid_numbers(&self) -> String {
         if self.zh {
             format!(
-                "条数需为 {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}，天数需为 {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}。"
+                "请保留 {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES} 条记录，保留期限为 {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS} 天。"
             )
         } else {
             format!(
@@ -414,11 +435,11 @@ impl Strings {
     }
 
     pub fn ocr_copy(&self) -> &'static str {
-        self.t("复制", "Copy")
+        self.t("复制 ⌘⇧↩", "Copy ⌘⇧↩")
     }
 
     pub fn ocr_paste(&self) -> &'static str {
-        self.t("粘贴", "Paste")
+        self.t("粘贴 ⌘↩", "Paste ⌘↩")
     }
 
     pub fn ocr_close(&self) -> &'static str {
@@ -484,7 +505,7 @@ impl Strings {
     }
 
     pub fn login_title(&self) -> &'static str {
-        self.t("开机启动", "Launch at Login")
+        self.t("登录时启动", "Launch at Login")
     }
 
     pub fn login_open_settings(&self) -> &'static str {
@@ -493,7 +514,7 @@ impl Strings {
 
     pub fn login_error(&self, _detail: &str) -> String {
         self.t(
-            "无法更改开机启动；请在系统设置的登录项中更改。",
+            "无法更改登录时启动；请在系统设置的登录项中更改。",
             "Couldn't change launch at login; change it in System Settings > Login Items.",
         )
         .to_owned()

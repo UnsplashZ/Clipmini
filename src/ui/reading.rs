@@ -1,11 +1,14 @@
 //! A flipped document view with a sparse, progressively measured page index.
-//! Only visible pages become native strings on the main thread. In particular,
-//! neither a single enormous paragraph nor a wide TSV row is a layout unit.
+//! Main-thread layout advances in short batches and caches visible pages.
+//! Even a single enormous paragraph or wide TSV row is split into pages.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::rc::{autoreleasepool, Retained, Weak};
@@ -34,10 +37,12 @@ pub(super) struct ReadingView {
 }
 
 const PAGE_BYTES: usize = 2048;
+const CACHE_PAGES: usize = 12;
+const MEASURE_BUDGET: Duration = Duration::from_millis(6);
 const UNCONSTRAINED: f64 = 1_000_000.0;
 type Attributes = NSDictionary<NSAttributedStringKey, AnyObject>;
 
-fn attributes(table: bool, scale: f64) -> Retained<Attributes> {
+fn attributes(_mtm: MainThreadMarker, table: bool, scale: f64) -> Retained<Attributes> {
     let font = if table {
         NSFont::monospacedSystemFontOfSize_weight(14.0 * scale, 0.0)
     } else {
@@ -117,6 +122,7 @@ struct Page {
 #[derive(Default)]
 struct Index {
     pages: Vec<Page>,
+    next_x: f64,
     width: f64,
     height: f64,
 }
@@ -170,10 +176,11 @@ struct PageLayout {
     storage: Retained<NSTextStorage>,
     manager: Retained<NSLayoutManager>,
     container: Retained<NSTextContainer>,
+    highlights: Cell<[Option<NSRange>; 2]>,
 }
 
 impl PageLayout {
-    fn new(width: f64) -> Self {
+    fn new(_mtm: MainThreadMarker, width: f64) -> Self {
         let storage = NSTextStorage::new();
         let manager = NSLayoutManager::new();
         manager.setBackgroundLayoutEnabled(false);
@@ -188,6 +195,7 @@ impl PageLayout {
             storage,
             manager,
             container,
+            highlights: Cell::new([None; 2]),
         }
     }
 
@@ -204,30 +212,65 @@ impl PageLayout {
         self.manager.ensureLayoutForTextContainer(&self.container);
     }
 
-    fn highlight(
+    fn update_highlights(
         &self,
         text: &str,
         page: &Page,
-        range: &Range<usize>,
-        background: &NSColor,
-        foreground: &NSColor,
+        found: Option<&Range<usize>>,
+        selected: &Range<usize>,
     ) {
-        let start = range.start.max(page.bytes.start);
-        let end = range.end.min(page.bytes.end);
-        if start < end {
-            let range = utf16_range(text, start - page.bytes.start..end - page.bytes.start);
+        let local_range = |range: &Range<usize>| {
+            let start = range.start.max(page.bytes.start);
+            let end = range.end.min(page.bytes.end);
+            (start < end)
+                .then(|| utf16_range(text, start - page.bytes.start..end - page.bytes.start))
+        };
+        let ranges = [found.and_then(local_range), local_range(selected)];
+        let previous = self.highlights.replace(ranges);
+        if previous == ranges {
+            return;
+        }
+        // Temporary colors can be changed without invalidating the page's glyph layout.
+        for range in previous.into_iter().flatten() {
             unsafe {
-                self.manager.addTemporaryAttribute_value_forCharacterRange(
+                self.manager.removeTemporaryAttribute_forCharacterRange(
                     NSBackgroundColorAttributeName,
-                    background,
                     range,
                 );
-                self.manager.addTemporaryAttribute_value_forCharacterRange(
+                self.manager.removeTemporaryAttribute_forCharacterRange(
                     NSForegroundColorAttributeName,
-                    foreground,
                     range,
                 );
             }
+        }
+        if let Some(range) = ranges[0] {
+            self.highlight(
+                range,
+                &NSColor::findHighlightColor(),
+                &NSColor::blackColor(),
+            );
+        }
+        if let Some(range) = ranges[1] {
+            self.highlight(
+                range,
+                &NSColor::selectedTextBackgroundColor(),
+                &NSColor::selectedTextColor(),
+            );
+        }
+    }
+
+    fn highlight(&self, range: NSRange, background: &NSColor, foreground: &NSColor) {
+        unsafe {
+            self.manager.addTemporaryAttribute_value_forCharacterRange(
+                NSBackgroundColorAttributeName,
+                background,
+                range,
+            );
+            self.manager.addTemporaryAttribute_value_forCharacterRange(
+                NSForegroundColorAttributeName,
+                foreground,
+                range,
+            );
         }
     }
 }
@@ -250,65 +293,79 @@ fn byte_at_utf16(text: &str, index: usize) -> usize {
     text.len()
 }
 
-fn measure(text: &str, index: &Arc<Mutex<Index>>, table: bool, scale: f64, width: f64) {
-    let attrs = attributes(table, scale);
-    let layout = PageLayout::new(width);
-    let mut start = 0;
-    let mut x = 0.0;
-    let mut y = 0.0;
-    while start < text.len() && Arc::strong_count(index) > 1 {
-        let (chunk, body_len, size) = autoreleasepool(|_| {
-            let chunk = page_prefix(&text[start..], x > 0.0, table);
-            // The next page already starts on a new line. AppKit would count
-            // the separator as an additional empty line on this page as well.
-            let body = if start + chunk.len() < text.len() {
-                chunk
-                    .strip_suffix("\r\n")
-                    .or_else(|| chunk.strip_suffix(['\r', '\n']))
-                    .unwrap_or(chunk)
+impl Index {
+    fn measure_batch(
+        &mut self,
+        text: &str,
+        table: bool,
+        layout: &PageLayout,
+        attrs: &Attributes,
+    ) -> bool {
+        let deadline = Instant::now() + MEASURE_BUDGET;
+        let mut start = self.pages.last().map_or(0, |page| page.next);
+        while start < text.len() {
+            let x = self.next_x;
+            let y = if x > 0.0 {
+                self.pages.last().unwrap().y
             } else {
-                chunk
+                self.height
             };
-            layout.set_text(body, &attrs);
-            let size = layout
-                .manager
-                .usedRectForTextContainer(&layout.container)
-                .size;
-            let size = NSSize::new(
-                size.width,
-                size.height
-                    .max(layout.manager.extraLineFragmentRect().max().y),
-            );
-            (chunk, body.len(), size)
-        });
-        let end = start + chunk.len();
-        let page = Page {
-            bytes: start..start + body_len,
-            next: end,
-            x,
-            y,
-            width: size.width.ceil().max(1.0),
-            height: size.height.ceil().max(1.0),
-        };
-        let mut idx = index.lock().unwrap();
-        idx.height = idx.height.max(y + page.height);
-        idx.width = idx.width.max(x + page.width);
-        if table && !chunk.ends_with(['\r', '\n']) {
-            x += page.width;
-        } else {
-            x = 0.0;
-            y = idx.height;
+            let (chunk, body_len, size) = autoreleasepool(|_| {
+                let chunk = page_prefix(&text[start..], x > 0.0, table);
+                // The next page already starts on a new line. AppKit would count
+                // the separator as an additional empty line on this page as well.
+                let body = if start + chunk.len() < text.len() {
+                    chunk
+                        .strip_suffix("\r\n")
+                        .or_else(|| chunk.strip_suffix(['\r', '\n']))
+                        .unwrap_or(chunk)
+                } else {
+                    chunk
+                };
+                layout.set_text(body, attrs);
+                let size = layout
+                    .manager
+                    .usedRectForTextContainer(&layout.container)
+                    .size;
+                let size = NSSize::new(
+                    size.width,
+                    size.height
+                        .max(layout.manager.extraLineFragmentRect().max().y),
+                );
+                (chunk, body.len(), size)
+            });
+            let end = start + chunk.len();
+            let page = Page {
+                bytes: start..start + body_len,
+                next: end,
+                x,
+                y,
+                width: size.width.ceil().max(1.0),
+                height: size.height.ceil().max(1.0),
+            };
+            self.height = self.height.max(y + page.height);
+            self.width = self.width.max(x + page.width);
+            self.next_x = if table && !chunk.ends_with(['\r', '\n']) {
+                x + page.width
+            } else {
+                0.0
+            };
+            self.pages.push(page);
+            start = end;
+            if Instant::now() >= deadline {
+                break;
+            }
         }
-        idx.pages.push(page);
-        start = end;
+        start == text.len()
     }
 }
 
 struct DocumentIvars {
     text: Arc<String>,
-    index: Arc<Mutex<Index>>,
+    index: RefCell<Index>,
     attrs: Retained<Attributes>,
-    layout: PageLayout,
+    width: f64,
+    layouts: RefCell<VecDeque<(usize, Rc<PageLayout>)>>,
     inset: f64,
     anchor: Cell<Option<usize>>,
     selection: RefCell<Range<usize>>,
@@ -361,7 +418,7 @@ define_class!(
             let mut rect = self.visibleRect();
             rect.origin.x -= doc.inset;
             rect.origin.y -= doc.inset;
-            let pages = doc.index.lock().unwrap().visible(rect);
+            let pages = doc.index.borrow().visible(rect);
             let found = doc.found.borrow();
             let selected = doc.selection.borrow();
             for page in pages {
@@ -370,25 +427,41 @@ define_class!(
                 if text.is_empty() {
                     continue;
                 }
-                doc.layout.set_text(text, &doc.attrs);
-                if let Some(found) = found.as_ref() {
-                    doc.layout.highlight(text, &page, found, &NSColor::findHighlightColor(), &NSColor::blackColor());
-                }
-                doc.layout.highlight(text, &page, &selected, &NSColor::selectedTextBackgroundColor(), &NSColor::selectedTextColor());
-                let glyphs = doc.layout.manager.glyphRangeForTextContainer(&doc.layout.container);
-                doc.layout.manager.drawBackgroundForGlyphRange_atPoint(glyphs, origin);
-                doc.layout.manager.drawGlyphsForGlyphRange_atPoint(glyphs, origin);
+                let layout = self.layout_for(&page);
+                layout.update_highlights(text, &page, found.as_ref(), &selected);
+                let glyphs = layout.manager.glyphRangeForTextContainer(&layout.container);
+                layout.manager.drawBackgroundForGlyphRange_atPoint(glyphs, origin);
+                layout.manager.drawGlyphsForGlyphRange_atPoint(glyphs, origin);
             }
         }
     }
 );
 
 impl ClipReadingDocument {
+    fn layout_for(&self, page: &Page) -> Rc<PageLayout> {
+        let doc = self.ivars();
+        // Text, font and container width are immutable for the document's lifetime.
+        let key = page.bytes.start;
+        let mut cache = doc.layouts.borrow_mut();
+        let layout = if let Some(index) = cache.iter().position(|(start, _)| *start == key) {
+            cache.remove(index).unwrap().1
+        } else {
+            let layout = Rc::new(PageLayout::new(self.mtm(), doc.width));
+            layout.set_text(&doc.text[page.bytes.clone()], &doc.attrs);
+            if cache.len() == CACHE_PAGES {
+                cache.pop_back();
+            }
+            layout
+        };
+        cache.push_front((key, Rc::clone(&layout)));
+        layout
+    }
+
     fn byte_at_point(&self, event: &NSEvent) -> Option<usize> {
         let doc = self.ivars();
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
         let point = NSPoint::new(point.x - doc.inset, point.y - doc.inset);
-        let page = doc.index.lock().unwrap().at_point(point)?.clone();
+        let page = doc.index.borrow().at_point(point)?.clone();
         if point.y < 0.0 {
             return Some(0);
         }
@@ -396,21 +469,21 @@ impl ClipReadingDocument {
             return Some(page.next);
         }
         let text = &doc.text[page.bytes.clone()];
-        doc.layout.set_text(text, &doc.attrs);
+        let layout = self.layout_for(&page);
         let local = NSPoint::new(point.x - page.x, point.y - page.y);
         let mut fraction = 0.0;
         let index = unsafe {
-            doc.layout
+            layout
                 .manager
                 .characterIndexForPoint_inTextContainer_fractionOfDistanceBetweenInsertionPoints(
                     local,
-                    &doc.layout.container,
+                    &layout.container,
                     &mut fraction,
                 )
         };
         let mut offset = byte_at_utf16(text, index);
         if fraction >= 0.5 && offset < text.len() && !text[offset..].starts_with(['\r', '\n']) {
-            let string = doc.layout.storage.string();
+            let string = layout.storage.string();
             let cluster = string.rangeOfComposedCharacterSequenceAtIndex(index);
             offset = byte_at_utf16(text, cluster.location + cluster.length);
         }
@@ -431,7 +504,7 @@ impl ClipReadingDocument {
         let Some(offset) = doc.reveal.get() else {
             return;
         };
-        let Some(page) = doc.index.lock().unwrap().at_byte(offset).cloned() else {
+        let Some(page) = doc.index.borrow().at_byte(offset).cloned() else {
             return;
         };
         let text = &doc.text[page.bytes.clone()];
@@ -449,18 +522,17 @@ impl ClipReadingDocument {
                     .map(|(offset, ch)| (page.bytes.start + offset, ch))
             });
         if let Some((offset, ch)) = target {
-            doc.layout.set_text(text, &doc.attrs);
+            let layout = self.layout_for(&page);
             let bytes = offset - page.bytes.start;
             let chars = utf16_range(text, bytes..bytes + ch.len_utf8());
             let glyphs = unsafe {
-                doc.layout
+                layout
                     .manager
                     .glyphRangeForCharacterRange_actualCharacterRange(chars, std::ptr::null_mut())
             };
-            let glyph = doc
-                .layout
+            let glyph = layout
                 .manager
-                .boundingRectForGlyphRange_inTextContainer(glyphs, &doc.layout.container);
+                .boundingRectForGlyphRange_inTextContainer(glyphs, &layout.container);
             rect.origin.x += glyph.origin.x;
             rect.origin.y += glyph.origin.y;
             rect.size = NSSize::new(glyph.size.width.max(1.0), glyph.size.height.max(1.0));
@@ -493,12 +565,12 @@ impl ReadingView {
         } else {
             (viewport.width - 2.0 * inset).max(1.0)
         };
-        let index = Arc::new(Mutex::new(Index::default()));
         let this = ClipReadingDocument::alloc(mtm).set_ivars(DocumentIvars {
-            text: text.clone(),
-            index: index.clone(),
-            attrs: attributes(table, scale),
-            layout: PageLayout::new(width),
+            text,
+            index: RefCell::new(Index::default()),
+            attrs: attributes(mtm, table, scale),
+            width,
+            layouts: RefCell::new(VecDeque::new()),
             inset,
             anchor: Cell::new(None),
             selection: RefCell::new(0..0),
@@ -511,11 +583,7 @@ impl ReadingView {
             unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setDocumentView(Some(&document));
 
-        // Just two index owners. Closing the view cancels measurement at the
-        // next page; worker exit stops the timer after one final size update.
-        std::thread::spawn(move || {
-            autoreleasepool(|_| measure(&text, &index, table, scale, width));
-        });
+        let measurement = PageLayout::new(mtm, width);
         let weak = Weak::new(&*document);
         let update = RcBlock::new(move |timer: NonNull<NSTimer>| {
             // SAFETY: the main run loop passes its live timer to this block.
@@ -524,11 +592,20 @@ impl ReadingView {
                 timer.invalidate();
                 return;
             };
-            let index = &document.ivars().index;
-            if Arc::strong_count(index) == 1 {
+            let doc = document.ivars();
+            let mut idx = doc.index.borrow_mut();
+            let first_new = idx.pages.len();
+            if idx.measure_batch(&doc.text, table, &measurement, &doc.attrs) {
                 timer.invalidate();
             }
-            let idx = index.lock().unwrap();
+            let mut visible = document.visibleRect();
+            visible.origin.x -= inset;
+            visible.origin.y -= inset;
+            let needs_display = idx.pages[first_new..].iter().any(|page| {
+                page.y < visible.max().y
+                    && page.x < visible.max().x
+                    && page.x + page.width > visible.origin.x
+            });
             let mut size = viewport;
             if table {
                 size.width = size.width.max(idx.width + 2.0 * inset);
@@ -540,20 +617,16 @@ impl ReadingView {
                 document.setFrameSize(size);
             }
             document.reveal_match();
-            // Do not re-typeset the first screen on every timer tick while
-            // the background thread measures the rest of a large document.
-            let visible = document.visibleRect();
-            if visible.origin.y + visible.size.height >= old.height - inset
-                || (table && visible.origin.x + visible.size.width >= old.width - inset)
-            {
-                document.setNeedsDisplayInRect(visible);
+            if needs_display {
+                document.setNeedsDisplayInRect(document.visibleRect());
             }
         });
         // SAFETY: only the main run loop invokes this block, which has a
         // zeroing weak reference and never retains the document or its text.
         unsafe {
-            let timer = NSTimer::timerWithTimeInterval_repeats_block(1.0 / 30.0, true, &update);
+            let timer = NSTimer::timerWithTimeInterval_repeats_block(1.0 / 60.0, true, &update);
             NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+            timer.fire();
         }
         Self { view, document }
     }

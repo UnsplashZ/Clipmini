@@ -3,15 +3,19 @@
 //! paste request; it never becomes a history entry.
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{define_class, msg_send, MainThreadOnly};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSButton,
-    NSColor, NSControlSize, NSFont, NSGlassEffectView, NSGlassEffectViewStyle, NSLineBreakMode,
-    NSPanel, NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSTextField, NSTextView,
-    NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSColor, NSControlSize, NSEventModifierFlags, NSFont, NSGlassEffectView,
+    NSGlassEffectViewStyle, NSLineBreakMode, NSPanel, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSScrollView, NSTextDelegate, NSTextField, NSTextView,
+    NSTextViewDelegate, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
+    NSSize, NSString,
+};
 
 use crate::config::{
     FOOTER_HEIGHT, OCR_HEIGHT, OCR_SIDE_MARGIN, OCR_VERTICAL_MARGIN, OCR_WIDTH,
@@ -26,6 +30,12 @@ fn as_any<T: objc2::Message>(value: &T) -> &AnyObject {
 }
 
 pub struct OcrPanelIvars;
+
+struct OcrFields {
+    text: Retained<NSTextView>,
+    copy: Retained<NSButton>,
+    paste: Retained<NSButton>,
+}
 
 define_class!(
     // SAFETY: NSPanel has no subclassing requirements for this result panel.
@@ -47,10 +57,35 @@ define_class!(
     }
 );
 
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = OcrFields]
+    struct OcrEditor;
+
+    unsafe impl NSObjectProtocol for OcrEditor {}
+    unsafe impl NSTextViewDelegate for OcrEditor {}
+    unsafe impl NSTextDelegate for OcrEditor {
+        #[unsafe(method(textDidChange:))]
+        fn text_did_change(&self, _notification: &NSNotification) {
+            self.set_actions_enabled(self.ivars().text.string().length() > 0);
+        }
+    }
+);
+
+impl OcrEditor {
+    fn set_actions_enabled(&self, enabled: bool) {
+        self.ivars().copy.setEnabled(enabled);
+        self.ivars().paste.setEnabled(enabled);
+    }
+}
+
 impl OcrPanel {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(OCR_WIDTH, OCR_HEIGHT));
-        let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+        let style = NSWindowStyleMask::Borderless
+            | NSWindowStyleMask::Resizable
+            | NSWindowStyleMask::NonactivatingPanel;
         let this = Self::alloc(mtm).set_ivars(OcrPanelIvars);
         let window: Retained<Self> = unsafe {
             msg_send![
@@ -65,6 +100,8 @@ impl OcrPanel {
             window.setReleasedWhenClosed(false);
             window.setStyleMask(style);
         }
+        window.setMovableByWindowBackground(true);
+        window.setContentMinSize(NSSize::new(360.0, 260.0));
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setHasShadow(true);
@@ -88,9 +125,7 @@ pub struct OcrWindow {
     status_label: Retained<NSTextField>,
     progress: Retained<NSProgressIndicator>,
     scroll: Retained<NSScrollView>,
-    text_view: Retained<NSTextView>,
-    copy_button: Retained<NSButton>,
-    paste_button: Retained<NSButton>,
+    editor: Retained<OcrEditor>,
     close_button: Retained<NSButton>,
 }
 
@@ -162,7 +197,7 @@ impl OcrWindow {
         text_view.setVerticallyResizable(true);
         text_view.setHorizontallyResizable(false);
         text_view.setMinSize(NSSize::new(0.0, 0.0));
-        text_view.setMaxSize(NSSize::new(444.0, f64::MAX));
+        text_view.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
         text_view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         if let Some(container) = unsafe { text_view.textContainer() } {
             container.setWidthTracksTextView(true);
@@ -193,10 +228,6 @@ impl OcrWindow {
                 mtm,
             )
         };
-        copy_button.setFrame(NSRect::new(
-            NSPoint::new(OCR_WIDTH - 270.0, 20.0),
-            NSSize::new(84.0, 28.0),
-        ));
         copy_button.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
         copy_button.setAccessibilityHelp(Some(&NSString::from_str(strings.ocr_copy_help())));
 
@@ -208,10 +239,6 @@ impl OcrWindow {
                 mtm,
             )
         };
-        paste_button.setFrame(NSRect::new(
-            NSPoint::new(OCR_WIDTH - 180.0, 20.0),
-            NSSize::new(84.0, 28.0),
-        ));
         paste_button.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
         paste_button.setAccessibilityHelp(Some(&NSString::from_str(strings.ocr_paste_help())));
 
@@ -223,11 +250,30 @@ impl OcrWindow {
                 mtm,
             )
         };
-        close_button.setFrame(NSRect::new(
-            NSPoint::new(OCR_WIDTH - 88.0, 20.0),
-            NSSize::new(78.0, 28.0),
-        ));
         close_button.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
+
+        for label in [&title_label, &status_label] {
+            label.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewMinYMargin
+                    | NSAutoresizingMaskOptions::ViewWidthSizable,
+            );
+        }
+        progress.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMinYMargin,
+        );
+        scroll.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        for button in [&copy_button, &paste_button, &close_button] {
+            button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+        }
+        copy_button.setKeyEquivalent(ns_string!("\r"));
+        copy_button.setKeyEquivalentModifierMask(
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+        );
+        paste_button.setKeyEquivalent(ns_string!("\r"));
+        paste_button.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
 
         content.addSubview(&title_label);
         content.addSubview(&status_label);
@@ -239,6 +285,17 @@ impl OcrWindow {
 
         window.setAccessibilityLabel(Some(&NSString::from_str(strings.ocr_title())));
 
+        let editor = OcrEditor::alloc(mtm).set_ivars(OcrFields {
+            text: text_view,
+            copy: copy_button,
+            paste: paste_button,
+        });
+        let editor: Retained<OcrEditor> = unsafe { msg_send![super(editor), init] };
+        editor
+            .ivars()
+            .text
+            .setDelegate(Some(ProtocolObject::from_ref(&*editor)));
+        editor.set_actions_enabled(false);
         let window = Self {
             window,
             content,
@@ -246,23 +303,18 @@ impl OcrWindow {
             status_label,
             progress,
             scroll,
-            text_view,
-            copy_button,
-            paste_button,
+            editor,
             close_button,
         };
-        window.set_actions_enabled(false);
+        window.layout();
         window
     }
 
-    fn set_actions_enabled(&self, enabled: bool) {
-        self.copy_button.setEnabled(enabled);
-        self.paste_button.setEnabled(enabled);
-    }
-
     fn clear_text(&self) {
-        self.text_view.setString(ns_string!(""));
-        self.text_view.setEditable(false);
+        let text = &self.editor.ivars().text;
+        text.setString(ns_string!(""));
+        text.setEditable(false);
+        self.editor.set_actions_enabled(false);
     }
 
     fn start_progress(&self) {
@@ -279,7 +331,6 @@ impl OcrWindow {
     /// path that raises the result window and takes key focus.
     pub fn show_progress(&self, mtm: MainThreadMarker, strings: Strings) {
         self.clear_text();
-        self.set_actions_enabled(false);
         self.status_label
             .setStringValue(&NSString::from_str(strings.ocr_progress()));
         self.start_progress();
@@ -291,10 +342,11 @@ impl OcrWindow {
     /// result cannot steal focus from another app.
     pub fn present_result(&self, text: &str, strings: Strings) {
         self.stop_progress();
-        self.text_view.setString(&NSString::from_str(text));
-        self.text_view.setEditable(true);
-        self.text_view.setSelectable(true);
-        self.set_actions_enabled(!text.is_empty());
+        let view = &self.editor.ivars().text;
+        view.setString(&NSString::from_str(text));
+        view.setEditable(true);
+        view.setSelectable(true);
+        self.editor.set_actions_enabled(!text.is_empty());
         self.status_label
             .setStringValue(&NSString::from_str(strings.ocr_done()));
     }
@@ -302,7 +354,6 @@ impl OcrWindow {
     pub fn present_empty(&self, strings: Strings) {
         self.stop_progress();
         self.clear_text();
-        self.set_actions_enabled(false);
         self.status_label
             .setStringValue(&NSString::from_str(strings.ocr_empty()));
     }
@@ -310,25 +361,23 @@ impl OcrWindow {
     pub fn present_error(&self, message: &str) {
         self.stop_progress();
         self.clear_text();
-        self.set_actions_enabled(false);
         self.status_label
             .setStringValue(&NSString::from_str(message));
     }
 
     pub fn text(&self) -> String {
-        self.text_view.string().to_string()
+        self.editor.ivars().text.string().to_string()
     }
 
     pub fn hide_and_clear(&self) {
         self.stop_progress();
         self.window.orderOut(None);
         self.clear_text();
-        self.set_actions_enabled(false);
     }
 
     /// Centers the window over the target screen's visible frame.
     pub fn place(&self, visible: NSRect) {
-        let width = OCR_WIDTH.min((visible.size.width - OCR_SIDE_MARGIN * 2.0).max(320.0));
+        let width = OCR_WIDTH.min((visible.size.width - OCR_SIDE_MARGIN * 2.0).max(360.0));
         let height = OCR_HEIGHT.min((visible.size.height - OCR_VERTICAL_MARGIN - 32.0).max(260.0));
         let x = visible.origin.x + (visible.size.width - width) / 2.0;
         let y = (visible.origin.y + visible.size.height - OCR_VERTICAL_MARGIN - height)
@@ -365,26 +414,25 @@ impl OcrWindow {
                 (height - 68.0 - footer - 6.0).max(60.0),
             ),
         ));
-        let button_width = 84.0;
-        let close_width = 78.0;
+        let button_width = 112.0;
+        let close_width = 72.0;
         self.close_button.setFrame(NSRect::new(
             NSPoint::new(width - horizontal - close_width, 20.0),
             NSSize::new(close_width, 28.0),
         ));
-        self.paste_button.setFrame(NSRect::new(
+        self.editor.ivars().paste.setFrame(NSRect::new(
             NSPoint::new(width - horizontal - close_width - 10.0 - button_width, 20.0),
             NSSize::new(button_width, 28.0),
         ));
-        self.copy_button.setFrame(NSRect::new(
+        self.editor.ivars().copy.setFrame(NSRect::new(
             NSPoint::new(
                 width - horizontal - close_width - 20.0 - button_width * 2.0,
                 20.0,
             ),
             NSSize::new(button_width, 28.0),
         ));
-        let text_width = (width - 32.0).max(120.0);
-        self.text_view.setMaxSize(NSSize::new(text_width, f64::MAX));
-        self.text_view.setFrame(NSRect::new(
+        let text_width = self.scroll.contentSize().width;
+        self.editor.ivars().text.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(text_width, self.scroll.contentSize().height),
         ));

@@ -10,11 +10,53 @@ pub(super) struct Sequence {
     target: TargetSnapshot,
     expected_count: i64,
     sending: Option<u64>,
+    copied_current: bool,
     last_window_check: Instant,
 }
 
+fn item_snippet(row: &EntrySummary) -> String {
+    if row.mode == clipmini::SaveMode::TableText {
+        if let Some(table) = crate::table::Table::parse(&row.summary) {
+            let cells = (0..table.cols().min(3))
+                .map(|col| table.cell(&row.summary, 0, col))
+                .collect::<Vec<_>>();
+            return snippet(&cells.join(" · "));
+        }
+    }
+    snippet(&row.summary)
+}
+
+fn snippet(summary: &str) -> String {
+    let single_line = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    match single_line.char_indices().nth(36) {
+        Some((end, _)) => format!("{}…", &single_line[..end]),
+        None => single_line,
+    }
+}
+
 impl Sequence {
+    fn copied(&mut self, count: i64) {
+        self.expected_count = count;
+        self.copied_current = true;
+    }
+
+    fn can_copy_next(&self) -> bool {
+        self.copied_current && self.item + 1 < self.ids.len()
+    }
+
+    fn prepare_send(&mut self, next: bool) -> Option<(i64, bool)> {
+        if self.sending.is_some() || (next && !self.can_copy_next()) {
+            return None;
+        }
+        let force_copy = self.copied_current;
+        if next {
+            self.advance(true);
+        }
+        Some((self.ids[self.item], force_copy))
+    }
+
     fn advance(&mut self, forward: bool) -> bool {
+        self.copied_current = false;
         if forward {
             self.item += 1;
         } else {
@@ -55,9 +97,11 @@ impl App {
             target,
             expected_count,
             sending: None,
+            copied_current: false,
             last_window_check: Instant::now(),
         }));
-        self.send_sequence_step(true);
+        self.refresh_pause_menu();
+        self.send_sequence_step(true, false);
     }
 
     fn validate_sequence_inputs(&self, expected_count: i64) -> Result<(), PasteOutcome> {
@@ -83,7 +127,8 @@ impl App {
         };
         if let Some(task) = sequence.sending {
             if task != self.runtime.paste_serial.load(Ordering::SeqCst) {
-                slot.take();
+                drop(slot);
+                self.stop_sequence();
             }
             return;
         }
@@ -102,8 +147,8 @@ impl App {
         if !invalid {
             return;
         }
-        slot.take();
         drop(slot);
+        self.stop_sequence();
         self.show_toast(
             self.ui
                 .strings
@@ -124,14 +169,44 @@ impl App {
             return true;
         }
         let strings = self.ui.strings;
-        let label = format!(
-            "{}  {} / {}",
-            strings.t("粘贴当前项", "Paste current item"),
-            sequence.item + 1,
-            sequence.ids.len()
-        );
+        let label = |action: &str, item: usize| {
+            let mut label = format!("{action}  {} / {}", item + 1, sequence.ids.len());
+            if let Some(row) = self
+                .fixed_history
+                .borrow()
+                .iter()
+                .find(|row| row.id == sequence.ids[item])
+            {
+                let preview = item_snippet(row);
+                label.push_str(" — ");
+                if preview.is_empty() {
+                    label.push_str(&strings.mode_label(row.mode, row.kind));
+                } else {
+                    label.push_str(&preview);
+                }
+            }
+            label
+        };
         let mut menu = Menu::new(self);
-        menu.add(&label, Command::Next, true, false);
+        if sequence.can_copy_next() {
+            menu.add(
+                &label(strings.t("复制下一项", "Copy next item"), sequence.item + 1),
+                Command::CopyNext,
+                true,
+                false,
+            );
+        }
+        let current = if sequence.copied_current {
+            strings.t("再次复制当前项", "Copy current item again")
+        } else {
+            strings.t("粘贴当前项", "Paste current item")
+        };
+        menu.add(
+            &label(current, sequence.item),
+            Command::Current,
+            true,
+            false,
+        );
         menu.add(
             strings.t("返回上一项", "Previous item"),
             Command::Back,
@@ -156,35 +231,40 @@ impl App {
         true
     }
 
-    pub(super) fn send_sequence_item(&self) {
-        self.send_sequence_step(false);
+    pub(super) fn send_sequence_item(&self, next: bool) {
+        self.send_sequence_step(false, next);
     }
 
-    fn send_sequence_step(&self, from_panel: bool) {
-        let slot = self.sequence.borrow();
-        let Some(sequence) = slot.as_ref().filter(|sequence| sequence.sending.is_none()) else {
+    fn send_sequence_step(&self, from_panel: bool, next: bool) {
+        let mut slot = self.sequence.borrow_mut();
+        let Some(sequence) = slot.as_mut() else {
+            return;
+        };
+        let Some((id, force_copy)) = sequence.prepare_send(next) else {
             return;
         };
         let count = sequence.expected_count;
+        let target = sequence.target.clone();
+        drop(slot);
         let ready = self.validate_sequence_inputs(count).and_then(|()| {
             if from_panel {
                 Ok(())
             } else {
-                paste::validate_sequence_target(&sequence.target)
+                paste::validate_sequence_target(&target)
             }
         });
         if let Err(outcome) = ready {
-            drop(slot);
             self.stop_sequence();
             self.handle_paste_outcome(outcome);
             return;
         }
-        let id = sequence.ids[sequence.item];
-        let target = sequence.target.clone();
-        drop(slot);
-        let Some(serial) =
-            self.dispatch_paste(PasteSource::Sequence(id), false, false, Some(target), count)
-        else {
+        let Some(serial) = self.dispatch_paste(
+            PasteSource::Sequence(id),
+            false,
+            force_copy,
+            Some(target),
+            count,
+        ) else {
             self.stop_sequence();
             return;
         };
@@ -209,9 +289,10 @@ impl App {
                 drop(slot);
                 self.advance_sequence(true);
             }
-            PasteOutcome::CopiedForManualPaste(count) => sequence.expected_count = count,
+            PasteOutcome::CopiedForManualPaste(count) => sequence.copied(count),
             _ => {
-                slot.take();
+                drop(slot);
+                self.stop_sequence();
             }
         }
     }
@@ -228,8 +309,8 @@ impl App {
         };
         let strings = self.ui.strings;
         if !sequence.advance(forward) {
-            slot.take();
             drop(slot);
+            self.stop_sequence();
             self.show_toast(strings.t("逐项粘贴已结束", "End of sequence"));
             return;
         }
@@ -244,8 +325,11 @@ impl App {
     }
 
     pub(super) fn stop_sequence(&self) {
-        let sending = self.sequence.take().and_then(|sequence| sequence.sending);
-        if sending == Some(self.runtime.paste_serial.load(Ordering::SeqCst)) {
+        let Some(sequence) = self.sequence.take() else {
+            return;
+        };
+        self.refresh_pause_menu();
+        if sequence.sending == Some(self.runtime.paste_serial.load(Ordering::SeqCst)) {
             self.runtime.cancel_paste_tasks();
         }
     }
@@ -254,9 +338,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn sequential_paste_preserves_selection_order() {
-        let mut sequence = Sequence {
+    fn fixture() -> Sequence {
+        Sequence {
             ids: vec![8, 2, 6],
             item: 0,
             target: TargetSnapshot {
@@ -268,8 +351,44 @@ mod tests {
             },
             expected_count: 7,
             sending: None,
+            copied_current: false,
             last_window_check: Instant::now(),
-        };
+        }
+    }
+
+    #[test]
+    fn manual_copy_advances_once_and_recopies_without_skipping() {
+        let mut sequence = fixture();
+        assert_eq!(sequence.prepare_send(false), Some((8, false)));
+        assert_eq!(sequence.prepare_send(true), None);
+        sequence.copied(8);
+        assert_eq!(sequence.prepare_send(false), Some((8, true)));
+        sequence.copied(9);
+        assert_eq!(sequence.item, 0);
+        assert_eq!(sequence.expected_count, 9);
+        assert_eq!(sequence.prepare_send(true), Some((2, true)));
+        assert_eq!(sequence.prepare_send(true), None);
+        sequence.copied(10);
+        sequence.sending = Some(4);
+        assert_eq!(sequence.prepare_send(true), None);
+        sequence.sending = None;
+        assert_eq!(sequence.prepare_send(true), Some((6, true)));
+        sequence.copied(11);
+        assert_eq!(sequence.prepare_send(true), None);
+        assert_eq!(sequence.prepare_send(false), Some((6, true)));
+        assert!(sequence.advance(false));
+        assert!(!sequence.copied_current);
+    }
+
+    #[test]
+    fn popup_snippet_is_single_line_and_bounded() {
+        assert_eq!(snippet("  甲\t乙\r\n c "), "甲 乙 c");
+        assert_eq!(snippet(&"界".repeat(37)), format!("{}…", "界".repeat(36)));
+    }
+
+    #[test]
+    fn sequential_paste_preserves_selection_order() {
+        let mut sequence = fixture();
         assert!(sequence.advance(true));
         assert_eq!(sequence.ids[sequence.item], 2);
         assert!(sequence.advance(false));

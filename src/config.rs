@@ -233,6 +233,14 @@ pub enum PreviewBody {
 }
 
 #[derive(Clone, Debug)]
+pub struct SizedImage<T> {
+    pub image: T,
+    pub pixels: (usize, usize),
+}
+
+pub type Thumbnail = SizedImage<objc2::rc::Retained<objc2_app_kit::NSImage>>;
+
+#[derive(Clone, Debug)]
 pub enum HistoryAction {
     Clear,
     Delete(i64),
@@ -282,7 +290,7 @@ pub enum UiEvent {
     ThumbnailReady {
         id: i64,
         generation: u64,
-        png: Option<Vec<u8>>,
+        png: Option<SizedImage<Vec<u8>>>,
     },
     OcrFinished {
         id: i64,
@@ -315,7 +323,7 @@ pub struct RowModel {
     pub mode_label: String,
     pub time_label: String,
     pub digit: Option<u32>,
-    pub thumbnail: Option<objc2::rc::Retained<objc2_app_kit::NSImage>>,
+    pub thumbnail: Option<Thumbnail>,
 }
 
 impl RowModel {

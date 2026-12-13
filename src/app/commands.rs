@@ -13,7 +13,8 @@ pub(super) enum Command {
     Transform(i64, Transform),
     Details(EntrySummary),
     Exclude(String),
-    Next,
+    Current,
+    CopyNext,
     Back,
     Skip,
     Stop,
@@ -82,8 +83,11 @@ impl<'a> Menu<'a> {
 
     pub(super) fn show(self, point: NSPoint, anchor: Option<&NSView>) {
         self.app.commands.chosen.set(None);
-        self.native
-            .popUpMenuPositioningItem_atLocation_inView(None, point, anchor);
+        {
+            let _menu = self.app.modal_guard();
+            self.native
+                .popUpMenuPositioningItem_atLocation_inView(None, point, anchor);
+        }
         if let Some(index) = self.app.commands.chosen.take() {
             let command = self
                 .choices
@@ -156,7 +160,36 @@ fn load_entries(history: &History, ids: &[i64]) -> Option<Vec<(i64, String)>> {
         .collect()
 }
 
-fn details(history: &History, row: EntrySummary, strings: Strings) -> Option<String> {
+fn format_size(bytes: usize) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
+fn format_name(uti: &str, strings: Strings) -> &str {
+    use clipmini::model::*;
+    match uti {
+        UTI_UTF8_PLAIN_TEXT => strings.t("纯文本（UTF-8）", "Plain text (UTF-8)"),
+        UTI_UTF16_PLAIN_TEXT | UTI_UTF16_EXTERNAL_PLAIN_TEXT => {
+            strings.t("纯文本（UTF-16）", "Plain text (UTF-16)")
+        }
+        UTI_PLAIN_TEXT | UTI_NS_STRING_PBOARD_TYPE => strings.t("纯文本", "Plain text"),
+        UTI_RTF => strings.t("富文本（RTF）", "Rich text (RTF)"),
+        UTI_HTML => "HTML",
+        UTI_PNG => strings.t("PNG 图片", "PNG image"),
+        UTI_TIFF => strings.t("TIFF 图片", "TIFF image"),
+        _ => uti,
+    }
+}
+
+fn details(
+    history: &History,
+    row: EntrySummary,
+    source_name: String,
+    strings: Strings,
+) -> Option<String> {
     use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
     let capture = history.load(row.id).ok()??;
     let date = NSDate::dateWithTimeIntervalSince1970(capture.created_at as f64 / 1000.);
@@ -166,14 +199,17 @@ fn details(history: &History, row: EntrySummary, strings: Strings) -> Option<Str
         NSDateFormatterStyle::MediumStyle,
     );
     let mut lines = vec![
-        row.source_app
-            .unwrap_or_else(|| strings.source_unknown().into()),
+        source_name,
         time.to_string(),
         strings.mode_label(row.mode, row.kind),
     ];
     let mut measured = false;
     for rep in capture.representations {
-        lines.push(format!("{} · {} B", rep.uti, rep.data.len()));
+        lines.push(format!(
+            "{} · {}",
+            format_name(&rep.uti, strings),
+            format_size(rep.data.len())
+        ));
         if !measured && is_image_uti(&rep.uti) {
             if let Some((width, height)) = image::pixel_size(&rep.data) {
                 lines.push(format!("{width} × {height} px"));
@@ -216,7 +252,8 @@ impl App {
             Command::Transform(id, transform) => self.begin_compose(vec![id], Some(transform)),
             Command::Details(row) => self.show_details(row),
             Command::Exclude(bundle) => self.exclude_application(bundle),
-            Command::Next => self.send_sequence_item(),
+            Command::Current => self.send_sequence_item(false),
+            Command::CopyNext => self.send_sequence_item(true),
             Command::Back => self.move_sequence(false),
             Command::Skip => self.move_sequence(true),
             Command::Stop => self.stop_sequence(),
@@ -429,19 +466,28 @@ impl App {
             ));
             return;
         };
-        let mut current = self.commands.composition.borrow_mut();
-        let Some(request) = current.as_mut() else {
-            return;
+        let (transform, times) = {
+            let current = self.commands.composition.borrow();
+            let Some(request) = current.as_ref() else {
+                return;
+            };
+            (request.transform, request.times.clone())
         };
         let window = Compose::new(
             self.mtm,
             self.weak.clone(),
             self.ui.strings,
             entries,
-            request.transform,
+            transform,
         );
-        window.set_copy_times(&request.times);
-        request.window = Some(window);
+        window.set_copy_times(&times);
+        if token == self.commands.token.get() {
+            if let Some(request) = self.commands.composition.borrow_mut().as_mut() {
+                request.window = Some(window);
+                return;
+            }
+        }
+        window.dismiss();
     }
 
     pub fn abandon_compose(&self) {
@@ -528,10 +574,16 @@ impl App {
         let token = self.commands.token.get();
         self.commands.details.set(Some(row.id));
         let strings = self.ui.strings;
+        let source_name = row
+            .source_app
+            .as_deref()
+            .map(|bundle| self.app_name(bundle))
+            .unwrap_or_else(|| strings.source_unknown().into());
         if thread::Builder::new()
             .name("clipmini-details".into())
             .spawn(move || {
-                let details = objc2::rc::autoreleasepool(|_| details(&history, row, strings));
+                let details =
+                    objc2::rc::autoreleasepool(|_| details(&history, row, source_name, strings));
                 let _ = sender.send(UiEvent::DetailsReady { token, details });
             })
             .is_err()
@@ -554,7 +606,7 @@ impl App {
             self.ui.strings.t("记录详情", "Item Details"),
         ));
         alert.setInformativeText(&NSString::from_str(&details));
-        alert.runModal();
+        self.run_alert(&alert);
     }
 
     pub fn preview_query(&self) -> String {
@@ -582,6 +634,18 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_use_readable_formats_and_sizes() {
+        assert_eq!(format_size(1023), "1023 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(1_048_576), "1.0 MB");
+        assert_eq!(format_name("public.png", Strings::new(false)), "PNG image");
+        assert_eq!(
+            format_name("public.rtf", Strings::new(true)),
+            "富文本（RTF）"
+        );
+    }
 
     #[test]
     fn range_selection_follows_click_direction_and_keeps_prior_order() {

@@ -12,14 +12,16 @@ use objc2::rc::{Retained, Weak as ObjcWeak};
 use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAccessibility, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle, NSBorderType,
-    NSButton, NSColor, NSEventModifierFlags, NSFont, NSPanel, NSPopUpButton, NSScrollView,
+    NSAccessibility, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep, NSBezelStyle,
+    NSBorderType, NSButton, NSColor, NSEventModifierFlags, NSFont, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSPanel, NSPopUpButton, NSScrollView, NSStringDrawing,
     NSTextDelegate, NSTextField, NSTextView, NSTextViewDelegate, NSView,
     NSWindowCollectionBehavior, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSCopying, NSNotification, NSObjectProtocol, NSPoint, NSRange,
-    NSRect, NSSize, NSString, NSTimer, NSUTF8StringEncoding,
+    ns_string, MainThreadMarker, NSCopying, NSDictionary, NSNotification, NSObjectProtocol,
+    NSPoint, NSRange, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+    NSUTF8StringEncoding,
 };
 
 use self::job::{Job, JOB_FAILED};
@@ -28,8 +30,7 @@ use crate::app::App;
 use crate::macos::screen::active_screen;
 use crate::table::MAX_OUTPUT_BYTES;
 use crate::transform::{
-    output_len, Transform, INVALID_JSON, INVALID_TABLE, INVALID_URL_ESCAPE, INVALID_URL_UTF8,
-    OUTPUT_TOO_LARGE,
+    Transform, INVALID_JSON, INVALID_TABLE, INVALID_URL_ESCAPE, INVALID_URL_UTF8, OUTPUT_TOO_LARGE,
 };
 use crate::ui::strings::Strings;
 
@@ -82,6 +83,54 @@ enum Completion {
     Submit(Result<String, &'static str>, bool),
 }
 
+define_class!(
+    #[unsafe(super = NSTextView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Strings]
+    struct SeparatorView;
+
+    impl SeparatorView {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty: NSRect) {
+            let _: () = unsafe { msg_send![super(self), drawRect: dirty] };
+            if self.string().length() == 0 {
+                let placeholder = NSString::from_str(self.ivars().t("例如 , 或 |", "e.g. , or |"));
+                let font = NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0);
+                unsafe {
+                    let attributes = NSDictionary::<NSString, AnyObject>::from_slices(
+                        &[NSFontAttributeName, NSForegroundColorAttributeName],
+                        &[&font, &NSColor::placeholderTextColor()],
+                    );
+                    placeholder.drawAtPoint_withAttributes(NSPoint::new(10.0, 4.0), Some(&attributes));
+                }
+            }
+        }
+    }
+);
+
+fn separator_fits(merge: &Merge, text: &NSString, range: NSRange, replacement: &NSString) -> bool {
+    let preserved = text.length() - range.length;
+    let units = preserved.saturating_add(replacement.length());
+    // UTF-8 needs one to three bytes per UTF-16 unit. Only scan ambiguous edits.
+    if merge.output_bytes(units).is_err() {
+        return false;
+    }
+    if merge.output_bytes(units.saturating_mul(3)).is_ok() {
+        return true;
+    }
+    let kept = if preserved == 0 {
+        0
+    } else {
+        text.lengthOfBytesUsingEncoding(NSUTF8StringEncoding)
+            - text
+                .substringWithRange(range)
+                .lengthOfBytesUsingEncoding(NSUTF8StringEncoding)
+    };
+    merge
+        .output_bytes(kept + replacement.lengthOfBytesUsingEncoding(NSUTF8StringEncoding))
+        .is_ok()
+}
+
 struct MergeControls {
     order: Retained<NSPopUpButton>,
     separator: Retained<NSPopUpButton>,
@@ -127,8 +176,9 @@ impl MergeControls {
             content,
             rect(376.0, y, WIDTH - INSET - 376.0, 32.0),
             strings.t("自定义分隔符", "Custom Separator"),
-            true,
+            Some(strings),
         );
+        custom.setAllowsUndo(true);
         custom.setAutomaticQuoteSubstitutionEnabled(false);
         custom.setAutomaticDashSubstitutionEnabled(false);
         custom.setAutomaticTextReplacementEnabled(false);
@@ -142,12 +192,20 @@ impl MergeControls {
         );
         heading.setFrame(rect(INSET, height - 74.0, CONTENT_WIDTH, 20.0));
         content.addSubview(&heading);
-        let (_, sources) = text_box(
+        let (source_scroll, sources) = text_box(
             content,
             rect(INSET, height - 165.0, CONTENT_WIDTH, 88.0),
             strings.t("将按此顺序合并", "Entries in Merge Order"),
-            false,
+            None,
         );
+        for popup in [&order, &separator] {
+            popup.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+        }
+        let top =
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin;
+        custom_scroll.setAutoresizingMask(top);
+        heading.setAutoresizingMask(top);
+        source_scroll.setAutoresizingMask(top);
         Self {
             order,
             separator,
@@ -204,18 +262,20 @@ define_class!(
     unsafe impl NSWindowDelegate for ComposePanel {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
-            self.end(false, |app| app.finish_compose(None));
-        }
-
-        #[unsafe(method(windowDidResignKey:))]
-        fn window_did_resign_key(&self, _notification: &NSNotification) {
-            self.defer_focus_check();
+            if self.isKeyWindow() {
+                self.end(false, |app| app.finish_compose(None));
+            } else {
+                self.end(false, App::abandon_compose);
+            }
         }
     }
 
     unsafe impl NSTextDelegate for ComposePanel {
         #[unsafe(method(textDidChange:))]
         fn text_did_change(&self, _notification: &NSNotification) {
+            if let Some(controls) = &self.ivars().merge {
+                NSView::setNeedsDisplay(&controls.custom, true);
+            }
             self.refresh_merge();
         }
     }
@@ -232,11 +292,11 @@ define_class!(
                 false
             } else {
                 replacement.is_none_or(|replacement| {
-                    let preserved = view.string().length() - range.length;
-                    let valid = output_len([preserved, replacement.length()]).is_ok();
+                    let session = self.ivars().session.borrow();
+                    let Some(Session::Merge(merge)) = session.as_ref() else { return false };
+                    let valid = separator_fits(merge, &view.string(), range, replacement);
                     if !valid {
-                        self.stop_job();
-                        self.render("", Err(OUTPUT_TOO_LARGE), false);
+                        NSBeep();
                     }
                     valid
                 })
@@ -350,11 +410,18 @@ impl Compose {
         status.setFrame(rect(INSET, status_y, CONTENT_WIDTH, 36.0));
         status.setMaximumNumberOfLines(2);
         content.addSubview(&status);
-        let (_, preview) = text_box(
+        status.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+        );
+        let (preview_scroll, preview) = text_box(
             &content,
             rect(INSET, 57.0, CONTENT_WIDTH, status_y - 60.0),
             strings.t("输出预览", "Output Preview"),
-            false,
+            None,
+        );
+        preview_scroll.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         let (copy, paste, cancel) = footer(&content, strings);
 
@@ -378,13 +445,17 @@ impl Compose {
                 super(allocated),
                 initWithContentRect: frame,
                 styleMask: NSWindowStyleMask::Titled | NSWindowStyleMask::Closable
-                    | NSWindowStyleMask::NonactivatingPanel,
+                    | NSWindowStyleMask::Resizable | NSWindowStyleMask::NonactivatingPanel,
                 backing: NSBackingStoreType::Buffered,
                 defer: false
             ]
         };
         unsafe { window.setReleasedWhenClosed(false) };
         window.setDelegate(Some(ProtocolObject::from_ref(&*window)));
+        window.setContentMinSize(NSSize::new(
+            WIDTH,
+            if transform.is_some() { 200.0 } else { 300.0 },
+        ));
         window.setContentView(Some(&content));
         window.setFloatingPanel(true);
         window.setBecomesKeyOnlyIfNeeded(false);
@@ -533,21 +604,31 @@ impl ComposePanel {
         let ivars = self.ivars();
         ivars.job.replace(Some(Job::new(work)));
         self.set_can_confirm(false);
-        ivars.status.setTextColor(Some(&NSColor::labelColor()));
-        ivars.status.setStringValue(&NSString::from_str(
-            ivars.strings.t("正在处理文本…", "Processing text…"),
-        ));
+        self.poll_job();
+        if ivars.job.borrow().is_none() {
+            return;
+        }
         if ivars.timer.borrow().is_none() {
             let weak = ObjcWeak::new(self);
+            let first_tick = Cell::new(true);
             let update = RcBlock::new(move |timer: NonNull<NSTimer>| {
                 if let Some(panel) = weak.load() {
                     panel.poll_job();
+                    let ui = panel.ivars();
+                    if first_tick.replace(false) && ui.job.borrow().is_some() {
+                        ui.status.setTextColor(Some(&NSColor::labelColor()));
+                        ui.status.setStringValue(&NSString::from_str(
+                            ui.strings.t("正在处理文本…", "Processing text…"),
+                        ));
+                    }
                 } else {
                     unsafe { timer.as_ref() }.invalidate();
                 }
             });
             let timer = unsafe {
-                NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0 / 30.0, true, &update)
+                let timer = NSTimer::timerWithTimeInterval_repeats_block(1.0 / 30.0, true, &update);
+                NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+                timer
             };
             ivars.timer.replace(Some(timer));
         }
@@ -555,7 +636,8 @@ impl ComposePanel {
 
     fn poll_job(&self) {
         let ivars = self.ivars();
-        let Some(result) = ivars.job.borrow_mut().as_mut().and_then(Job::poll) else {
+        let result = ivars.job.borrow_mut().as_mut().and_then(Job::poll);
+        let Some(result) = result else {
             return;
         };
         self.stop_job();
@@ -574,7 +656,14 @@ impl ComposePanel {
                 if self.isKeyWindow() {
                     self.finish(Some((output, copy_only)));
                 } else {
-                    self.abandon();
+                    self.set_submitting(false);
+                    self.set_can_confirm(true);
+                    ivars
+                        .status
+                        .setStringValue(&NSString::from_str(ivars.strings.t(
+                            "窗口已切换，请重新确认复制或粘贴。",
+                            "Window focus changed. Confirm Copy or Paste again.",
+                        )));
                 }
             }
             Ok(Completion::Submit(Err(error), _)) => {
@@ -684,10 +773,6 @@ impl ComposePanel {
         self.end(true, |app| app.finish_compose(result));
     }
 
-    fn abandon(&self) {
-        self.end(true, App::abandon_compose);
-    }
-
     fn end(&self, order_out: bool, notify: impl FnOnce(&App)) {
         let _window = self.retain();
         if self.close_session(order_out) {
@@ -717,21 +802,6 @@ impl ComposePanel {
             controls.custom.setString(ns_string!(""));
         }
         true
-    }
-
-    fn defer_focus_check(&self) {
-        if self.ivars().closed.get() {
-            return;
-        }
-        let weak = ObjcWeak::new(self);
-        let check = RcBlock::new(move |_: NonNull<NSTimer>| {
-            if let Some(panel) = weak.load() {
-                if !panel.isKeyWindow() {
-                    panel.abandon();
-                }
-            }
-        });
-        unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.0, false, &check) };
     }
 }
 
@@ -782,14 +852,19 @@ fn text_box(
     content: &NSView,
     frame: NSRect,
     label: &str,
-    editable: bool,
+    separator: Option<Strings>,
 ) -> (Retained<NSScrollView>, Retained<NSTextView>) {
     let mtm = content.mtm();
-    let text = NSTextView::initWithFrame(
-        NSTextView::alloc(mtm),
-        rect(0.0, 0.0, frame.size.width, frame.size.height),
-    );
-    text.setEditable(editable);
+    let bounds = rect(0.0, 0.0, frame.size.width, frame.size.height);
+    let text = if let Some(strings) = separator {
+        let this = SeparatorView::alloc(mtm).set_ivars(strings);
+        let view: Retained<SeparatorView> =
+            unsafe { msg_send![super(this), initWithFrame: bounds] };
+        view.into_super()
+    } else {
+        NSTextView::initWithFrame(NSTextView::alloc(mtm), bounds)
+    };
+    text.setEditable(separator.is_some());
     text.setSelectable(true);
     text.setRichText(false);
     text.setImportsGraphics(false);
@@ -798,7 +873,7 @@ fn text_box(
     text.setVerticallyResizable(true);
     text.setHorizontallyResizable(false);
     text.setMinSize(NSSize::new(0.0, 0.0));
-    text.setMaxSize(NSSize::new(frame.size.width, f64::MAX));
+    text.setMaxSize(NSSize::new(f64::MAX, f64::MAX));
     text.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     if let Some(container) = unsafe { text.textContainer() } {
         container.setWidthTracksTextView(true);
@@ -839,13 +914,19 @@ fn footer(
         button
     };
     let copy = button(
-        strings.t("仅复制", "Copy Only"),
-        WIDTH - INSET - 184.0,
-        90.0,
+        strings.t("仅复制 ⌘⇧↩", "Copy Only ⌘⇧↩"),
+        WIDTH - INSET - 264.0,
+        146.0,
     );
     copy.setKeyEquivalent(ns_string!("\r"));
     copy.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
-    let paste = button(strings.t("粘贴", "Paste"), WIDTH - INSET - 88.0, 88.0);
+    let paste = button(
+        strings.t("粘贴 ⌘↩", "Paste ⌘↩"),
+        WIDTH - INSET - 112.0,
+        112.0,
+    );
+    copy.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+    paste.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
     paste.setKeyEquivalent(ns_string!("\r"));
     paste.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
     let cancel = button(strings.cancel(), INSET, 94.0);
@@ -907,6 +988,22 @@ mod tests {
             panic!("expected a pending conversion");
         };
         assert_eq!(convert(input, transform), Ok(String::new()));
+    }
+
+    #[test]
+    fn separator_edit_checks_utf8_and_repeated_separators_before_replacing_text() {
+        let merge = Merge::new(vec![
+            (1, "x".repeat(MAX_OUTPUT_BYTES - 6)),
+            (2, "".into()),
+            (3, "".into()),
+        ])
+        .unwrap();
+        let text = ns_string!("a,");
+        let range = NSRange::new(1, 1);
+        assert!(separator_fits(&merge, text, range, ns_string!("é")));
+        assert!(!separator_fits(&merge, text, range, ns_string!("中")));
+        assert!(!separator_fits(&merge, text, range, ns_string!("abcd")));
+        assert_eq!(text.to_string(), "a,");
     }
 
     #[test]

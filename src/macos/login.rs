@@ -46,21 +46,17 @@ pub fn status() -> LoginStatus {
 /// pretends the operation succeeded.
 pub fn set_enabled(enabled: bool) -> Result<LoginStatus, String> {
     bridge::pool(|| {
-        let service = unsafe { SMAppService::mainAppService() };
-        let result = bridge::guard(|| {
+        bridge::guard(|| {
+            let service = unsafe { SMAppService::mainAppService() };
             if enabled {
                 unsafe { service.registerAndReturnError() }
             } else {
                 unsafe { service.unregisterAndReturnError() }
             }
-        });
-        match result {
-            Some(Ok(())) => Ok(map_status(unsafe { service.status() })),
-            Some(Err(error)) => Err(error.localizedDescription().to_string()),
-            None => Err(String::from(
-                "login item operation raised an Objective-C exception",
-            )),
-        }
+            .map_err(|error| error.localizedDescription().to_string())?;
+            Ok(map_status(unsafe { service.status() }))
+        })
+        .unwrap_or_else(|| Err("login item operation raised an Objective-C exception".into()))
     })
 }
 

@@ -22,6 +22,10 @@ fn number(dict: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<i64> 
     number.as_i64()
 }
 
+fn visible_window(alpha: Option<f64>, rect: CGRect) -> bool {
+    alpha.unwrap_or(1.0) > 0.0 && rect.size.width > 1.0 && rect.size.height > 1.0
+}
+
 fn windows(pid: i32) -> Option<Vec<WindowInfo>> {
     let options =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
@@ -42,10 +46,9 @@ fn windows(pid: i32) -> Option<Vec<WindowInfo>> {
         if layer != Some(0) {
             continue;
         }
-        let alpha = unsafe { number(dict, kCGWindowAlpha) };
-        if alpha.unwrap_or(1) <= 0 {
-            continue;
-        }
+        let alpha = dict
+            .get(unsafe { kCGWindowAlpha })
+            .and_then(|value| value.downcast_ref::<CFNumber>()?.as_f64());
         let Some(window_id) = (unsafe { number(dict, kCGWindowNumber) }) else {
             continue;
         };
@@ -57,7 +60,9 @@ fn windows(pid: i32) -> Option<Vec<WindowInfo>> {
             continue;
         };
         let mut rect = CGRect::default();
-        if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(bounds.as_opaque()), &mut rect) } {
+        if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(bounds.as_opaque()), &mut rect) }
+            || !visible_window(alpha, rect)
+        {
             continue;
         }
         result.push(WindowInfo {
@@ -84,4 +89,22 @@ pub fn front_window(pid: i32) -> Option<WindowInfo> {
 /// information rather than proof the target disappeared.
 pub fn window_still_exists(pid: i32, window_id: u32) -> Option<bool> {
     windows(pid).map(|list| list.iter().any(|window| window.id == window_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_core_foundation::{CGPoint, CGSize};
+
+    #[test]
+    fn fractional_opacity_is_visible_but_empty_windows_are_skipped() {
+        let frame = CGRect::new(CGPoint::default(), CGSize::new(100.0, 50.0));
+        assert!(visible_window(Some(0.2), frame));
+        assert!(visible_window(None, frame));
+        assert!(!visible_window(Some(0.0), frame));
+        assert!(!visible_window(Some(-0.5), frame));
+        for size in [CGSize::new(1.0, 50.0), CGSize::new(100.0, 0.5)] {
+            assert!(!visible_window(None, CGRect::new(frame.origin, size)));
+        }
+    }
 }

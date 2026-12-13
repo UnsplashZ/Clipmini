@@ -15,6 +15,9 @@ use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSS
 
 use crate::config::PANEL_CORNER_RADIUS;
 
+const WIDTH: f64 = 420.0;
+const HEIGHT: f64 = 42.0;
+
 struct ToastPanelIvars;
 
 define_class!(
@@ -39,7 +42,7 @@ define_class!(
 
 impl ToastPanel {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(380.0, 42.0));
+        let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, HEIGHT));
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         let this = Self::alloc(mtm).set_ivars(ToastPanelIvars);
         let window: Retained<Self> = unsafe {
@@ -80,7 +83,7 @@ pub struct ToastWindow {
 impl ToastWindow {
     pub fn new(mtm: MainThreadMarker) -> Self {
         let window = ToastPanel::new(mtm);
-        let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(380.0, 42.0));
+        let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, HEIGHT));
         let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), rect);
         glass.setStyle(NSGlassEffectViewStyle::Regular);
         glass.setCornerRadius(PANEL_CORNER_RADIUS * 0.55);
@@ -103,8 +106,9 @@ impl ToastWindow {
         label.setMaximumNumberOfLines(1);
         label.setFrame(NSRect::new(
             NSPoint::new(16.0, 12.0),
-            NSSize::new(348.0, 18.0),
+            NSSize::new(WIDTH - 32.0, 18.0),
         ));
+        label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         content.addSubview(&label);
 
         Self {
@@ -116,12 +120,10 @@ impl ToastWindow {
 
     pub fn show(&self, text: &str, visible_frame: NSRect) {
         self.label.setStringValue(&NSString::from_str(text));
-        let width: f64 = 420.0;
-        let height: f64 = 42.0;
-        let x = visible_frame.origin.x + (visible_frame.size.width - width) / 2.0;
+        let x = visible_frame.origin.x + (visible_frame.size.width - WIDTH) / 2.0;
         let y = visible_frame.origin.y + 96.0;
         self.window.setFrame_display(
-            NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)),
+            NSRect::new(NSPoint::new(x, y), NSSize::new(WIDTH, HEIGHT)),
             true,
         );
         self.window.orderFrontRegardless();

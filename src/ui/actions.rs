@@ -133,6 +133,11 @@ define_class!(
             self.show_window_after_menu(App::show_about);
         }
 
+        #[unsafe(method(checkForUpdates:))]
+        fn check_for_updates(&self, _sender: Option<&AnyObject>) {
+            self.show_window_after_menu(App::check_for_updates);
+        }
+
         #[unsafe(method(openAboutRepository:))]
         fn open_about_repository(&self, _sender: Option<&AnyObject>) {
             let url = objc2_foundation::NSURL::URLWithString(objc2_foundation::ns_string!(
@@ -300,6 +305,14 @@ define_class!(
             }
         }
 
+        #[unsafe(method(toggleAutoCheckUpdates:))]
+        fn toggle_auto_check_updates(&self, sender: &objc2_app_kit::NSButton) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                let enabled = sender.state() == objc2_app_kit::NSControlStateValueOn;
+                app.set_auto_check_updates(enabled);
+            }
+        }
+
         #[unsafe(method(openLoginItemsSettings:))]
         fn open_login_items_settings(&self, _sender: Option<&AnyObject>) {
             if let Some(app) = self.ivars().app.upgrade() {
@@ -310,6 +323,10 @@ define_class!(
 );
 
 impl Actions {
+    pub(super) fn app(&self) -> Weak<App> {
+        self.ivars().app.clone()
+    }
+
     fn show_window_after_menu(&self, show_window: fn(&App)) {
         // Present after the status menu finishes tracking and relinquishes focus.
         let app = self.ivars().app.clone();

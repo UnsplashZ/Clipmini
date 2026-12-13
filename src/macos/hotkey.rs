@@ -31,7 +31,25 @@ pub fn from_event(event: &NSEvent) -> Result<HotKey, HotkeyInputError> {
         return Err(HotkeyInputError::Unmodified);
     }
     let key = code_from_key_code(event.keyCode()).ok_or(HotkeyInputError::Unsupported)?;
+    if reserved_command(modifiers, key, || {
+        event.characters().map(|value| value.to_string())
+    }) {
+        return Err(HotkeyInputError::Unsupported);
+    }
     Ok(HotKey::new(Some(modifiers), key))
+}
+
+fn reserved_command(
+    modifiers: Modifiers,
+    key: Code,
+    characters: impl FnOnce() -> Option<String>,
+) -> bool {
+    if modifiers != Modifiers::META {
+        return false;
+    }
+    // Carbon registers a physical key, but Command shortcuts can move with the layout.
+    let reserved = |label: &str| matches!(label, "C" | "V" | "X" | "A" | "Q" | "W" | "H" | "M");
+    reserved(&key_label(key)) || characters().is_some_and(|s| reserved(&s.to_ascii_uppercase()))
 }
 
 fn modifiers_from_flags(flags: NSEventModifierFlags) -> Modifiers {
@@ -105,12 +123,16 @@ fn code_from_key_code(key_code: u16) -> Option<Code> {
         50 => Code::Backquote,
         51 => Code::Backspace,
         53 => Code::Escape,
+        64 => Code::F17,
         65 => Code::NumpadDecimal,
         67 => Code::NumpadMultiply,
         69 => Code::NumpadAdd,
         75 => Code::NumpadDivide,
         76 => Code::NumpadEnter,
         78 => Code::NumpadSubtract,
+        79 => Code::F18,
+        80 => Code::F19,
+        81 => Code::NumpadEqual,
         82 => Code::Numpad0,
         83 => Code::Numpad1,
         84 => Code::Numpad2,
@@ -119,6 +141,7 @@ fn code_from_key_code(key_code: u16) -> Option<Code> {
         87 => Code::Numpad5,
         88 => Code::Numpad6,
         89 => Code::Numpad7,
+        90 => Code::F20,
         91 => Code::Numpad8,
         92 => Code::Numpad9,
         96 => Code::F5,
@@ -128,8 +151,12 @@ fn code_from_key_code(key_code: u16) -> Option<Code> {
         100 => Code::F8,
         101 => Code::F9,
         103 => Code::F11,
+        105 => Code::F13,
+        106 => Code::F16,
+        107 => Code::F14,
         109 => Code::F10,
         111 => Code::F12,
+        113 => Code::F15,
         114 => Code::Help,
         115 => Code::Home,
         116 => Code::PageUp,
@@ -314,8 +341,8 @@ pub fn menu_key_equivalent(hotkey: &HotKey) -> Option<(String, NSEventModifierFl
         Code::Backslash => "\\",
         Code::Semicolon => ";",
         Code::Quote => "'",
-        Code::Comma | Code::NumpadDecimal => ",",
-        Code::Period => ".",
+        Code::Comma => ",",
+        Code::Period | Code::NumpadDecimal => ".",
         Code::Slash | Code::NumpadDivide => "/",
         Code::Backquote => "`",
         Code::NumpadMultiply => "*",
@@ -347,6 +374,14 @@ pub fn menu_key_equivalent(hotkey: &HotKey) -> Option<(String, NSEventModifierFl
         Code::F10 => "\u{F70D}",
         Code::F11 => "\u{F70E}",
         Code::F12 => "\u{F70F}",
+        Code::F13 => "\u{F710}",
+        Code::F14 => "\u{F711}",
+        Code::F15 => "\u{F712}",
+        Code::F16 => "\u{F713}",
+        Code::F17 => "\u{F714}",
+        Code::F18 => "\u{F715}",
+        Code::F19 => "\u{F716}",
+        Code::F20 => "\u{F717}",
         _ => return None,
     };
     let mut mask = NSEventModifierFlags::empty();
@@ -363,4 +398,49 @@ pub fn menu_key_equivalent(hotkey: &HotKey) -> Option<(String, NSEventModifierFl
         mask |= NSEventModifierFlags::Shift;
     }
     Some((character.to_owned(), mask))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_extended_keys_have_matching_menu_equivalents() {
+        for (code, key, character) in [
+            (65, Code::NumpadDecimal, '.'),
+            (81, Code::NumpadEqual, '='),
+            (105, Code::F13, '\u{F710}'),
+            (107, Code::F14, '\u{F711}'),
+            (113, Code::F15, '\u{F712}'),
+            (106, Code::F16, '\u{F713}'),
+            (64, Code::F17, '\u{F714}'),
+            (79, Code::F18, '\u{F715}'),
+            (80, Code::F19, '\u{F716}'),
+            (90, Code::F20, '\u{F717}'),
+        ] {
+            assert_eq!(code_from_key_code(code), Some(key));
+            let hotkey = HotKey::new(Some(Modifiers::CONTROL), key);
+            assert_eq!(
+                menu_key_equivalent(&hotkey).unwrap().0,
+                character.to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn protects_standard_command_keys_and_layout_equivalents() {
+        for code in [8, 9, 7, 0, 12, 13, 4, 46] {
+            let key = code_from_key_code(code).unwrap();
+            assert!(reserved_command(Modifiers::META, key, || None));
+            for extra in [Modifiers::SHIFT, Modifiers::CONTROL, Modifiers::ALT] {
+                assert!(!reserved_command(Modifiers::META | extra, key, || None));
+            }
+        }
+        assert!(reserved_command(Modifiers::META, Code::Period, || Some(
+            "v".into()
+        )));
+        assert!(!reserved_command(Modifiers::META, Code::KeyB, || Some(
+            "b".into()
+        )));
+    }
 }

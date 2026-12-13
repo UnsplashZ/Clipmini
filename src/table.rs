@@ -53,7 +53,7 @@ impl Fields<'_> {
                 if byte == self.delimiter || matches!(byte, b'\r' | b'\n') {
                     break;
                 }
-                if byte == b'"' {
+                if byte == b'"' && self.delimiter != b'\t' {
                     return None;
                 }
                 end += 1;
@@ -111,7 +111,8 @@ impl Table {
             table.rows += 1;
             table.cols = cols;
         }
-        (table.rows != 0).then_some(table)
+        let minimum_rows = if delimiter == b',' { 2 } else { 1 };
+        (table.rows >= minimum_rows).then_some(table)
     }
 
     pub fn rows(&self) -> usize {
@@ -137,33 +138,47 @@ impl Table {
         Some(fields)
     }
 
-    fn get_cell<'a>(&self, text: &'a str, row: usize, col: usize) -> Option<Cow<'a, str>> {
-        let mut fields = self.start_row(text, row)?;
-        for _ in 0..col {
-            if fields.read()?.last_in_row {
-                return None;
-            }
-        }
-        let field = fields.read()?;
-        let raw = text.get(field.raw)?;
-        let value = if field.quoted {
-            &raw[1..raw.len() - 1]
-        } else {
-            raw
-        };
-        if field.escaped {
-            Some(Cow::Owned(value.replace("\"\"", "\"")))
-        } else {
-            Some(Cow::Borrowed(value))
-        }
-    }
-
     /// `text` must be the original input. An out-of-range cell reads as empty.
     pub fn cell<'a>(&self, text: &'a str, row: usize, col: usize) -> Cow<'a, str> {
-        if col >= self.cols {
-            return Cow::Borrowed("");
+        let mut value = Cow::Borrowed("");
+        self.visit_range(
+            text,
+            row..row.saturating_add(1),
+            col..col.saturating_add(1),
+            |_, _, cell| {
+                value = cell;
+                Some(())
+            },
+        );
+        value
+    }
+
+    /// Visits decoded cells in row-major order, seeking only once. Coordinates
+    /// are absolute. Return `None` to stop early. Invalid ranges also return `None`.
+    pub fn visit_range<'a>(
+        &self,
+        text: &'a str,
+        rows: Range<usize>,
+        cols: Range<usize>,
+        mut visit: impl FnMut(usize, usize, Cow<'a, str>) -> Option<()>,
+    ) -> Option<()> {
+        if rows.is_empty() || rows.end > self.rows || cols.is_empty() || cols.end > self.cols {
+            return None;
         }
-        self.get_cell(text, row, col).unwrap_or(Cow::Borrowed(""))
+        self.visit_cells(text, &rows, &cols, |row, col, field| {
+            let raw = text.get(field.raw)?;
+            let value = if field.quoted {
+                &raw[1..raw.len() - 1]
+            } else {
+                raw
+            };
+            let decoded = if field.escaped {
+                Cow::Owned(value.replace("\"\"", "\""))
+            } else {
+                Cow::Borrowed(value)
+            };
+            visit(row, col, decoded)
+        })
     }
 
     /// Exports a nonempty rectangle in the input dialect, with LF between records.
@@ -220,7 +235,12 @@ impl Table {
     ) -> Option<()> {
         let mut fields = self.start_row(text, rows.start)?;
         for row in rows.clone() {
-            for col in 0..self.cols {
+            let end = if row + 1 == rows.end {
+                cols.end
+            } else {
+                self.cols
+            };
+            for col in 0..end {
                 let field = fields.read()?;
                 if (col == self.cols - 1) != field.last_in_row {
                     return None;
@@ -320,6 +340,62 @@ fn export_field(text: &str, field: Field, single_column: bool) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_tabs_identify_a_single_row_and_allow_unquoted_inches() {
+        for text in [
+            "Hello, world",
+            "a,b,\r\n",
+            "\"a\nb\",c",
+            "a,b\nMonitor,27\" 4K",
+        ] {
+            assert!(Table::parse(text).is_none(), "{text:?}");
+        }
+        let text = "Monitor\t27\" 4K\r\n";
+        let table = Table::parse(text).unwrap();
+        assert_eq!(table.cell(text, 0, 1), "27\" 4K");
+        assert_eq!(
+            table.export(text, 0..1, 0..2, true).unwrap(),
+            "Monitor\n27\" 4K"
+        );
+        assert!(Table::parse("a,b\nc,d").is_some());
+        assert!(Table::parse("a\t\"unterminated").is_none());
+    }
+
+    #[test]
+    fn streams_a_decoded_rectangle_across_checkpoints_and_can_stop_early() {
+        let mut text = "x,y,z\n".repeat(ROWS_PER_CHECKPOINT - 1);
+        text.push_str("a,\"b\nc\",\"d\"\"e\"\nf,,g");
+        let table = Table::parse(&text).unwrap();
+        let mut cells = Vec::new();
+        table
+            .visit_range(&text, 63..65, 1..3, |r, c, value| {
+                cells.push((r, c, value));
+                Some(())
+            })
+            .unwrap();
+        assert_eq!(
+            cells,
+            [
+                (63, 1, Cow::Borrowed("b\nc")),
+                (63, 2, Cow::Owned("d\"e".to_owned())),
+                (64, 1, Cow::Borrowed("")),
+                (64, 2, Cow::Borrowed("g")),
+            ]
+        );
+        assert!(table
+            .visit_range(&text, 63..65, 0..3, |r, c, _| {
+                assert_eq!((r, c), (63, 0));
+                None
+            })
+            .is_none());
+        for (rows, cols) in [(64..66, 0..1), (0..1, 2..4), (1..1, 0..1)] {
+            assert!(table
+                .visit_range(&text, rows, cols, |_, _, _| panic!())
+                .is_none());
+        }
+        assert_eq!(table.cell(&text, usize::MAX, usize::MAX), "");
+    }
 
     #[test]
     fn parses_csv_quoted_cells_and_retains_dialect_in_exports() {

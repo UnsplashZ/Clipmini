@@ -14,7 +14,8 @@ use std::thread;
 use std::time::Instant;
 
 use clipmini::{
-    is_plain_text_uti, now_millis, Capture, Representation, SaveMode, UTI_UTF8_PLAIN_TEXT,
+    is_plain_text_uti, now_millis, Capture, Representation, SaveMode, UTI_HTML, UTI_RTF,
+    UTI_UTF8_PLAIN_TEXT,
 };
 use objc2_app_kit::NSPasteboard;
 
@@ -22,7 +23,7 @@ use crate::app::Runtime;
 use crate::config::{
     PasteOutcome, TargetSnapshot, UiEvent, MODIFIER_POLL_INTERVAL, MODIFIER_RELEASE_TIMEOUT,
 };
-use crate::macos::{keys, pasteboard, system, window};
+use crate::macos::{bridge, keys, pasteboard, system, window};
 
 #[derive(Debug)]
 pub enum PasteSource {
@@ -65,7 +66,7 @@ pub struct PasteRequest {
 pub fn start(runtime: Arc<Runtime>, request: PasteRequest) -> std::io::Result<()> {
     thread::Builder::new()
         .name("clipmini-paste".into())
-        .spawn(move || run(runtime, request))?;
+        .spawn(move || bridge::pool(|| run(runtime, request)))?;
     Ok(())
 }
 
@@ -250,7 +251,7 @@ fn checked_target(
 }
 
 fn validate_target(target: &TargetSnapshot, exact_window: bool) -> Result<(), PasteOutcome> {
-    if !system::app_is_alive(target.pid) {
+    if !app_is_alive(target.pid) {
         return Err(PasteOutcome::CancelTargetExited);
     }
     if !target_window_available(target, exact_window) {
@@ -318,9 +319,18 @@ pub(crate) fn target_is_frontmost(target: &TargetSnapshot) -> bool {
 }
 
 fn frontmost_pid() -> Option<i32> {
-    objc2_app_kit::NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .map(|app| app.processIdentifier())
+    bridge::pool(|| {
+        bridge::guard(|| {
+            objc2_app_kit::NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .map(|app| app.processIdentifier())
+        })
+        .flatten()
+    })
+}
+
+fn app_is_alive(pid: i32) -> bool {
+    bridge::pool(|| bridge::guard(|| system::app_is_alive(pid)).unwrap_or(false))
 }
 
 fn wait_until_target_ready(
@@ -344,7 +354,7 @@ fn wait_until_target_ready(
         let ready = front == Some(target.pid);
         if ready {
             validate_target(target, exact_window)?;
-        } else if !system::app_is_alive(target.pid) {
+        } else if !app_is_alive(target.pid) {
             return Err(PasteOutcome::CancelTargetExited);
         } else if front.is_some_and(|pid| pid != own_pid) {
             return Err(PasteOutcome::CancelTargetChanged);
@@ -368,6 +378,20 @@ fn select_representations(capture: Capture, text_only: bool) -> Vec<Representati
         .representations
         .into_iter()
         .filter(|representation| !text_only || is_plain_text_uti(&representation.uti))
+        .collect()
+}
+
+// Preserve history order when selecting formats. NSPasteboard consumers may
+// take the first supported type, so prioritize rich formats at write time.
+fn ordered_for_write(mut represented: Vec<Representation>) -> Vec<(String, Vec<u8>)> {
+    represented.sort_by_key(|rep| match rep.uti.as_str() {
+        UTI_RTF => 0,
+        UTI_HTML => 1,
+        _ => 2,
+    });
+    represented
+        .into_iter()
+        .map(|rep| (rep.uti, rep.data))
         .collect()
 }
 
@@ -403,10 +427,7 @@ fn write_clipboard(
     target: Option<&TargetSnapshot>,
     board: &NSPasteboard,
 ) -> WriteResult {
-    let owned: Vec<(String, Vec<u8>)> = represented
-        .into_iter()
-        .map(|representation| (representation.uti, representation.data))
-        .collect();
+    let owned = ordered_for_write(represented);
     if let Err(outcome) = validate_sources(runtime.history.get().map(Arc::as_ref), &request.source)
     {
         return match outcome {
@@ -483,6 +504,24 @@ mod tests {
         assert_eq!(selected.len(), 3);
         assert_eq!(selected[0].uti, "public.rtf");
         assert_eq!(selected[2].uti, "public.html");
+    }
+
+    #[test]
+    fn replay_advertises_rtf_and_html_before_plain_text() {
+        let capture = capture_with(vec![
+            rep(UTI_UTF8_PLAIN_TEXT, b"plain"),
+            rep(UTI_HTML, b"html"),
+            rep(UTI_RTF, b"rtf"),
+        ]);
+        let ordered = ordered_for_write(select_representations(capture, false));
+        assert_eq!(
+            ordered,
+            vec![
+                (UTI_RTF.into(), b"rtf".to_vec()),
+                (UTI_HTML.into(), b"html".to_vec()),
+                (UTI_UTF8_PLAIN_TEXT.into(), b"plain".to_vec()),
+            ]
+        );
     }
 
     #[test]

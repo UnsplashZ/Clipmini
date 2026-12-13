@@ -43,13 +43,14 @@ impl std::error::Error for KeychainError {}
 fn load_query(service: &str, account: &str) -> CFRetained<KeychainDictionary> {
     let service = CFString::from_str(service);
     let account = CFString::from_str(account);
-    let keys: [&CFString; 5] = unsafe {
+    let keys: [&CFString; 6] = unsafe {
         [
             kSecClass,
             kSecAttrService,
             kSecAttrAccount,
             kSecReturnData,
             kSecMatchLimit,
+            kSecAttrSynchronizable,
         ]
     };
     let class_value: &CFType = unsafe { kSecClassGenericPassword };
@@ -57,12 +58,13 @@ fn load_query(service: &str, account: &str) -> CFRetained<KeychainDictionary> {
     let match_one: &CFType = unsafe { kSecMatchLimitOne };
     let service_value: &CFType = &service;
     let account_value: &CFType = &account;
-    let values: [&CFType; 5] = [
+    let values: [&CFType; 6] = [
         class_value,
         service_value,
         account_value,
         return_true,
         match_one,
+        CFBoolean::new(false),
     ];
     CFDictionary::from_slices(&keys, &values)
 }
@@ -171,6 +173,7 @@ mod tests {
         assert_eq!(string_value(&query, service_key), service);
         assert_eq!(string_value(&query, account_key), account);
         assert!(bool_value(&query, unsafe { kSecReturnData }));
+        assert!(!bool_value(&query, unsafe { kSecAttrSynchronizable }));
         assert_eq!(
             string_value(&query, unsafe { kSecMatchLimit }),
             unsafe { kSecMatchLimitOne }.to_string()

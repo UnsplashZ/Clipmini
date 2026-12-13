@@ -6,26 +6,32 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey,
-    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidDeactivateApplicationNotification,
+    NSApplicationActivationOptions, NSApplicationDidChangeScreenParametersNotification,
+    NSApplicationWillTerminateNotification, NSRunningApplication, NSWorkspace,
+    NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
+    NSWorkspaceDidDeactivateApplicationNotification,
     NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceSessionDidBecomeActiveNotification,
     NSWorkspaceSessionDidResignActiveNotification,
 };
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFType};
 use objc2_foundation::{
-    MainThreadMarker, NSBundle, NSDistributedNotificationCenter, NSNotification,
-    NSNotificationName, NSNotificationSuspensionBehavior, NSObject, NSObjectProtocol, NSString,
-    NSURL,
+    MainThreadMarker, NSBundle, NSDictionary, NSDistributedNotificationCenter, NSNotification,
+    NSNotificationCenter, NSNotificationName, NSNotificationSuspensionBehavior, NSObject,
+    NSObjectProtocol, NSString, NSURL,
 };
 
+use super::{defaults, keys};
 use crate::app::Runtime;
 use crate::config::{ClipboardAccess, FrontmostApp, UiEvent};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: &CFDictionary) -> u8;
+    static kAXTrustedCheckOptionPrompt: &'static CFString;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -68,7 +74,7 @@ pub fn running_app(pid: i32) -> Option<Retained<NSRunningApplication>> {
 pub fn activate_pid(pid: i32) -> bool {
     match running_app(pid) {
         Some(app) if !app.isTerminated() => {
-            app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows)
+            app.activateWithOptions(NSApplicationActivationOptions::empty())
         }
         _ => false,
     }
@@ -85,6 +91,15 @@ pub fn ax_trusted() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
+/// Requests the system prompt asynchronously and returns the current trust state.
+pub fn prompt_accessibility_permission() -> bool {
+    let options = CFDictionary::<CFString, CFType>::from_slices(
+        &[unsafe { kAXTrustedCheckOptionPrompt }],
+        &[CFBoolean::new(true)],
+    );
+    unsafe { AXIsProcessTrustedWithOptions(options.as_opaque()) != 0 }
+}
+
 pub fn secure_input_enabled() -> bool {
     unsafe { IsSecureEventInputEnabled() != 0 }
 }
@@ -97,20 +112,30 @@ pub fn bundle_identifier_at_path(path: &str) -> Option<String> {
         .map(|value| value.to_string())
 }
 
+fn bundle_name(info: &NSDictionary<NSString, AnyObject>) -> Option<String> {
+    ["CFBundleDisplayName", "CFBundleName"]
+        .into_iter()
+        .find_map(|key| {
+            info.objectForKey(&NSString::from_str(key))?
+                .downcast::<NSString>()
+                .ok()
+                .map(|value| value.to_string())
+                .filter(|value| !value.is_empty())
+        })
+}
+
 pub fn app_name_for_bundle(bundle_id: &str) -> Option<String> {
     let workspace = NSWorkspace::sharedWorkspace();
     let id = NSString::from_str(bundle_id);
     let url = workspace.URLForApplicationWithBundleIdentifier(&id)?;
     if let Some(bundle) = NSBundle::bundleWithURL(&url) {
-        if let Some(info) = bundle.infoDictionary() {
-            for key in ["CFBundleDisplayName", "CFBundleName"] {
-                let key = NSString::from_str(key);
-                if let Some(value) = info.objectForKey(&key) {
-                    if let Ok(name) = value.downcast::<NSString>() {
-                        return Some(name.to_string());
-                    }
-                }
-            }
+        if let Some(name) = bundle
+            .localizedInfoDictionary()
+            .as_deref()
+            .and_then(bundle_name)
+            .or_else(|| bundle.infoDictionary().as_deref().and_then(bundle_name))
+        {
+            return Some(name);
         }
     }
     url.lastPathComponent().map(|component| {
@@ -132,6 +157,7 @@ pub fn open_settings_url(url: &str) {
 }
 
 pub fn open_accessibility_settings() {
+    prompt_accessibility_permission();
     open_settings_url(
         "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility",
     );
@@ -146,7 +172,21 @@ pub fn open_clipboard_settings() {
 /// Kept alive for the application lifetime.
 #[derive(Default)]
 pub struct SystemObservers {
-    _observer: Option<Retained<SystemObserver>>,
+    observer: Option<Retained<SystemObserver>>,
+}
+
+impl Drop for SystemObservers {
+    fn drop(&mut self) {
+        if let Some(observer) = self.observer.as_deref() {
+            unsafe {
+                NSWorkspace::sharedWorkspace()
+                    .notificationCenter()
+                    .removeObserver(observer);
+                NSNotificationCenter::defaultCenter().removeObserver(observer);
+                NSDistributedNotificationCenter::defaultCenter().removeObserver(observer);
+            }
+        }
+    }
 }
 
 struct SystemObserverIvars {
@@ -197,37 +237,57 @@ define_class!(
             let _ = self.ivars().runtime.ui.send(UiEvent::SystemChanged);
         }
 
+        #[unsafe(method(screenParametersChanged:))]
+        fn screen_parameters_changed(&self, _notification: &NSNotification) {
+            let _ = self.ivars().runtime.ui.send(UiEvent::SystemChanged);
+        }
+
+        #[unsafe(method(inputSourceChanged:))]
+        fn input_source_changed(&self, _notification: &NSNotification) {
+            keys::refresh_paste_key(self.mtm());
+        }
+
+        #[unsafe(method(recordingPauseChanged:))]
+        fn recording_pause_changed(&self, _notification: &NSNotification) {
+            self.ivars().runtime.capture_queue.wake_monitor();
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn application_will_terminate(&self, _notification: &NSNotification) {
+            self.ivars().runtime.capture_queue.stop();
+        }
+
         #[unsafe(method(sessionResigned:))]
         fn session_resigned(&self, _notification: &NSNotification) {
-            self.ivars().runtime.session_active.store(false, Ordering::SeqCst);
-            self.ivars().runtime.reset_clipboard_baseline_current();
-            let _ = self.ivars().runtime.ui.send(UiEvent::SystemChanged);
+            self.update_capture_state(&self.ivars().runtime.session_active, false);
         }
 
         #[unsafe(method(sessionBecameActive:))]
         fn session_became_active(&self, _notification: &NSNotification) {
-            self.ivars().runtime.session_active.store(true, Ordering::SeqCst);
-            self.ivars().runtime.reset_clipboard_baseline_current();
-            let _ = self.ivars().runtime.ui.send(UiEvent::SystemChanged);
+            self.update_capture_state(&self.ivars().runtime.session_active, true);
         }
 
         #[unsafe(method(screenLocked:))]
         fn screen_locked(&self, _notification: &NSNotification) {
-            self.ivars().runtime.locked.store(true, Ordering::SeqCst);
-            self.ivars().runtime.reset_clipboard_baseline_current();
-            let _ = self.ivars().runtime.ui.send(UiEvent::SystemChanged);
+            self.update_capture_state(&self.ivars().runtime.locked, true);
         }
 
         #[unsafe(method(screenUnlocked:))]
         fn screen_unlocked(&self, _notification: &NSNotification) {
-            self.ivars().runtime.locked.store(false, Ordering::SeqCst);
-            self.ivars().runtime.reset_clipboard_baseline_current();
-            let _ = self.ivars().runtime.ui.send(UiEvent::SystemChanged);
+            self.update_capture_state(&self.ivars().runtime.locked, false);
         }
     }
 );
 
 impl SystemObserver {
+    fn update_capture_state(&self, flag: &std::sync::atomic::AtomicBool, value: bool) {
+        let runtime = &self.ivars().runtime;
+        flag.store(value, Ordering::SeqCst);
+        runtime.reset_clipboard_baseline_current();
+        runtime.capture_queue.wake_monitor();
+        let _ = runtime.ui.send(UiEvent::SystemChanged);
+    }
+
     fn new(runtime: Arc<Runtime>) -> Retained<Self> {
         let mtm = MainThreadMarker::new().expect("system observers must be installed on main");
         let this = Self::alloc(mtm).set_ivars(SystemObserverIvars { runtime });
@@ -271,13 +331,38 @@ impl SystemObserver {
                 None,
             );
         }
-        // NSWorkspace also exposes addObserver:selector:name:object: through
-        // NSNotificationCenter, which uses the same weak observer contract.
-
+        let local = NSNotificationCenter::defaultCenter();
+        unsafe {
+            local.addObserver_selector_name_object(
+                observer_object,
+                objc2::sel!(screenParametersChanged:),
+                Some(NSApplicationDidChangeScreenParametersNotification),
+                None,
+            );
+            local.addObserver_selector_name_object(
+                observer_object,
+                objc2::sel!(recordingPauseChanged:),
+                Some(defaults::pause_changed()),
+                None,
+            );
+            local.addObserver_selector_name_object(
+                observer_object,
+                objc2::sel!(applicationWillTerminate:),
+                Some(NSApplicationWillTerminateNotification),
+                None,
+            );
+        }
         let distributed = NSDistributedNotificationCenter::defaultCenter();
         let locked_name = NSNotificationName::from_str("com.apple.screenIsLocked");
         let unlocked_name = NSNotificationName::from_str("com.apple.screenIsUnlocked");
         unsafe {
+            distributed.addObserver_selector_name_object_suspensionBehavior(
+                observer_object,
+                objc2::sel!(inputSourceChanged:),
+                Some(keys::input_source_changed()),
+                None,
+                NSNotificationSuspensionBehavior::DeliverImmediately,
+            );
             distributed.addObserver_selector_name_object_suspensionBehavior(
                 observer_object,
                 objc2::sel!(screenLocked:),
@@ -293,6 +378,7 @@ impl SystemObserver {
                 NSNotificationSuspensionBehavior::DeliverImmediately,
             );
         }
+        keys::refresh_paste_key(self.mtm());
     }
 }
 
@@ -304,6 +390,30 @@ pub fn install_observers(runtime: Arc<Runtime>) -> SystemObservers {
         *slot = frontmost_app();
     }
     SystemObservers {
-        _observer: Some(observer),
+        observer: Some(observer),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_foundation::ns_string;
+
+    #[test]
+    fn localized_display_name_takes_precedence_over_bundle_name() {
+        let info = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[
+                ns_string!("CFBundleName"),
+                ns_string!("CFBundleDisplayName"),
+            ],
+            &[ns_string!("Notes"), ns_string!("备忘录")],
+        );
+        assert_eq!(bundle_name(&info).as_deref(), Some("备忘录"));
+        let info = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[ns_string!("CFBundleName")],
+            &[ns_string!("Notes")],
+        );
+        assert_eq!(bundle_name(&info).as_deref(), Some("Notes"));
+        assert_eq!(bundle_name(&NSDictionary::new()), None);
     }
 }

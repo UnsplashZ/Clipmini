@@ -20,7 +20,9 @@ pub const SENSITIVE_TYPES: &[&str] = &[
     "com.agilebits.onepassword",
     "com.agilebits.onepassword4",
     "com.1password.secure-clipboard",
-    "net.antelle.keewave",
+    "net.antelle.keeweb",
+    "de.petermaurer.TransientPasteboardType",
+    "com.typeit4me.clipping",
     "com.bitwarden.pasteboard",
     "com.lastpass.pasteboard",
     "com.dashlane.pasteboard",
@@ -169,39 +171,47 @@ pub fn read_source_hint(pasteboard: &NSPasteboard) -> Option<String> {
     })
 }
 
-/// One user-originated, bounded authorization read.
-///
-/// This intentionally happens on a dedicated background thread and its
-/// contents are discarded; it only makes macOS show the pasteboard access
-/// prompt. It never writes history and never reuses the capture worker.
-pub fn authorization_probe(pasteboard: &NSPasteboard) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorizationProbe {
+    Empty,
+    Probed,
+    Failed,
+}
+
+/// `Probed` means text or nonempty item metadata was read successfully.
+/// Access policy is queried separately.
+pub fn authorization_probe_detailed(pasteboard: &NSPasteboard) -> AuthorizationProbe {
     pool(|| {
-        let _ = guard(|| {
-            let items = pasteboard.pasteboardItems()?;
-            if items.count() == 0 {
-                return Some(());
-            }
-            let item = items.objectAtIndex(0);
-            let types = item.types();
-            for index in 0..types.count() {
-                let kind = types.objectAtIndex(index);
-                let kind_string = kind.to_string();
-                if kind_string == "public.utf8-plain-text"
-                    || kind_string == "public.plain-text"
-                    || kind_string == "public.utf16-plain-text"
-                    || kind_string == "public.utf16-external-plain-text"
-                {
-                    let _ = item.dataForType(&kind);
-                    return Some(());
-                }
-            }
-            if types.count() > 0 {
-                let kind = types.objectAtIndex(0);
-                let _ = item.dataForType(&kind);
-            }
-            Some(())
-        });
-    });
+        guard(|| {
+            let Some(items) = pasteboard.pasteboardItems() else {
+                return AuthorizationProbe::Failed;
+            };
+            let Some(item) = items.firstObject() else {
+                return AuthorizationProbe::Empty;
+            };
+            probe_item(&item)
+        })
+        .unwrap_or(AuthorizationProbe::Failed)
+    })
+}
+
+fn probe_item(item: &NSPasteboardItem) -> AuthorizationProbe {
+    probe_types(&array_strings(&item.types()), |uti| {
+        item.dataForType(&NSString::from_str(uti)).is_some()
+    })
+}
+
+fn probe_types(types: &[String], read_text: impl FnOnce(&str) -> bool) -> AuthorizationProbe {
+    if types.is_empty() {
+        return AuthorizationProbe::Empty;
+    }
+    let plain = types.iter().find(|uti| clipmini::is_plain_text_uti(uti));
+    // The declared types are authoritative even for unregistered custom UTIs.
+    // Avoid requesting promised images, files, or concealed payloads.
+    if !has_sensitive_marker(types) && plain.is_some_and(|uti| !read_text(uti)) {
+        return AuthorizationProbe::Failed;
+    }
+    AuthorizationProbe::Probed
 }
 
 /// Outcome of one pasteboard write. A partial write still owns the count
@@ -228,20 +238,107 @@ pub fn write_representations(
         return PasteboardWrite::NotWritten;
     }
     pool(|| {
-        guard(|| {
-            let prepared = pasteboard
+        let Some(prepared) = guard(|| {
+            pasteboard
                 .prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly)
-                as i64;
-            for (uti, bytes) in representations {
+                as i64
+        }) else {
+            return PasteboardWrite::NotWritten;
+        };
+        finish_write(prepared, || {
+            representations.into_iter().all(|(uti, bytes)| {
                 let data_type = NSString::from_str(&uti);
                 // NSData takes ownership of each Vec without copying.
                 let data = NSData::from_vec(bytes);
-                if !pasteboard.setData_forType(Some(&data), &data_type) {
-                    return PasteboardWrite::Partial(prepared);
-                }
-            }
-            PasteboardWrite::Written(prepared)
+                pasteboard.setData_forType(Some(&data), &data_type)
+            })
         })
-        .unwrap_or(PasteboardWrite::NotWritten)
     })
+}
+
+fn finish_write(prepared: i64, write: impl FnOnce() -> bool) -> PasteboardWrite {
+    if guard(write) == Some(true) {
+        PasteboardWrite::Written(prepared)
+    } else {
+        PasteboardWrite::Partial(prepared)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clipmini::{UTI_PNG, UTI_UTF8_PLAIN_TEXT};
+
+    #[test]
+    fn sensitive_and_non_text_probes_only_check_metadata() {
+        for marker in [
+            "net.antelle.keeweb",
+            "de.petermaurer.TransientPasteboardType",
+            "com.typeit4me.clipping",
+        ] {
+            let types = [marker, UTI_UTF8_PLAIN_TEXT].map(str::to_owned);
+            assert!(has_sensitive_marker(&types));
+            assert_eq!(
+                probe_types(&types, |_| panic!("concealed body")),
+                AuthorizationProbe::Probed
+            );
+        }
+        assert_eq!(
+            probe_types(&[UTI_PNG.into()], |_| panic!("image body")),
+            AuthorizationProbe::Probed
+        );
+    }
+
+    #[test]
+    fn probe_distinguishes_empty_from_success_and_failure() {
+        let types = [UTI_PNG, UTI_UTF8_PLAIN_TEXT].map(str::to_owned);
+        assert_eq!(
+            probe_types(&[], |_| unreachable!()),
+            AuthorizationProbe::Empty
+        );
+        assert_eq!(
+            probe_types(&types, |uti| uti == UTI_UTF8_PLAIN_TEXT),
+            AuthorizationProbe::Probed
+        );
+        assert_eq!(probe_types(&types, |_| false), AuthorizationProbe::Failed);
+    }
+
+    #[test]
+    fn native_item_probes_preserve_text_and_custom_data() {
+        pool(|| {
+            for uti in [UTI_UTF8_PLAIN_TEXT, "com.clipmini.test.promised-data"] {
+                let item = NSPasteboardItem::new();
+                assert_eq!(probe_item(&item), AuthorizationProbe::Empty);
+                let kind = NSString::from_str(uti);
+                assert!(item.setData_forType(&NSData::from_vec(b"sample".to_vec()), &kind));
+                assert_eq!(
+                    probe_item(&item),
+                    AuthorizationProbe::Probed,
+                    "type {uti}, declared {:?}",
+                    array_strings(&item.types())
+                );
+                assert_eq!(item.dataForType(&kind).unwrap().to_vec(), b"sample");
+            }
+        });
+    }
+
+    #[test]
+    fn failed_or_throwing_writes_keep_the_prepared_count() {
+        assert_eq!(finish_write(42, || true), PasteboardWrite::Written(42));
+        assert_eq!(finish_write(42, || false), PasteboardWrite::Partial(42));
+        let result = pool(|| {
+            finish_write(42, || {
+                let exception = unsafe {
+                    objc2_foundation::NSException::exceptionWithName_reason_userInfo(
+                        &NSString::from_str("ClipminiTestWriteFailure"),
+                        None,
+                        None,
+                    )
+                };
+                // objc2's Exception is the opaque NSException type.
+                objc2::exception::throw(unsafe { objc2::rc::Retained::cast_unchecked(exception) })
+            })
+        });
+        assert_eq!(result, PasteboardWrite::Partial(42));
+    }
 }

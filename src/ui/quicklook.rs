@@ -43,7 +43,7 @@ struct TextPreview {
     grid: Option<GridView>,
     output: Option<(Arc<String>, ReadingView)>,
     query: String,
-    found: Option<Match>,
+    found: Option<SearchHit>,
 }
 
 #[derive(Clone)]
@@ -52,10 +52,41 @@ enum Match {
     Cell(usize, usize),
 }
 
+#[derive(Clone)]
+struct SearchHit {
+    location: Match,
+    index: usize,
+    total: usize,
+}
+
+impl SearchHit {
+    fn new(location: Match, direction: Direction, current: Option<&Self>, total: usize) -> Self {
+        let index = match (direction, current) {
+            (Direction::Next, Some(hit)) if hit.index < total => hit.index + 1,
+            (Direction::Next, _) => 1,
+            (Direction::Previous, Some(hit)) if hit.index > 1 => hit.index - 1,
+            (Direction::Previous, _) => total,
+        };
+        Self {
+            location,
+            index,
+            total,
+        }
+    }
+
+    fn status(&self) -> String {
+        let count = format!("{} / {}", self.index, self.total);
+        match self.location {
+            Match::Text(_) => count,
+            Match::Cell(row, col) => format!("{count} · {}{}", grid::column_name(col), row + 1),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Jobs {
     parse: Option<Task<Option<Table>>>,
-    search: Option<Task<Option<Match>>>,
+    search: Option<Task<Option<SearchHit>>>,
     export: Option<Task<Option<String>>>,
 }
 
@@ -69,6 +100,7 @@ struct Toolbar {
     header: Retained<NSView>,
     footer: Retained<NSView>,
     find: Retained<ClipPreviewFind>,
+    navigation: [Retained<NSButton>; 2],
     mode: Retained<NSButton>,
     dimensions: Retained<NSTextField>,
     copy: Retained<NSButton>,
@@ -356,7 +388,7 @@ impl QuickPanel {
             ),
         );
         let target: &AnyObject = self;
-        let text_button = |view: &NSView, x: f64, width: f64, title: &str, action| {
+        let text_button = |view: &NSView, title: &str, action| {
             let button = unsafe {
                 NSButton::buttonWithTitle_target_action(
                     &NSString::from_str(title),
@@ -365,35 +397,26 @@ impl QuickPanel {
                     mtm,
                 )
             };
-            button.setFrame(NSRect::new(NSPoint::new(x, 3.0), NSSize::new(width, 27.0)));
             view.addSubview(&button);
             button
         };
         let mode = text_button(
             &header,
-            0.0,
-            118.0,
             strings.t("表格视图", "Show Table"),
             sel!(togglePreviewTable:),
         );
         let copy = text_button(
             &footer,
-            0.0,
-            116.0,
             strings.t("复制选区", "Copy Selection"),
             sel!(copyPreviewSelection:),
         );
         let paste = text_button(
             &footer,
-            116.0,
-            116.0,
             strings.t("粘贴选区", "Paste Selection"),
             sel!(pastePreviewSelection:),
         );
         let transpose = text_button(
             &footer,
-            232.0,
-            112.0,
             strings.t("预览转置", "Transpose"),
             sel!(transposePreviewSelection:),
         );
@@ -402,13 +425,7 @@ impl QuickPanel {
             NSPoint::new(room.size.width - find_width - 64.0, 5.0),
             NSSize::new(find_width, 24.0),
         );
-        let dimensions = label(
-            mtm,
-            NSRect::new(
-                NSPoint::new(126.0, 8.0),
-                NSSize::new((find_frame.origin.x - 134.0).max(0.0), 18.0),
-            ),
-        );
+        let dimensions = label(mtm, NSRect::ZERO);
         dimensions.setAlignment(NSTextAlignment::Left);
         dimensions.setTextColor(Some(&NSColor::secondaryLabelColor()));
         header.addSubview(&dimensions);
@@ -422,7 +439,7 @@ impl QuickPanel {
             find.setAction(Some(sel!(findPreview:)));
         }
         header.addSubview(&find);
-        for (offset, symbol, title, selector) in [
+        let navigation = [
             (
                 64.0,
                 "chevron.up",
@@ -435,22 +452,17 @@ impl QuickPanel {
                 strings.t("下一处 ⌘G", "Next match ⌘G"),
                 sel!(nextPreviewMatch:),
             ),
-        ] {
+        ]
+        .map(|(offset, symbol, title, selector)| {
             self.button(
                 &header,
                 NSPoint::new(room.size.width - offset, 0.0),
                 symbol,
                 title,
                 selector,
-            );
-        }
-        let status = label(
-            mtm,
-            NSRect::new(
-                NSPoint::new(348.0, 8.0),
-                NSSize::new((room.size.width - 352.0).max(0.0), 18.0),
-            ),
-        );
+            )
+        });
+        let status = label(mtm, NSRect::ZERO);
         status.setAlignment(NSTextAlignment::Right);
         status.setTextColor(Some(&NSColor::secondaryLabelColor()));
         status.setFont(Some(&NSFont::systemFontOfSize(
@@ -465,6 +477,7 @@ impl QuickPanel {
             header,
             footer,
             find,
+            navigation,
             mode,
             dimensions,
             copy,
@@ -474,7 +487,14 @@ impl QuickPanel {
         }
     }
 
-    fn button(&self, view: &NSView, origin: NSPoint, symbol: &str, name: &str, selector: Sel) {
+    fn button(
+        &self,
+        view: &NSView,
+        origin: NSPoint,
+        symbol: &str,
+        name: &str,
+        selector: Sel,
+    ) -> Retained<NSButton> {
         let name = NSString::from_str(name);
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             &NSString::from_str(symbol),
@@ -495,6 +515,7 @@ impl QuickPanel {
         button.setAccessibilityLabel(Some(&name));
         button.setFrame(NSRect::new(origin, NSSize::new(32.0, 32.0)));
         view.addSubview(&button);
+        button
     }
 
     pub(super) fn present(&self, parent: &NSWindow, row: &RowModel) {
@@ -626,13 +647,33 @@ impl QuickPanel {
         if !command && !shift && event.keyCode() == 53 {
             return !event.isARepeat() && self.cancel_selection();
         }
-        if !command || ui.text.borrow().is_none() {
+        if !command {
             return false;
         }
         let Some(key) = event.charactersIgnoringModifiers() else {
             return false;
         };
-        match key.to_string().to_ascii_lowercase().as_str() {
+        let key = key.to_string().to_ascii_lowercase();
+        // Copy can synchronously dismiss the preview, so release the ivar borrow first.
+        let zoom = ui.zoom.borrow().clone();
+        if let Some(zoom) = zoom {
+            match key.as_str() {
+                "c" if !shift => {
+                    if !event.isARepeat() {
+                        zoom.copy_image();
+                    }
+                }
+                "+" | "=" => zoom.zoom_in(),
+                "-" if !shift => zoom.zoom_out(),
+                "0" if !shift => zoom.reset_zoom(),
+                _ => return false,
+            }
+            return true;
+        }
+        if ui.text.borrow().is_none() {
+            return false;
+        }
+        match key.as_str() {
             "f" if !shift => self.begin_find_editing(),
             "g" => {
                 if !event.isARepeat() {
@@ -742,23 +783,42 @@ impl QuickPanel {
         });
         let raw = text.text.clone();
         ui.jobs.borrow_mut().search = Some(Task::start(move |cancelled| {
-            if let Some(source) = source {
-                let current = match current {
-                    Some(Match::Cell(row, col)) => Some((row, col)),
-                    _ => None,
+            let (location, total) = if let Some(source) = source {
+                let ((row, col), total) = match &current {
+                    Some(SearchHit {
+                        location: Match::Cell(row, col),
+                        total,
+                        ..
+                    }) => (
+                        source.find_cell(&query, direction, Some((*row, *col)), cancelled)?,
+                        *total,
+                    ),
+                    _ => source.first_match(&query, direction, cancelled)?,
                 };
-                source
-                    .find_cell(&query, direction, current, cancelled)
-                    .map(|(row, col)| Match::Cell(row, col))
+                (Match::Cell(row, col), total)
             } else {
-                let current = match current {
-                    Some(Match::Text(range)) => Some(range),
+                let previous = match &current {
+                    Some(SearchHit {
+                        location: Match::Text(range),
+                        ..
+                    }) => Some(range),
                     _ => None,
                 };
-                Pattern::new(&query, direction)
-                    .find(&raw, current.as_ref(), cancelled)
-                    .map(Match::Text)
-            }
+                let pattern = Pattern::new(&query, direction);
+                let range = pattern.find(&raw, previous, cancelled)?;
+                let total = current.as_ref().map_or_else(
+                    || {
+                        if direction == Direction::Next {
+                            pattern.count(&raw, cancelled)
+                        } else {
+                            Pattern::new(&query, Direction::Next).count(&raw, cancelled)
+                        }
+                    },
+                    |hit| hit.total,
+                );
+                (Match::Text(range), total)
+            };
+            Some(SearchHit::new(location, direction, current.as_ref(), total))
         }));
         self.set_status(ui.strings.t("正在查找…", "Finding…"));
         self.poll_jobs();
@@ -823,6 +883,7 @@ impl QuickPanel {
     }
 
     fn export_selection(&self, transpose: bool) {
+        self.finish_find_editing();
         let ui = self.ivars();
         if ui.jobs.borrow().export.is_some() {
             return;
@@ -851,8 +912,13 @@ impl QuickPanel {
         let selected = {
             let state = ui.text.borrow();
             let Some(text) = state.as_ref() else { return };
-            if let Some((output, _)) = &text.output {
-                Some((**output).clone())
+            if let Some((output, reader)) = &text.output {
+                let selection = if copy_only {
+                    reader.selected_text()
+                } else {
+                    None
+                };
+                Some(selection.unwrap_or_else(|| (**output).clone()))
             } else if text.grid.is_some() {
                 drop(state);
                 self.export_selection(false);
@@ -920,6 +986,9 @@ impl QuickPanel {
         let grid = text.grid.is_some();
         let output = text.output.is_some();
         toolbar.find.setEnabled(!output);
+        for button in &toolbar.navigation {
+            button.setEnabled(!output);
+        }
         toolbar.transpose.setHidden(!grid || output);
         toolbar.paste.setHidden(grid && !output);
         toolbar.mode.setTitle(&NSString::from_str(if output {
@@ -941,6 +1010,30 @@ impl QuickPanel {
         } else {
             strings.t("粘贴选区", "Paste Selection")
         }));
+        let place = |button: &NSButton, x: f64, minimum: f64| {
+            button.sizeToFit();
+            let width = button.frame().size.width.ceil().max(minimum);
+            button.setFrame(NSRect::new(NSPoint::new(x, 3.0), NSSize::new(width, 27.0)));
+            x + width + 6.0
+        };
+        let left = place(&toolbar.mode, 0.0, 118.0);
+        toolbar.dimensions.setFrame(NSRect::new(
+            NSPoint::new(left, 8.0),
+            NSSize::new((toolbar.find.frame().origin.x - left - 6.0).max(0.0), 18.0),
+        ));
+        let mut left = 0.0;
+        for button in [&toolbar.copy, &toolbar.paste, &toolbar.transpose] {
+            if !button.isHidden() {
+                left = place(button, left, 96.0);
+            }
+        }
+        toolbar.status.setFrame(NSRect::new(
+            NSPoint::new(left, 8.0),
+            NSSize::new(
+                (toolbar.footer.bounds().size.width - left - 4.0).max(0.0),
+                18.0,
+            ),
+        ));
         toolbar.dimensions.setHidden(!grid || output);
         if grid && !output {
             let table = text.parsed.as_ref().unwrap().as_ref().unwrap();
@@ -954,6 +1047,8 @@ impl QuickPanel {
         }
         if output {
             self.set_status(strings.t("选区输出预览", "Selection output preview"));
+        } else if let Some(hit) = &text.found {
+            self.set_status(&hit.status());
         } else if grid {
             self.set_status(strings.t("点列标选择整列", "Click a column header to select it"));
         } else {
@@ -990,46 +1085,56 @@ impl QuickPanel {
         }
     }
 
+    fn poll_result<T: Send + 'static>(&self, slot: &mut Option<Task<T>>) -> Option<T> {
+        let result = slot.as_ref()?.poll()?;
+        slot.take();
+        match result {
+            Ok(value) => Some(value),
+            Err(_) => {
+                self.set_status(
+                    self.ivars()
+                        .strings
+                        .t("后台处理未完成，请重试。", "Processing failed. Try again."),
+                );
+                None
+            }
+        }
+    }
+
     fn apply_job_results(&self) {
         let ui = self.ivars();
-        let parsed = ui.jobs.borrow().parse.as_ref().and_then(Task::poll);
+        let parsed = self.poll_result(&mut ui.jobs.borrow_mut().parse);
         if let Some(table) = parsed {
-            ui.jobs.borrow_mut().parse.take();
             if let Some(text) = ui.text.borrow_mut().as_mut() {
                 text.parsed = Some(table.map(Arc::new));
             }
             self.toggle_table();
         }
-        let found = ui.jobs.borrow().search.as_ref().and_then(Task::poll);
+        let found = self.poll_result(&mut ui.jobs.borrow_mut().search);
         if let Some(found) = found {
-            ui.jobs.borrow_mut().search.take();
             if let Some(text) = ui.text.borrow_mut().as_mut() {
-                match &found {
-                    Some(Match::Text(range)) => {
-                        text.raw.show_match(Some(range.clone()));
-                        self.set_status(ui.strings.t("找到匹配文字", "Match found"));
-                    }
-                    Some(Match::Cell(row, col)) => {
-                        if let Some(grid) = &text.grid {
-                            grid.show_match(Some((*row, *col)));
-                            self.set_status(&format!("{} · {}", row + 1, grid::column_name(*col)));
-                        }
-                    }
-                    None => {
-                        if let Some(grid) = &text.grid {
-                            grid.show_match(None);
-                        } else {
-                            text.raw.show_match(None);
-                        }
-                        self.set_status(ui.strings.no_search_matches());
-                    }
+                let location = found.as_ref().map(|hit| &hit.location);
+                if let Some(grid) = &text.grid {
+                    grid.show_match(match location {
+                        Some(Match::Cell(row, col)) => Some((*row, *col)),
+                        _ => None,
+                    });
+                } else {
+                    text.raw.show_match(match location {
+                        Some(Match::Text(range)) => Some(range.clone()),
+                        _ => None,
+                    });
+                }
+                if let Some(hit) = &found {
+                    self.set_status(&hit.status());
+                } else {
+                    self.set_status(ui.strings.no_search_matches());
                 }
                 text.found = found;
             }
         }
-        let exported = ui.jobs.borrow().export.as_ref().and_then(Task::poll);
+        let exported = self.poll_result(&mut ui.jobs.borrow_mut().export);
         if let Some(exported) = exported {
-            ui.jobs.borrow_mut().export.take();
             self.show_output(exported);
         }
     }
@@ -1043,6 +1148,7 @@ impl QuickPanel {
             );
             return;
         };
+        self.finish_find_editing();
         let mut state = ui.text.borrow_mut();
         let Some(text) = state.as_mut() else { return };
         let Some(grid) = &text.grid else { return };
@@ -1072,4 +1178,22 @@ fn label(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSTextField> {
     label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     label.setFrame(frame);
     label
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_status_wraps_in_both_directions() {
+        let first = SearchHit::new(Match::Text(0..2), Direction::Next, None, 3);
+        let last = SearchHit::new(Match::Text(4..6), Direction::Previous, Some(&first), 3);
+        assert_eq!(last.status(), "3 / 3");
+        let wrapped = SearchHit::new(Match::Text(0..2), Direction::Next, Some(&last), 3);
+        assert_eq!(wrapped.status(), "1 / 3");
+        assert_eq!(
+            SearchHit::new(Match::Cell(2, 26), Direction::Previous, None, 5).status(),
+            "5 / 5 · AA3"
+        );
+    }
 }

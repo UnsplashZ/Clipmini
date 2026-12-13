@@ -41,6 +41,20 @@ impl Region {
     fn contains(&self, (row, col): Position) -> bool {
         self.rows.contains(&row) && self.cols.contains(&col)
     }
+
+    fn covers(&self, area: &Region) -> bool {
+        self.rows.start <= area.rows.start
+            && self.rows.end >= area.rows.end
+            && self.cols.start <= area.cols.start
+            && self.cols.end >= area.cols.end
+    }
+
+    fn with_column_margin(&self, margin: usize, cols: usize) -> Self {
+        Self {
+            rows: self.rows.clone(),
+            cols: self.cols.start.saturating_sub(margin)..(self.cols.end + margin).min(cols),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -82,48 +96,102 @@ impl Source {
         cancelled: &AtomicBool,
     ) -> Option<Position> {
         let pattern = Pattern::new(query, Direction::Next);
-        let serialized = Pattern::new(&query.replace('"', "\"\""), Direction::Next);
-        if !serialized.matches(&self.text, cancelled) {
-            return None;
-        }
+        let rows = self.table.rows();
         let cols = self.table.cols();
-        let count = self.table.rows() * cols;
-        let start = current.map(|(row, col)| row * cols + col);
-        let order = match (direction, start) {
-            (Direction::Next, None) => 0,
-            (Direction::Previous, None) => count - 1,
-            (Direction::Next, Some(index)) => (index + 1) % count,
-            (Direction::Previous, Some(index)) => (index + count - 1) % count,
+        let end = rows * cols;
+        let offset = current.map(|(row, col)| row * cols + col);
+        let sections = match direction {
+            Direction::Next => {
+                let start = offset.map_or(0, |index| index + 1);
+                [start..end, 0..start]
+            }
+            Direction::Previous => {
+                let start = offset.unwrap_or(end);
+                [0..start, start..end]
+            }
         };
-        let mut row_candidate = None;
-        for step in 0..count {
+        for section in sections.into_iter().filter(|range| !range.is_empty()) {
+            let mut found = None;
+            let mut scan = |cells| {
+                self.visit_matches(cells, &pattern, cancelled, |position| {
+                    found = Some(position);
+                    (direction == Direction::Previous).then_some(())
+                });
+                found.is_some() || cancelled.load(Ordering::Relaxed)
+            };
+            match direction {
+                Direction::Next => {
+                    scan(section);
+                }
+                Direction::Previous => {
+                    // Align reverse blocks to row checkpoints. The parser streams
+                    // forwards, so keep the last match in each block.
+                    const BLOCK_ROWS: usize = 64;
+                    let block_size = BLOCK_ROWS * cols;
+                    let mut end = section.end;
+                    while end > section.start {
+                        let start = ((end - 1) / block_size * block_size).max(section.start);
+                        if scan(start..end) {
+                            break;
+                        }
+                        end = start;
+                    }
+                }
+            }
             if cancelled.load(Ordering::Relaxed) {
                 return None;
             }
-            let index = match direction {
-                Direction::Next => (order + step) % count,
-                Direction::Previous => (order + count - step) % count,
-            };
-            let position = (index / cols, index % cols);
-            if row_candidate.is_none_or(|(row, _)| row != position.0) {
-                let row = position.0;
-                // The table index is sparse. Check one serialized row before
-                // resolving individual values from that row's checkpoint.
-                let may_match = self
-                    .table
-                    .export(&self.text, row..row + 1, 0..cols, false)
-                    .is_none_or(|raw| serialized.matches(&raw, cancelled));
-                row_candidate = Some((row, may_match));
-            }
-            if row_candidate.is_some_and(|(_, may_match)| !may_match) {
-                continue;
-            }
-            let value = self.table.cell(&self.text, position.0, position.1);
-            if pattern.matches(&value, cancelled) {
-                return Some(position);
+            if found.is_some() {
+                return found;
             }
         }
         None
+    }
+
+    pub(super) fn first_match(
+        &self,
+        query: &str,
+        direction: Direction,
+        cancelled: &AtomicBool,
+    ) -> Option<(Position, usize)> {
+        let pattern = Pattern::new(query, Direction::Next);
+        let mut found = None;
+        let mut total = 0;
+        let cells = 0..self.table.rows() * self.table.cols();
+        self.visit_matches(cells, &pattern, cancelled, |position| {
+            if found.is_none() || direction == Direction::Previous {
+                found = Some(position);
+            }
+            total += 1;
+            Some(())
+        });
+        if cancelled.load(Ordering::Relaxed) {
+            None
+        } else {
+            found.map(|pos| (pos, total))
+        }
+    }
+
+    fn visit_matches(
+        &self,
+        cells: Range<usize>,
+        pattern: &Pattern,
+        cancelled: &AtomicBool,
+        mut visit: impl FnMut(Position) -> Option<()>,
+    ) {
+        let cols = self.table.cols();
+        let rows = cells.start / cols..cells.end.div_ceil(cols);
+        self.table
+            .visit_range(&self.text, rows, 0..cols, |row, col, value| {
+                let index = row * cols + col;
+                if cancelled.load(Ordering::Relaxed) || index >= cells.end {
+                    return None;
+                }
+                if index >= cells.start && pattern.matches(&value, cancelled) {
+                    visit((row, col))?;
+                }
+                Some(())
+            });
     }
 }
 
@@ -135,12 +203,14 @@ struct CellFrame {
 impl CellFrame {
     fn new(source: &Source, area: Region, cancelled: &AtomicBool) -> Self {
         let mut labels = Vec::with_capacity(area.rows.len() * area.cols.len());
-        for row in area.rows.clone() {
-            for col in area.cols.clone() {
+        source.table.visit_range(
+            &source.text,
+            area.rows.clone(),
+            area.cols.clone(),
+            |_, _, value| {
                 if cancelled.load(Ordering::Relaxed) {
-                    return Self { area, labels };
+                    return None;
                 }
-                let value = source.table.cell(&source.text, row, col);
                 // A single cell may contain most of the source document.
                 let end = value.floor_char_boundary(1024);
                 let text = &value[..end];
@@ -150,8 +220,9 @@ impl CellFrame {
                     label.push('…');
                 }
                 labels.push(label);
-            }
-        }
+                Some(())
+            },
+        );
         Self { area, labels }
     }
 
@@ -165,6 +236,11 @@ impl CellFrame {
     }
 }
 
+struct PendingFrame {
+    area: Region,
+    task: Task<CellFrame>,
+}
+
 struct GridIvars {
     source: Source,
     cell: NSSize,
@@ -174,7 +250,7 @@ struct GridIvars {
     found: Cell<Option<Position>>,
     anchor: Cell<Option<Anchor>>,
     cached: RefCell<Option<CellFrame>>,
-    pending: RefCell<Option<Task<CellFrame>>>,
+    pending: RefCell<Option<PendingFrame>>,
     polling: Cell<bool>,
 }
 
@@ -214,6 +290,11 @@ define_class!(
             let grid = self.ivars();
             let point = self.convertPoint_fromView(event.locationInWindow(), None);
             let visible = self.visibleRect();
+            let last = self.cell_rect((grid.source.table.rows() - 1, grid.source.table.cols() - 1)).max();
+            if point.x >= last.x || point.y >= last.y || point.x < 0.0 || point.y < 0.0 {
+                self.clear_selection();
+                return;
+            }
             let position = self.position(point);
             let anchor = match (point.y < visible.origin.y + grid.cell.height, point.x < visible.origin.x + grid.gutter) {
                 (true, true) => Anchor::All,
@@ -295,14 +376,14 @@ define_class!(
                     NSPoint::new(visible.origin.x, self.cell_rect((row, 0)).origin.y),
                     NSSize::new(grid.gutter, grid.cell.height),
                 );
-                let color = if selected.as_ref().is_some_and(|region| region.rows.contains(&row)) {
-                    &selection
+                let (color, label_attrs) = if selected.as_ref().is_some_and(|region| region.rows.contains(&row)) {
+                    (&selection, &selection_attrs)
                 } else {
-                    &header
+                    (&header, &attrs)
                 };
                 color.setFill();
                 NSBezierPath::fillRect(rect);
-                draw_label(&(row + 1).to_string(), rect, &attrs);
+                draw_label(&(row + 1).to_string(), rect, label_attrs);
                 draw_dividers(rect, &divider);
             }
             for col in area.cols {
@@ -310,14 +391,14 @@ define_class!(
                     NSPoint::new(self.cell_rect((0, col)).origin.x, visible.origin.y),
                     grid.cell,
                 );
-                let color = if selected.as_ref().is_some_and(|region| region.cols.contains(&col)) {
-                    &selection
+                let (color, label_attrs) = if selected.as_ref().is_some_and(|region| region.cols.contains(&col)) {
+                    (&selection, &selection_attrs)
                 } else {
-                    &header
+                    (&header, &attrs)
                 };
                 color.setFill();
                 NSBezierPath::fillRect(rect);
-                draw_label(&column_name(col), rect, &attrs);
+                draw_label(&column_name(col), rect, label_attrs);
                 draw_dividers(rect, &divider);
             }
             let corner = NSRect::new(visible.origin, NSSize::new(grid.gutter, grid.cell.height));
@@ -350,6 +431,16 @@ impl ClipTableDocument {
         )
     }
 
+    fn clear_selection(&self) -> bool {
+        let grid = self.ivars();
+        if grid.selection.take().is_none() {
+            return false;
+        }
+        grid.anchor.set(None);
+        self.setNeedsDisplayInRect(self.visibleRect());
+        true
+    }
+
     fn select_to(&self, to: Position) {
         let grid = self.ivars();
         if let Some(anchor) = grid.anchor.get() {
@@ -364,28 +455,36 @@ impl ClipTableDocument {
 
     fn request_labels(&self, area: &Region) {
         let grid = self.ivars();
-        let covers = |candidate: &Region| {
-            candidate.contains((area.rows.start, area.cols.start))
-                && candidate.contains((area.rows.end - 1, area.cols.end - 1))
-        };
+        let cols = grid.source.table.cols();
+        // Allow one step within the two-column buffer before scheduling a refill.
+        let needed = area.with_column_margin(1, cols);
         if grid
             .cached
             .borrow()
             .as_ref()
-            .is_some_and(|frame| covers(&frame.area))
-            || grid.pending.borrow().as_ref().is_some()
+            .is_some_and(|frame| frame.area.covers(&needed))
+        {
+            grid.pending.take();
+            return;
+        }
+        if grid
+            .pending
+            .borrow()
+            .as_ref()
+            .is_some_and(|request| request.area.covers(area))
         {
             return;
         }
-        let area = Region {
-            rows: area.rows.start.saturating_sub(area.rows.len())
-                ..(area.rows.end + area.rows.len()).min(grid.source.table.rows()),
-            cols: area.cols.clone(),
-        };
+        // Dropping the task cancels it and discards any queued result.
+        grid.pending.take();
+        let mut buffered = area.with_column_margin(2, cols);
+        buffered.rows = area.rows.start.saturating_sub(area.rows.len())
+            ..(area.rows.end + area.rows.len()).min(grid.source.table.rows());
         let source = grid.source.clone();
-        grid.pending.replace(Some(Task::start(move |cancelled| {
-            CellFrame::new(&source, area, cancelled)
-        })));
+        grid.pending.replace(Some(PendingFrame {
+            area: buffered.clone(),
+            task: Task::start(move |cancelled| CellFrame::new(&source, buffered, cancelled)),
+        }));
         if grid.polling.replace(true) {
             return;
         }
@@ -397,14 +496,18 @@ impl ClipTableDocument {
                 return;
             };
             let grid = document.ivars();
-            let frame = grid.pending.borrow().as_ref().and_then(Task::poll);
-            if let Some(frame) = frame {
-                grid.pending.take();
-                grid.cached.replace(Some(frame));
-                grid.polling.set(false);
-                document.setNeedsDisplayInRect(document.visibleRect());
-                timer.invalidate();
+            if let Some(request) = grid.pending.take() {
+                let Some(frame) = request.task.poll() else {
+                    grid.pending.replace(Some(request));
+                    return;
+                };
+                if let Ok(frame) = frame {
+                    grid.cached.replace(Some(frame));
+                    document.setNeedsDisplayInRect(document.visibleRect());
+                }
             }
+            grid.polling.set(false);
+            timer.invalidate();
         });
         unsafe {
             let timer = NSTimer::timerWithTimeInterval_repeats_block(1.0 / 30.0, true, &update);
@@ -475,14 +578,7 @@ impl GridView {
     }
 
     pub(super) fn cancel_selection(&self) -> bool {
-        let grid = self.document.ivars();
-        if grid.selection.take().is_none() {
-            return false;
-        }
-        grid.anchor.set(None);
-        self.document
-            .setNeedsDisplayInRect(self.document.visibleRect());
-        true
+        self.document.clear_selection()
     }
 
     pub(super) fn show_match(&self, position: Option<Position>) {
@@ -549,6 +645,84 @@ pub(super) fn column_name(mut column: usize) -> String {
 mod tests {
     use super::*;
 
+    fn wide_source() -> Source {
+        let mut rows = Vec::new();
+        for row in 0..66 {
+            let mut fields: Vec<_> = (0..128).map(|col| format!("{row}-{col}")).collect();
+            if row == 63 {
+                fields[125] = "\"a\"\"b\r\nsecond line\"".into();
+                fields[126] = String::new();
+                fields[127] = "\"A\"\"B\"".into();
+            } else if row == 64 {
+                fields[124] = "\"a\"\"b\"".into();
+                fields[126] = format!("{}😀", "x".repeat(1023));
+            }
+            rows.push(fields.join("\t"));
+        }
+        let text = Arc::new(rows.join("\r\n"));
+        let table = Arc::new(Table::parse(&text).unwrap());
+        Source { text, table }
+    }
+
+    #[test]
+    fn frame_preserves_offsets_and_decodes_labels_across_checkpoints() {
+        let source = wide_source();
+        let area = Region::corners((63, 125), (65, 127));
+        let frame = CellFrame::new(&source, area, &AtomicBool::new(false));
+        assert_eq!(frame.labels.len(), 9);
+        assert_eq!(frame.label((63, 125)), Some("a\"b…"));
+        assert_eq!(frame.label((63, 126)), Some(""));
+        assert_eq!(frame.label((63, 127)), Some("A\"B"));
+        assert_eq!(frame.label((64, 124)), None);
+        assert_eq!(frame.label((64, 125)), Some("64-125"));
+        let truncated = format!("{}…", "x".repeat(1023));
+        assert_eq!(frame.label((64, 126)), Some(truncated.as_str()));
+        assert_eq!(frame.label((65, 127)), Some("65-127"));
+    }
+
+    #[test]
+    fn wide_search_wraps_within_rows_and_across_checkpoints() {
+        let source = wide_source();
+        let cancelled = AtomicBool::new(false);
+        let first = (63, 125);
+        let second = (63, 127);
+        let last = (64, 124);
+        for (current, previous, next) in [
+            (first, last, second),
+            (second, first, last),
+            (last, second, first),
+        ] {
+            assert_eq!(
+                source.find_cell("a\"b", Direction::Previous, Some(current), &cancelled),
+                Some(previous)
+            );
+            assert_eq!(
+                source.find_cell("a\"b", Direction::Next, Some(current), &cancelled),
+                Some(next)
+            );
+        }
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(
+            source.find_cell("a\"b", Direction::Next, None, &cancelled),
+            None
+        );
+    }
+
+    #[test]
+    fn buffered_columns_cover_adjacent_views_and_stop_at_table_edges() {
+        let area = Region::corners((1, 4), (3, 7));
+        let buffered = area.with_column_margin(2, 12);
+        assert_eq!(buffered.cols, 2..10);
+        let left = Region::corners((1, 3), (3, 6));
+        let right = Region::corners((1, 5), (3, 8));
+        assert!(buffered.covers(&left.with_column_margin(1, 12)));
+        assert!(buffered.covers(&right.with_column_margin(1, 12)));
+        assert!(!buffered.covers(&Region::corners((1, 7), (3, 10))));
+        assert!(!buffered.covers(&Region::corners((2, 4), (4, 7))));
+        let edges = Region::corners((0, 1), (1, 10));
+        assert_eq!(edges.with_column_margin(2, 12).cols, 0..12);
+    }
+
     #[test]
     fn reverse_drag_and_entire_column_produce_normalized_ranges() {
         let region = Anchor::Cell((5, 7)).region((2, 3), 12, 30);
@@ -568,6 +742,10 @@ mod tests {
         let source = Source { text, table };
         let cancelled = AtomicBool::new(false);
         assert_eq!(
+            source.first_match("one\n😀", Direction::Previous, &cancelled),
+            Some(((1, 0), 2))
+        );
+        assert_eq!(
             source.find_cell("one\n😀", Direction::Next, None, &cancelled),
             Some((0, 1))
         );
@@ -578,6 +756,34 @@ mod tests {
         assert_eq!(
             source.find_cell("one\n😀", Direction::Previous, Some((0, 1)), &cancelled),
             Some((1, 0))
+        );
+    }
+
+    #[test]
+    fn navigates_matching_cells_across_blocks_and_wraps_without_recounting() {
+        let text = Arc::new("a\tb\na\tc\n".repeat(75));
+        let table = Arc::new(Table::parse(&text).unwrap());
+        let source = Source { text, table };
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(
+            source.first_match("b", Direction::Next, &cancelled),
+            Some(((0, 1), 75))
+        );
+        for (current, previous, next) in [(0, 148, 2), (64, 62, 66), (148, 146, 0)] {
+            let current = Some((current, 1));
+            assert_eq!(
+                source.find_cell("b", Direction::Previous, current, &cancelled),
+                Some((previous, 1))
+            );
+            assert_eq!(
+                source.find_cell("b", Direction::Next, current, &cancelled),
+                Some((next, 1))
+            );
+        }
+        cancelled.store(true, Ordering::Relaxed);
+        assert_eq!(
+            source.first_match("b", Direction::Previous, &cancelled),
+            None
         );
     }
 

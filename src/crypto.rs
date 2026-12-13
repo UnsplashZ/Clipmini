@@ -19,21 +19,52 @@ pub struct Sealed {
     pub ciphertext: Vec<u8>,
 }
 
+/// Reuses the expanded key across independent messages.
+pub struct Cipher(Aes256Gcm);
+
+impl Cipher {
+    pub fn new(key: &[u8; KEY_LEN]) -> Self {
+        Self(Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key)))
+    }
+
+    /// Encrypts `plaintext` in place, consuming and returning its buffer.
+    pub fn seal(&self, aad: &[u8], plaintext: Vec<u8>) -> Result<Sealed> {
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        getrandom::fill(&mut nonce_bytes)?;
+
+        let mut ciphertext = plaintext;
+        let tag = self
+            .0
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), aad, &mut ciphertext)
+            .map_err(|_| Error::Encryption)?;
+
+        let mut header = [0u8; HEADER_LEN];
+        header[..NONCE_LEN].copy_from_slice(&nonce_bytes);
+        header[NONCE_LEN..].copy_from_slice(tag.as_slice());
+        Ok(Sealed { header, ciphertext })
+    }
+
+    /// Verifies and decrypts `ciphertext` in place, consuming and returning its
+    /// buffer. A wrong key, wrong AAD, or corrupted header/ciphertext fails.
+    pub fn open(&self, aad: &[u8], header: &[u8], ciphertext: Vec<u8>) -> Result<Vec<u8>> {
+        if header.len() != HEADER_LEN {
+            return Err(Error::Corrupt("invalid encrypted header length"));
+        }
+
+        let nonce = Nonce::from_slice(&header[..NONCE_LEN]);
+        let tag = Tag::from_slice(&header[NONCE_LEN..]);
+
+        let mut plaintext = ciphertext;
+        self.0
+            .decrypt_in_place_detached(nonce, aad, &mut plaintext, tag)
+            .map_err(|_| Error::Decryption)?;
+        Ok(plaintext)
+    }
+}
+
 /// Encrypts `plaintext` in place, consuming and returning its buffer.
 pub fn seal(key: &[u8; KEY_LEN], aad: &[u8], plaintext: Vec<u8>) -> Result<Sealed> {
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    getrandom::fill(&mut nonce_bytes)?;
-
-    let mut ciphertext = plaintext;
-    let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), aad, &mut ciphertext)
-        .map_err(|_| Error::Encryption)?;
-
-    let mut header = [0u8; HEADER_LEN];
-    header[..NONCE_LEN].copy_from_slice(&nonce_bytes);
-    header[NONCE_LEN..].copy_from_slice(tag.as_slice());
-    Ok(Sealed { header, ciphertext })
+    Cipher::new(key).seal(aad, plaintext)
 }
 
 /// Verifies and decrypts `ciphertext` in place, consuming and returning its
@@ -44,24 +75,38 @@ pub fn open(
     header: &[u8],
     ciphertext: Vec<u8>,
 ) -> Result<Vec<u8>> {
-    if header.len() != HEADER_LEN {
-        return Err(Error::Corrupt("invalid encrypted header length"));
-    }
-
-    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
-    let nonce = Nonce::from_slice(&header[..NONCE_LEN]);
-    let tag = Tag::from_slice(&header[NONCE_LEN..]);
-
-    let mut plaintext = ciphertext;
-    cipher
-        .decrypt_in_place_detached(nonce, aad, &mut plaintext, tag)
-        .map_err(|_| Error::Decryption)?;
-    Ok(plaintext)
+    Cipher::new(key).open(aad, header, ciphertext)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_cipher_is_compatible_with_single_message_helpers() {
+        let key = [0x5a; KEY_LEN];
+        let cipher = Cipher::new(&key);
+        let first = cipher.seal(b"a", vec![42]).unwrap();
+        let second = cipher.seal(b"a", vec![42]).unwrap();
+        assert_ne!(first.header[..NONCE_LEN], second.header[..NONCE_LEN]);
+        assert_eq!(
+            open(&key, b"a", &first.header, first.ciphertext).unwrap(),
+            [42]
+        );
+        assert!(matches!(
+            cipher.open(b"b", &second.header, second.ciphertext),
+            Err(Error::Decryption)
+        ));
+        let third = seal(&key, b"c", vec![7]).unwrap();
+        assert_eq!(
+            cipher.open(b"c", &third.header, third.ciphertext).unwrap(),
+            [7]
+        );
+        assert!(matches!(
+            cipher.open(b"", &[], vec![]),
+            Err(Error::Corrupt(_))
+        ));
+    }
 
     #[test]
     fn rounds_trip_and_rejects_wrong_keys_and_tampering() {
