@@ -80,13 +80,13 @@ impl Strings {
     }
 
     pub fn no_search_matches(&self) -> &'static str {
-        self.t("没有匹配内容", "No matches")
+        self.t("没有匹配结果", "No matches")
     }
 
     pub fn search_failed(&self) -> &'static str {
         self.t(
-            "搜索失败，按回车重试。",
-            "Search failed. Press Return to retry.",
+            "搜索失败，按回车重试",
+            "Search failed. Press Return to retry",
         )
     }
 
@@ -96,8 +96,8 @@ impl Strings {
                 self.t("尚未请求剪贴板权限", "Clipboard access not requested")
             }
             ClipboardAccess::Ask => self.t("读取剪贴板时询问", "Ask before reading the clipboard"),
-            ClipboardAccess::AlwaysAllow => self.t("已允许读取剪贴板", "Clipboard reading allowed"),
-            ClipboardAccess::AlwaysDeny => self.t("剪贴板读取已被拒绝", "Clipboard access denied"),
+            ClipboardAccess::AlwaysAllow => self.t("已允许读取剪贴板", "Clipboard access allowed"),
+            ClipboardAccess::AlwaysDeny => self.t("已拒绝读取剪贴板", "Clipboard access denied"),
             ClipboardAccess::Unknown => {
                 self.t("无法检查剪贴板权限", "Can't check clipboard access")
             }
@@ -106,9 +106,7 @@ impl Strings {
 
     pub fn clipboard_action(&self, access: ClipboardAccess) -> Option<&'static str> {
         match access {
-            ClipboardAccess::Default => {
-                Some(self.t("启用剪贴板记录", "Enable clipboard recording"))
-            }
+            ClipboardAccess::Default => Some(self.t("启用剪贴板记录", "Enable Recording")),
             ClipboardAccess::Ask | ClipboardAccess::AlwaysDeny => {
                 Some(self.t("从其他 App 粘贴…", "Paste from Other Apps…"))
             }
@@ -120,26 +118,26 @@ impl Strings {
     pub fn clipboard_guidance(&self, access: ClipboardAccess) -> &'static str {
         match access {
             ClipboardAccess::Default => self.t(
-                "允许 Clipmini 读取剪贴板，用于保存复制历史。",
-                "Allow Clipmini to read the clipboard to save your copy history.",
+                "允许 Clipmini 读取剪贴板，即可自动保存复制记录",
+                "Allow clipboard access to save your history automatically",
             ),
             ClipboardAccess::Ask | ClipboardAccess::AlwaysDeny => self.t(
-                "在“从其他 App 粘贴”中将 Clipmini 设为“始终允许”，即可自动记录复制内容。",
-                "In Paste from Other Apps, choose Always Allow for Clipmini to save copies automatically.",
+                "在“从其他 App 粘贴”中，将 Clipmini 设为“始终允许”",
+                "In Paste from Other Apps, choose Always Allow for Clipmini",
             ),
             ClipboardAccess::AlwaysAllow => self.t(
-                "可随时从菜单栏暂停记录。",
-                "Pause recording at any time from the menu bar.",
+                "可随时在菜单栏暂停记录",
+                "Pause recording anytime from the menu bar",
             ),
             ClipboardAccess::Unknown => self.t(
-                "无法检查读取权限，暂不记录新内容。",
-                "Clipboard access can't be checked; new copies aren't being saved.",
+                "记录已暂停，请重新检查剪贴板权限",
+                "Check clipboard access again to resume recording",
             ),
         }
     }
 
     pub fn empty_history(&self) -> &'static str {
-        self.t("还没有复制记录", "No copies yet")
+        self.t("暂无复制记录", "No entries yet")
     }
 
     pub fn loading_history(&self) -> &'static str {
@@ -148,34 +146,31 @@ impl Strings {
 
     pub fn storage_unavailable(&self) -> &'static str {
         self.t(
-            "历史无法打开，请重启 Clipmini。",
-            "History unavailable; restart app.",
+            "历史库无法打开，请重启 Clipmini",
+            "History unavailable. Restart Clipmini",
         )
     }
 
     pub fn history_error(&self) -> &'static str {
-        self.t(
-            "历史操作未完成，请重试。",
-            "History action failed; try again.",
-        )
+        self.t("操作未完成，请重试", "Action failed. Try again")
     }
 
     pub fn capture_too_large(&self) -> &'static str {
         self.t(
-            "内容过大，未保存；仍可直接粘贴。",
-            "Too large to save; paste directly.",
+            "内容过大，未保存到历史，仍可直接粘贴",
+            "Too large to save; paste directly",
         )
     }
 
     pub fn capture_read_failed(&self) -> &'static str {
         self.t(
-            "这次复制未保存；仍可直接粘贴。",
-            "Copy not saved; paste directly.",
+            "此次复制未保存，仍可直接粘贴",
+            "Copy not saved; paste directly",
         )
     }
 
     pub fn paused(&self) -> &'static str {
-        self.t("记录已暂停", "Recording is paused")
+        self.t("已暂停记录", "Recording paused")
     }
 
     pub fn resumed(&self) -> &'static str {
@@ -183,85 +178,55 @@ impl Strings {
     }
 
     pub fn locked(&self) -> &'static str {
-        self.t(
-            "屏幕已锁定，暂不记录。",
-            "Recording paused while the screen is locked.",
-        )
+        self.t("屏幕已锁定，暂不记录", "Paused while screen is locked")
     }
 
     pub fn session_inactive(&self) -> &'static str {
-        self.t(
-            "已切换到其他用户，暂不记录。",
-            "Recording paused after switching users.",
-        )
+        self.t("已切换用户，暂不记录", "Paused for inactive user session")
     }
 
     pub fn secure_input(&self) -> &'static str {
-        self.t(
-            "安全输入已开启，暂不记录。",
-            "Recording paused during secure input.",
-        )
+        self.t("安全输入中，暂不记录", "Paused during secure input")
     }
 
     pub fn reading_slow(&self) -> &'static str {
-        self.t("正在读取较大的复制内容…", "Reading a large copy…")
+        self.t("正在读取较大内容…", "Reading large copy…")
     }
 
     pub fn recording_enabled(&self) -> &'static str {
-        self.t("已允许自动记录。", "Automatic recording allowed.")
+        self.t("已开启自动记录", "Automatic recording enabled")
     }
 
     pub fn paste_copied(&self) -> &'static str {
-        self.t("已复制，请按 ⌘V 手动粘贴。", "Copied. Press ⌘V to paste.")
+        self.t("已复制，按 ⌘V 粘贴", "Copied. Press ⌘V to paste")
     }
 
     pub fn paste_no_text(&self) -> &'static str {
-        self.t(
-            "没有纯文本，请按 ↩ 粘贴。",
-            "No plain text. Press ↩ to paste.",
-        )
+        self.t("无纯文本，按 ↩ 粘贴", "No plain text. Press ↩ to paste")
     }
 
     pub fn paste_target_changed(&self) -> &'static str {
-        self.t(
-            "已取消，目标应用已变化。",
-            "Canceled because the target app changed.",
-        )
+        self.t("已取消：目标应用已切换", "Canceled: target app changed")
     }
 
     pub fn paste_target_exited(&self) -> &'static str {
-        self.t(
-            "已取消，目标应用已退出。",
-            "Canceled because the target app quit.",
-        )
+        self.t("已取消：目标应用已退出", "Canceled: target app quit")
     }
 
     pub fn paste_clipboard_changed(&self) -> &'static str {
-        self.t(
-            "已取消，剪贴板内容已变化。",
-            "Canceled because the clipboard changed.",
-        )
+        self.t("已取消：剪贴板内容已变化", "Canceled: clipboard changed")
     }
 
     pub fn paste_modifiers_held(&self) -> &'static str {
-        self.t(
-            "按键仍未松开，已取消。请重试。",
-            "Canceled. Release the keys and try again.",
-        )
+        self.t("请松开按键后重试", "Release keys and try again")
     }
 
     pub fn paste_stale(&self) -> &'static str {
-        self.t(
-            "已取消，记录或历史已变化。",
-            "Canceled because history changed.",
-        )
+        self.t("已取消：历史记录已变化", "Canceled: history changed")
     }
 
     pub fn paste_failed(&self) -> &'static str {
-        self.t(
-            "这次粘贴或复制没有完成，请重试。",
-            "Paste or copy failed; try again.",
-        )
+        self.t("粘贴失败，请重试", "Paste failed. Try again")
     }
 
     pub fn history_cleared(&self) -> &'static str {
@@ -273,7 +238,7 @@ impl Strings {
     }
 
     pub fn deleted(&self) -> &'static str {
-        self.t("已删除这条记录", "Entry deleted")
+        self.t("已删除记录", "Entry deleted")
     }
 
     pub fn clear_title(&self) -> &'static str {
@@ -282,8 +247,8 @@ impl Strings {
 
     pub fn clear_message(&self) -> &'static str {
         self.t(
-            "本机保存的全部记录将被删除，无法撤销。",
-            "All history saved on this Mac will be deleted. This cannot be undone.",
+            "将删除 Clipmini 在这台 Mac 上保存的所有记录。此操作无法撤销。",
+            "Clipmini will delete all entries saved on this Mac. This cannot be undone.",
         )
     }
 
@@ -302,11 +267,11 @@ impl Strings {
     pub fn settings_invalid_numbers(&self) -> String {
         if self.zh {
             format!(
-                "请保留 {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES} 条记录，保留期限为 {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS} 天。"
+                "保留条数需为 {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}，保留天数需为 {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}"
             )
         } else {
             format!(
-                "Entries must be {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES} and days {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}."
+                "Entries: {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}; Days: {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}"
             )
         }
     }
@@ -317,13 +282,13 @@ impl Strings {
 
     pub fn exclude_no_bundle(&self) -> &'static str {
         self.t(
-            "所选项目不是可排除的应用，请重新选择。",
-            "The selected item isn't an app that can be excluded; choose another.",
+            "请选择有效的应用 (.app)",
+            "Choose a valid application (.app)",
         )
     }
 
     pub fn exclude_duplicate(&self) -> &'static str {
-        self.t("该应用已在排除名单中。", "This app is already excluded.")
+        self.t("该应用已在排除名单中", "Already excluded")
     }
 
     pub fn exclude_title(&self) -> &'static str {
@@ -332,14 +297,14 @@ impl Strings {
 
     pub fn exclude_message(&self, name: &str) -> String {
         if self.zh {
-            format!("{name} 的新复制不会记录。是否同时删除它已保存的历史？")
+            format!("将停止记录从 {name} 复制的内容。要同时删除该应用的历史吗？")
         } else {
-            format!("New copies from {name} will not be recorded. Also delete its saved history?")
+            format!("Clipmini will stop recording copies from {name}. Delete its history too?")
         }
     }
 
     pub fn exclude_keep(&self) -> &'static str {
-        self.t("排除并保留历史", "Exclude, Keep History")
+        self.t("排除并保留历史", "Exclude and Keep History")
     }
 
     pub fn exclude_delete(&self) -> &'static str {
@@ -352,36 +317,34 @@ impl Strings {
 
     pub fn exclude_result(&self, name: &str, deleted: bool) -> String {
         match (self.zh, deleted) {
-            (true, true) => format!("已排除 {name} 并删除其历史。"),
-            (true, false) => format!("已排除 {name}，历史删除失败。请重新选择该应用重试。"),
-            (false, true) => format!("Excluded {name} and deleted its history."),
-            (false, false) => {
-                format!("Excluded {name}. Deletion failed. Select the app again to retry.")
-            }
+            (true, true) => format!("已排除 {name} 并删除其历史"),
+            (true, false) => format!("已排除 {name}，但删除历史失败"),
+            (false, true) => format!("Excluded {name} and deleted its history"),
+            (false, false) => format!("Excluded {name} but couldn't delete its history"),
         }
     }
 
     pub fn exclude_added(&self, name: &str) -> String {
         if self.zh {
-            format!("已排除 {name}。")
+            format!("已排除 {name}")
         } else {
-            format!("Excluded {name}.")
+            format!("Excluded {name}")
         }
     }
 
     pub fn exclude_removed(&self, name: &str) -> String {
         if self.zh {
-            format!("已恢复记录 {name}。")
+            format!("已恢复记录 {name}")
         } else {
-            format!("Recording from {name} is allowed again.")
+            format!("Recording restored for {name}")
         }
     }
 
     pub fn hotkey_unavailable(&self, display: &str) -> String {
         if self.zh {
-            format!("{display} 不可用，请在设置中更换快捷键。")
+            format!("{display} 已被占用，请在设置中更换")
         } else {
-            format!("{display} is unavailable. Choose another shortcut in Settings.")
+            format!("{display} is unavailable. Choose another in Settings")
         }
     }
 
@@ -402,36 +365,27 @@ impl Strings {
     }
 
     pub fn ocr_progress(&self) -> &'static str {
-        self.t("正在识别图片中的文字…", "Recognizing text in the image…")
+        self.t("正在识别文字…", "Recognizing text…")
     }
 
     pub fn ocr_done(&self) -> &'static str {
-        self.t(
-            "识别完成。可以编辑，然后复制或粘贴。",
-            "Done. Edit the text, then copy or paste it.",
-        )
+        self.t("识别完成，可编辑后复制或粘贴", "Done. Edit, copy, or paste")
     }
 
     pub fn ocr_empty(&self) -> &'static str {
-        self.t(
-            "未识别到文字，请换一张更清晰的图片再试。",
-            "No text was found; try a clearer image.",
-        )
+        self.t("未识别到文字", "No text found")
     }
 
     pub fn ocr_image_error(&self) -> &'static str {
         self.t(
-            "无法读取这张图片，请重试；原图仍然保留。",
-            "Couldn't read this image; try again. The original is still saved.",
+            "无法读取图片，原图已保留",
+            "Couldn't read image; original kept",
         )
     }
 
     pub fn ocr_vision_error(&self, _detail: &str) -> String {
-        self.t(
-            "识别失败；原图仍然保留，请稍后重试。",
-            "Recognition failed; the original is still saved. Try again.",
-        )
-        .to_owned()
+        self.t("文字识别失败，请重试", "Text recognition failed. Try again")
+            .to_owned()
     }
 
     pub fn ocr_copy(&self) -> &'static str {
@@ -452,23 +406,20 @@ impl Strings {
 
     pub fn ocr_text_help(&self) -> &'static str {
         self.t(
-            "可编辑、选择和复制；不会保存到历史。",
-            "Editable, selectable, and copyable; it won't be saved to history.",
+            "可编辑和复制文字，结果不会保存到历史",
+            "Edit or copy the text without saving it to history",
         )
     }
 
     pub fn ocr_copy_help(&self) -> &'static str {
         self.t(
-            "复制文字到剪贴板，不创建历史记录。",
-            "Copy the text without saving it to history.",
+            "复制文字，不保存到历史",
+            "Copy text without saving it to history",
         )
     }
 
     pub fn ocr_paste_help(&self) -> &'static str {
-        self.t(
-            "粘贴到打开面板前的应用。",
-            "Paste into the app that was active before the panel opened.",
-        )
+        self.t("粘贴到之前使用的应用", "Paste into the previous app")
     }
 
     pub fn hotkey_record(&self) -> &'static str {
@@ -477,30 +428,24 @@ impl Strings {
 
     pub fn hotkey_recording(&self) -> &'static str {
         self.t(
-            "请按下新的组合键；按 Esc 取消。",
-            "Press a new key combination; press Esc to cancel.",
+            "按下新的组合键，按 Esc 取消",
+            "Press a shortcut, or Esc to cancel",
         )
     }
 
     pub fn hotkey_unmodified(&self) -> &'static str {
-        self.t(
-            "组合键需包含 ⌘、⌥ 或 ⌃。",
-            "Use at least one of ⌘, ⌥, or ⌃.",
-        )
+        self.t("请至少包含 ⌘、⌥ 或 ⌃", "Include at least ⌘, ⌥, or ⌃")
     }
 
     pub fn hotkey_unsupported(&self) -> &'static str {
-        self.t(
-            "不支持这个按键；请换一个组合。",
-            "That key is not supported; choose another combination.",
-        )
+        self.t("不支持此按键，请换一个", "Key not supported. Try another")
     }
 
     pub fn hotkey_conflict(&self, display: &str) -> String {
         if self.zh {
-            format!("{display} 不可用，请换一个组合或按 Esc 取消。")
+            format!("{display} 不可用，请换一个组合")
         } else {
-            format!("{display} is unavailable. Try another shortcut or press Esc to cancel.")
+            format!("{display} is unavailable. Try another")
         }
     }
 
@@ -514,16 +459,16 @@ impl Strings {
 
     pub fn login_error(&self, _detail: &str) -> String {
         self.t(
-            "无法更改登录时启动；请在系统设置的登录项中更改。",
-            "Couldn't change launch at login; change it in System Settings > Login Items.",
+            "无法更改开机启动，请在系统设置中调整",
+            "Couldn't update Launch at Login. Change it in System Settings",
         )
         .to_owned()
     }
 
     pub fn login_checkbox_help(&self) -> &'static str {
         self.t(
-            "默认关闭。打开后，Clipmini 会在登录时启动。",
-            "Off by default. When on, Clipmini opens at login.",
+            "登录 macOS 时自动启动 Clipmini",
+            "Start Clipmini automatically when you log in",
         )
     }
 
@@ -533,8 +478,8 @@ impl Strings {
 
     pub fn search_help(&self) -> &'static str {
         self.t(
-            "输入关键词搜索，按 Tab 确认开头的 @来源 或 #筛选条件。按 ⌘Y 预览选中项。",
-            "Type to search. Tab applies a leading @source or #filter. ⌘Y previews the selection.",
+            "在开头输入 @来源 或 #筛选条件，按 Tab 应用。按 ⌘Y 预览所选记录。",
+            "Start with @source or #filter and press Tab to apply it. Press ⌘Y to preview the selected entry.",
         )
     }
 

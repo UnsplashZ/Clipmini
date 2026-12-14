@@ -256,7 +256,7 @@ impl HoverPreview {
         let summary = &row.summary.summary;
         if summary.trim().is_empty() {
             self.render_text(
-                self.strings.t("没有可显示的文本预览", "No text preview"),
+                self.strings.t("暂无文本预览", "No text preview"),
                 false,
                 &placement,
             );
@@ -296,7 +296,7 @@ impl HoverPreview {
             self.render_image(&image, &placement);
         } else {
             self.render_text(
-                self.strings.t("没有可显示的图片预览", "No image preview"),
+                self.strings.t("暂无图片预览", "No image preview"),
                 false,
                 &placement,
             );

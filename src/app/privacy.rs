@@ -24,7 +24,7 @@ impl App {
         self.show_toast(if armed {
             self.ui
                 .strings
-                .t("下次复制不记录", "Next copy will be skipped")
+                .t("将跳过下次复制", "Skipping the next copy")
         } else {
             self.ui.strings.t("已取消跳过", "Skip canceled")
         });
@@ -67,8 +67,8 @@ impl App {
         if self.clear_pending.get() || !self.snapshot_ready.get() || self.snapshot_dirty.get() {
             self.request_cached_summaries();
             self.show_toast(self.ui.strings.t(
-                "历史正在更新，请稍后再试",
-                "History is refreshing. Try again shortly.",
+                "正在更新历史，请稍后重试",
+                "Updating history. Try again shortly",
             ));
             return;
         }
@@ -81,7 +81,7 @@ impl App {
             .collect();
         let strings = self.ui.strings;
         if ids.is_empty() {
-            self.show_toast(strings.t("此时间段没有记录", "No items in this time range"));
+            self.show_toast(strings.t("这段时间没有记录", "No entries in this time range"));
             return;
         }
         let format = |millis: i64| {
@@ -93,9 +93,11 @@ impl App {
         };
         let alert = NSAlert::new(self.mtm);
         let title = if strings.zh() {
-            format!("删除这 {} 条历史记录？", ids.len())
+            format!("删除这 {} 条记录？", ids.len())
+        } else if ids.len() == 1 {
+            "Delete this entry?".to_owned()
         } else {
-            format!("Delete {} history items?", ids.len())
+            format!("Delete {} entries?", ids.len())
         };
         alert.setMessageText(&NSString::from_str(&title));
         alert.setInformativeText(&NSString::from_str(&format!(

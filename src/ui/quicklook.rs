@@ -275,7 +275,7 @@ impl QuickPanel {
             ),
         );
         hints.setStringValue(&NSString::from_str(strings.t(
-            "↑↓ 切换    ↩ 粘贴    空格或 Esc 返回",
+            "↑↓ 切换记录    ↩ 粘贴    空格或 Esc 返回",
             "↑↓ Browse    ↩ Paste    Space or Esc to return",
         )));
         hints.setTextColor(Some(&NSColor::secondaryLabelColor()));
@@ -344,7 +344,7 @@ impl QuickPanel {
             ),
             (
                 "arrow.up.left.and.arrow.down.right",
-                strings.t("适应窗口或实际大小", "Fit or actual size"),
+                strings.t("适合窗口或实际大小", "Fit to window or actual size"),
                 sel!(toggleFit:),
             ),
             (
@@ -402,7 +402,7 @@ impl QuickPanel {
         };
         let mode = text_button(
             &header,
-            strings.t("表格视图", "Show Table"),
+            strings.t("显示表格", "Show Table"),
             sel!(togglePreviewTable:),
         );
         let copy = text_button(
@@ -417,7 +417,7 @@ impl QuickPanel {
         );
         let transpose = text_button(
             &footer,
-            strings.t("预览转置", "Transpose"),
+            strings.t("转置预览", "Transpose Preview"),
             sel!(transposePreviewSelection:),
         );
         let find_width = (room.size.width * 0.43).min(360.0);
@@ -583,7 +583,7 @@ impl QuickPanel {
             }
             _ => {
                 ui.message.setStringValue(&NSString::from_str(
-                    ui.strings.t("没有可预览的内容", "No preview available"),
+                    ui.strings.t("暂无预览", "No preview available"),
                 ));
                 ui.message.setHidden(false);
             }
@@ -772,7 +772,7 @@ impl QuickPanel {
         }
         if text.query.is_empty() {
             ui.jobs.borrow_mut().search.take();
-            self.set_status(ui.strings.t("↩ 整条粘贴", "↩ Paste entire item"));
+            self.set_status(ui.strings.t("↩ 粘贴整条记录", "↩ Paste entire entry"));
             return;
         }
         let query = text.query.clone();
@@ -855,7 +855,7 @@ impl QuickPanel {
                 Some(None) => {
                     self.set_status(
                         ui.strings
-                            .t("无法识别为规则表格，显示原文", "No rectangular table found"),
+                            .t("未识别到表格，已显示原文", "No table found. Showing text"),
                     );
                     return;
                 }
@@ -864,7 +864,7 @@ impl QuickPanel {
                     if jobs.parse.is_none() {
                         let raw = text.text.clone();
                         jobs.parse = Some(Task::start(move |_| Table::parse(&raw)));
-                        self.set_status(ui.strings.t("正在解析表格…", "Reading table…"));
+                        self.set_status(ui.strings.t("正在读取表格…", "Reading table…"));
                         self.poll_jobs();
                     }
                     return;
@@ -894,7 +894,10 @@ impl QuickPanel {
         };
         let Some(grid) = &text.grid else { return };
         let Some(region) = grid.region() else {
-            self.set_status(ui.strings.t("请选择区域或列", "Select cells or a column"));
+            self.set_status(
+                ui.strings
+                    .t("请选择单元格或整列", "Select cells or a column"),
+            );
             return;
         };
         let table = text.parsed.as_ref().unwrap().as_ref().unwrap().clone();
@@ -902,7 +905,7 @@ impl QuickPanel {
         ui.jobs.borrow_mut().export = Some(Task::start(move |_| {
             table.export(&source, region.rows, region.cols, transpose)
         }));
-        self.set_status(ui.strings.t("正在生成选区预览…", "Preparing selection…"));
+        self.set_status(ui.strings.t("正在准备预览…", "Preparing preview…"));
         self.poll_jobs();
     }
 
@@ -994,19 +997,19 @@ impl QuickPanel {
         toolbar.mode.setTitle(&NSString::from_str(if output {
             strings.t("返回表格", "Back to Table")
         } else if grid {
-            strings.t("原文", "Show Text")
+            strings.t("显示原文", "Show Text")
         } else {
-            strings.t("表格视图", "Show Table")
+            strings.t("显示表格", "Show Table")
         }));
         toolbar.copy.setTitle(&NSString::from_str(if output {
-            strings.t("复制输出", "Copy Output")
+            strings.t("复制结果", "Copy Result")
         } else if grid {
-            strings.t("预览选区", "Review Selection")
+            strings.t("预览选区", "Preview Selection")
         } else {
             strings.t("复制选区", "Copy Selection")
         }));
         toolbar.paste.setTitle(&NSString::from_str(if output {
-            strings.t("粘贴输出", "Paste Output")
+            strings.t("粘贴结果", "Paste Result")
         } else {
             strings.t("粘贴选区", "Paste Selection")
         }));
@@ -1046,13 +1049,13 @@ impl QuickPanel {
                 )));
         }
         if output {
-            self.set_status(strings.t("选区输出预览", "Selection output preview"));
+            self.set_status(strings.t("选区预览", "Selection preview"));
         } else if let Some(hit) = &text.found {
             self.set_status(&hit.status());
         } else if grid {
-            self.set_status(strings.t("点列标选择整列", "Click a column header to select it"));
+            self.set_status(strings.t("点按列标选择整列", "Click a header to select a column"));
         } else {
-            self.set_status(strings.t("↩ 整条粘贴", "↩ Paste entire item"));
+            self.set_status(strings.t("↩ 粘贴整条记录", "↩ Paste entire entry"));
         }
     }
 
@@ -1094,7 +1097,7 @@ impl QuickPanel {
                 self.set_status(
                     self.ivars()
                         .strings
-                        .t("后台处理未完成，请重试。", "Processing failed. Try again."),
+                        .t("处理失败，请重试", "Processing failed. Try again"),
                 );
                 None
             }
@@ -1144,7 +1147,7 @@ impl QuickPanel {
         let Some(output) = output else {
             self.set_status(
                 ui.strings
-                    .t("无法生成选区输出", "Couldn't prepare the selection"),
+                    .t("无法预览选区", "Couldn't preview the selection"),
             );
             return;
         };

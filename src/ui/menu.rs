@@ -51,28 +51,43 @@ pub struct StatusMenu {
     open_item: Retained<NSMenuItem>,
     pub pause_item: Retained<NSMenuItem>,
     skip_item: Retained<NSMenuItem>,
-    update_item: Retained<NSMenuItem>,
-    app_update_item: Retained<NSMenuItem>,
+    settings_item: Retained<NSMenuItem>,
+    app_settings_item: Retained<NSMenuItem>,
 }
 
 impl StatusMenu {
     pub fn new(mtm: MainThreadMarker, actions: &Actions, strings: Strings) -> Self {
         let bar = NSStatusBar::systemStatusBar();
         let item = bar.statusItemWithLength(objc2_app_kit::NSVariableStatusItemLength);
+        Self::with_item(mtm, actions, strings, item)
+    }
+
+    fn with_item(
+        mtm: MainThreadMarker,
+        actions: &Actions,
+        strings: Strings,
+        item: Retained<NSStatusItem>,
+    ) -> Self {
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
 
-        let settings = strings.t("Clipmini 设置…", "Clipmini Settings…");
-        let about = strings.t("关于 Clipmini", "About Clipmini");
-        let quit = strings.t("退出 Clipmini", "Quit Clipmini");
-        let add_update_item = |menu: &NSMenu| {
+        let add_settings_and_quit = |menu: &NSMenu| {
+            let settings = add_action(
+                menu,
+                strings.t("设置…", "Settings…"),
+                objc2::sel!(openSettings:),
+                ns_string!(","),
+                actions,
+            );
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
             add_action(
                 menu,
-                "",
-                objc2::sel!(checkForUpdates:),
-                ns_string!(""),
+                strings.t("退出 Clipmini", "Quit Clipmini"),
+                objc2::sel!(quitApp:),
+                ns_string!("q"),
                 actions,
-            )
+            );
+            settings
         };
 
         let open_item = add_action(
@@ -145,51 +160,12 @@ impl StatusMenu {
         );
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-        add_action(
-            &menu,
-            settings,
-            objc2::sel!(openSettings:),
-            ns_string!(","),
-            actions,
-        );
-        let update_item = add_update_item(&menu);
-        add_action(
-            &menu,
-            about,
-            objc2::sel!(showAbout:),
-            ns_string!(""),
-            actions,
-        );
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add_action(&menu, quit, objc2::sel!(quitApp:), ns_string!("q"), actions);
+        let settings_item = add_settings_and_quit(&menu);
         item.setMenu(Some(&menu));
 
         let main_menu = NSMenu::new(mtm);
         let app_menu = add_submenu(&main_menu, ns_string!("Clipmini"), mtm);
-        add_action(
-            &app_menu,
-            about,
-            objc2::sel!(showAbout:),
-            ns_string!(""),
-            actions,
-        );
-        let app_update_item = add_update_item(&app_menu);
-        app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add_action(
-            &app_menu,
-            settings,
-            objc2::sel!(openSettings:),
-            ns_string!(","),
-            actions,
-        );
-        app_menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add_action(
-            &app_menu,
-            quit,
-            objc2::sel!(quitApp:),
-            ns_string!("q"),
-            actions,
-        );
+        let app_settings_item = add_settings_and_quit(&app_menu);
 
         let file_title = NSString::from_str(strings.t("文件", "File"));
         let file_menu = add_submenu(&main_menu, &file_title, mtm);
@@ -246,34 +222,30 @@ impl StatusMenu {
             open_item,
             pause_item,
             skip_item,
-            update_item,
-            app_update_item,
+            settings_item,
+            app_settings_item,
         };
-        status.set_available_update(None);
         status.set_paused(false, strings);
         status
     }
 
     pub fn set_available_update(&self, tag: Option<&str>) {
         let title = match tag {
-            Some(tag) if self.strings.zh() => format!("发现新版本 {tag}…"),
-            Some(tag) => format!("Update Available ({tag})…"),
-            None => self.strings.t("检查更新…", "Check for Updates…").to_owned(),
+            Some(tag) if self.strings.zh() => format!("设置…（新版本 {tag}）"),
+            Some(tag) => format!("Settings… ({tag} Available)"),
+            None => self.strings.t("设置…", "Settings…").to_owned(),
         };
         let title = NSString::from_str(&title);
-        self.update_item.setTitle(&title);
-        self.app_update_item.setTitle(&title);
+        self.settings_item.setTitle(&title);
+        self.app_settings_item.setTitle(&title);
     }
 
-    pub fn set_status_indicator(&self, paused: bool, skip_next: bool, sequence_active: bool) {
-        let state = (paused, skip_next, sequence_active);
-        if self.indicator.get() == Some(state) {
-            return;
-        }
-        let Some(button) = self.item.button(self.file_menu.mtm()) else {
-            return;
-        };
-        self.indicator.set(Some(state));
+    fn status_indicator(
+        &self,
+        paused: bool,
+        skip_next: bool,
+        sequence_active: bool,
+    ) -> (&'static str, String) {
         let strings = self.strings;
         let mut labels = vec!["Clipmini"];
         let mut symbol = "doc.on.clipboard";
@@ -286,13 +258,26 @@ impl StatusMenu {
             symbol = "forward.end.fill";
         }
         if sequence_active {
-            labels.push(strings.t("顺序粘贴中", "Sequential paste active"));
+            labels.push(strings.t("逐项粘贴中", "Sequential paste active"));
             symbol = "list.number";
         }
         if labels.len() == 1 {
             labels.push(strings.t("剪贴板历史", "Clipboard history"));
         }
-        let tip = NSString::from_str(&labels.join(" · "));
+        (symbol, labels.join(" · "))
+    }
+
+    pub fn set_status_indicator(&self, paused: bool, skip_next: bool, sequence_active: bool) {
+        let state = (paused, skip_next, sequence_active);
+        if self.indicator.get() == Some(state) {
+            return;
+        }
+        let Some(button) = self.item.button(self.file_menu.mtm()) else {
+            return;
+        };
+        self.indicator.set(Some(state));
+        let (symbol, tooltip) = self.status_indicator(paused, skip_next, sequence_active);
+        let tip = NSString::from_str(&tooltip);
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             &NSString::from_str(symbol),
             Some(&tip),
@@ -341,13 +326,11 @@ impl StatusMenu {
     ) {
         let (_, _, sequence) = self.indicator.get().unwrap_or_default();
         self.set_status_indicator(paused, skip_next, sequence);
+        let action = strings.pause_menu(paused);
         let title = match (paused, until) {
-            (true, Some(time)) if strings.zh() => {
-                format!("立即恢复记录（已暂停至 {time}）")
-            }
-            (true, Some(time)) => format!("Resume Now (Paused until {time})"),
-            (true, None) => strings.t("立即恢复记录", "Resume Now").to_owned(),
-            (false, _) => strings.pause_menu(false).to_owned(),
+            (true, Some(time)) if strings.zh() => format!("{action}（暂停至 {time}）"),
+            (true, Some(time)) => format!("{action} (until {time})"),
+            _ => action.to_owned(),
         };
         self.pause_item.setTitle(&NSString::from_str(&title));
         self.skip_item.setEnabled(!paused);
@@ -356,5 +339,121 @@ impl StatusMenu {
         } else {
             NSControlStateValueOff
         });
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    fn titles(menu: &NSMenu) -> Vec<String> {
+        menu.itemArray()
+            .iter()
+            .map(|item| {
+                if item.isSeparatorItem() {
+                    "-".to_owned()
+                } else {
+                    item.title().to_string()
+                }
+            })
+            .collect()
+    }
+
+    pub fn check_menus(mtm: MainThreadMarker, actions: &Actions, strings: Strings) {
+        let status = StatusMenu::with_item(mtm, actions, strings, NSStatusItem::new());
+        let menu = status.item.menu(mtm).unwrap();
+        let main = NSApplication::sharedApplication(mtm).mainMenu().unwrap();
+        let app = main.itemAtIndex(0).unwrap().submenu().unwrap();
+        let settings = strings.t("设置…", "Settings…");
+        let quit = strings.t("退出 Clipmini", "Quit Clipmini");
+        assert_eq!(
+            titles(&menu),
+            [
+                strings.t("打开历史", "Open History"),
+                "-",
+                strings.t("暂停记录", "Pause Recording"),
+                strings.t("定时暂停", "Pause for"),
+                strings.t("跳过下一次复制", "Skip Next Copy"),
+                "-",
+                strings.t("清理历史", "Clear History"),
+                "-",
+                settings,
+                "-",
+                quit,
+            ]
+        );
+        assert_eq!(titles(&app), [settings, "-", quit]);
+        for (action, index, modifiers) in [
+            (Shortcut::Panel, 0, NSEventModifierFlags::Shift),
+            (
+                Shortcut::Pause,
+                2,
+                NSEventModifierFlags::Control | NSEventModifierFlags::Option,
+            ),
+        ] {
+            status.set_shortcut(action, crate::macos::hotkey::default_hotkey(action));
+            let item = menu.itemAtIndex(index).unwrap();
+            assert_eq!(item.keyEquivalent().to_string(), "v");
+            assert_eq!(
+                item.keyEquivalentModifierMask(),
+                modifiers | NSEventModifierFlags::Command
+            );
+        }
+        for item in [menu.itemAtIndex(10).unwrap(), app.itemAtIndex(2).unwrap()] {
+            assert_eq!(item.action(), Some(objc2::sel!(quitApp:)));
+            assert_eq!(item.keyEquivalent().to_string(), "q");
+        }
+        let submenu = |index| menu.itemAtIndex(index).unwrap().submenu().unwrap();
+        assert_eq!(
+            titles(&submenu(3)),
+            [
+                strings.t("5 分钟", "5 Minutes"),
+                strings.t("15 分钟", "15 Minutes"),
+                strings.t("1 小时", "1 Hour")
+            ]
+        );
+        assert_eq!(
+            titles(&submenu(6)),
+            [
+                strings.t("最近一小时…", "Last Hour…"),
+                strings.t("今天…", "Today…"),
+                "-",
+                strings.t("清空全部历史…", "Clear All History…")
+            ]
+        );
+        for tag in [Some("v1.2.3"), None] {
+            status.set_available_update(tag);
+            let expected = if tag.is_some() {
+                strings.t("设置…（新版本 v1.2.3）", "Settings… (v1.2.3 Available)")
+            } else {
+                settings
+            };
+            for item in [menu.itemAtIndex(8).unwrap(), app.itemAtIndex(0).unwrap()] {
+                assert_eq!(item.title().to_string(), expected);
+                assert_eq!(item.action(), Some(objc2::sel!(openSettings:)));
+                assert_eq!(item.keyEquivalent().to_string(), ",");
+            }
+        }
+        status.set_pause_state(true, Some("12:34"), false, strings);
+        assert_eq!(
+            status.pause_item.title().to_string(),
+            strings.t("恢复记录（暂停至 12:34）", "Resume Recording (until 12:34)")
+        );
+        assert!(!status.skip_item.isEnabled());
+        status.set_paused(true, strings);
+        assert_eq!(
+            status.pause_item.title().to_string(),
+            strings.pause_menu(true)
+        );
+        status.set_paused(false, strings);
+        assert!(status.skip_item.isEnabled());
+        let (_, tip) = status.status_indicator(false, false, true);
+        assert_eq!(
+            tip,
+            strings.t(
+                "Clipmini · 逐项粘贴中",
+                "Clipmini · Sequential paste active"
+            )
+        );
     }
 }

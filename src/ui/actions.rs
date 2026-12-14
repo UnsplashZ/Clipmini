@@ -128,16 +128,6 @@ define_class!(
             self.show_window_after_menu(App::show_settings);
         }
 
-        #[unsafe(method(showAbout:))]
-        fn show_about(&self, _sender: Option<&AnyObject>) {
-            self.show_window_after_menu(App::show_about);
-        }
-
-        #[unsafe(method(checkForUpdates:))]
-        fn check_for_updates(&self, _sender: Option<&AnyObject>) {
-            self.show_window_after_menu(App::check_for_updates);
-        }
-
         #[unsafe(method(openAboutRepository:))]
         fn open_about_repository(&self, _sender: Option<&AnyObject>) {
             let url = objc2_foundation::NSURL::URLWithString(objc2_foundation::ns_string!(

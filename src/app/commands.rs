@@ -212,25 +212,30 @@ fn details(
         ));
         if !measured && is_image_uti(&rep.uti) {
             if let Some((width, height)) = image::pixel_size(&rep.data) {
-                lines.push(format!("{width} × {height} px"));
+                let unit = strings.t("像素", "px");
+                lines.push(format!("{width} × {height} {unit}"));
                 measured = true;
             }
         } else if !measured && is_plain_text_uti(&rep.uti) {
             let text = clipmini::model::decode_plain_text(rep);
-            lines.push(format!(
-                "{} {}",
-                text.chars().count(),
-                strings.t("个字符", "characters")
-            ));
+            let count = text.chars().count();
+            let unit = match (strings.zh(), count) {
+                (true, _) => "个字符",
+                (false, 1) => "character",
+                (false, _) => "characters",
+            };
+            lines.push(format!("{count} {unit}"));
             if row.mode == clipmini::SaveMode::TableText {
                 if let Some(table) = crate::table::Table::parse(&text) {
-                    lines.push(format!(
-                        "{} {} × {} {}",
-                        table.rows(),
-                        strings.t("行", "rows"),
-                        table.cols(),
-                        strings.t("列", "columns")
-                    ));
+                    let rows = table.rows();
+                    let cols = table.cols();
+                    lines.push(if strings.zh() {
+                        format!("{rows} 行 × {cols} 列")
+                    } else if rows == 1 {
+                        format!("1 row × {cols} columns")
+                    } else {
+                        format!("{rows} rows × {cols} columns")
+                    });
                 }
             }
             measured = true;
@@ -301,7 +306,7 @@ impl App {
             );
         }
         menu.add(
-            strings.t("记录详情…", "Item Details…"),
+            strings.t("记录详情…", "Entry Details…"),
             Command::Details(row.summary),
             true,
             false,
@@ -400,14 +405,11 @@ impl App {
             .map(|(index, _)| (index + 1).to_string())
             .collect::<Vec<_>>();
         if !unsupported.is_empty() {
-            let message = format!(
-                "{} {}",
-                self.ui.strings.t(
-                    "以下位置无纯文本，请取消勾选",
-                    "Deselect items without text at positions"
-                ),
-                unsupported.join(", ")
-            );
+            let message = if self.ui.strings.zh() {
+                format!("第 {} 条无纯文本，请取消勾选", unsupported.join("、"))
+            } else {
+                format!("Deselect #{} (no plain text)", unsupported.join(", #"))
+            };
             self.show_toast(&message);
             return;
         }
@@ -461,8 +463,8 @@ impl App {
         let Some(entries) = entries else {
             self.cancel_composition();
             self.show_toast(self.ui.strings.t(
-                "记录已失效、读取失败或文本超出上限",
-                "Items unavailable or over the text limit",
+                "记录无法读取或文本过长",
+                "Selection unavailable or text too long",
             ));
             return;
         };
@@ -603,7 +605,7 @@ impl App {
         };
         let alert = NSAlert::new(self.mtm);
         alert.setMessageText(&NSString::from_str(
-            self.ui.strings.t("记录详情", "Item Details"),
+            self.ui.strings.t("记录详情", "Entry Details"),
         ));
         alert.setInformativeText(&NSString::from_str(&details));
         self.run_alert(&alert);

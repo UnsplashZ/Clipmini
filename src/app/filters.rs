@@ -25,7 +25,7 @@ impl Kind {
     fn label(self, strings: Strings) -> &'static str {
         match self {
             Self::Text => strings.t("文本", "Text"),
-            Self::Rich => strings.t("富文本", "Rich text"),
+            Self::Rich => strings.t("富文本", "Rich Text"),
             Self::Image => strings.t("图片", "Images"),
             Self::Table => strings.t("表格", "Tables"),
         }
@@ -207,7 +207,7 @@ impl App {
         let mut menu = Menu::new(self);
         let filters = self.filters.borrow();
         menu.add(
-            strings.t("全部记录", "All history"),
+            strings.t("全部记录", "All Entries"),
             Command::ClearFilters,
             true,
             filters.is_empty(),
@@ -242,7 +242,7 @@ impl App {
             return Some(
                 self.ui
                     .strings
-                    .t("Tab 应用筛选", "Tab to apply filter")
+                    .t("按 Tab 应用筛选", "Press Tab to apply filter")
                     .into(),
             );
         }

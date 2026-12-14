@@ -60,8 +60,8 @@ impl OnboardingWindow {
 
         let body = NSTextField::wrappingLabelWithString(
             &NSString::from_str(strings.t(
-                "剪贴板权限用于保存复制历史，辅助功能权限用于自动粘贴。按 ⌘⇧V 打开历史。",
-                "Clipboard access saves copies. Accessibility lets Clipmini paste into other apps. Press ⌘⇧V to open history.",
+                "开启剪贴板权限以保存历史，开启辅助功能以支持自动粘贴。按 ⌘⇧V 随时呼出历史。",
+                "Allow Clipboard access to save history, and Accessibility to auto-paste. Press ⌘⇧V anytime.",
             )),
             mtm,
         );
@@ -89,7 +89,7 @@ impl OnboardingWindow {
 
         let enable_button = unsafe {
             NSButton::buttonWithTitle_target_action(
-                &NSString::from_str(strings.t("启用剪贴板记录", "Enable clipboard recording")),
+                &NSString::from_str(strings.t("启用剪贴板记录", "Enable Recording")),
                 Some(as_any(actions)),
                 Some(objc2::sel!(enableRecording:)),
                 mtm,
@@ -168,7 +168,7 @@ impl OnboardingWindow {
         let action = strings.clipboard_action(access);
         let allowed = action.is_none();
         let later_title = if allowed {
-            strings.t("开始使用", "Start Using")
+            strings.t("开始使用", "Get Started")
         } else {
             strings.t("稍后", "Later")
         };
@@ -190,14 +190,11 @@ impl OnboardingWindow {
         self.accessibility_button.setHidden(ax_trusted);
         self.accessibility_status
             .setStringValue(&NSString::from_str(if ax_trusted {
-                strings.t(
-                    "已授权辅助功能，可自动粘贴。",
-                    "Accessibility enabled for automatic paste.",
-                )
+                strings.t("已开启自动粘贴", "Auto-paste enabled")
             } else {
                 strings.t(
-                    "自动粘贴需要辅助功能权限，也可手动粘贴。",
-                    "Allow Accessibility for automatic paste, or paste manually.",
+                    "未开启自动粘贴，仍可手动 ⌘V 粘贴",
+                    "Auto-paste is off. Press ⌘V to paste",
                 )
             }));
     }

@@ -1,4 +1,4 @@
-//! Native AppKit surfaces: glass panel, menu bar, settings, About, onboarding, toast.
+//! Native AppKit surfaces: glass panel, menu bar, settings, onboarding, toast.
 
 pub(crate) mod about;
 pub mod actions;
@@ -19,9 +19,7 @@ mod zoom;
 use std::cell::RefCell;
 use std::rc::Weak;
 
-use objc2::rc::Retained;
 use objc2::MainThreadMarker;
-use objc2_app_kit::NSWindow;
 
 use crate::app::App;
 use crate::ui::actions::Actions;
@@ -40,7 +38,6 @@ pub struct Ui {
     pub menu: StatusMenu,
     pub toast: ToastWindow,
     pub time: TimeFormatter,
-    pub(crate) about: RefCell<Option<Retained<NSWindow>>>,
     pub settings: RefCell<Option<SettingsWindow>>,
     pub onboarding: RefCell<Option<OnboardingWindow>>,
     pub ocr: RefCell<Option<OcrWindow>>,
@@ -57,7 +54,6 @@ impl Ui {
             menu,
             toast,
             time: TimeFormatter::new(),
-            about: RefCell::new(None),
             settings: RefCell::new(None),
             onboarding: RefCell::new(None),
             ocr: RefCell::new(None),

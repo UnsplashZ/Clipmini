@@ -82,8 +82,8 @@ impl App {
             .filter(|target| target.window_id.is_some())
         else {
             self.show_toast(self.ui.strings.t(
-                "请从要填写的窗口打开历史",
-                "Open history from the destination window",
+                "请在要粘贴的窗口中打开历史",
+                "Open history where you want to paste",
             ));
             return;
         };
@@ -190,16 +190,16 @@ impl App {
         let mut menu = Menu::new(self);
         if sequence.can_copy_next() {
             menu.add(
-                &label(strings.t("复制下一项", "Copy next item"), sequence.item + 1),
+                &label(strings.t("复制下一项", "Copy Next"), sequence.item + 1),
                 Command::CopyNext,
                 true,
                 false,
             );
         }
         let current = if sequence.copied_current {
-            strings.t("再次复制当前项", "Copy current item again")
+            strings.t("再次复制", "Copy Again")
         } else {
-            strings.t("粘贴当前项", "Paste current item")
+            strings.t("粘贴当前项", "Paste Current Entry")
         };
         menu.add(
             &label(current, sequence.item),
@@ -208,20 +208,20 @@ impl App {
             false,
         );
         menu.add(
-            strings.t("返回上一项", "Previous item"),
+            strings.t("返回上一项", "Previous Entry"),
             Command::Back,
             sequence.item > 0,
             false,
         );
         menu.add(
-            strings.t("跳过此项", "Skip this item"),
+            strings.t("跳过此项", "Skip This Entry"),
             Command::Skip,
             true,
             false,
         );
         menu.separator();
         menu.add(
-            strings.t("退出逐项粘贴", "Stop sequential paste"),
+            strings.t("停止逐项粘贴", "Stop Sequential Paste"),
             Command::Stop,
             true,
             false,
@@ -311,7 +311,7 @@ impl App {
         if !sequence.advance(forward) {
             drop(slot);
             self.stop_sequence();
-            self.show_toast(strings.t("逐项粘贴已结束", "End of sequence"));
+            self.show_toast(strings.t("逐项粘贴已结束", "Sequential paste finished"));
             return;
         }
         let item = sequence.item + 1;
@@ -320,7 +320,7 @@ impl App {
         let binding = hotkey::display(&self.bindings[Shortcut::Panel as usize].key.get());
         self.show_toast(&format!(
             "{}  {item} / {total} · {binding}",
-            strings.t("逐项粘贴", "Paste in order"),
+            strings.t("逐项粘贴", "Sequential Paste"),
         ));
     }
 

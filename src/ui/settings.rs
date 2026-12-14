@@ -1,4 +1,4 @@
-//! Three-page native settings window. The application validates and saves edits.
+//! Native settings window. The application validates and saves edits.
 
 use std::cell::Cell;
 
@@ -27,6 +27,7 @@ use crate::config::{
 };
 use crate::macos::login::LoginStatus;
 use crate::macos::system;
+use crate::ui::about::AboutTab;
 use crate::ui::actions::Actions;
 use crate::ui::strings::Strings;
 
@@ -46,7 +47,7 @@ impl Page {
     const CONTROL: f64 = 224.0;
     const ROW: f64 = 38.0;
     const FIRST: f64 = 58.0;
-    const SECOND: f64 = 248.0;
+    const SECOND: f64 = 216.0;
 
     fn new(tabs: &NSTabView, first: &str, second: &str) -> Self {
         let size = tabs.contentRect().size;
@@ -149,15 +150,15 @@ fn button(
 
 fn value_field(page: &Page, y: f64, title: &str, range: String) -> Retained<NSTextField> {
     page.row(y, title);
-    let hint = page.label(&range, page.trailing(y, Page::CONTROL, 18.0));
+    let mut hint_frame = page.trailing(y, Page::CONTROL, 18.0);
+    let input_frame = page.trailing(y, 100.0, 24.0);
+    hint_frame.size.width -= input_frame.size.width + 12.0;
+    let hint = page.label(&range, hint_frame);
     hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
     hint.setFont(Some(&NSFont::systemFontOfSize(
         NSFont::smallSystemFontSize(),
     )));
-    let field = NSTextField::initWithFrame(
-        NSTextField::alloc(page.view.mtm()),
-        page.trailing(y, 100.0, 24.0),
-    );
+    let field = NSTextField::initWithFrame(NSTextField::alloc(page.view.mtm()), input_frame);
     field.setAlignment(NSTextAlignment::Right);
     field.setAccessibilityLabel(Some(&NSString::from_str(title)));
     field.setAccessibilityHelp(Some(&NSString::from_str(&range)));
@@ -309,7 +310,8 @@ pub struct SettingsWindow {
     login_checkbox: Retained<NSButton>,
     login_button: Retained<NSButton>,
     login_status: Retained<NSTextField>,
-    auto_check_updates: Retained<NSButton>,
+    tab_view: Retained<NSTabView>,
+    about: Retained<AboutTab>,
     scale_slider: Retained<NSSlider>,
     scale_popup: Retained<NSPopUpButton>,
     history: Retained<HistoryEditor>,
@@ -321,12 +323,11 @@ pub struct SettingsWindow {
 
 impl SettingsWindow {
     pub fn new(mtm: MainThreadMarker, actions: &Actions, strings: Strings) -> Self {
-        let height = SETTINGS_HEIGHT + Page::ROW + Page::INSET;
         let tab_view = NSTabView::initWithFrame(
             NSTabView::alloc(mtm),
             NSRect::new(
                 NSPoint::new(16.0, 16.0),
-                NSSize::new(SETTINGS_WIDTH - 32.0, height - 32.0),
+                NSSize::new(SETTINGS_WIDTH - 32.0, SETTINGS_HEIGHT - 32.0),
             ),
         );
 
@@ -357,23 +358,20 @@ impl SettingsWindow {
             general.control(first),
         );
         let login_status = general.note("", first + 32.0);
-        let updates_y = first + 66.0;
-        let auto_check_updates = unsafe {
-            NSButton::checkboxWithTitle_target_action(
-                &NSString::from_str(strings.t("自动检查更新", "Automatically check for updates")),
-                Some(actions),
-                Some(objc2::sel!(toggleAutoCheckUpdates:)),
-                mtm,
-            )
-        };
-        auto_check_updates.setFrame(general.leading(updates_y, general.width, 24.0));
-        auto_check_updates.setAccessibilityHelp(Some(&NSString::from_str(strings.t(
-            "定期静默查询 GitHub 公开发行版本，发现新正式版时在菜单栏提示。",
-            "Periodically check public GitHub releases and notify in the menu bar when a new stable version is available.",
-        ))));
-        let access_y = updates_y + row;
-        general.row(access_y, strings.t("辅助功能权限", "Accessibility"));
-        let accessibility_status = general.label("", general.trailing(access_y, 110.0, 18.0));
+        let access_y = first + 66.0;
+        let button_width = 176.0;
+        let status_width = 110.0;
+        general.label(
+            strings.t("辅助功能", "Accessibility"),
+            general.leading(
+                access_y,
+                general.width - button_width - status_width - 24.0,
+                18.0,
+            ),
+        );
+        let mut status_frame = general.trailing(access_y, status_width, 18.0);
+        status_frame.origin.x -= button_width + 12.0;
+        let accessibility_status = general.label("", status_frame);
         accessibility_status.setAlignment(NSTextAlignment::Right);
         accessibility_status.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let accessibility_button = button(
@@ -381,7 +379,7 @@ impl SettingsWindow {
             strings.t("打开系统设置…", "Open System Settings…"),
             objc2::sel!(openAccessibilitySettings:),
             actions,
-            general.trailing(access_y, 176.0, 28.0),
+            general.trailing(access_y, button_width, 28.0),
         );
         accessibility_button.setAccessibilityHelp(Some(&NSString::from_str(strings.t(
             "允许 Clipmini 自动粘贴到其他应用。",
@@ -390,13 +388,12 @@ impl SettingsWindow {
         for view in [
             &login_checkbox as &NSView,
             &login_button,
-            &auto_check_updates,
             &accessibility_button,
         ] {
             general.view.addSubview(view);
         }
 
-        let scale_title = strings.t("历史面板缩放", "History panel scale");
+        let scale_title = strings.t("面板缩放", "Panel scale");
         general.row(second, scale_title);
         let scale_slider = unsafe {
             NSSlider::sliderWithValue_minValue_maxValue_target_action(
@@ -429,7 +426,7 @@ impl SettingsWindow {
             scale_popup.setTarget(Some(as_any(actions)));
             scale_popup.setAction(Some(objc2::sel!(choosePanelScale:)));
         }
-        let rows_title = strings.t("每页显示条数", "Items per page");
+        let rows_title = strings.t("显示条数", "Items per page");
         general.row(second + row, rows_title);
         let rows_popup =
             general.popup(rows_title, general.trailing(second + row, menu_width, 28.0));
@@ -446,12 +443,12 @@ impl SettingsWindow {
         let shortcut_fields = Shortcut::ALL.map(|action| {
             let (title, y, selector) = match action {
                 Shortcut::Panel => (
-                    strings.t("显示或隐藏历史面板", "Show or hide history"),
+                    strings.t("打开历史", "Open history"),
                     second + 2.0 * row,
                     objc2::sel!(recordHotkey:),
                 ),
                 Shortcut::Pause => (
-                    strings.t("暂停或继续记录", "Pause or resume recording"),
+                    strings.t("暂停记录", "Pause recording"),
                     second + 3.0 * row,
                     objc2::sel!(recordPauseHotkey:),
                 ),
@@ -483,7 +480,12 @@ impl SettingsWindow {
             strings.t("保留天数", "Days to keep"),
             format!("{RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}"),
         );
-        let usage_label = history.note("", first + 2.0 * row);
+        let usage_label =
+            history.label("", history.leading(first + 2.0 * row, history.width, 18.0));
+        usage_label.setFont(Some(&NSFont::systemFontOfSize(
+            NSFont::smallSystemFontSize(),
+        )));
+        usage_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let mode_title = strings.t("记录方式", "Save as");
         history.row(second, mode_title);
         let mode_popup = history.popup(mode_title, history.control(second));
@@ -493,8 +495,8 @@ impl SettingsWindow {
         ));
         history.note(
             strings.t(
-                "适用于新复制的 Excel、Numbers 和已识别的 WPS 表格。大表格建议选择“文本优先”。",
-                "Applies to new Excel, Numbers, and recognized WPS spreadsheet copies. Choose Text first for large tables.",
+                "适用于 Excel、Numbers 和 WPS 表格，大表格建议“文本优先”",
+                "Applies to Excel, Numbers, and WPS spreadsheets. Text first is recommended for large tables.",
             ),
             second + row,
         );
@@ -532,9 +534,9 @@ impl SettingsWindow {
         let privacy = Page::new(
             &tab_view,
             strings.t("记录范围", "Recording"),
-            strings.t("本地数据", "Local Data"),
+            strings.t("本地存储", "Local storage"),
         );
-        let title = strings.t("排除的应用", "Excluded apps");
+        let title = strings.t("排除应用", "Excluded apps");
         privacy.row(first, title);
         let exclusions_popup = privacy.popup(title, privacy.control(first));
         let mut add_frame = privacy.control(first + row);
@@ -558,7 +560,7 @@ impl SettingsWindow {
         let exclusions_status = privacy.note("", first + 2.0 * row);
         privacy.row(second, strings.t("历史记录", "History"));
         let storage = privacy.label(
-            strings.t("仅在这台 Mac 上加密保存", "Encrypted on this Mac only"),
+            strings.t("仅在本机加密保存", "Encrypted locally on this Mac"),
             privacy.trailing(second, Page::CONTROL, 18.0),
         );
         storage.setAlignment(NSTextAlignment::Right);
@@ -569,7 +571,7 @@ impl SettingsWindow {
         );
         data_path.setSelectable(true);
         data_path.setAccessibilityLabel(Some(&NSString::from_str(
-            strings.t("本地数据位置", "Local data location"),
+            strings.t("历史记录位置", "History database location"),
         )));
         let access_button = button(
             mtm,
@@ -580,10 +582,12 @@ impl SettingsWindow {
         );
         privacy.view.addSubview(&access_button);
 
+        let about = AboutTab::new(mtm, tab_view.contentRect().size, actions, strings);
         for (index, (title, view)) in [
-            (strings.t("通用", "General"), &general.view),
-            (strings.t("历史", "History"), &history.view),
-            (strings.t("隐私", "Privacy"), &privacy.view),
+            (strings.t("通用", "General"), &*general.view),
+            (strings.t("历史", "History"), &*history.view),
+            (strings.t("隐私", "Privacy"), &*privacy.view),
+            (strings.t("关于", "About"), about.view()),
         ]
         .into_iter()
         .enumerate()
@@ -599,7 +603,7 @@ impl SettingsWindow {
             item.setView(Some(view));
             tab_view.addTabViewItem(&item);
         }
-        let rect = NSRect::new(NSPoint::ZERO, NSSize::new(SETTINGS_WIDTH, height));
+        let rect = NSRect::new(NSPoint::ZERO, NSSize::new(SETTINGS_WIDTH, SETTINGS_HEIGHT));
         let this = ClipSettingsWindow::alloc(mtm).set_ivars(editor.clone());
         let window: Retained<ClipSettingsWindow> = unsafe {
             msg_send![
@@ -638,14 +642,14 @@ impl SettingsWindow {
             login_checkbox,
             login_button,
             login_status,
-            auto_check_updates,
+            tab_view,
+            about,
             history: editor,
             usage_label,
             exclusions_popup,
             remove_button,
             exclusions_status,
         };
-        settings.update_auto_check_updates(crate::macos::defaults::auto_check_updates());
         settings.update_scale(crate::macos::defaults::panel_scale());
         settings
     }
@@ -720,23 +724,26 @@ impl SettingsWindow {
         });
         self.set_login_message(if status == LoginStatus::RequiresApproval {
             strings.t(
-                "请在系统设置中允许 Clipmini 登录时启动。",
-                "Allow Clipmini to open at login in System Settings.",
+                "请在系统设置中允许 Clipmini 登录时启动",
+                "Allow Clipmini to open at login in System Settings",
             )
         } else {
             ""
         });
     }
 
-    pub fn update_auto_check_updates(&self, enabled: bool) {
-        self.auto_check_updates.setState(if enabled {
-            NSControlStateValueOn
-        } else {
-            NSControlStateValueOff
-        });
+    pub fn about(&self) -> &AboutTab {
+        &self.about
     }
 
-    #[allow(dead_code, reason = "Called by App::settings_will_close when wired")]
+    pub fn select_about_tab(&self) {
+        self.tab_view.selectTabViewItemAtIndex(3);
+    }
+
+    pub fn update_auto_check_updates(&self, enabled: bool) {
+        self.about.set_auto_check_updates(enabled);
+    }
+
     pub fn commit_pending_history_edits(&self, actions: &Actions) {
         if self.history.active_field().is_some() {
             self.window.makeFirstResponder(None);
@@ -774,23 +781,23 @@ impl SettingsWindow {
             Some((entries, bytes)) => {
                 let mib = bytes as f64 / MIB as f64;
                 if strings.zh() {
-                    format!("已保存 {entries} 条记录，占用 {mib:.1} MiB。")
+                    format!("已保存 {entries} 条，占用 {mib:.1} MiB（上限 {limit} MiB）")
                 } else {
                     let unit = if entries == 1 { "entry" } else { "entries" };
-                    format!("{entries} {unit} saved, using {mib:.1} MiB.")
+                    format!("{entries} {unit} · {mib:.1} MiB of {limit} MiB")
                 }
             }
             None => strings.t("正在读取用量…", "Reading usage…").to_owned(),
         };
-        let text = if strings.zh() {
-            format!("{usage}\n历史内容总量上限为 {limit} MiB，超出时会清理最早的记录。")
-        } else {
-            format!("{usage}\nOlder entries are removed when saved content exceeds {limit} MiB.")
-        };
-        self.usage_label.setStringValue(&NSString::from_str(&text));
+        self.usage_label.setStringValue(&NSString::from_str(&usage));
     }
 
     pub fn update_exclusions(&self, bundle_ids: &[String], strings: Strings) {
+        self.exclusions_status
+            .setStringValue(&NSString::from_str(strings.t(
+                "从排除应用复制的内容不会被记录",
+                "Clipmini skips copies from excluded apps",
+            )));
         self.exclusions_popup.removeAllItems();
         if bundle_ids.is_empty() {
             self.exclusions_popup.addItemWithTitle(&NSString::from_str(
@@ -798,11 +805,6 @@ impl SettingsWindow {
             ));
             self.exclusions_popup.setEnabled(false);
             self.remove_button.setEnabled(false);
-            self.exclusions_status
-                .setStringValue(&NSString::from_str(strings.t(
-                    "添加应用后，Clipmini 将跳过从这些应用复制的内容。",
-                    "Clipmini skips copies from apps you add here.",
-                )));
         } else {
             self.exclusions_popup.setEnabled(true);
             self.remove_button.setEnabled(true);
@@ -826,11 +828,6 @@ impl SettingsWindow {
             }
             // Keep one item per excluded bundle ID, even when display names repeat.
             self.exclusions_popup.selectItemAtIndex(0);
-            self.exclusions_status
-                .setStringValue(&NSString::from_str(strings.t(
-                    "来自列表应用的新复制不会被记录。",
-                    "New copies from the listed apps are not recorded.",
-                )));
         }
     }
 
@@ -868,5 +865,94 @@ impl SettingsWindow {
                 .setStringValue(&NSString::from_str(text)),
             None => self.exclusions_status.setStringValue(ns_string!("")),
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use objc2_foundation::{NSContainsRect, NSIntersectsRect};
+
+    pub fn check_tabs(mtm: MainThreadMarker, actions: &Actions, strings: Strings) {
+        let settings = SettingsWindow::new(mtm, actions, strings);
+        let tabs = &settings.tab_view;
+        let titles = if strings.zh() {
+            ["通用", "历史", "隐私", "关于"]
+        } else {
+            ["General", "History", "Privacy", "About"]
+        };
+        assert_eq!(tabs.numberOfTabViewItems(), 4);
+        settings.update_login(LoginStatus::RequiresApproval, strings);
+        settings.update_exclusions(&[], strings);
+        settings.update_usage(None, strings);
+        assert_eq!(
+            settings.usage_label.stringValue().to_string(),
+            strings.t("正在读取用量…", "Reading usage…")
+        );
+        let retention = Retention {
+            max_bytes: 100 * MIB,
+            ..Retention::default()
+        };
+        settings.update_history(retention, TableMode::TextFirst, Some((1, MIB / 2)), strings);
+        assert_eq!(
+            settings.usage_label.stringValue().to_string(),
+            strings.t(
+                "已保存 1 条，占用 0.5 MiB（上限 100 MiB）",
+                "1 entry · 0.5 MiB of 100 MiB"
+            )
+        );
+        settings.update_usage(Some((2, MIB)), strings);
+        assert_eq!(
+            settings.usage_label.stringValue().to_string(),
+            strings.t(
+                "已保存 2 条，占用 1.0 MiB（上限 100 MiB）",
+                "2 entries · 1.0 MiB of 100 MiB"
+            )
+        );
+        settings.update_auto_check_updates(true);
+        for (index, title) in titles.into_iter().enumerate() {
+            tabs.selectTabViewItemAtIndex(index as isize);
+            let item = tabs.selectedTabViewItem().unwrap();
+            assert_eq!(item.label().to_string(), title);
+            let view = item.view(mtm).unwrap();
+            let controls = view.subviews();
+            let auto_checks: Vec<_> = controls
+                .iter()
+                .filter_map(|control| control.downcast::<NSButton>().ok())
+                .filter(|button| button.action() == Some(objc2::sel!(toggleAutoCheckUpdates:)))
+                .collect();
+            assert_eq!(auto_checks.len(), usize::from(index == 3));
+            if let Some(button) = auto_checks.first() {
+                assert_eq!(button.state(), NSControlStateValueOn);
+                settings.update_auto_check_updates(false);
+                assert_eq!(button.state(), NSControlStateValueOff);
+            }
+            for trusted in [false, true] {
+                settings.update_permissions(ClipboardAccess::Default, trusted, strings);
+                view.layoutSubtreeIfNeeded();
+                let mut frames = Vec::new();
+                for control in controls.iter().filter(|control| !control.isHidden()) {
+                    let frame = control.frame();
+                    assert!(
+                        NSContainsRect(view.bounds(), frame),
+                        "{title}: {frame:?} outside {:?}",
+                        view.bounds()
+                    );
+                    for &other in &frames {
+                        assert!(
+                            !NSIntersectsRect(frame, other),
+                            "{title}: {frame:?} overlaps {other:?}"
+                        );
+                    }
+                    frames.push(frame);
+                }
+            }
+        }
+        tabs.selectTabViewItemAtIndex(0);
+        settings.select_about_tab();
+        assert_eq!(
+            tabs.selectedTabViewItem().unwrap().view(mtm).as_deref(),
+            Some(settings.about().view())
+        );
     }
 }

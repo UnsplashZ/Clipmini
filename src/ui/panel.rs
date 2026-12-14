@@ -430,7 +430,7 @@ impl ClipRowView {
             match row.summary.kind {
                 clipmini::EntryKind::Image => strings.t("图片", "Image"),
                 clipmini::EntryKind::RichText => strings.t("富文本", "Rich text"),
-                clipmini::EntryKind::Text => strings.t("没有可显示的文本预览", "No text preview"),
+                clipmini::EntryKind::Text => strings.t("暂无文本预览", "No text preview"),
             }
         } else {
             row.summary.summary.as_str()
@@ -1258,10 +1258,8 @@ impl Panel {
                 );
         }
 
-        let empty_label = NSTextField::labelWithString(
-            &NSString::from_str(strings.t("还没有复制记录", "No copies yet")),
-            mtm,
-        );
+        let empty_label =
+            NSTextField::labelWithString(&NSString::from_str(strings.empty_history()), mtm);
         empty_label.setTextColor(Some(&colors.secondary));
         empty_label.setMaximumNumberOfLines(2);
         empty_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
@@ -1299,15 +1297,13 @@ impl Panel {
         );
         actions_button
             .setAccessibilityLabel(Some(&NSString::from_str(strings.t("操作", "Actions"))));
-        actions_button.setAccessibilityHelp(Some(&NSString::from_str(
-            strings.t("快捷键 Command K", "Shortcut Command K"),
-        )));
+        actions_button.setAccessibilityHelp(Some(ns_string!("⌘K")));
         set_identifier(&actions_button, "ClipActions");
         let cancel_button = button(mtm, &controller, strings.cancel(), sel!(panelCancelMulti:));
         let sequence_button = button(
             mtm,
             &controller,
-            strings.t("逐项粘贴", "Paste in Order"),
+            strings.t("逐项粘贴", "Sequential Paste"),
             sel!(panelSequence:),
         );
         let merge_button = button(
@@ -1759,7 +1755,7 @@ impl Panel {
         let mode = self.mode.get();
         let strings = &self.controller.ivars().strings;
         let filter_name = if mode.filter {
-            strings.t("筛选历史，已启用筛选", "Filter history, filters active")
+            strings.t("筛选已开启", "Filters active")
         } else {
             strings.t("筛选历史", "Filter history")
         };
@@ -1772,9 +1768,9 @@ impl Panel {
             strings.t("空格 预览", "Space Preview")
         };
         let help = if mode.query {
-            strings.t("快捷键 Command Y", "Shortcut Command Y")
+            "⌘Y"
         } else {
-            strings.t("快捷键空格", "Shortcut Space")
+            strings.t("空格", "Space")
         };
         self.preview_button
             .setTitle(&NSString::from_str(preview_title));
@@ -1804,7 +1800,7 @@ impl Panel {
         if mode.multi.is_some() {
             self.multi_label
                 .setAccessibilityHelp(Some(&NSString::from_str(
-                    strings.t("按选择顺序排列", "Items are kept in selection order"),
+                    strings.t("按选择顺序排列", "In selection order"),
                 )));
         }
         self.update_status();
@@ -1955,8 +1951,8 @@ impl Panel {
         self.ocr_item.setEnabled(is_image);
         let (copy, delete, actions) = if multi.is_some() {
             (
-                strings.t("复制此条", "Copy This Item"),
-                strings.t("删除此条", "Delete This Item"),
+                strings.t("复制这条记录", "Copy This Entry"),
+                strings.t("删除这条记录", "Delete This Entry"),
                 strings.t("合并…", "Merge…"),
             )
         } else {

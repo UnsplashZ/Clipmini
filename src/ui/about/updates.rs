@@ -125,7 +125,6 @@ pub(crate) struct Release {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Releases {
     pub(crate) stable: Option<Release>,
-    pub(crate) preview: Option<Release>,
 }
 
 impl Release {
@@ -223,25 +222,11 @@ impl Releases {
     }
 
     pub(crate) fn update(&self, installed: Option<&Version>) -> Option<&Release> {
-        self.stable_update(installed).or_else(|| {
-            let installed = installed?;
-            self.preview
-                .as_ref()
-                .filter(|release| release.version > *installed)
-        })
+        self.stable_update(installed)
     }
 
     fn needs_page(&self, page: u8, next: bool, installed: Option<&Version>) -> bool {
-        next && page < MAX_PAGES
-            && !installed.is_some_and(|version| {
-                self.stable
-                    .as_ref()
-                    .is_some_and(|release| release.version > *version)
-                    && self
-                        .preview
-                        .as_ref()
-                        .is_some_and(|release| release.version > *version)
-            })
+        next && page < MAX_PAGES && self.stable_update(installed).is_none()
     }
 
     fn add_page(&mut self, data: &NSData) -> Result<(), ()> {
@@ -268,10 +253,9 @@ impl Releases {
                     .then_some(value)
                     .ok_or(())
             };
-            if boolean(ns_string!("draft"))? {
+            if boolean(ns_string!("draft"))? || boolean(ns_string!("prerelease"))? {
                 continue;
             }
-            let preview = boolean(ns_string!("prerelease"))?;
             let tag = entry
                 .objectForKey(ns_string!("tag_name"))
                 .and_then(|tag| tag.downcast::<NSString>().ok())
@@ -280,16 +264,15 @@ impl Releases {
             let Some(version) = Version::parse(&tag) else {
                 continue;
             };
-            let channel = if preview || version.stage != Stage::Stable {
-                &mut self.preview
-            } else {
-                &mut self.stable
-            };
-            if channel
+            if version.stage != Stage::Stable {
+                continue;
+            }
+            if self
+                .stable
                 .as_ref()
                 .is_none_or(|current| version > current.version)
             {
-                *channel = Some(Release::from_entry(tag, version, &entry));
+                self.stable = Some(Release::from_entry(tag, version, &entry));
             }
         }
         Ok(())
@@ -1002,13 +985,7 @@ mod tests {
                 {"name":"fallback.zip","browser_download_url":"PREFIXv1.1.0/fallback.zip"},
                 {"name":"Clipmini-1.1.0-arm64.zip","size":12345,"browser_download_url":"PREFIXv1.1.0/Clipmini-1.1.0-arm64.zip"},
                 {"name":"Clipmini-1.1.0-9.zip","browser_download_url":"PREFIXv1.1.0/Clipmini-1.1.0-9.zip"},
-                {"name":"SHA256SUMS.txt","browser_download_url":"PREFIXv1.1.0/SHA256SUMS.txt"}]},
-            {"tag_name":"v1.2.0","draft":false,"prerelease":true,"assets":[
-                {"name":"Clipmini-1.2.0-arm64.zip","browser_download_url":"https://example.org/evil.zip"},
-                {"name":"../escape.zip","browser_download_url":"PREFIXv1.2.0/escape.zip"},
-                {"name":"Clipmini-1.2.0-x86_64.zip","browser_download_url":"PREFIXv1.2.0/intel.zip"},
-                {"name":"release.zip","browser_download_url":"PREFIXv1.2.0/release.zip"},
-                {"name":"SHA256SUMS.txt","browser_download_url":"https://example.org/SHA256SUMS.txt"}]}
+                {"name":"SHA256SUMS.txt","browser_download_url":"PREFIXv1.1.0/SHA256SUMS.txt"}]}
         ]"#.replace("PREFIX", DOWNLOAD_PREFIX);
         releases
             .add_page(&NSData::with_bytes(json.as_bytes()))
@@ -1028,13 +1005,24 @@ mod tests {
         assert!(releases.stable_update(None).is_none());
         let installed = Version::parse("1.1.0");
         assert!(releases.stable_update(installed.as_ref()).is_none());
-        let preview = releases.update(installed.as_ref()).unwrap();
-        assert_eq!(preview.download_name.as_deref(), Some("release.zip"));
-        assert!(preview.download_size.is_none() && preview.checksums_url.is_none());
-        assert!(preview.invalid_checksums);
+        let newer = r#"[
+            {"tag_name":"v1.2.0","draft":false,"prerelease":false,"assets":[
+                {"name":"Clipmini-1.2.0-arm64.zip","browser_download_url":"https://example.org/evil.zip"},
+                {"name":"../escape.zip","browser_download_url":"PREFIXv1.2.0/escape.zip"},
+                {"name":"Clipmini-1.2.0-x86_64.zip","browser_download_url":"PREFIXv1.2.0/intel.zip"},
+                {"name":"release.zip","browser_download_url":"PREFIXv1.2.0/release.zip"},
+                {"name":"SHA256SUMS.txt","browser_download_url":"https://example.org/SHA256SUMS.txt"}]}
+        ]"#.replace("PREFIX", DOWNLOAD_PREFIX);
+        releases
+            .add_page(&NSData::with_bytes(newer.as_bytes()))
+            .unwrap();
+        let update = releases.update(installed.as_ref()).unwrap();
+        assert_eq!(update.download_name.as_deref(), Some("release.zip"));
+        assert!(update.download_size.is_none() && update.checksums_url.is_none());
+        assert!(update.invalid_checksums);
         let (sender, receiver) = std::sync::mpsc::channel();
         download_release(
-            preview,
+            update,
             |_, _| panic!("unexpected download"),
             move |result| {
                 sender.send(result.err()).unwrap();
@@ -1061,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn public_release_fixture_keeps_stable_and_preview_separate() {
+    fn only_the_highest_public_stable_release_is_kept() {
         let mut releases = Releases::default();
         let fixture = br#"[
             {"tag_name":"v9.0.0","draft":true,"prerelease":false},
@@ -1074,25 +1062,42 @@ mod tests {
         releases.add_page(&NSData::with_bytes(fixture)).unwrap();
         releases
             .add_page(&NSData::with_bytes(
-                br#"[{"tag_name":"v0.12.0-rc.11","draft":false,"prerelease":true}]"#,
+                br#"[{"tag_name":"v0.8.0","draft":false,"prerelease":false}]"#,
             ))
             .unwrap();
-        assert_eq!(releases.stable.unwrap().tag, "v0.10.0");
-        assert_eq!(releases.preview.unwrap().tag, "v0.12.0-rc.11");
+        let installed = Version::parse("0.10.0-rc.1");
+        assert_eq!(releases.update(installed.as_ref()).unwrap().tag, "v0.10.0");
+        assert_eq!(
+            releases.stable_update(installed.as_ref()).unwrap().tag,
+            "v0.10.0"
+        );
+        assert!(releases.update(Version::parse("0.10.0").as_ref()).is_none());
     }
 
     #[test]
-    fn numeric_preview_and_empty_or_invalid_responses_are_distinct() {
+    fn drafts_and_prereleases_are_ignored_even_without_stable_releases() {
         let mut releases = Releases::default();
-        releases.add_page(&NSData::with_bytes(b"[]")).unwrap();
-        assert!(releases.stable.is_none() && releases.preview.is_none());
         releases
             .add_page(&NSData::with_bytes(
-                br#"[{"tag_name":"v0.5.0","draft":false,"prerelease":true}]"#,
+                br#"[
+                    {"tag_name":"v2.0.0","draft":true,"prerelease":false},
+                    {"tag_name":"v1.3.0","draft":false,"prerelease":true},
+                    {"tag_name":"v1.4.0-rc.1","draft":false,"prerelease":false},
+                    {"tag_name":"v1.5.0-beta","draft":false,"prerelease":true}
+                ]"#,
             ))
             .unwrap();
         assert!(releases.stable.is_none());
-        assert_eq!(releases.preview.unwrap().tag, "v0.5.0");
+        let installed = Version::parse("1.0.0");
+        assert!(releases.update(installed.as_ref()).is_none());
+        assert!(releases.needs_page(1, true, installed.as_ref()));
+    }
+
+    #[test]
+    fn empty_and_invalid_responses_are_distinct() {
+        let mut releases = Releases::default();
+        releases.add_page(&NSData::with_bytes(b"[]")).unwrap();
+        assert!(releases.stable.is_none());
         for data in [
             b"invalid".as_slice(),
             br#"{"message":"rate limited"}"#,
@@ -1106,30 +1111,25 @@ mod tests {
     }
 
     #[test]
-    fn bounded_pagination_keeps_results_and_prefers_newer_stable_downloads() {
+    fn pagination_stops_as_soon_as_a_newer_stable_release_is_found() {
         let mut releases = Releases::default();
         let installed = Version::parse("1.0.0");
         assert!(!releases.needs_page(1, false, installed.as_ref()));
         releases
             .add_page(&NSData::with_bytes(
-                br#"[
-            {"tag_name":"v1.0.0","draft":false,"prerelease":false},
-            {"tag_name":"v1.2.0-beta.1","draft":false,"prerelease":true}
-        ]"#,
+                br#"[{"tag_name":"v1.0.0","draft":false,"prerelease":false}]"#,
             ))
             .unwrap();
         assert!(releases.needs_page(1, true, installed.as_ref()));
         assert!(!releases.needs_page(MAX_PAGES, true, installed.as_ref()));
-        assert_eq!(
-            releases.update(installed.as_ref()).unwrap().tag,
-            "v1.2.0-beta.1"
-        );
+        assert!(releases.update(installed.as_ref()).is_none());
         releases
             .add_page(&NSData::with_bytes(
                 br#"[{"tag_name":"v1.1.0","draft":false,"prerelease":false}]"#,
             ))
             .unwrap();
         assert!(!releases.needs_page(2, true, installed.as_ref()));
+        assert!(releases.needs_page(2, true, None));
         assert_eq!(
             releases.update(installed.as_ref()).unwrap().html_url(),
             "https://github.com/UnsplashZ/Clipmini/releases/tag/v1.1.0"

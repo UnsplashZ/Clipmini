@@ -269,21 +269,21 @@ fn install_mode(
     if let (Signature::Development(authority), Signature::AdHoc) = (current, incoming) {
         if !verified_checksum {
             return Err(strings.t(
-                "缺少 SHA256SUMS.txt，无法使用本机证书重新签名。",
-                "Missing SHA256SUMS.txt. Local signing requires a verified archive.",
+                "缺少校验文件，无法使用本机证书重签",
+                "Missing checksum file for local re-signing",
             ));
         }
         if sign(authority) && matches_requirement() {
             return Ok(InstallMode::ResignedLocalDevNoReauth);
         }
         return Err(strings.t(
-            "本机开发证书不可用或重新签名后仍不匹配，请手动检查更新包。",
-            "The local development identity is unavailable or the new signature doesn't match. Inspect the archive manually.",
+            "本机证书不可用或重签失败，请手动安装",
+            "Local signing identity unavailable; install manually",
         ));
     }
     Err(strings.t(
-        "新版本的签名与当前应用不匹配，请手动检查更新包。",
-        "The signing identity differs from the installed app. Inspect the archive manually.",
+        "新版签名不匹配，请手动安装",
+        "Update signature doesn't match; install manually",
     ))
 }
 
@@ -295,8 +295,8 @@ fn prepare_replacement(
     strings: Strings,
 ) -> Result<Install, &'static str> {
     let unwritable = strings.t(
-        "请从可写位置运行 Clipmini.app，或在 Finder 中手动安装。",
-        "Run Clipmini.app from a writable folder or install manually in Finder.",
+        "当前目录不可写，请在 Finder 中手动安装",
+        "Current folder isn't writable; install manually in Finder",
     );
     let parent = target.parent().ok_or(unwritable)?;
     let manager = NSFileManager::defaultManager();
@@ -311,8 +311,8 @@ fn prepare_replacement(
         return Err(unwritable);
     }
     let invalid = strings.t(
-        "无法验证当前应用的签名要求，请在 Finder 中检查更新包。",
-        "Unable to verify the installed app's signing requirements. Inspect the archive in Finder.",
+        "无法校验当前应用签名，请在 Finder 中手动安装",
+        "Unable to verify installed signature; install manually",
     );
     codesign(&["--verify", "--strict"], target).ok_or(invalid)?;
     let current = codesign(&["-dv", "--verbose=4"], target).ok_or(invalid)?;
@@ -333,10 +333,14 @@ fn prepare_replacement(
         &staged,
     )
     .ok_or(unwritable)?;
-    let incoming = codesign(&["-dv", "--verbose=4"], &staged).ok_or(invalid)?;
+    let invalid_update = strings.t(
+        "无法校验新版签名，请在 Finder 中手动安装",
+        "Unable to verify the update signature. Install manually in Finder.",
+    );
+    let incoming = codesign(&["-dv", "--verbose=4"], &staged).ok_or(invalid_update)?;
     let mode = install_mode(
         current,
-        signature(&incoming).ok_or(invalid)?,
+        signature(&incoming).ok_or(invalid_update)?,
         verified_checksum,
         || {
             requirement.is_some_and(|dr| {
@@ -346,9 +350,9 @@ fn prepare_replacement(
         |authority| !cancelled.load(Ordering::Acquire) && resign(&staged, authority),
         strings,
     )?;
-    codesign(&["--verify", "--strict", "--deep"], &staged).ok_or(invalid)?;
-    let details = codesign(&["-dv", "--verbose=4"], &staged).ok_or(invalid)?;
-    let cdhash = code_hash(&details).ok_or(invalid)?;
+    codesign(&["--verify", "--strict", "--deep"], &staged).ok_or(invalid_update)?;
+    let details = codesign(&["-dv", "--verbose=4"], &staged).ok_or(invalid_update)?;
+    let cdhash = code_hash(&details).ok_or(invalid_update)?;
     Ok(Install {
         mode,
         target: target.to_owned(),
@@ -366,7 +370,7 @@ pub(super) fn prepare(
 ) -> Result<PreparedInstall, &'static str> {
     let stop = || {
         if cancelled.load(Ordering::Acquire) {
-            Err(strings.t("已取消。", "Cancelled."))
+            Err(strings.t("已取消", "Canceled"))
         } else {
             Ok(())
         }
@@ -375,16 +379,13 @@ pub(super) fn prepare(
     if let Some(text) = &download.checksums {
         if !checksum_matches(&download.zip_path, &download.zip_name, text) {
             return Err(strings.t(
-                "SHA-256 校验失败，校验值不符或清单缺少对应文件。",
-                "SHA-256 verification failed. The checksum differs or the archive is missing from the manifest.",
+                "下载文件校验失败，请重试",
+                "Checksum verification failed. Try again.",
             ));
         }
     }
     stop()?;
-    let invalid = strings.t(
-        "更新包无效，请检查应用标识、架构、版本和签名。",
-        "Invalid update. Check the app identifier, architecture, version and signature.",
-    );
+    let invalid = strings.t("更新包无效，请重试", "Invalid update package. Try again.");
     let extracted = TempDir::new(download.temp_dir.path()).map_err(|_| invalid)?;
     if !safe_archive(&download.zip_path) {
         return Err(invalid);

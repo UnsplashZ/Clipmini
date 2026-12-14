@@ -15,6 +15,12 @@
 
 Clipmini 常驻 Mac 菜单栏，保存你复制过的文字、图片和表格。按 `⌘⇧V` 打开历史，搜索后即可粘贴到当前应用。
 
+## 0.5.2 更新内容
+
+- 检查更新改为仅关注正式版；移除独立的“关于”窗口和菜单栏冗余的“检查更新…”“关于 Clipmini”入口，将版本信息与更新功能完整融合进“设置 → 关于”标签页。
+- 菜单栏在发现新正式版时自动提示“设置…（新版本 vX.Y.Z）”，点击直达更新页。
+- 全面精简并统一了中英文界面文案、提示标点与设置页排版。
+
 ## 0.5.1 更新内容
 
 - 新增自动检查更新与应用内下载安装：默认每 24 小时静默检查新正式版并在菜单栏提示；关于页支持直接下载、SHA-256 与签名校验及重启替换，本机开发签名版本可自动重签以保留原有权限与钥匙串授权。
@@ -32,7 +38,7 @@ Clipmini 常驻 Mac 菜单栏，保存你复制过的文字、图片和表格。
 
 ## 安装
 
-支持 **Apple 芯片 · macOS 27+**。[下载 Clipmini 0.5.1](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.1/Clipmini-0.5.1-arm64.zip) · [发行说明和 SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.1)
+支持 **Apple 芯片 · macOS 27+**。[下载 Clipmini 0.5.2](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.2/Clipmini-0.5.2-arm64.zip) · [发行说明和 SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.2)
 
 **从 0.1.x 升级前**，请先退出 Clipmini，备份 `~/Library/Application Support/Clipmini/` 整个目录并保留原钥匙串条目。首次启动 0.5.x 会升级历史库，旧版无法直接打开升级后的数据库。
 

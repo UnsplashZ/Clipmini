@@ -45,7 +45,7 @@ use crate::macos::{
     window,
 };
 use crate::paste::{self, PasteRequest, PasteSource};
-use crate::ui::about::{self, updates};
+use crate::ui::about::updates;
 use crate::ui::actions::Actions;
 use crate::ui::ocr::OcrWindow;
 use crate::ui::onboarding::OnboardingWindow;
@@ -1671,7 +1671,12 @@ impl App {
                     let message = if self.ui.strings.zh() {
                         format!("已删除 {} 条记录", deleted.len())
                     } else {
-                        format!("Items deleted: {}", deleted.len())
+                        let unit = if deleted.len() == 1 {
+                            "entry"
+                        } else {
+                            "entries"
+                        };
+                        format!("Deleted {} {unit}", deleted.len())
                     };
                     self.set_transient(&message);
                     if !self.ui.panel.window.isVisible() {
@@ -2693,72 +2698,51 @@ impl App {
             return true;
         }
         let runtime = Arc::clone(&self.runtime);
-        let installed = updates::installed_version();
-        updates::check(installed.clone(), move |result| {
-            let installed = installed.clone();
+        updates::check(updates::installed_version(), move |result| {
             on_main(&runtime, move |app| {
                 app.update_check_in_flight.set(false);
-                let now = clipmini::now_millis();
-                match &result {
-                    Ok(releases) => {
-                        defaults::save_last_update_check_ms(now);
-                        if app.auto_check_updates.get() {
-                            app.next_update_check_ms
-                                .set(Some(now.saturating_add(UPDATE_INTERVAL_MS)));
-                        }
-                        let tag = releases
-                            .stable_update(installed.as_ref())
-                            .map(|release| release.tag.as_str());
-                        app.latest_releases.replace(Some(releases.clone()));
-                        app.ui.menu.set_available_update(tag);
-                    }
-                    Err(_) if automatic && app.auto_check_updates.get() => {
-                        app.next_update_check_ms
-                            .set(Some(now.saturating_add(UPDATE_RETRY_MS)));
-                    }
-                    Err(_) => {}
+                if result.is_err() && automatic && app.auto_check_updates.get() {
+                    app.next_update_check_ms
+                        .set(Some(clipmini::now_millis().saturating_add(UPDATE_RETRY_MS)));
                 }
-                if let Some(window) = app.ui.about.borrow().as_ref() {
-                    about::finish_check(window, result.as_ref());
-                }
+                Self::finish_update_check(
+                    app.ui.settings.borrow().as_ref(),
+                    result.as_ref(),
+                    |releases| {
+                        app.record_update_check(releases);
+                    },
+                );
             });
         });
         true
     }
 
-    pub fn check_for_updates(&self) {
-        self.show_about();
-        if self
-            .latest_releases
-            .borrow()
-            .as_ref()
-            .is_some_and(|releases| {
-                releases
-                    .stable_update(updates::installed_version().as_ref())
-                    .is_some()
-            })
-        {
+    fn finish_update_check(
+        settings: Option<&SettingsWindow>,
+        result: Result<&updates::Releases, &updates::CheckError>,
+        record: impl FnOnce(&updates::Releases),
+    ) {
+        // A manual check may have joined a scheduled request and recorded it already.
+        if settings.is_some_and(|window| window.about().finish_check(result)) {
             return;
         }
-        if let Some(window) = self.ui.about.borrow().as_ref() {
-            about::trigger_check(window);
+        if let Ok(releases) = result {
+            record(releases);
         }
     }
 
-    pub fn show_about(&self) {
-        if self.ui.panel.window.isVisible() {
-            self.hide_panel_only();
+    fn record_update_check(&self, releases: &updates::Releases) {
+        let now = clipmini::now_millis();
+        defaults::save_last_update_check_ms(now);
+        if self.auto_check_updates.get() {
+            self.next_update_check_ms
+                .set(Some(now.saturating_add(UPDATE_INTERVAL_MS)));
         }
-        let window = self
-            .ui
-            .about
-            .borrow_mut()
-            .get_or_insert_with(|| about::new(self.mtm, &self.actions, self.ui.strings))
-            .clone();
-        if let Some(releases) = self.latest_releases.borrow().as_ref() {
-            about::apply_releases(&window, releases);
-        }
-        crate::ui::settings::present(&window, self.mtm);
+        let tag = releases
+            .stable_update(updates::installed_version().as_ref())
+            .map(|release| release.tag.as_str());
+        self.latest_releases.replace(Some(releases.clone()));
+        self.ui.menu.set_available_update(tag);
     }
 
     pub(crate) fn close_key_window(&self, sender: Option<&AnyObject>) {
@@ -2816,15 +2800,27 @@ impl App {
         }
         let first_open = self.ui.settings.borrow().is_none();
         if first_open {
-            self.ui.settings.replace(Some(SettingsWindow::new(
-                self.mtm,
-                &self.actions,
-                self.ui.strings,
-            )));
+            let settings = SettingsWindow::new(self.mtm, &self.actions, self.ui.strings);
+            let weak = self.weak.clone();
+            settings.about().set_on_update_checked(move |releases| {
+                if let Some(app) = weak.upgrade() {
+                    app.record_update_check(releases);
+                }
+            });
+            self.ui.settings.replace(Some(settings));
         }
         let settings_window = self.ui.settings.borrow();
         let window = settings_window.as_ref().expect("settings initialized");
         window.update_auto_check_updates(self.auto_check_updates.get());
+        if let Some(releases) = self.latest_releases.borrow().as_ref() {
+            window.about().apply_releases(releases);
+            if releases
+                .stable_update(updates::installed_version().as_ref())
+                .is_some()
+            {
+                window.select_about_tab();
+            }
+        }
         let was_visible = window.window.isVisible();
         crate::ui::settings::present(&window.window, self.mtm);
         if was_visible {
@@ -3123,8 +3119,8 @@ impl App {
                                 app.handle_ui_event(UiEvent::AuthorizationFinished(access));
                                 if probe == pasteboard::AuthorizationProbe::Empty {
                                     app.show_toast(app.ui.strings.t(
-                                        "剪贴板为空，请先复制任意内容，再点「启用剪贴板记录」。",
-                                        "Clipboard empty. Copy something, then click Enable again.",
+                                        "剪贴板为空，请复制内容后重试",
+                                        "Clipboard is empty. Copy something and try again",
                                     ));
                                 }
                             });
@@ -4210,5 +4206,104 @@ mod tests {
             SummaryResultState::Current
         );
         assert_eq!(summary_result_state(None, 7, 3), SummaryResultState::Ignore);
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use crate::ui::{about, menu, settings};
+
+    // libtest runs even single-threaded tests on a worker. Run AppKit checks
+    // on the process main thread in a dedicated copy of the test executable.
+    const NATIVE_TEST: &str = "CLIPMINI_SETTINGS_TEST";
+
+    #[used]
+    #[unsafe(link_section = "__DATA,__mod_init_func")]
+    static RUN_APPKIT_TEST: extern "C" fn() = run_appkit_test;
+
+    extern "C" fn run_appkit_test() {
+        let Ok(test) = std::env::var(NATIVE_TEST) else {
+            return;
+        };
+        crate::macos::bridge::pool(|| {
+            let mtm = MainThreadMarker::new().unwrap();
+            NSApplication::sharedApplication(mtm);
+            let actions = Actions::new(mtm, Weak::new());
+            match test.as_str() {
+                "tabs" => {
+                    for zh in [true, false] {
+                        settings::tests::check_tabs(mtm, &actions, Strings::new(zh));
+                    }
+                }
+                "menus" => {
+                    for zh in [true, false] {
+                        menu::tests::check_menus(mtm, &actions, Strings::new(zh));
+                    }
+                }
+                "updates" => check_updates(mtm),
+                _ => panic!("unknown settings test"),
+            }
+        });
+        println!("settings test passed");
+    }
+
+    fn run_native(test: &str) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(NATIVE_TEST, test)
+            .args(["--list", "--exact", "settings"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("settings test passed"),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    fn four_tabs_fit_in_chinese_and_english() {
+        run_native("tabs");
+    }
+
+    #[test]
+    fn status_and_app_menus_share_update_title() {
+        run_native("menus");
+    }
+
+    #[test]
+    fn manual_and_background_checks_reach_settings() {
+        run_native("updates");
+    }
+
+    fn check_updates(mtm: MainThreadMarker) {
+        let actions = Actions::new(mtm, Weak::new());
+        let settings = SettingsWindow::new(mtm, &actions, Strings::new(true));
+        let tab = settings.about();
+        let releases = updates::Releases::default();
+        let background = Cell::new(0);
+        let record = |_: &updates::Releases| background.set(background.get() + 1);
+        App::finish_update_check(None, Ok(&releases), record);
+        assert_eq!(background.get(), 1);
+        App::finish_update_check(Some(&settings), Ok(&releases), record);
+        assert_eq!(about::tests::status(tab), "已是最新版本");
+        assert_eq!(background.get(), 2);
+
+        let manual = Rc::new(Cell::new(0));
+        let count = manual.clone();
+        tab.set_on_update_checked(move |_| count.set(count.get() + 1));
+        about::tests::start_manual_check(tab);
+        tab.apply_releases(&releases);
+        assert_eq!(about::tests::status(tab), "正在检查更新…");
+        assert_eq!(manual.get(), 0);
+        App::finish_update_check(Some(&settings), Ok(&releases), record);
+        assert_eq!(about::tests::status(tab), "已是最新版本");
+        assert_eq!(manual.get(), 1);
+        assert_eq!(background.get(), 2);
+        about::tests::start_manual_check(tab);
+        App::finish_update_check(Some(&settings), Err(&updates::CheckError::Offline), record);
+        assert_eq!(about::tests::status(tab), "网络未连接，请联网后重试");
+        assert_eq!(manual.get(), 1);
+        assert_eq!(background.get(), 2);
     }
 }

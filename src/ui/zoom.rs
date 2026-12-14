@@ -274,7 +274,7 @@ impl ClipZoomImage {
             ),
             None => ui
                 .strings
-                .t("在图片上拖动框选", "Drag on the image to select")
+                .t("拖动以框选区域", "Drag to select an area")
                 .to_string(),
         };
         ui.bar.hint.setStringValue(&NSString::from_str(&hint));
@@ -297,7 +297,7 @@ impl ClipZoomImage {
         };
         let Some(image) = CGImage::with_image_in_rect(Some(&ui.image), rect) else {
             ui.bar.hint.setStringValue(&NSString::from_str(
-                ui.strings.t("无法裁剪选区", "Could not crop selection"),
+                ui.strings.t("无法裁剪选区", "Couldn't crop the selection"),
             ));
             return;
         };
@@ -322,8 +322,8 @@ fn selection_bar(container: &NSView, mtm: MainThreadMarker, strings: Strings) ->
         button
     };
     let copy = button(strings.t("复制选区", "Copy Selection"));
-    let ocr = button(strings.t("识别选区", "Recognize Selection"));
-    let cancel = button(strings.t("取消选区", "Cancel Selection"));
+    let ocr = button(strings.t("识别选区文字", "Recognize Text"));
+    let cancel = button(strings.t("取消选择", "Deselect"));
     let hint = NSTextField::labelWithString(&NSString::from_str(""), mtm);
     hint.setFont(Some(&NSFont::systemFontOfSize(
         NSFont::smallSystemFontSize(),
@@ -433,7 +433,7 @@ impl ZoomView {
             strings.t("图片预览", "Image preview"),
         )));
         document.setAccessibilityHelp(Some(&NSString::from_str(strings.t(
-            "拖动框选图片区域。捏合缩放，双击切换原始大小和适合窗口。",
+            "拖动以框选区域，捏合以缩放。双击可在实际大小和适合窗口之间切换。",
             "Drag to select an area. Pinch to zoom. Double-click to switch between actual size and fit to window.",
         ))));
         let bar = &document.ivars().bar;

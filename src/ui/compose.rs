@@ -37,8 +37,8 @@ use crate::ui::strings::Strings;
 const WIDTH: f64 = 640.0;
 const INSET: f64 = 18.0;
 const CONTENT_WIDTH: f64 = WIDTH - 2.0 * INSET;
-const INVALID_SELECTION: &str = "The selected text could not be opened for preview.";
-const INVALID_SEPARATOR: &str = "The custom separator could not be encoded as UTF-8.";
+const INVALID_SELECTION: &str = "Couldn't preview the selected text";
+const INVALID_SEPARATOR: &str = "Invalid separator. Try another";
 
 enum Session {
     Merge(Merge),
@@ -94,7 +94,7 @@ define_class!(
         fn draw_rect(&self, dirty: NSRect) {
             let _: () = unsafe { msg_send![super(self), drawRect: dirty] };
             if self.string().length() == 0 {
-                let placeholder = NSString::from_str(self.ivars().t("例如 , 或 |", "e.g. , or |"));
+                let placeholder = NSString::from_str(self.ivars().t("例如 “,” 或 “|”", "Try “,” or “|”"));
                 let font = NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0);
                 unsafe {
                     let attributes = NSDictionary::<NSString, AnyObject>::from_slices(
@@ -148,8 +148,8 @@ impl MergeControls {
             strings.t("记录顺序", "Entry Order"),
             &[
                 strings.t("选择顺序", "Selection Order"),
-                strings.t("复制时间从早到晚", "Oldest First"),
-                strings.t("复制时间从晚到早", "Newest First"),
+                strings.t("最早复制的在前", "Oldest First"),
+                strings.t("最近复制的在前", "Newest First"),
             ],
         );
         if let Some(menu) = order.menu() {
@@ -165,11 +165,11 @@ impl MergeControls {
             rect(222.0, y, 145.0, 30.0),
             strings.t("分隔符", "Separator"),
             &[
-                strings.t("按行（换行）", "Lines (Newline)"),
-                strings.t("按列（制表符）", "Columns (Tab)"),
+                strings.t("换行", "Line Break"),
+                strings.t("制表符", "Tab"),
                 strings.t("逗号", "Comma"),
                 strings.t("空格", "Space"),
-                strings.t("自定义分隔符", "Custom Separator"),
+                strings.t("自定义", "Custom"),
             ],
         );
         let (custom_scroll, custom) = text_box(
@@ -195,7 +195,7 @@ impl MergeControls {
         let (source_scroll, sources) = text_box(
             content,
             rect(INSET, height - 165.0, CONTENT_WIDTH, 88.0),
-            strings.t("将按此顺序合并", "Entries in Merge Order"),
+            strings.t("待合并的记录", "Entries in merge order"),
             None,
         );
         for popup in [&order, &separator] {
@@ -416,7 +416,7 @@ impl Compose {
         let (preview_scroll, preview) = text_box(
             &content,
             rect(INSET, 57.0, CONTENT_WIDTH, status_y - 60.0),
-            strings.t("输出预览", "Output Preview"),
+            strings.t("结果预览", "Result Preview"),
             None,
         );
         preview_scroll.setAutoresizingMask(
@@ -557,7 +557,7 @@ impl ComposePanel {
         };
         merge.set_order(controls.order());
         let mut sources = String::new();
-        for (index, (id, text)) in merge.entries().enumerate() {
+        for (index, (_, text)) in merge.entries().enumerate() {
             use std::fmt::Write;
             let end = text.floor_char_boundary(88);
             let line = text[..end].split(['\r', '\n']).next().unwrap_or_default();
@@ -567,7 +567,7 @@ impl ComposePanel {
                 line
             };
             let ellipsis = if line.len() < text.len() { "…" } else { "" };
-            let _ = writeln!(sources, "{}. #{id}  {snippet}{ellipsis}", index + 1);
+            let _ = writeln!(sources, "{}. {snippet}{ellipsis}", index + 1);
         }
         set_text(&controls.sources, &sources);
     }
@@ -661,8 +661,8 @@ impl ComposePanel {
                     ivars
                         .status
                         .setStringValue(&NSString::from_str(ivars.strings.t(
-                            "窗口已切换，请重新确认复制或粘贴。",
-                            "Window focus changed. Confirm Copy or Paste again.",
+                            "窗口已切换，请再次选择复制或粘贴",
+                            "Window changed. Choose Copy or Paste again",
                         )));
                 }
             }
@@ -719,10 +719,8 @@ impl ComposePanel {
                 let message = error_message(ivars.strings, error);
                 if original {
                     format!(
-                        "{message} {}",
-                        ivars
-                            .strings
-                            .t("下方显示原文。", "Original text shown below.")
+                        "{message} · {}",
+                        ivars.strings.t("下方为原文", "Original text below")
                     )
                 } else {
                     message.into()
@@ -914,7 +912,7 @@ fn footer(
         button
     };
     let copy = button(
-        strings.t("仅复制 ⌘⇧↩", "Copy Only ⌘⇧↩"),
+        strings.t("复制 ⌘⇧↩", "Copy ⌘⇧↩"),
         WIDTH - INSET - 264.0,
         146.0,
     );
@@ -943,23 +941,33 @@ fn bind(control: &objc2_app_kit::NSControl, window: &ComposePanel, action: Sel) 
 
 fn output_status(strings: Strings, bytes: usize, visible: usize) -> String {
     match (strings.zh(), bytes == visible) {
-        (true, true) => format!("输出预览 · {bytes} 字节"),
-        (true, false) => format!("输出共 {bytes} 字节 · 预览前 {visible} 字节"),
-        (false, true) => format!("Output Preview · {bytes} bytes"),
-        (false, false) => format!("Output: {bytes} bytes · Showing the first {visible} bytes"),
+        (true, true) => format!("结果预览 · {bytes} 字节"),
+        (true, false) => format!("共 {bytes} 字节 · 预览前 {visible} 字节"),
+        (false, true) if bytes == 1 => "Preview · 1 byte".into(),
+        (false, true) => format!("Preview · {bytes} bytes"),
+        (false, false) => format!("{bytes} bytes · Showing the first {visible} bytes"),
     }
 }
 
 fn error_message(strings: Strings, error: &'static str) -> &'static str {
     match error {
-        OUTPUT_TOO_LARGE => strings.t("输出超过单条文本大小上限。", error),
-        INVALID_TABLE => strings.t("需要行列完整的 CSV 或 TSV 表格。", error),
-        INVALID_JSON => strings.t("原文不是有效的 JSON。", error),
-        INVALID_URL_ESCAPE => strings.t("每个百分号编码都需要两个十六进制数字。", error),
-        INVALID_URL_UTF8 => strings.t("URL 解码结果不是有效的 UTF-8。", error),
-        INVALID_SELECTION => strings.t("无法打开所选文本的预览。", error),
-        INVALID_SEPARATOR => strings.t("自定义分隔符无法编码为 UTF-8。", error),
-        JOB_FAILED => strings.t("后台处理未完成，请重试。", error),
+        OUTPUT_TOO_LARGE => strings.t("文本超出大小限制", "Text exceeds the size limit"),
+        INVALID_TABLE => strings.t(
+            "请使用每行列数相同的 CSV 或 TSV 表格",
+            "Use CSV or TSV with the same number of columns in each row",
+        ),
+        INVALID_JSON => strings.t("JSON 格式有误", "Invalid JSON"),
+        INVALID_URL_ESCAPE => strings.t(
+            "% 后需跟两位十六进制数字",
+            "Each % must be followed by two hex digits",
+        ),
+        INVALID_URL_UTF8 => strings.t(
+            "解码后的文字不是有效的 UTF-8",
+            "Invalid UTF-8 after decoding",
+        ),
+        INVALID_SELECTION => strings.t("无法预览所选文本", error),
+        INVALID_SEPARATOR => strings.t("分隔符无效，请换一个", error),
+        JOB_FAILED => strings.t("处理失败，请重试", "Processing failed. Try again"),
         _ => error,
     }
 }
