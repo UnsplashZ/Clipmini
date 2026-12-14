@@ -2,7 +2,7 @@ use super::filters::Filter;
 use super::*;
 use crate::transform::Transform;
 use crate::ui::compose::Compose;
-use clipmini::constants::MAX_TEXT_CAPTURE_BYTES;
+use clipmini::constants::MAX_TEXT_OUTPUT_BYTES;
 use objc2_app_kit::{NSControlStateValueOn, NSMenu, NSMenuItem, NSView};
 use objc2_foundation::{ns_string, NSPoint};
 
@@ -145,7 +145,7 @@ fn select_ids(ids: &mut Vec<i64>, id: i64, anchor: Option<i64>, rows: &[i64]) {
 }
 
 fn load_entries(history: &History, ids: &[i64]) -> Option<Vec<(i64, String)>> {
-    let mut remaining = MAX_TEXT_CAPTURE_BYTES as usize;
+    let mut remaining = MAX_TEXT_OUTPUT_BYTES as usize;
     ids.iter()
         .map(|&id| {
             let capture = history.load(id).ok()??;

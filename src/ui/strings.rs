@@ -4,8 +4,8 @@
 use clipmini::{EntryKind, SaveMode};
 
 use crate::config::{
-    ClipboardAccess, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS,
-    RETENTION_MIN_ENTRIES,
+    ClipboardAccess, MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS,
+    RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES,
 };
 
 #[derive(Clone, Copy)]
@@ -260,18 +260,14 @@ impl Strings {
         self.t("取消", "Cancel")
     }
 
-    pub fn settings_saved(&self) -> &'static str {
-        self.t("已保存", "Saved")
-    }
-
     pub fn settings_invalid_numbers(&self) -> String {
         if self.zh {
             format!(
-                "保留条数需为 {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}，保留天数需为 {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}"
+                "保留条数 {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}，保留天数 {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}，单条上限 {MAX_ENTRY_MIN_MIB}–{MAX_ENTRY_MAX_MIB} MiB"
             )
         } else {
             format!(
-                "Entries: {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}; Days: {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}"
+                "Entries {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}, days {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}, item size {MAX_ENTRY_MIN_MIB}–{MAX_ENTRY_MAX_MIB} MiB"
             )
         }
     }
@@ -428,9 +424,17 @@ impl Strings {
 
     pub fn hotkey_recording(&self) -> &'static str {
         self.t(
-            "按下新的组合键，按 Esc 取消",
-            "Press a shortcut, or Esc to cancel",
+            "按下组合键，⌫ 清除，Esc 取消",
+            "Press shortcut, ⌫ to clear, or Esc to cancel",
         )
+    }
+
+    pub fn hotkey_clear(&self) -> &'static str {
+        self.t("清除快捷键", "Clear shortcut")
+    }
+
+    pub fn hotkey_not_set(&self) -> &'static str {
+        self.t("未设置", "Not Set")
     }
 
     pub fn hotkey_unmodified(&self) -> &'static str {

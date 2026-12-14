@@ -57,8 +57,12 @@ pub struct StatusMenu {
 
 impl StatusMenu {
     pub fn new(mtm: MainThreadMarker, actions: &Actions, strings: Strings) -> Self {
-        let bar = NSStatusBar::systemStatusBar();
-        let item = bar.statusItemWithLength(objc2_app_kit::NSVariableStatusItemLength);
+        let item = if cfg!(test) {
+            NSStatusItem::new()
+        } else {
+            NSStatusBar::systemStatusBar()
+                .statusItemWithLength(objc2_app_kit::NSVariableStatusItemLength)
+        };
         Self::with_item(mtm, actions, strings, item)
     }
 
@@ -299,16 +303,20 @@ impl StatusMenu {
         self.file_menu.performKeyEquivalent(event)
     }
 
-    pub fn set_shortcut(&self, action: Shortcut, hotkey: HotKey) {
+    pub fn set_shortcut(&self, action: Shortcut, hotkey: Option<HotKey>) {
         let item = match action {
             Shortcut::Panel => &self.open_item,
             Shortcut::Pause => &self.pause_item,
         };
-        if let Some((key, mask)) = crate::macos::hotkey::menu_key_equivalent(&hotkey) {
+        if let Some((key, mask)) = hotkey
+            .as_ref()
+            .and_then(crate::macos::hotkey::menu_key_equivalent)
+        {
             item.setKeyEquivalent(&NSString::from_str(&key));
             item.setKeyEquivalentModifierMask(mask);
         } else {
             item.setKeyEquivalent(ns_string!(""));
+            item.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
         }
     }
 
@@ -391,13 +399,16 @@ pub(crate) mod tests {
                 NSEventModifierFlags::Control | NSEventModifierFlags::Option,
             ),
         ] {
-            status.set_shortcut(action, crate::macos::hotkey::default_hotkey(action));
+            status.set_shortcut(action, Some(crate::macos::hotkey::default_hotkey(action)));
             let item = menu.itemAtIndex(index).unwrap();
             assert_eq!(item.keyEquivalent().to_string(), "v");
             assert_eq!(
                 item.keyEquivalentModifierMask(),
                 modifiers | NSEventModifierFlags::Command
             );
+            status.set_shortcut(action, None);
+            assert_eq!(item.keyEquivalent().to_string(), "");
+            assert!(item.keyEquivalentModifierMask().is_empty());
         }
         for item in [menu.itemAtIndex(10).unwrap(), app.itemAtIndex(2).unwrap()] {
             assert_eq!(item.action(), Some(objc2::sel!(quitApp:)));

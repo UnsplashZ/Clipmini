@@ -18,7 +18,9 @@ use clipmini::{
     is_image_uti, is_plain_text_uti, Capture, EntryKind, EntrySummary, History, Retention,
 };
 use global_hotkey::hotkey::HotKey;
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+#[cfg(not(test))]
+use global_hotkey::GlobalHotKeyManager;
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::AllocAnyThread;
@@ -31,14 +33,17 @@ use objc2_app_kit::{
 use objc2_foundation::{
     NSOperationQueue, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
+#[cfg(test)]
+use settings_tests::TestHotKeyManager as GlobalHotKeyManager;
 
 use crate::clipboard;
 use crate::config::{
-    ClipboardAccess, FrontmostApp, HistoryAction, OcrOutcome, PasteOutcome, PreviewBody,
-    PreviewKind, RowModel, Settings, Shortcut, SizedImage, TargetSnapshot, Thumbnail, UiEvent,
-    HISTORY_DB_FILE, MODIFIER_POLL_INTERVAL, PANEL_BOTTOM_MARGIN, PANEL_SIDE_MARGIN,
-    PANEL_TOP_MARGIN, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS,
-    RETENTION_MIN_ENTRIES, SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION, TOAST_DURATION,
+    parse_excluded_file_types, ClipboardAccess, FrontmostApp, HistoryAction, OcrOutcome,
+    PasteOutcome, PreviewBody, PreviewKind, RowModel, Settings, Shortcut, SizedImage,
+    TargetSnapshot, Thumbnail, UiEvent, HISTORY_DB_FILE, MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB,
+    MODIFIER_POLL_INTERVAL, PANEL_BOTTOM_MARGIN, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN,
+    RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES,
+    SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION, TOAST_DURATION,
 };
 use crate::macos::{
     defaults, hotkey, image, keychain, keys, login, ocr, pasteboard, screen, system, text_input,
@@ -214,11 +219,15 @@ impl Runtime {
     /// completed before this boundary is excluded and one after it remains
     /// eligible.
     pub fn reset_clipboard_baseline_current(&self) {
-        let board = self.board();
+        // Storage startup establishes the first live baseline. Settings can
+        // change before then, when the pasteboard may still be unavailable.
+        let board = self
+            .storage_ready
+            .load(Ordering::SeqCst)
+            .then(|| self.board());
         let mut coord = self.coord.lock();
-        let count = pasteboard::change_count(&board);
         self.epoch.fetch_add(1, Ordering::SeqCst);
-        coord.reset_baseline(count);
+        coord.reset_baseline(board.as_deref().and_then(pasteboard::change_count));
     }
 
     /// Pause/resume and baseline in one coordination boundary so copies made
@@ -371,10 +380,16 @@ fn paste_shortcut_index(key: &str, row_count: usize) -> Option<usize> {
         .position(|&value| value == digit)
 }
 
-struct Binding {
-    key: Cell<HotKey>,
+struct ShortcutBinding {
+    key: Cell<Option<HotKey>>,
     registered: Cell<bool>,
     down: Cell<bool>,
+}
+
+impl ShortcutBinding {
+    fn registered_key(&self) -> Option<HotKey> {
+        self.key.get().filter(|_| self.registered.get())
+    }
 }
 
 const THUMBNAIL_QUEUE_LIMIT: usize = 32;
@@ -874,7 +889,7 @@ pub struct App {
     ui_rx: RefCell<Receiver<UiEvent>>,
     ui_tx: Sender<UiEvent>,
     hotkey_manager: RefCell<Option<GlobalHotKeyManager>>,
-    bindings: [Binding; 2],
+    bindings: [ShortcutBinding; 2],
     hotkey_recording: Cell<Option<Shortcut>>,
     command_held: Cell<bool>,
     local_monitor: RefCell<Option<Retained<AnyObject>>>,
@@ -948,11 +963,22 @@ impl App {
             None => pasteboard::general_board(),
         };
         let initial_count = pasteboard::change_count(&initial_board).unwrap_or(0);
+        Self::with_clipboard_baseline(mtm, settings, access, history, board_name, initial_count)
+    }
+
+    fn with_clipboard_baseline(
+        mtm: MainThreadMarker,
+        settings: Settings,
+        access: ClipboardAccess,
+        history: Option<Arc<History>>,
+        board_name: Option<String>,
+        initial_count: i64,
+    ) -> Rc<Self> {
         let strings = Strings::new(defaults::preferred_language_is_chinese());
         let (ui_tx, ui_rx) = mpsc::channel();
         let seen_onboarding = settings.has_seen_onboarding;
-        let bindings = settings.shortcuts.map(|key| Binding {
-            key: Cell::new(key),
+        let bindings = Shortcut::ALL.map(|action| ShortcutBinding {
+            key: Cell::new(settings.shortcut(action)),
             registered: Cell::new(false),
             down: Cell::new(false),
         });
@@ -1068,7 +1094,10 @@ impl App {
             }
         }));
         for action in Shortcut::ALL {
-            let key = self.bindings[action as usize].key.get();
+            let Some(key) = self.bindings[action as usize].key.get() else {
+                self.ui.menu.set_shortcut(action, None);
+                continue;
+            };
             if self.register_shortcut(action, key).is_err() {
                 let _ = self.ui_tx.send(UiEvent::HotkeyUnavailable(key));
             }
@@ -1333,9 +1362,10 @@ impl App {
     }
 
     fn handle_hotkey_event(&self, event: GlobalHotKeyEvent) {
-        let Some(action) = Shortcut::ALL.into_iter().find(|&action| {
+        let Some((action, key)) = Shortcut::ALL.into_iter().find_map(|action| {
             let binding = &self.bindings[action as usize];
-            binding.registered.get() && binding.key.get().id() == event.id
+            let key = binding.registered_key()?;
+            (key.id() == event.id).then_some((action, key))
         }) else {
             return;
         };
@@ -1346,7 +1376,7 @@ impl App {
         }
         // Registered chords are delivered by Carbon instead of the local key monitor.
         if let Some(target) = self.hotkey_recording.get() {
-            self.record_shortcut(target, binding.key.get());
+            self.record_shortcut(target, key);
             return;
         }
         match action {
@@ -2826,7 +2856,6 @@ impl App {
         if was_visible {
             return;
         }
-        window.set_status(None);
         window.set_exclusions_status(None);
         window.update_permissions(self.runtime.access(), system::ax_trusted(), self.ui.strings);
         let settings = self
@@ -2837,22 +2866,16 @@ impl App {
             .unwrap_or_default();
         window.update_history(
             settings.retention,
+            settings.max_entry_mib,
             settings.table_mode,
             self.usage.get(),
             self.ui.strings,
         );
+        window.update_excluded_file_types(&settings.excluded_file_types);
         if first_open {
             window.update_exclusions(&settings.excluded_apps, self.ui.strings);
         }
-        window.set_shortcut_feedback("");
-        for action in Shortcut::ALL {
-            let binding = &self.bindings[action as usize];
-            let display = hotkey::display(&binding.key.get());
-            window.update_shortcut(action, &display, false);
-            if !binding.registered.get() {
-                window.set_shortcut_feedback(&self.ui.strings.hotkey_unavailable(&display));
-            }
-        }
+        self.refresh_shortcuts();
         window.update_login(login::status(), self.ui.strings);
         self.request_usage();
     }
@@ -2882,7 +2905,7 @@ impl App {
 
     pub(crate) fn settings_will_close(&self) {
         if let Some(settings) = self.ui.settings.borrow().as_ref() {
-            settings.commit_pending_history_edits(&self.actions);
+            settings.commit_pending_edits(&self.actions);
         }
         self.system_settings_origin.take();
         self.stop_hotkey_recording();
@@ -2890,25 +2913,35 @@ impl App {
 
     pub fn toggle_hotkey_recording(&self, action: Shortcut) {
         let cancel = self.hotkey_recording.get() == Some(action);
-        self.stop_hotkey_recording();
-        if cancel {
-            return;
-        }
-        if let Some(window) = self.ui.settings.borrow().as_ref() {
-            self.hotkey_recording.set(Some(action));
-            window.update_shortcut(action, self.ui.strings.hotkey_record(), true);
-            window.set_shortcut_feedback(self.ui.strings.hotkey_recording());
-        }
+        self.hotkey_recording.set((!cancel).then_some(action));
+        self.refresh_shortcuts();
     }
 
     pub(crate) fn stop_hotkey_recording(&self) {
-        let Some(action) = self.hotkey_recording.take() else {
+        if self.hotkey_recording.take().is_some() {
+            self.refresh_shortcuts();
+        }
+    }
+
+    fn refresh_shortcuts(&self) {
+        let slot = self.ui.settings.borrow();
+        let Some(window) = slot.as_ref() else {
             return;
         };
-        if let Some(window) = self.ui.settings.borrow().as_ref() {
-            let key = self.bindings[action as usize].key.get();
-            window.update_shortcut(action, &hotkey::display(&key), false);
-            window.set_shortcut_feedback("");
+        let strings = self.ui.strings;
+        let recording = self.hotkey_recording.get();
+        window.set_shortcut_feedback(if recording.is_some() {
+            strings.hotkey_recording()
+        } else {
+            ""
+        });
+        for action in Shortcut::ALL {
+            let binding = &self.bindings[action as usize];
+            let key = binding.key.get();
+            window.update_shortcut(action, key, recording == Some(action), strings);
+            if let Some(key) = key.filter(|_| recording.is_none() && !binding.registered.get()) {
+                window.set_shortcut_feedback(&strings.hotkey_unavailable(&hotkey::display(&key)));
+            }
         }
     }
 
@@ -2923,13 +2956,17 @@ impl App {
             self.stop_hotkey_recording();
             return;
         }
-        let recorded = match crate::macos::hotkey::from_event(event) {
+        let recorded = match hotkey::from_event(event) {
             Ok(recorded) => recorded,
-            Err(crate::macos::hotkey::HotkeyInputError::Unmodified) => {
+            Err(hotkey::HotkeyInputError::Unmodified) if matches!(event.keyCode(), 51 | 117) => {
+                self.clear_shortcut(action);
+                return;
+            }
+            Err(hotkey::HotkeyInputError::Unmodified) => {
                 self.set_shortcut_feedback(self.ui.strings.hotkey_unmodified());
                 return;
             }
-            Err(crate::macos::hotkey::HotkeyInputError::Unsupported) => {
+            Err(hotkey::HotkeyInputError::Unsupported) => {
                 self.set_shortcut_feedback(self.ui.strings.hotkey_unsupported());
                 return;
             }
@@ -2939,21 +2976,48 @@ impl App {
 
     fn record_shortcut(&self, action: Shortcut, key: HotKey) {
         let binding = &self.bindings[action as usize];
-        if binding.registered.get() && key == binding.key.get() {
+        if binding.registered_key() == Some(key) {
             self.stop_hotkey_recording();
             return;
         }
-        if self
-            .bindings
-            .iter()
-            .any(|other| other.registered.get() && other.key.get() == key)
+        if Shortcut::ALL
+            .into_iter()
+            .any(|other| other != action && self.bindings[other as usize].key.get() == Some(key))
             || self.register_shortcut(action, key).is_err()
         {
             self.set_shortcut_feedback(&self.ui.strings.hotkey_conflict(&hotkey::display(&key)));
             return;
         }
-        defaults::save_hotkey(action, key);
-        self.stop_hotkey_recording();
+        self.save_shortcut(action);
+    }
+
+    pub fn clear_shortcut(&self, action: Shortcut) {
+        let binding = &self.bindings[action as usize];
+        if let Some(key) = binding.registered_key() {
+            let slot = self.hotkey_manager.borrow();
+            let manager = slot.as_ref().expect("registered shortcut has a manager");
+            if manager.unregister(key).is_err() {
+                self.set_shortcut_feedback(self.ui.strings.t(
+                    "无法清除快捷键，请重试",
+                    "Could not clear shortcut. Try again.",
+                ));
+                return;
+            }
+        }
+        self.set_registered_shortcut(action, None);
+        self.save_shortcut(action);
+    }
+
+    fn save_shortcut(&self, action: Shortcut) {
+        let key = self.bindings[action as usize].key.get();
+        self.runtime
+            .settings
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .shortcuts[action as usize] = key;
+        defaults::save_shortcut(action, key);
+        self.hotkey_recording.set(None);
+        self.refresh_shortcuts();
     }
 
     fn register_shortcut(&self, action: Shortcut, key: HotKey) -> Result<(), global_hotkey::Error> {
@@ -2964,17 +3028,22 @@ impl App {
             None => slot.insert(GlobalHotKeyManager::new()?),
         };
         manager.register(key)?;
-        if binding.registered.get() {
-            if let Err(error) = manager.unregister(binding.key.get()) {
+        if let Some(previous) = binding.registered_key() {
+            if let Err(error) = manager.unregister(previous) {
                 let _ = manager.unregister(key);
                 return Err(error);
             }
         }
+        self.set_registered_shortcut(action, Some(key));
+        Ok(())
+    }
+
+    fn set_registered_shortcut(&self, action: Shortcut, key: Option<HotKey>) {
+        let binding = &self.bindings[action as usize];
         binding.key.set(key);
-        binding.registered.set(true);
+        binding.registered.set(key.is_some());
         binding.down.set(false);
         self.ui.menu.set_shortcut(action, key);
-        Ok(())
     }
 
     pub fn change_visible_rows(&self, rows: usize) {
@@ -3004,7 +3073,6 @@ impl App {
             Ok(status) => {
                 if let Some(window) = self.ui.settings.borrow().as_ref() {
                     window.update_login(status, strings);
-                    window.set_status(None);
                 }
             }
             Err(error) => {
@@ -3035,8 +3103,15 @@ impl App {
             .parse::<u32>()
             .ok()
             .filter(|value| (RETENTION_MIN_DAYS..=RETENTION_MAX_DAYS).contains(value));
-        let (Some(max_entries), Some(max_age_days)) = (entries, days) else {
-            window.set_status(Some(&self.ui.strings.settings_invalid_numbers()));
+        let size = window
+            .max_entry_value()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|value| (MAX_ENTRY_MIN_MIB..=MAX_ENTRY_MAX_MIB).contains(value));
+        let (Some(max_entries), Some(max_age_days), Some(max_entry_mib)) = (entries, days, size)
+        else {
+            window.set_history_error(&self.ui.strings.settings_invalid_numbers());
             return;
         };
         let mode = window.selected_table_mode();
@@ -3052,18 +3127,30 @@ impl App {
         };
         let retention_changed = retention != settings.retention;
         let mode_changed = mode != settings.table_mode;
+        let size_changed = max_entry_mib != settings.max_entry_mib;
+        if mode_changed || size_changed {
+            self.runtime.reset_clipboard_baseline_current();
+        }
         settings.retention = retention;
         settings.table_mode = mode;
+        settings.max_entry_mib = max_entry_mib;
         drop(settings);
 
-        window.update_history(retention, mode, self.usage.get(), self.ui.strings);
-        if !retention_changed && !mode_changed {
-            window.set_status(None);
-            return;
+        window.update_history(
+            retention,
+            max_entry_mib,
+            mode,
+            self.usage.get(),
+            self.ui.strings,
+        );
+        if size_changed {
+            defaults::save_max_entry_mib(max_entry_mib);
         }
         if mode_changed {
             defaults::save_table_mode(mode);
-            self.runtime.reset_clipboard_baseline_current();
+        }
+        if !retention_changed && !mode_changed {
+            return;
         }
         if retention_changed {
             defaults::save_retention(retention);
@@ -3072,11 +3159,33 @@ impl App {
                 self.cancel_ocr_window(false);
             }
         }
-        window.set_status(Some(self.ui.strings.settings_saved()));
         if self.runtime.storage_ready.load(Ordering::SeqCst) {
             self.submit_history(HistoryAction::Prune);
         }
         self.refresh_status();
+    }
+
+    pub fn apply_excluded_file_types(&self) {
+        let slot = self.ui.settings.borrow();
+        let Some(window) = slot.as_ref() else {
+            return;
+        };
+        let types = parse_excluded_file_types(&window.excluded_file_types_value());
+        let mut settings = self
+            .runtime
+            .settings
+            .write()
+            .unwrap_or_else(|err| err.into_inner());
+        let changed = settings.excluded_file_types != types;
+        if changed {
+            self.runtime.reset_clipboard_baseline_current();
+            settings.excluded_file_types.clone_from(&types);
+        }
+        drop(settings);
+        if changed {
+            defaults::save_excluded_file_types(&types);
+        }
+        window.update_excluded_file_types(&types);
     }
 
     fn refresh_permissions(&self) {
@@ -3798,28 +3907,13 @@ fn storage_thread(runtime: Arc<Runtime>) {
         return;
     }
     let path = directory.join(HISTORY_DB_FILE);
-    let database_exists = path.exists();
-
-    let key = match keychain::load_history_key() {
-        Ok(Some(key)) => key,
-        Ok(None) if !database_exists => match keychain::create_history_key() {
-            Ok(key) => key,
-            Err(keychain::KeychainError::Duplicate) => match keychain::load_history_key() {
-                Ok(Some(key)) => key,
-                _ => {
-                    fail_storage(&runtime);
-                    return;
-                }
-            },
-            Err(_) => {
-                fail_storage(&runtime);
-                return;
-            }
-        },
-        _ => {
-            fail_storage(&runtime);
-            return;
-        }
+    let Ok(database_exists) = path.try_exists() else {
+        fail_storage(&runtime);
+        return;
+    };
+    let Ok(key) = keychain::load_or_create_history_key(&directory, database_exists) else {
+        fail_storage(&runtime);
+        return;
     };
 
     let history = match History::open(&path, key) {
@@ -4214,6 +4308,29 @@ mod settings_tests {
     use super::*;
     use crate::ui::{about, menu, settings};
 
+    // Keep the system's global shortcuts available while exercising the recorder.
+    pub(super) struct TestHotKeyManager(RefCell<HashSet<HotKey>>);
+
+    impl TestHotKeyManager {
+        pub(super) fn new() -> global_hotkey::Result<Self> {
+            Ok(Self(RefCell::default()))
+        }
+
+        pub(super) fn register(&self, key: HotKey) -> global_hotkey::Result<()> {
+            if !self.0.borrow_mut().insert(key) {
+                return Err(global_hotkey::Error::AlreadyRegistered(key));
+            }
+            Ok(())
+        }
+
+        pub(super) fn unregister(&self, key: HotKey) -> global_hotkey::Result<()> {
+            if !self.0.borrow_mut().remove(&key) {
+                return Err(global_hotkey::Error::FailedToUnRegister(key));
+            }
+            Ok(())
+        }
+    }
+
     // libtest runs even single-threaded tests on a worker. Run AppKit checks
     // on the process main thread in a dedicated copy of the test executable.
     const NATIVE_TEST: &str = "CLIPMINI_SETTINGS_TEST";
@@ -4236,6 +4353,12 @@ mod settings_tests {
                         settings::tests::check_tabs(mtm, &actions, Strings::new(zh));
                     }
                 }
+                "shortcut_controls" => {
+                    for zh in [true, false] {
+                        settings::tests::check_shortcut_controls(mtm, &actions, Strings::new(zh));
+                    }
+                }
+                "edits" => check_settings_edits(mtm),
                 "menus" => {
                     for zh in [true, false] {
                         menu::tests::check_menus(mtm, &actions, Strings::new(zh));
@@ -4264,6 +4387,111 @@ mod settings_tests {
     #[test]
     fn four_tabs_fit_in_chinese_and_english() {
         run_native("tabs");
+    }
+
+    #[test]
+    fn shortcut_controls_reflect_recording_and_cleared_states() {
+        run_native("shortcut_controls");
+    }
+
+    #[test]
+    fn shortcut_clearing_and_history_autosave_reach_preferences() {
+        run_native("edits");
+    }
+
+    fn check_settings_edits(mtm: MainThreadMarker) {
+        use objc2_foundation::{ns_string, NSUserDefaults};
+        let preferences = NSUserDefaults::standardUserDefaults();
+        let saved = [
+            ns_string!("toggleShortcut"),
+            ns_string!("pauseShortcut"),
+            ns_string!("retentionMaxEntries"),
+            ns_string!("retentionMaxDays"),
+            ns_string!("maxEntryMib"),
+            ns_string!("excludedFileTypes"),
+        ]
+        .map(|key| (key, preferences.objectForKey(key)));
+        let app = App::with_clipboard_baseline(
+            mtm,
+            Settings::default(),
+            ClipboardAccess::AlwaysDeny,
+            None,
+            None,
+            0,
+        );
+        let window = SettingsWindow::new(mtm, &app.actions, app.ui.strings);
+        app.ui.settings.replace(Some(window));
+        app.refresh_shortcuts();
+        let slot = app.ui.settings.borrow();
+        let settings = slot.as_ref().unwrap();
+        settings::tests::check_history_edits(settings, &app);
+        for action in Shortcut::ALL {
+            let key = hotkey::default_hotkey(action);
+            app.register_shortcut(action, key).unwrap();
+            settings::tests::click_clear(settings, action);
+            assert_eq!(app.bindings[action as usize].key.get(), None);
+            assert_eq!(defaults::load_settings().shortcut(action), None);
+        }
+        assert_eq!(defaults::load_settings().shortcuts, [None, None]);
+        check_recording(&app);
+        for (key, value) in saved {
+            unsafe { preferences.setObject_forKey(value.as_deref(), key) };
+        }
+    }
+
+    fn check_recording(app: &App) {
+        use NSEventModifierFlags as Flags;
+        let press = |action, code, flags| {
+            let chars = NSString::from_str("\u{7f}");
+            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown, objc2_foundation::NSPoint::ZERO, flags, 0.0, 0, None,
+                &chars, &chars, false, code,
+            ).unwrap();
+            app.capture_hotkey(action, &event);
+        };
+        let modifiers = Flags::Command | Flags::Control | Flags::Option | Flags::Shift;
+        for (action, other, code) in [
+            (Shortcut::Panel, Shortcut::Pause, 51),
+            (Shortcut::Pause, Shortcut::Panel, 117),
+        ] {
+            let binding = &app.bindings[action as usize];
+            app.toggle_hotkey_recording(action);
+            press(action, 51, modifiers);
+            let key = binding.key.get().unwrap();
+            assert!(binding.registered.get());
+            assert_eq!(defaults::load_settings().shortcut(action), Some(key));
+            app.toggle_hotkey_recording(other);
+            let event = GlobalHotKeyEvent {
+                id: key.id(),
+                state: HotKeyState::Pressed,
+            };
+            app.handle_hotkey_event(event);
+            assert!(binding.down.get());
+            assert_eq!(app.hotkey_recording.get(), Some(other));
+            assert_eq!(app.bindings[other as usize].key.get(), None);
+            app.toggle_hotkey_recording(action);
+            press(action, 53, Flags::empty());
+            assert_eq!(app.hotkey_recording.get(), None);
+            assert_eq!(binding.key.get(), Some(key));
+            app.toggle_hotkey_recording(action);
+            press(action, code, Flags::empty());
+            assert_eq!(app.hotkey_recording.get(), None);
+            assert_eq!(binding.key.get(), None);
+            assert!(!binding.registered.get());
+            assert!(!binding.down.get());
+            app.handle_hotkey_event(event);
+            assert!(!binding.down.get());
+            assert!(app
+                .hotkey_manager
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .0
+                .borrow()
+                .is_empty());
+            assert_eq!(app.runtime.settings.read().unwrap().shortcuts, [None, None]);
+            assert_eq!(defaults::load_settings().shortcuts, [None, None]);
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use objc2_foundation::{MainThreadMarker, NSBundle, NSFileManager, NSString};
 use super::updates::{installed_version, DownloadedRelease, TempDir, Version};
 use super::Strings;
 
-const CODESIGN: &str = "/usr/bin/codesign";
+use crate::macos::system::codesign;
 const BUNDLE_ID: &str = "com.clipmini.Clipmini";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,19 +81,6 @@ fn output(program: &str, args: &[&str], path: &Path) -> Option<String> {
         return None;
     }
     String::from_utf8(result.stdout).ok()
-}
-
-fn codesign(args: &[&str], app: &Path) -> Option<String> {
-    let result = Command::new(CODESIGN).args(args).arg(app).output().ok()?;
-    if !result.status.success() {
-        return None;
-    }
-    // codesign displays metadata on stderr and requirements on stdout.
-    Some(format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    ))
 }
 
 fn plist(app: &Path, key: &str) -> Option<String> {

@@ -214,6 +214,13 @@ define_class!(
             }
         }
 
+        #[unsafe(method(applyExcludedFileTypes:))]
+        fn apply_excluded_file_types(&self, _sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.apply_excluded_file_types();
+            }
+        }
+
         #[unsafe(method(clearFromSettings:))]
         fn clear_from_settings(&self, _sender: Option<&AnyObject>) {
             if let Some(app) = self.ivars().app.upgrade() {
@@ -260,6 +267,20 @@ define_class!(
         fn record_pause_hotkey(&self, _sender: Option<&AnyObject>) {
             if let Some(app) = self.ivars().app.upgrade() {
                 app.toggle_hotkey_recording(crate::config::Shortcut::Pause);
+            }
+        }
+
+        #[unsafe(method(clearHotkey:))]
+        fn clear_hotkey(&self, _sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.clear_shortcut(crate::config::Shortcut::Panel);
+            }
+        }
+
+        #[unsafe(method(clearPauseHotkey:))]
+        fn clear_pause_hotkey(&self, _sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.clear_shortcut(crate::config::Shortcut::Pause);
             }
         }
 

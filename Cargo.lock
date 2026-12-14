@@ -80,12 +80,13 @@ dependencies = [
 
 [[package]]
 name = "clipmini"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "aes-gcm",
  "block2",
  "getrandom",
  "global-hotkey",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",

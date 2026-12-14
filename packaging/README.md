@@ -16,7 +16,7 @@ packaging/install-app.sh
 
 从使用数据库版本 1 的旧版升级时，首次启动会把历史库迁移到版本 2。迁移沿用原密钥，保留记录编号和密文。只支持版本 1 的旧程序无法打开升级后的历史库。需要保留回退能力时，先完全退出 Clipmini，备份 `~/Library/Application Support/Clipmini/` 整个目录，并保留原钥匙串条目。恢复旧备份会丢失备份之后的记录。
 
-首次从 ad hoc 版本切换到证书签名版本时，macOS 可能再次询问钥匙串和系统控制权限。
+证书签名版从钥匙串读取密钥。仅有 `.history.key` 的 ad hoc 版历史无法直接切换到证书签名版。已有对应钥匙串条目时，macOS 可能再次询问钥匙串和系统控制权限。
 在钥匙串提示中选择“始终允许”，让系统记住新版的应用身份。
 之后保留同一应用身份更新。如果系统中的 Clipmini 开关已开启，而程序仍显示未允许自动粘贴，
 在“设备控制和数据访问”中移除旧的 Clipmini 条目，再通过加号添加
@@ -52,7 +52,7 @@ packaging/build-app.sh --output-dir "$clipmini_out"
 
 ### 版本与构建身份
 
-当前默认值为 **0.5.2（构建 10）**。应用版本和默认构建号来自 `packaging/Info.plist`。
+当前默认值为 **0.5.3（构建 11）**。应用版本和默认构建号来自 `packaging/Info.plist`。
 脚本要求 `CFBundleShortVersionString` 与 `Cargo.toml` 中的版本一致。
 `CLIPMINI_BUILD_NUMBER` 可为当次包覆盖 `CFBundleVersion`。源码修订取本地 Git 提交的
 12 位短哈希，工作区有改动时追加 `-dirty`。无法读取提交时省略修订显示。
@@ -107,7 +107,7 @@ CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="--remap-path-prefix=$HOME=~" \
 发布时在下载页注明签名和公证状态，并提供 ZIP 的 SHA-256 校验文件。用户解压后将应用移入“应用程序”。
 如被系统拦截，确认下载来源和校验值后，到“系统设置 → 隐私与安全性”点击“仍要打开”。
 ad hoc 签名不提供 Apple 验证的开发者身份；更新时或从证书签名的开发版切换时，
-可能需要重新授予系统权限、确认钥匙串访问。更新前退出应用，用新版完整替换旧的 `.app`，避免保留多个副本。
+可能需要重新授予辅助功能权限。ad hoc 版使用数据库同目录的 `.history.key`（`0600`），仅在已有数据库且缺少该文件时从钥匙串迁移原密钥。更新前退出应用，用新版完整替换旧的 `.app`，避免保留多个副本。
 
 ## Developer ID 签名与 Apple 公证
 

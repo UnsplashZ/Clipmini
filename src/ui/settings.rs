@@ -1,29 +1,31 @@
 //! Native settings window. The application validates and saves edits.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType,
-    NSColor, NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
-    NSEventType, NSFont, NSMenuItem, NSPopUpButton, NSSlider, NSTabView, NSTabViewDelegate,
-    NSTabViewItem, NSTextAlignment, NSTextField, NSTextFieldDelegate, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSCellImagePosition, NSColor, NSControlStateValueOff, NSControlStateValueOn,
+    NSControlTextEditingDelegate, NSEvent, NSEventType, NSFont, NSImage, NSMenuItem, NSPopUpButton,
+    NSSlider, NSTabView, NSTabViewDelegate, NSTabViewItem, NSTextAlignment, NSTextField,
+    NSTextFieldDelegate, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
     NSSize, NSString,
 };
 
-use clipmini::constants::{DEFAULT_MAX_BYTES, MIB};
+use clipmini::constants::MIB;
 use clipmini::Retention;
+use global_hotkey::hotkey::HotKey;
 
 use crate::config::{
-    ClipboardAccess, Shortcut, TableMode, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES,
-    RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SCALE_MAX, SCALE_MIN, SCALE_STEP, SETTINGS_HEIGHT,
-    SETTINGS_WIDTH, VISIBLE_ROWS,
+    format_excluded_file_types, ClipboardAccess, Shortcut, TableMode, MAX_ENTRY_MAX_MIB,
+    MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS,
+    RETENTION_MIN_ENTRIES, SCALE_MAX, SCALE_MIN, SCALE_STEP, SETTINGS_HEIGHT, SETTINGS_WIDTH,
+    VISIBLE_ROWS,
 };
 use crate::macos::login::LoginStatus;
 use crate::macos::system;
@@ -47,7 +49,7 @@ impl Page {
     const CONTROL: f64 = 224.0;
     const ROW: f64 = 38.0;
     const FIRST: f64 = 58.0;
-    const SECOND: f64 = 216.0;
+    const SECOND: f64 = 264.0;
 
     fn new(tabs: &NSTabView, first: &str, second: &str) -> Self {
         let size = tabs.contentRect().size;
@@ -158,10 +160,16 @@ fn value_field(page: &Page, y: f64, title: &str, range: String) -> Retained<NSTe
     hint.setFont(Some(&NSFont::systemFontOfSize(
         NSFont::smallSystemFontSize(),
     )));
-    let field = NSTextField::initWithFrame(NSTextField::alloc(page.view.mtm()), input_frame);
+    let field = editable_field(page, input_frame, title);
     field.setAlignment(NSTextAlignment::Right);
-    field.setAccessibilityLabel(Some(&NSString::from_str(title)));
     field.setAccessibilityHelp(Some(&NSString::from_str(&range)));
+    field
+}
+
+fn editable_field(page: &Page, frame: NSRect, title: &str) -> Retained<NSTextField> {
+    let field = NSTextField::initWithFrame(NSTextField::alloc(page.view.mtm()), frame);
+    field.setUsesSingleLineMode(true);
+    field.setAccessibilityLabel(Some(&NSString::from_str(title)));
     page.view.addSubview(&field);
     field.setEditable(true);
     field.setSelectable(true);
@@ -183,10 +191,13 @@ pub(crate) fn present(window: &NSWindow, mtm: MainThreadMarker) {
 struct HistoryFields {
     entries: Retained<NSTextField>,
     days: Retained<NSTextField>,
+    max_entry: Retained<NSTextField>,
+    file_types: Retained<NSTextField>,
+    saved_file_types: RefCell<String>,
     mode: Retained<NSPopUpButton>,
     actions: Retained<Actions>,
     status: Retained<NSTextField>,
-    saved: Cell<Option<(Retention, TableMode)>>,
+    saved: Cell<Option<(Retention, u32, TableMode)>>,
 }
 
 define_class!(
@@ -212,8 +223,8 @@ define_class!(
     unsafe impl NSTabViewDelegate for HistoryEditor {
         #[unsafe(method(tabView:willSelectTabViewItem:))]
         fn tab_will_change(&self, tabs: &NSTabView, _item: Option<&NSTabViewItem>) {
-            if let (Some(_), Some(window)) = (self.active_field(), tabs.window()) {
-                window.makeFirstResponder(None);
+            if let Some(window) = tabs.window() {
+                self.commit_pending_edits(&window, &self.ivars().actions);
             }
         }
     }
@@ -237,19 +248,34 @@ impl HistoryEditor {
 
     fn active_field(&self) -> Option<&NSTextField> {
         let fields = self.ivars();
-        [&*fields.entries, &*fields.days]
-            .into_iter()
-            .find(|field| field.currentEditor().is_some())
+        [
+            &*fields.entries,
+            &*fields.days,
+            &*fields.max_entry,
+            &*fields.file_types,
+        ]
+        .into_iter()
+        .find(|field| field.currentEditor().is_some())
     }
 
     fn changed(&self) -> bool {
         let fields = self.ivars();
-        let Some((retention, mode)) = fields.saved.get() else {
+        let Some((retention, max_entry_mib, mode)) = fields.saved.get() else {
             return false;
         };
         field_value(&fields.entries).trim().parse() != Ok(retention.max_entries)
             || field_value(&fields.days).trim().parse() != Ok(retention.max_age_days)
+            || field_value(&fields.max_entry).trim().parse() != Ok(max_entry_mib)
             || self.mode() != mode
+    }
+
+    fn commit_pending_edits(&self, window: &NSWindow, actions: &Actions) {
+        if self.active_field().is_some() {
+            // Ending editing synchronously sends controlTextDidEndEditing:.
+            window.makeFirstResponder(None);
+        } else {
+            self.apply_if_changed(actions);
+        }
     }
 
     fn apply_if_changed(&self, actions: &Actions) {
@@ -262,17 +288,33 @@ impl HistoryEditor {
                     Some(self),
                 );
             }
+        } else {
+            self.ivars().status.setStringValue(ns_string!(""));
+        }
+        let fields = self.ivars();
+        if field_value(&fields.file_types) != *fields.saved_file_types.borrow() {
+            unsafe {
+                NSApplication::sharedApplication(self.mtm()).sendAction_to_from(
+                    objc2::sel!(applyExcludedFileTypes:),
+                    Some(actions),
+                    Some(self),
+                );
+            }
         }
     }
 
-    fn display(&self, retention: Retention, mode: TableMode) {
+    fn display(&self, retention: Retention, max_entry_mib: u32, mode: TableMode) {
         let fields = self.ivars();
+        fields.status.setStringValue(ns_string!(""));
         fields
             .entries
             .setStringValue(&NSString::from_str(&retention.max_entries.to_string()));
         fields
             .days
             .setStringValue(&NSString::from_str(&retention.max_age_days.to_string()));
+        fields
+            .max_entry
+            .setStringValue(&NSString::from_str(&max_entry_mib.to_string()));
         fields.mode.selectItemAtIndex(mode as isize);
     }
 }
@@ -300,12 +342,17 @@ define_class!(
     }
 );
 
+struct ShortcutControls {
+    recorder: Retained<NSButton>,
+    clear: Retained<NSButton>,
+}
+
 pub struct SettingsWindow {
     pub window: Retained<NSWindow>,
     access_button: Retained<NSButton>,
     accessibility_status: Retained<NSTextField>,
     accessibility_button: Retained<NSButton>,
-    shortcut_fields: [Retained<NSButton>; 2],
+    shortcut_fields: [ShortcutControls; 2],
     shortcut_note: Retained<NSTextField>,
     login_checkbox: Retained<NSButton>,
     login_button: Retained<NSButton>,
@@ -357,8 +404,8 @@ impl SettingsWindow {
             actions,
             general.control(first),
         );
-        let login_status = general.note("", first + 32.0);
-        let access_y = first + 66.0;
+        let login_status = general.note("", first + row);
+        let access_y = first + 2.0 * row;
         let button_width = 176.0;
         let status_width = 110.0;
         general.label(
@@ -440,26 +487,48 @@ impl SettingsWindow {
             rows_popup.setAction(Some(objc2::sel!(chooseVisibleRows:)));
         }
 
+        let clear_label = NSString::from_str(strings.hotkey_clear());
+        let clear_icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            ns_string!("xmark.circle.fill"),
+            Some(&clear_label),
+        );
         let shortcut_fields = Shortcut::ALL.map(|action| {
-            let (title, y, selector) = match action {
+            let (title, y, selector, clear_selector) = match action {
                 Shortcut::Panel => (
                     strings.t("打开历史", "Open history"),
                     second + 2.0 * row,
                     objc2::sel!(recordHotkey:),
+                    objc2::sel!(clearHotkey:),
                 ),
                 Shortcut::Pause => (
                     strings.t("暂停记录", "Pause recording"),
                     second + 3.0 * row,
                     objc2::sel!(recordPauseHotkey:),
+                    objc2::sel!(clearPauseHotkey:),
                 ),
             };
             general.row(y, title);
-            let field = button(mtm, "", selector, actions, general.control(y));
-            field.setButtonType(NSButtonType::PushOnPushOff);
-            field.setAccessibilityLabel(Some(&NSString::from_str(title)));
-            field.setAccessibilityHelp(Some(&NSString::from_str(strings.hotkey_recording())));
-            general.view.addSubview(&field);
-            field
+            let clear_frame = general.trailing(y, 24.0, 24.0);
+            let mut frame = general.control(y);
+            frame.size.width -= clear_frame.size.width + 6.0;
+            let recorder = button(mtm, strings.hotkey_not_set(), selector, actions, frame);
+            recorder.setButtonType(NSButtonType::PushOnPushOff);
+            recorder.setAccessibilityLabel(Some(&NSString::from_str(title)));
+            recorder.setAccessibilityHelp(Some(&NSString::from_str(strings.hotkey_recording())));
+            general.view.addSubview(&recorder);
+
+            let clear = button(mtm, "×", clear_selector, actions, clear_frame);
+            clear.setBordered(false);
+            if let Some(icon) = &clear_icon {
+                clear.setImage(Some(icon));
+                clear.setImagePosition(NSCellImagePosition::ImageOnly);
+            }
+            clear.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            clear.setAccessibilityLabel(Some(&clear_label));
+            clear.setToolTip(Some(&clear_label));
+            clear.setHidden(true);
+            general.view.addSubview(&clear);
+            ShortcutControls { recorder, clear }
         });
         let shortcut_note = general.note("", second + 3.0 * row + 34.0);
 
@@ -480,8 +549,24 @@ impl SettingsWindow {
             strings.t("保留天数", "Days to keep"),
             format!("{RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}"),
         );
-        let usage_label =
-            history.label("", history.leading(first + 2.0 * row, history.width, 18.0));
+        let max_entry_field = value_field(
+            &history,
+            first + 2.0 * row,
+            strings.t("单条上限 (MiB)", "Max item size (MiB)"),
+            format!("{MAX_ENTRY_MIN_MIB}–{MAX_ENTRY_MAX_MIB}"),
+        );
+        let settings_status = history.label(
+            "",
+            history.leading(first + 2.0 * row + 27.0, history.width, 18.0),
+        );
+        settings_status.setFont(Some(&NSFont::systemFontOfSize(
+            NSFont::smallSystemFontSize(),
+        )));
+        settings_status.setTextColor(Some(&NSColor::systemRedColor()));
+        let usage_label = history.label(
+            "",
+            history.leading(first + 3.0 * row + 12.0, history.width, 18.0),
+        );
         usage_label.setFont(Some(&NSFont::systemFontOfSize(
             NSFont::smallSystemFontSize(),
         )));
@@ -508,28 +593,6 @@ impl SettingsWindow {
             history.leading(second + 2.0 * row + 6.0, 130.0, 28.0),
         );
         history.view.addSubview(&clear_button);
-        let settings_status = history.note("", second + 3.0 * row + 6.0);
-
-        let editor = HistoryEditor::alloc(mtm).set_ivars(HistoryFields {
-            entries: entries_field,
-            days: days_field,
-            mode: mode_popup,
-            actions: actions.retain(),
-            status: settings_status,
-            saved: Cell::new(None),
-        });
-        let editor: Retained<HistoryEditor> = unsafe { msg_send![super(editor), init] };
-        tab_view.setDelegate(Some(ProtocolObject::from_ref(&*editor)));
-        unsafe {
-            let fields = editor.ivars();
-            let delegate = ProtocolObject::from_ref(&*editor);
-            fields.entries.setDelegate(Some(delegate));
-            fields.days.setDelegate(Some(delegate));
-            fields.mode.setTarget(Some(actions));
-            fields
-                .mode
-                .setAction(Some(objc2::sel!(applyHistorySettings:)));
-        }
 
         let privacy = Page::new(
             &tab_view,
@@ -557,7 +620,23 @@ impl SettingsWindow {
         );
         privacy.view.addSubview(&add_button);
         privacy.view.addSubview(&remove_button);
-        let exclusions_status = privacy.note("", first + 2.0 * row);
+        let file_types_title = strings.t("排除文件类型", "Excluded file types");
+        let file_types_y = first + 2.0 * row;
+        let label_width = 150.0;
+        privacy.label(
+            file_types_title,
+            privacy.leading(file_types_y, label_width, 18.0),
+        );
+        let file_types = editable_field(
+            &privacy,
+            privacy.trailing(file_types_y, privacy.width - label_width - 12.0, 24.0),
+            file_types_title,
+        );
+        file_types.setPlaceholderString(Some(&NSString::from_str(strings.t(
+            "逗号分隔，如 png, html, pdf",
+            "Comma-separated, e.g. png, html, pdf",
+        ))));
+        let exclusions_status = privacy.note("", first + 3.0 * row);
         privacy.row(second, strings.t("历史记录", "History"));
         let storage = privacy.label(
             strings.t("仅在本机加密保存", "Encrypted locally on this Mac"),
@@ -581,6 +660,32 @@ impl SettingsWindow {
             privacy.trailing(second + 2.0 * row, Page::CONTROL, 28.0),
         );
         privacy.view.addSubview(&access_button);
+
+        let editor = HistoryEditor::alloc(mtm).set_ivars(HistoryFields {
+            entries: entries_field,
+            days: days_field,
+            max_entry: max_entry_field,
+            file_types,
+            saved_file_types: RefCell::new(String::new()),
+            mode: mode_popup,
+            actions: actions.retain(),
+            status: settings_status,
+            saved: Cell::new(None),
+        });
+        let editor: Retained<HistoryEditor> = unsafe { msg_send![super(editor), init] };
+        tab_view.setDelegate(Some(ProtocolObject::from_ref(&*editor)));
+        unsafe {
+            let fields = editor.ivars();
+            let delegate = ProtocolObject::from_ref(&*editor);
+            fields.entries.setDelegate(Some(delegate));
+            fields.days.setDelegate(Some(delegate));
+            fields.max_entry.setDelegate(Some(delegate));
+            fields.file_types.setDelegate(Some(delegate));
+            fields.mode.setTarget(Some(actions));
+            fields
+                .mode
+                .setAction(Some(objc2::sel!(applyHistorySettings:)));
+        }
 
         let about = AboutTab::new(mtm, tab_view.contentRect().size, actions, strings);
         for (index, (title, view)) in [
@@ -685,19 +790,31 @@ impl SettingsWindow {
         if event.window(self.window.mtm()).as_deref() != Some(&*self.window) {
             return false;
         }
-        let field = &self.shortcut_fields[action as usize];
+        let field = &self.shortcut_fields[action as usize].recorder;
         let point = field.convertPoint_fromView(event.locationInWindow(), None);
         objc2_foundation::NSMouseInRect(point, field.visibleRect(), field.isFlipped())
     }
 
-    pub fn update_shortcut(&self, action: Shortcut, display: &str, recording: bool) {
-        let field = &self.shortcut_fields[action as usize];
+    pub fn update_shortcut(
+        &self,
+        action: Shortcut,
+        key: Option<HotKey>,
+        recording: bool,
+        strings: Strings,
+    ) {
+        let controls = &self.shortcut_fields[action as usize];
+        controls.clear.setHidden(recording || key.is_none());
+        let field = &controls.recorder;
         field.setState(if recording {
             NSControlStateValueOn
         } else {
             NSControlStateValueOff
         });
-        let title = NSString::from_str(display);
+        let title = match (recording, key) {
+            (true, _) => NSString::from_str(strings.hotkey_record()),
+            (false, Some(key)) => NSString::from_str(&crate::macos::hotkey::display(&key)),
+            (false, None) => NSString::from_str(strings.hotkey_not_set()),
+        };
         field.setTitle(&title);
         field.setAccessibilityValueDescription(Some(&title));
     }
@@ -744,47 +861,39 @@ impl SettingsWindow {
         self.about.set_auto_check_updates(enabled);
     }
 
-    pub fn commit_pending_history_edits(&self, actions: &Actions) {
-        if self.history.active_field().is_some() {
-            self.window.makeFirstResponder(None);
-        } else {
-            self.history.apply_if_changed(actions);
-        }
+    pub fn commit_pending_edits(&self, actions: &Actions) {
+        self.history.commit_pending_edits(&self.window, actions);
         // A rejected edit still differs from the last saved values after dispatch.
-        if let Some((retention, mode)) = self.history.ivars().saved.get() {
-            self.history.display(retention, mode);
-            self.set_status(None);
+        if let Some((retention, max_entry_mib, mode)) = self.history.ivars().saved.get() {
+            self.history.display(retention, max_entry_mib, mode);
         }
     }
 
     pub fn update_history(
         &self,
         retention: Retention,
+        max_entry_mib: u32,
         mode: TableMode,
         usage: Option<(usize, u64)>,
         strings: Strings,
     ) {
-        self.history.ivars().saved.set(Some((retention, mode)));
-        self.history.display(retention, mode);
+        self.history
+            .ivars()
+            .saved
+            .set(Some((retention, max_entry_mib, mode)));
+        self.history.display(retention, max_entry_mib, mode);
         self.update_usage(usage, strings);
     }
 
     pub fn update_usage(&self, usage: Option<(usize, u64)>, strings: Strings) {
-        let limit = self
-            .history
-            .ivars()
-            .saved
-            .get()
-            .map_or(DEFAULT_MAX_BYTES, |(retention, _)| retention.max_bytes)
-            / MIB;
         let usage = match usage {
             Some((entries, bytes)) => {
                 let mib = bytes as f64 / MIB as f64;
                 if strings.zh() {
-                    format!("已保存 {entries} 条，占用 {mib:.1} MiB（上限 {limit} MiB）")
+                    format!("共 {entries} 条，占用 {mib:.1} MiB")
                 } else {
                     let unit = if entries == 1 { "entry" } else { "entries" };
-                    format!("{entries} {unit} · {mib:.1} MiB of {limit} MiB")
+                    format!("{entries} {unit} · {mib:.1} MiB")
                 }
             }
             None => strings.t("正在读取用量…", "Reading usage…").to_owned(),
@@ -839,6 +948,23 @@ impl SettingsWindow {
         field_value(&self.history.ivars().days)
     }
 
+    pub fn max_entry_value(&self) -> String {
+        field_value(&self.history.ivars().max_entry)
+    }
+
+    pub fn excluded_file_types_value(&self) -> String {
+        field_value(&self.history.ivars().file_types)
+    }
+
+    pub fn update_excluded_file_types(&self, types: &[String]) {
+        let fields = self.history.ivars();
+        let value = format_excluded_file_types(types);
+        fields
+            .file_types
+            .setStringValue(&NSString::from_str(&value));
+        fields.saved_file_types.replace(value);
+    }
+
     pub fn selected_table_mode(&self) -> TableMode {
         self.history.mode()
     }
@@ -851,11 +977,11 @@ impl SettingsWindow {
         (index >= 0).then_some(index as usize)
     }
 
-    pub fn set_status(&self, text: Option<&str>) {
+    pub fn set_history_error(&self, text: &str) {
         self.history
             .ivars()
             .status
-            .setStringValue(&NSString::from_str(text.unwrap_or_default()));
+            .setStringValue(&NSString::from_str(text));
     }
 
     pub fn set_exclusions_status(&self, text: Option<&str>) {
@@ -873,6 +999,200 @@ pub(crate) mod tests {
     use super::*;
     use objc2_foundation::{NSContainsRect, NSIntersectsRect};
 
+    pub fn check_shortcut_controls(mtm: MainThreadMarker, actions: &Actions, strings: Strings) {
+        let settings = SettingsWindow::new(mtm, actions, strings);
+        for action in Shortcut::ALL {
+            let controls = &settings.shortcut_fields[action as usize];
+            let key = crate::macos::hotkey::default_hotkey(action);
+            let label = strings.t("清除快捷键", "Clear shortcut");
+            assert_eq!(
+                controls.clear.accessibilityLabel().unwrap().to_string(),
+                label
+            );
+            assert_eq!(controls.clear.toolTip().unwrap().to_string(), label);
+            assert_eq!(controls.clear.frame().size, NSSize::new(24.0, 24.0));
+            let recorder = &controls.recorder;
+            assert_eq!(
+                recorder.accessibilityHelp().unwrap().to_string(),
+                strings.t(
+                    "按下组合键，⌫ 清除，Esc 取消",
+                    "Press shortcut, ⌫ to clear, or Esc to cancel"
+                )
+            );
+            let clear = controls.clear.frame();
+            assert_eq!(
+                clear.origin.x + clear.size.width - recorder.frame().origin.x,
+                Page::CONTROL
+            );
+            assert!(!NSIntersectsRect(recorder.frame(), clear));
+            for key in [Some(key), None] {
+                settings.update_shortcut(action, key, true, strings);
+                assert!(controls.clear.isHidden());
+                assert_eq!(recorder.state(), NSControlStateValueOn);
+                assert_eq!(recorder.title().to_string(), strings.hotkey_record());
+                settings.update_shortcut(action, key, false, strings);
+                assert_eq!(controls.clear.isHidden(), key.is_none());
+                assert_eq!(recorder.state(), NSControlStateValueOff);
+                assert!(recorder.isEnabled());
+                let title = key.as_ref().map_or_else(
+                    || strings.t("未设置", "Not Set").to_owned(),
+                    crate::macos::hotkey::display,
+                );
+                assert_eq!(recorder.title().to_string(), title);
+                assert_eq!(
+                    recorder
+                        .accessibilityValueDescription()
+                        .unwrap()
+                        .to_string(),
+                    title
+                );
+            }
+        }
+    }
+
+    pub fn click_clear(settings: &SettingsWindow, action: Shortcut) {
+        let controls = &settings.shortcut_fields[action as usize];
+        assert!(!controls.clear.isHidden());
+        unsafe { controls.clear.performClick(None) };
+        assert!(controls.clear.isHidden());
+    }
+
+    pub fn check_history_edits(settings: &SettingsWindow, app: &crate::app::App) {
+        use crate::macos::defaults::load_settings;
+        use objc2_app_kit::{NSStandardKeyBindingResponding, NSTextView};
+        use std::sync::atomic::Ordering;
+
+        let strings = app.ui.strings;
+        settings.update_history(
+            Retention::default(),
+            64,
+            TableMode::TextFirst,
+            None,
+            strings,
+        );
+        let editor = &settings.history;
+        let fields = editor.ivars();
+        let status = || fields.status.stringValue().to_string();
+        for invalid in ["abc", "0", "366"] {
+            fields.days.setStringValue(&NSString::from_str(invalid));
+            editor.apply_if_changed(&fields.actions);
+            assert_eq!(status(), strings.settings_invalid_numbers());
+            assert_eq!(
+                app.runtime.settings.read().unwrap().retention,
+                Retention::default()
+            );
+        }
+        let edit = unsafe {
+            NSNotification::notificationWithName_object(
+                ns_string!("NSControlTextDidChangeNotification"),
+                Some(&fields.days),
+            )
+        };
+        editor.controlTextDidChange(&edit);
+        assert_eq!(status(), "");
+        fields.days.setStringValue(ns_string!("14"));
+        editor.controlTextDidEndEditing(&edit);
+        assert_eq!(status(), "");
+        assert_eq!(
+            crate::macos::defaults::load_settings()
+                .retention
+                .max_age_days,
+            14
+        );
+        fields.entries.setStringValue(ns_string!("9"));
+        app.apply_history_settings();
+        assert_eq!(status(), strings.settings_invalid_numbers());
+        fields.entries.setStringValue(ns_string!("500"));
+        app.apply_history_settings();
+        assert_eq!(status(), "");
+        fields.entries.setStringValue(ns_string!("250"));
+        unsafe {
+            fields
+                .mode
+                .sendAction_to(fields.mode.action(), fields.mode.target().as_deref())
+        };
+        assert_eq!(status(), "");
+        assert_eq!(
+            crate::macos::defaults::load_settings()
+                .retention
+                .max_entries,
+            250
+        );
+
+        settings.tab_view.selectTabViewItemAtIndex(1);
+        let epoch = || app.runtime.epoch.load(Ordering::SeqCst);
+        let initial = epoch();
+        for invalid in ["", "0", "257", "4294967297", "1.5"] {
+            fields
+                .max_entry
+                .setStringValue(&NSString::from_str(invalid));
+            editor.controlTextDidEndEditing(&edit);
+            assert_eq!(status(), strings.settings_invalid_numbers());
+            assert_eq!(app.runtime.settings.read().unwrap().max_entry_mib, 64);
+            assert_eq!(epoch(), initial);
+        }
+        fields.max_entry.setStringValue(ns_string!("128"));
+        settings.tab_view.selectTabViewItemAtIndex(2);
+        assert_eq!(status(), "");
+        assert_eq!(load_settings().max_entry_mib, 128);
+        assert_eq!(app.runtime.settings.read().unwrap().max_entry_mib, 128);
+        assert_eq!(epoch(), initial + 1);
+
+        fields
+            .file_types
+            .setStringValue(ns_string!(" .PNG，pdf; png "));
+        editor.controlTextDidEndEditing(&edit);
+        assert_eq!(settings.excluded_file_types_value(), "png, pdf");
+        assert_eq!(load_settings().excluded_file_types, ["png", "pdf"]);
+        assert_eq!(
+            app.runtime.settings.read().unwrap().excluded_file_types,
+            ["png", "pdf"]
+        );
+        assert_eq!(epoch(), initial + 2);
+        fields.file_types.setStringValue(ns_string!("PNG,.PDF"));
+        settings.tab_view.selectTabViewItemAtIndex(1);
+        assert_eq!(settings.excluded_file_types_value(), "png, pdf");
+        assert_eq!(epoch(), initial + 2);
+
+        fields.max_entry.setStringValue(ns_string!("256"));
+        fields.file_types.setStringValue(ns_string!(" .html,RTF"));
+        app.settings_will_close();
+        assert_eq!(load_settings().max_entry_mib, 256);
+        assert_eq!(load_settings().excluded_file_types, ["html", "rtf"]);
+        assert_eq!(settings.excluded_file_types_value(), "html, rtf");
+        assert_eq!(status(), "");
+        fields.file_types.setStringValue(ns_string!(""));
+        settings.tab_view.selectTabViewItemAtIndex(2);
+        assert!(load_settings().excluded_file_types.is_empty());
+
+        let edit_field = |field: &NSTextField, value: &str| {
+            assert!(settings.window.makeFirstResponder(Some(field)));
+            let text = field
+                .currentEditor()
+                .unwrap()
+                .downcast::<NSTextView>()
+                .unwrap();
+            text.setString(&NSString::from_str(value));
+            text.didChangeText();
+            text
+        };
+        unsafe { edit_field(&fields.file_types, ".PDF，png,pdf").insertNewline(None) };
+        assert_eq!(settings.excluded_file_types_value(), "pdf, png");
+        assert_eq!(load_settings().excluded_file_types, ["pdf", "png"]);
+        edit_field(&fields.file_types, ".JPG");
+        settings.tab_view.selectTabViewItemAtIndex(1);
+        assert_eq!(load_settings().excluded_file_types, ["jpg"]);
+        unsafe { edit_field(&fields.max_entry, "1").insertTab(None) };
+        assert_eq!(load_settings().max_entry_mib, 1);
+        edit_field(&fields.max_entry, "32");
+        assert!(settings.window.makeFirstResponder(None));
+        assert_eq!(load_settings().max_entry_mib, 32);
+        edit_field(&fields.max_entry, "64");
+        app.settings_will_close();
+        assert_eq!(load_settings().max_entry_mib, 64);
+        assert_eq!(status(), "");
+    }
+
     pub fn check_tabs(mtm: MainThreadMarker, actions: &Actions, strings: Strings) {
         let settings = SettingsWindow::new(mtm, actions, strings);
         let tabs = &settings.tab_view;
@@ -882,6 +1202,27 @@ pub(crate) mod tests {
             ["General", "History", "Privacy", "About"]
         };
         assert_eq!(tabs.numberOfTabViewItems(), 4);
+        let fields = settings.history.ivars();
+        assert_eq!(
+            fields.max_entry.accessibilityLabel().unwrap().to_string(),
+            strings.t("单条上限 (MiB)", "Max item size (MiB)")
+        );
+        assert_eq!(
+            fields.max_entry.accessibilityHelp().unwrap().to_string(),
+            "1–256"
+        );
+        assert_eq!(
+            fields.file_types.accessibilityLabel().unwrap().to_string(),
+            strings.t("排除文件类型", "Excluded file types")
+        );
+        assert!(fields.file_types.usesSingleLineMode());
+        assert_eq!(
+            fields.file_types.placeholderString().unwrap().to_string(),
+            strings.t(
+                "逗号分隔，如 png, html, pdf",
+                "Comma-separated, e.g. png, html, pdf"
+            )
+        );
         settings.update_login(LoginStatus::RequiresApproval, strings);
         settings.update_exclusions(&[], strings);
         settings.update_usage(None, strings);
@@ -889,27 +1230,28 @@ pub(crate) mod tests {
             settings.usage_label.stringValue().to_string(),
             strings.t("正在读取用量…", "Reading usage…")
         );
-        let retention = Retention {
-            max_bytes: 100 * MIB,
-            ..Retention::default()
-        };
-        settings.update_history(retention, TableMode::TextFirst, Some((1, MIB / 2)), strings);
+        let retention = Retention::default();
+        settings.update_history(
+            retention,
+            64,
+            TableMode::TextFirst,
+            Some((1, MIB / 2)),
+            strings,
+        );
         assert_eq!(
             settings.usage_label.stringValue().to_string(),
-            strings.t(
-                "已保存 1 条，占用 0.5 MiB（上限 100 MiB）",
-                "1 entry · 0.5 MiB of 100 MiB"
-            )
+            strings.t("共 1 条，占用 0.5 MiB", "1 entry · 0.5 MiB")
         );
         settings.update_usage(Some((2, MIB)), strings);
         assert_eq!(
             settings.usage_label.stringValue().to_string(),
-            strings.t(
-                "已保存 2 条，占用 1.0 MiB（上限 100 MiB）",
-                "2 entries · 1.0 MiB of 100 MiB"
-            )
+            strings.t("共 2 条，占用 1.0 MiB", "2 entries · 1.0 MiB")
         );
         settings.update_auto_check_updates(true);
+        for action in Shortcut::ALL {
+            let key = crate::macos::hotkey::default_hotkey(action);
+            settings.update_shortcut(action, Some(key), false, strings);
+        }
         for (index, title) in titles.into_iter().enumerate() {
             tabs.selectTabViewItemAtIndex(index as isize);
             let item = tabs.selectedTabViewItem().unwrap();

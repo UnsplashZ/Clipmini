@@ -10,8 +10,9 @@ use clipmini::Retention;
 use global_hotkey::hotkey::HotKey;
 
 use crate::config::{
-    Settings, Shortcut, TableMode, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS,
-    RETENTION_MIN_ENTRIES,
+    format_excluded_file_types, parse_excluded_file_types, Settings, Shortcut, TableMode,
+    DEFAULT_MAX_ENTRY_MIB, MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS,
+    RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES,
 };
 
 fn as_object<T: objc2::Message>(value: Retained<T>) -> Retained<AnyObject> {
@@ -39,24 +40,61 @@ pub fn load_settings() -> Settings {
 
     let raw_entries = defaults.integerForKey(ns_string!("retentionMaxEntries"));
     let raw_days = defaults.integerForKey(ns_string!("retentionMaxDays"));
+    let size_key = ns_string!("maxEntryMib");
+    let max_entry_mib = entry_limit(
+        defaults
+            .objectForKey(size_key)
+            .map(|_| defaults.integerForKey(size_key)),
+    );
+    let excluded_file_types = defaults
+        .stringForKey(ns_string!("excludedFileTypes"))
+        .map(|value| parse_excluded_file_types(&value.to_string()))
+        .unwrap_or_default();
 
     let table_mode = defaults
         .stringForKey(ns_string!("tableMode"))
         .map(|value| TableMode::from_setting(Some(value.to_string().as_str())))
         .unwrap_or(TableMode::TextFirst);
     let shortcuts = Shortcut::ALL.map(|action| {
-        defaults
+        let value = defaults
             .stringForKey(shortcut_key(action))
-            .and_then(|value| value.to_string().parse::<HotKey>().ok())
-            .unwrap_or_else(|| crate::macos::hotkey::default_hotkey(action))
+            .map(|value| value.to_string());
+        parse_shortcut(action, value.as_deref())
     });
 
     Settings {
         excluded_apps,
+        excluded_file_types,
+        max_entry_mib,
         retention: retention_limits(raw_entries, raw_days),
         table_mode,
         has_seen_onboarding: defaults.boolForKey(ns_string!("hasSeenOnboarding")),
         shortcuts,
+    }
+}
+
+fn entry_limit(raw: Option<isize>) -> u32 {
+    let Some(value) = raw else {
+        return DEFAULT_MAX_ENTRY_MIB;
+    };
+    u32::try_from(value.max(0))
+        .unwrap_or(MAX_ENTRY_MAX_MIB)
+        .clamp(MAX_ENTRY_MIN_MIB, MAX_ENTRY_MAX_MIB)
+}
+
+pub fn save_max_entry_mib(value: u32) {
+    let value = value.clamp(MAX_ENTRY_MIN_MIB, MAX_ENTRY_MAX_MIB);
+    NSUserDefaults::standardUserDefaults().setInteger_forKey(
+        isize::try_from(value).expect("clamped MiB fits NSInteger"),
+        ns_string!("maxEntryMib"),
+    );
+}
+
+pub fn save_excluded_file_types(types: &[String]) {
+    let value = NSString::from_str(&format_excluded_file_types(types));
+    unsafe {
+        NSUserDefaults::standardUserDefaults()
+            .setObject_forKey(Some(&value), ns_string!("excludedFileTypes"));
     }
 }
 
@@ -115,9 +153,21 @@ fn shortcut_key(action: Shortcut) -> &'static NSString {
     }
 }
 
-pub fn save_hotkey(action: Shortcut, hotkey: HotKey) {
+fn parse_shortcut(action: Shortcut, value: Option<&str>) -> Option<HotKey> {
+    if value == Some("") {
+        return None;
+    }
+    Some(
+        value
+            .and_then(|text| text.parse().ok())
+            .unwrap_or_else(|| crate::macos::hotkey::default_hotkey(action)),
+    )
+}
+
+pub fn save_shortcut(action: Shortcut, hotkey: Option<HotKey>) {
     let defaults = NSUserDefaults::standardUserDefaults();
-    let value = as_object(NSString::from_str(&hotkey.to_string()));
+    let text = hotkey.map(|key| key.to_string()).unwrap_or_default();
+    let value = as_object(NSString::from_str(&text));
     unsafe {
         defaults.setObject_forKey(Some(&value), shortcut_key(action));
     }
@@ -243,11 +293,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_entry_limit_defaults_and_extremes_clamp_without_wrapping() {
+        assert_eq!(entry_limit(None), 64);
+        for raw in [isize::MIN, -1, 0, 1] {
+            assert_eq!(entry_limit(Some(raw)), 1);
+        }
+        assert_eq!(entry_limit(Some(128)), 128);
+        for raw in [256, 257, u32::MAX as isize + 2, isize::MAX] {
+            assert_eq!(entry_limit(Some(raw)), 256);
+        }
+    }
+
+    #[test]
+    fn missing_and_corrupt_shortcuts_use_defaults_but_empty_clears() {
+        let custom = "Control+KeyB".parse::<HotKey>().unwrap();
+        for action in Shortcut::ALL {
+            let default = Some(crate::macos::hotkey::default_hotkey(action));
+            assert_eq!(Settings::default().shortcut(action), default);
+            assert_eq!(parse_shortcut(action, None), default);
+            assert_eq!(parse_shortcut(action, Some("")), None);
+            assert_eq!(parse_shortcut(action, Some("invalid chord")), default);
+            assert_eq!(
+                parse_shortcut(action, Some(&custom.to_string())),
+                Some(custom)
+            );
+        }
+    }
+
+    #[test]
     fn large_days_saturate_instead_of_wrapping() {
         assert_eq!(retention_limits(-1, 0), Retention::default());
         let limits = retention_limits(isize::MAX, u32::MAX as isize + 2);
         assert_eq!(limits.max_entries, RETENTION_MAX_ENTRIES);
         assert_eq!(limits.max_age_days, RETENTION_MAX_DAYS);
+        assert_eq!(limits.max_bytes, None);
         assert_eq!(retention_limits(1, 14).max_entries, RETENTION_MIN_ENTRIES);
         assert_eq!(retention_limits(100, 14).max_age_days, 14);
     }

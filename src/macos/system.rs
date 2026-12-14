@@ -1,6 +1,7 @@
 //! Permission state, frontmost application, workspace/session/screen-lock
 //! observation, and small ApplicationServices queries.
 
+use std::path::Path;
 use std::process;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -26,6 +27,23 @@ use objc2_foundation::{
 use super::{defaults, keys};
 use crate::app::Runtime;
 use crate::config::{ClipboardAccess, FrontmostApp, UiEvent};
+
+pub(crate) fn codesign(args: &[&str], app: &Path) -> Option<String> {
+    let result = process::Command::new("/usr/bin/codesign")
+        .args(args)
+        .arg(app)
+        .output()
+        .ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    // codesign displays metadata on stderr and requirements on stdout.
+    Some(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    ))
+}
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {

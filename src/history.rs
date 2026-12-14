@@ -162,10 +162,11 @@ impl History {
         let meta = model::inspect_capture(&representations, mode).map_err(Error::InvalidCapture)?;
 
         let now = model::now_millis();
-        if retention.max_entries == 0 || retention.max_age_days == 0 || retention.max_bytes == 0 {
-            return Ok(None);
-        }
-        if meta.charged_bytes > retention.max_bytes {
+        if retention.keeps_nothing()
+            || retention
+                .max_bytes
+                .is_some_and(|limit| meta.charged_bytes > limit)
+        {
             return Ok(None);
         }
         if created_at < age_cutoff(now, retention.max_age_days) {
@@ -891,9 +892,8 @@ fn delete_all(tx: &Transaction<'_>) -> Result<()> {
 }
 
 fn prune_tx(tx: &Transaction<'_>, retention: &Retention, now_ms: i64) -> Result<()> {
-    if retention.max_age_days == 0 || retention.max_entries == 0 || retention.max_bytes == 0 {
-        delete_all(tx)?;
-        return Ok(());
+    if retention.keeps_nothing() {
+        return delete_all(tx);
     }
 
     let cutoff = age_cutoff(now_ms, retention.max_age_days);
@@ -916,7 +916,10 @@ fn prune_tx(tx: &Transaction<'_>, retention: &Retention, now_ms: i64) -> Result<
         params![keep],
     )?;
 
-    let max_bytes = i64::try_from(retention.max_bytes).unwrap_or(i64::MAX);
+    let Some(max_bytes) = retention.max_bytes else {
+        return Ok(());
+    };
+    let max_bytes = i64::try_from(max_bytes).unwrap_or(i64::MAX);
     let total: i64 = tx.query_row(
         "SELECT COALESCE(SUM(size_bytes), 0) FROM entries",
         [],
@@ -1291,11 +1294,7 @@ mod tests {
         let db = TempDb::new();
         let history = db.open();
         let epoch = std::sync::atomic::AtomicU64::new(1);
-        let retention = Retention {
-            max_entries: 10,
-            max_age_days: 7,
-            max_bytes: 1 << 30,
-        };
+        let retention = Retention::default();
         let now = crate::model::now_millis();
         let text_limit = usize::try_from(crate::constants::MAX_TEXT_CAPTURE_BYTES)
             .expect("text budget fits usize");
@@ -1390,6 +1389,40 @@ mod tests {
     }
 
     #[test]
+    fn unlimited_history_keeps_entries_above_the_former_byte_cap() {
+        let db = TempDb::new();
+        let history = db.open();
+        let epoch = AtomicU64::new(1);
+        let retention = Retention::default();
+        assert_eq!(retention.max_bytes, None);
+        let save = |value| {
+            let entry = capture(
+                crate::model::now_millis(),
+                None,
+                SaveMode::TextOnly,
+                vec![rep(UTI_UTF8_PLAIN_TEXT, vec![value])],
+            );
+            history.save(entry, &retention, 1, &epoch).unwrap().unwrap()
+        };
+        for value in b'a'..=b'd' {
+            save(value);
+        }
+        // Exercise the actual pruning query without encrypting hundreds of MiB.
+        let raw = db.raw();
+        raw.execute(
+            "UPDATE entries SET size_bytes = ?1",
+            [64 * crate::constants::MIB as i64],
+        )
+        .unwrap();
+        save(b'e');
+        history.prune(&retention).unwrap();
+        assert_eq!(
+            history.usage().unwrap(),
+            (5, 256 * crate::constants::MIB + 2)
+        );
+    }
+
+    #[test]
     fn retention_count_and_bytes_use_exact_boundaries() {
         let db = TempDb::new();
         let history = db.open();
@@ -1397,7 +1430,7 @@ mod tests {
         let setup = Retention {
             max_entries: 10,
             max_age_days: 100_000,
-            max_bytes: 1 << 30,
+            max_bytes: None,
         };
         let now = crate::model::now_millis();
         let mut ids = Vec::new();
@@ -1433,7 +1466,7 @@ mod tests {
             &Retention {
                 max_entries: 3,
                 max_age_days: 7,
-                max_bytes: u64::MAX,
+                max_bytes: None,
             },
             now,
         );
@@ -1444,7 +1477,7 @@ mod tests {
             &Retention {
                 max_entries: 4,
                 max_age_days: 7,
-                max_bytes: u64::MAX,
+                max_bytes: None,
             },
             now,
         );
@@ -1455,7 +1488,7 @@ mod tests {
             &Retention {
                 max_entries: 2,
                 max_age_days: 7,
-                max_bytes: u64::MAX,
+                max_bytes: None,
             },
             now,
         );
@@ -1491,7 +1524,7 @@ mod tests {
             &Retention {
                 max_entries: 10,
                 max_age_days: 7,
-                max_bytes: 120,
+                max_bytes: Some(120),
             },
             now,
         );
@@ -1502,7 +1535,7 @@ mod tests {
             &Retention {
                 max_entries: 10,
                 max_age_days: 7,
-                max_bytes: 100,
+                max_bytes: Some(100),
             },
             now,
         );
@@ -1514,7 +1547,7 @@ mod tests {
             &Retention {
                 max_entries: 10,
                 max_age_days: 7,
-                max_bytes: 99,
+                max_bytes: Some(99),
             },
             now,
         );
@@ -1531,7 +1564,7 @@ mod tests {
         let setup = Retention {
             max_entries: 10,
             max_age_days: 100_000,
-            max_bytes: u64::MAX,
+            max_bytes: None,
         };
         let now = 1_700_000_000_000i64;
         let days = 7u32;
@@ -1562,7 +1595,7 @@ mod tests {
             &Retention {
                 max_entries: 10,
                 max_age_days: days,
-                max_bytes: u64::MAX,
+                max_bytes: None,
             },
             now,
         );
@@ -1605,7 +1638,7 @@ mod tests {
                 ..defaults
             },
             Retention {
-                max_bytes: 0,
+                max_bytes: Some(0),
                 ..defaults
             },
         ] {

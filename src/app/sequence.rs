@@ -317,7 +317,18 @@ impl App {
         let item = sequence.item + 1;
         let total = sequence.ids.len();
         drop(slot);
-        let binding = hotkey::display(&self.bindings[Shortcut::Panel as usize].key.get());
+        let binding = self.bindings[Shortcut::Panel as usize]
+            .key
+            .get()
+            .as_ref()
+            .map_or_else(
+                || {
+                    strings
+                        .t("从菜单栏打开历史", "Open History from the menu bar")
+                        .to_owned()
+                },
+                hotkey::display,
+            );
         self.show_toast(&format!(
             "{}  {item} / {total} · {binding}",
             strings.t("逐项粘贴", "Sequential Paste"),

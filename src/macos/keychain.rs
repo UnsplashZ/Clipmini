@@ -1,11 +1,13 @@
-//! One local, non-synchronizable keychain item holding the 32-byte history key.
-//!
-//! The key is created only when the database does not exist. If a database
-//! exists but this key cannot be read, the caller must stop and preserve both
-//! artifacts; this module never overwrites or regenerates a key.
+//! Team-signed builds use a non-synchronizable Keychain item. Ad-hoc builds
+//! store the same key locally so an update can change the code identity.
 
 use std::fmt;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::LazyLock;
 
 use getrandom::fill;
 use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFRetained, CFString, CFType};
@@ -18,6 +20,7 @@ use objc2_security::{
 use crate::config::{KEYCHAIN_ACCOUNT, KEYCHAIN_SERVICE};
 
 pub const KEY_LEN: usize = 32;
+const KEY_FILE: &str = ".history.key";
 
 type KeychainDictionary = CFDictionary<CFString, CFType>;
 
@@ -26,6 +29,9 @@ pub enum KeychainError {
     Duplicate,
     Status(i32),
     InvalidData,
+    Missing,
+    SigningInfoUnavailable,
+    File(io::ErrorKind),
 }
 
 impl fmt::Display for KeychainError {
@@ -33,12 +39,156 @@ impl fmt::Display for KeychainError {
         match self {
             Self::Duplicate => write!(f, "keychain item already exists"),
             Self::Status(code) => write!(f, "keychain error {code}"),
-            Self::InvalidData => write!(f, "keychain data is invalid"),
+            Self::InvalidData => write!(f, "invalid history key"),
+            Self::Missing => write!(f, "history key is missing"),
+            Self::SigningInfoUnavailable => write!(f, "could not read the app signature"),
+            Self::File(kind) => write!(f, "history key file error: {kind}"),
         }
     }
 }
 
 impl std::error::Error for KeychainError {}
+
+impl From<io::Error> for KeychainError {
+    fn from(error: io::Error) -> Self {
+        Self::File(error.kind())
+    }
+}
+
+fn has_team_identifier(codesign_output: &str) -> bool {
+    let mut has_team = false;
+    for line in codesign_output.lines().map(str::trim) {
+        if line.eq_ignore_ascii_case("Signature=adhoc") {
+            return false;
+        }
+        if let Some(team) = line.strip_prefix("TeamIdentifier=") {
+            let team = team.trim();
+            has_team = !team.is_empty() && !team.eq_ignore_ascii_case("not set");
+        }
+    }
+    has_team
+}
+
+static TEAM_SIGNED: LazyLock<Option<bool>> = LazyLock::new(|| {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| super::system::codesign(&["-dv", "--verbose=4"], &exe))
+        .map(|details| has_team_identifier(&details))
+});
+
+pub fn running_app_has_team_identifier() -> bool {
+    *TEAM_SIGNED == Some(true)
+}
+
+pub fn load_or_create_history_key(
+    app_dir: &Path,
+    database_exists: bool,
+) -> Result<[u8; KEY_LEN], KeychainError> {
+    // A failed signature query must never export a signed app's Keychain key.
+    if TEAM_SIGNED.is_none() {
+        return Err(KeychainError::SigningInfoUnavailable);
+    }
+    load_or_create_with(
+        app_dir,
+        database_exists,
+        running_app_has_team_identifier(),
+        load_history_key,
+        create_history_key,
+    )
+}
+
+fn load_or_create_with(
+    app_dir: &Path,
+    database_exists: bool,
+    use_keychain: bool,
+    mut load: impl FnMut() -> Result<Option<[u8; KEY_LEN]>, KeychainError>,
+    create: impl FnOnce() -> Result<[u8; KEY_LEN], KeychainError>,
+) -> Result<[u8; KEY_LEN], KeychainError> {
+    if use_keychain {
+        return match load()? {
+            Some(key) => Ok(key),
+            None if database_exists => Err(KeychainError::Missing),
+            None => match create() {
+                Err(KeychainError::Duplicate) => load()?.ok_or(KeychainError::Missing),
+                result => result,
+            },
+        };
+    }
+
+    // Serialize the check and rename across simultaneous app launches.
+    let directory = File::open(app_dir)?;
+    directory.lock()?;
+    let path = app_dir.join(KEY_FILE);
+    if let Some(key) = read_local_key(&path)? {
+        return Ok(key);
+    }
+    let key = if database_exists {
+        load()?.ok_or(KeychainError::Missing)?
+    } else {
+        random_key()?
+    };
+    write_local_key(&path, &key)?;
+    Ok(key)
+}
+
+fn read_local_key(path: &Path) -> Result<Option<[u8; KEY_LEN]>, KeychainError> {
+    // O_NOFOLLOW protects the open itself. O_NONBLOCK prevents a FIFO from
+    // blocking startup before the file type can be checked.
+    let mut file = match File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(KeychainError::InvalidData);
+    }
+    if metadata.mode() & 0o7777 != 0o600 {
+        file.set_permissions(Permissions::from_mode(0o600))?;
+    }
+    if metadata.len() != KEY_LEN as u64 {
+        return Err(KeychainError::InvalidData);
+    }
+    let mut key = [0; KEY_LEN];
+    file.read_exact(&mut key)?;
+    Ok(Some(key))
+}
+
+fn write_local_key(path: &Path, key: &[u8; KEY_LEN]) -> io::Result<()> {
+    let suffix = getrandom::u64().map_err(io::Error::other)?;
+    let temporary = path.with_extension(format!("key.{suffix:016x}.tmp"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = (|| {
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        file.write_all(key)?;
+        file.sync_all()?;
+        // A key or symlink may have appeared while Keychain was prompting.
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        fs::remove_file(temporary)?;
+    }
+    result
+}
+
+fn random_key() -> Result<[u8; KEY_LEN], KeychainError> {
+    let mut key = [0; KEY_LEN];
+    fill(&mut key).map_err(|_| KeychainError::Status(-2))?;
+    Ok(key)
+}
 
 fn load_query(service: &str, account: &str) -> CFRetained<KeychainDictionary> {
     let service = CFString::from_str(service);
@@ -125,8 +275,7 @@ pub fn load_history_key() -> Result<Option<[u8; KEY_LEN]>, KeychainError> {
 /// Generates and stores a new key. The caller must only call this when no
 /// eligible database file exists.
 pub fn create_history_key() -> Result<[u8; KEY_LEN], KeychainError> {
-    let mut key = [0u8; KEY_LEN];
-    fill(&mut key).map_err(|_| KeychainError::Status(-2))?;
+    let key = random_key()?;
 
     let attributes = create_attributes(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &key);
     let status = unsafe { SecItemAdd(attributes.as_opaque(), std::ptr::null_mut()) };
@@ -142,6 +291,231 @@ pub fn create_history_key() -> Result<[u8; KEY_LEN], KeychainError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::HISTORY_DB_FILE;
+    use std::os::unix::fs::symlink;
+
+    fn with_app_dir(test: impl FnOnce(&Path)) {
+        let dir =
+            std::env::temp_dir().join(format!("clipmini-key-{:016x}", getrandom::u64().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        test(&dir);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn no_load() -> Result<Option<[u8; KEY_LEN]>, KeychainError> {
+        panic!("unexpected Keychain load")
+    }
+
+    fn no_create() -> Result<[u8; KEY_LEN], KeychainError> {
+        panic!("unexpected Keychain create")
+    }
+
+    fn check_key_file(dir: &Path, key: &[u8; KEY_LEN]) {
+        let path = dir.join(KEY_FILE);
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.mode() & 0o7777, 0o600);
+        assert_eq!(fs::read(path).unwrap(), key);
+    }
+
+    #[test]
+    fn recognizes_team_signatures_and_rejects_adhoc_or_missing_teams() {
+        for authority in ["Apple Development", "Developer ID Application"] {
+            assert!(has_team_identifier(&format!(
+                "Authority={authority}: Example (AB12345678)\nTeamIdentifier=AB12345678\n"
+            )));
+        }
+        for output in [
+            "",
+            "TeamIdentifier=not set",
+            "TeamIdentifier=  ",
+            "Signature=adhoc\nTeamIdentifier=not set",
+            "TeamIdentifier=AB12345678\nSignature=adhoc",
+            "Executable=/tmp/TeamIdentifier=not-real",
+        ] {
+            assert!(!has_team_identifier(output));
+        }
+    }
+
+    #[test]
+    fn adhoc_creates_private_random_key_and_reuses_it_without_keychain() {
+        with_app_dir(|dir| {
+            let key = load_or_create_with(dir, false, false, no_load, no_create).unwrap();
+            assert_ne!(key, [0; KEY_LEN]);
+            check_key_file(dir, &key);
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+            fs::set_permissions(dir.join(KEY_FILE), Permissions::from_mode(0o644)).unwrap();
+            for database_exists in [true, false] {
+                assert_eq!(
+                    load_or_create_with(dir, database_exists, false, no_load, no_create),
+                    Ok(key)
+                );
+                check_key_file(dir, &key);
+            }
+        });
+    }
+
+    #[test]
+    fn concurrent_adhoc_launches_share_one_key() {
+        with_app_dir(|dir| {
+            std::thread::scope(|scope| {
+                let open = || load_or_create_with(dir, false, false, no_load, no_create).unwrap();
+                let other = scope.spawn(open);
+                let key = open();
+                assert_eq!(key, other.join().unwrap());
+                check_key_file(dir, &key);
+            });
+        });
+    }
+
+    #[test]
+    fn adhoc_migrates_existing_history_once() {
+        with_app_dir(|dir| {
+            let key = [0x42; KEY_LEN];
+            let db = dir.join(HISTORY_DB_FILE);
+            let history = clipmini::History::open(&db, key).unwrap();
+            let capture = clipmini::Capture {
+                created_at: clipmini::now_millis(),
+                source_app: None,
+                mode: clipmini::SaveMode::TextOnly,
+                representations: vec![clipmini::Representation {
+                    uti: clipmini::UTI_UTF8_PLAIN_TEXT.into(),
+                    data: b"before migration".to_vec(),
+                }],
+            };
+            let id = history
+                .save(
+                    capture,
+                    &clipmini::Retention::default(),
+                    0,
+                    &Default::default(),
+                )
+                .unwrap()
+                .unwrap();
+            drop(history);
+            let migrated =
+                load_or_create_with(dir, true, false, || Ok(Some(key)), no_create).unwrap();
+            assert_eq!(migrated, key);
+            check_key_file(dir, &key);
+            let reopened = load_or_create_with(dir, true, false, no_load, no_create).unwrap();
+            assert_eq!(reopened, key);
+            let history = clipmini::History::open(&db, reopened).unwrap();
+            let restored = history.load(id).unwrap().unwrap();
+            assert_eq!(restored.representations[0].data, b"before migration");
+        });
+    }
+
+    #[test]
+    fn missing_or_denied_key_preserves_existing_history_for_both_signatures() {
+        with_app_dir(|dir| {
+            let db = dir.join(HISTORY_DB_FILE);
+            fs::write(&db, b"existing database").unwrap();
+            for signed in [true, false] {
+                for (load, error) in [
+                    (Ok(None), KeychainError::Missing),
+                    (
+                        Err(KeychainError::Status(-25293)),
+                        KeychainError::Status(-25293),
+                    ),
+                    (Err(KeychainError::InvalidData), KeychainError::InvalidData),
+                ] {
+                    assert_eq!(
+                        load_or_create_with(dir, true, signed, || load, no_create),
+                        Err(error)
+                    );
+                    assert_eq!(fs::read(&db).unwrap(), b"existing database");
+                    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn adhoc_rejects_corrupt_keys_directories_and_symlinks_without_fallback() {
+        with_app_dir(|dir| {
+            let path = dir.join(KEY_FILE);
+            for length in [0, KEY_LEN - 1, KEY_LEN + 1] {
+                let bytes = vec![1; length];
+                fs::write(&path, &bytes).unwrap();
+                assert_eq!(
+                    load_or_create_with(dir, true, false, no_load, no_create),
+                    Err(KeychainError::InvalidData)
+                );
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+            }
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            assert!(load_or_create_with(dir, false, false, no_load, no_create).is_err());
+            fs::remove_dir(&path).unwrap();
+            let target = dir.join("other");
+            symlink(&target, &path).unwrap();
+            assert!(load_or_create_with(dir, false, false, no_load, no_create).is_err());
+            assert!(!target.exists());
+            fs::write(&target, [8; KEY_LEN]).unwrap();
+            fs::set_permissions(&target, Permissions::from_mode(0o644)).unwrap();
+            assert!(load_or_create_with(dir, true, false, no_load, no_create).is_err());
+            assert!(path.is_symlink());
+            assert_eq!(fs::metadata(target).unwrap().mode() & 0o777, 0o644);
+        });
+    }
+
+    #[test]
+    fn a_symlink_created_during_migration_is_preserved_and_temp_file_removed() {
+        with_app_dir(|dir| {
+            let path = dir.join(KEY_FILE);
+            let result = load_or_create_with(
+                dir,
+                true,
+                false,
+                || {
+                    symlink(dir.join("missing"), &path).unwrap();
+                    Ok(Some([3; KEY_LEN]))
+                },
+                no_create,
+            );
+            assert_eq!(
+                result,
+                Err(KeychainError::File(io::ErrorKind::AlreadyExists))
+            );
+            assert!(path.is_symlink());
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        });
+    }
+
+    #[test]
+    fn team_signed_uses_only_keychain_and_reloads_on_duplicate() {
+        with_app_dir(|dir| {
+            let key = [7; KEY_LEN];
+            assert_eq!(
+                load_or_create_with(dir, true, true, || Ok(Some(key)), no_create),
+                Ok(key)
+            );
+            assert_eq!(
+                load_or_create_with(dir, false, true, || Ok(None), || Ok(key)),
+                Ok(key)
+            );
+            let mut loads = [None, Some(key)].into_iter();
+            let result = load_or_create_with(
+                dir,
+                false,
+                true,
+                || Ok(loads.next().unwrap()),
+                || Err(KeychainError::Duplicate),
+            );
+            assert_eq!(result, Ok(key));
+            assert_eq!(
+                load_or_create_with(
+                    dir,
+                    false,
+                    true,
+                    || Err(KeychainError::Status(-1)),
+                    no_create
+                ),
+                Err(KeychainError::Status(-1))
+            );
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        });
+    }
 
     fn string_value(dictionary: &KeychainDictionary, key: &CFString) -> String {
         let value = dictionary.get(key).expect("dictionary value");

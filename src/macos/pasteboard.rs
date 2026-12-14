@@ -5,12 +5,13 @@
 //! exception boundary and is safe to call from a secondary thread.
 
 use objc2_app_kit::{NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem};
-use objc2_foundation::{NSArray, NSData, NSString};
+use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 
 use crate::config::ClipboardAccess;
 use crate::macos::bridge::{guard, pool};
 
 pub const SOURCE_HINT_TYPE: &str = "org.nspasteboard.source";
+pub const FILE_URL_TYPE: &str = "public.file-url";
 
 /// Standard + common password-manager markers checked before any body read.
 pub const SENSITIVE_TYPES: &[&str] = &[
@@ -111,6 +112,21 @@ pub fn has_sensitive_marker(types: &[String]) -> bool {
     types
         .iter()
         .any(|kind| SENSITIVE_TYPES.iter().any(|marker| marker == kind))
+}
+
+/// The caller checks the declaration and sensitive markers before requesting the URL.
+pub fn read_file_extension(pasteboard: &NSPasteboard) -> Option<String> {
+    pool(|| guard(|| item_file_extension(first_item(pasteboard).as_deref()?)).flatten())
+}
+
+fn item_file_extension(item: &NSPasteboardItem) -> Option<String> {
+    let value = item.stringForType(&NSString::from_str(FILE_URL_TYPE))?;
+    let url = NSURL::URLWithString(&value)?;
+    if !url.isFileURL() {
+        return None;
+    }
+    let extension = url.pathExtension()?.to_string();
+    (!extension.is_empty()).then(|| extension.to_ascii_lowercase())
 }
 
 /// One representation read at the native boundary.
@@ -268,6 +284,25 @@ fn finish_write(prepared: i64, write: impl FnOnce() -> bool) -> PasteboardWrite 
 mod tests {
     use super::*;
     use clipmini::{UTI_PNG, UTI_UTF8_PLAIN_TEXT};
+
+    #[test]
+    fn file_extension_uses_only_the_url_path() {
+        pool(|| {
+            for (url, expected) in [
+                ("file:///missing/a%20report.PDF?x=t.txt#test", Some("pdf")),
+                ("file:///missing/v1.0/image.PnG", Some("png")),
+                ("file:///missing/v1.0/no-extension", None),
+                ("https://example.org/test.pdf", None),
+            ] {
+                let item = NSPasteboardItem::new();
+                assert!(item.setString_forType(
+                    &NSString::from_str(url),
+                    &NSString::from_str(FILE_URL_TYPE)
+                ));
+                assert_eq!(item_file_extension(&item).as_deref(), expected);
+            }
+        });
+    }
 
     #[test]
     fn sensitive_and_non_text_probes_only_check_metadata() {

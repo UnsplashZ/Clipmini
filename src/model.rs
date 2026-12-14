@@ -11,11 +11,12 @@ pub mod constants {
     pub const KIB: u64 = 1024;
     pub const MIB: u64 = 1024 * KIB;
 
-    /// Maximum raw representation bytes for `TextOnly` and `TableText`.
-    pub const MAX_TEXT_CAPTURE_BYTES: u64 = 64 * MIB;
-    /// Maximum raw representation bytes across all selected formats of a
-    /// `Standard` capture.
-    pub const MAX_STANDARD_CAPTURE_BYTES: u64 = 16 * MIB;
+    /// Storage ceiling across selected representations, independent of user settings.
+    pub const MAX_CONFIGURABLE_CAPTURE_BYTES: u64 = 256 * MIB;
+    pub const MAX_TEXT_CAPTURE_BYTES: u64 = MAX_CONFIGURABLE_CAPTURE_BYTES;
+    pub const MAX_STANDARD_CAPTURE_BYTES: u64 = MAX_CONFIGURABLE_CAPTURE_BYTES;
+    /// Output limit for text composition and table transformations.
+    pub const MAX_TEXT_OUTPUT_BYTES: u64 = 64 * MIB;
     /// Plain text above this size is recorded as text-only by the native
     /// capture policy. Storage itself only distinguishes `Standard` from the
     /// text-only modes.
@@ -29,7 +30,6 @@ pub mod constants {
 
     pub const DEFAULT_MAX_ENTRIES: usize = 500;
     pub const DEFAULT_MAX_AGE_DAYS: u32 = 7;
-    pub const DEFAULT_MAX_BYTES: u64 = 256 * MIB;
 
     pub const CLIPBOARD_POLL_INTERVAL_MS: u64 = 250;
     pub const SLOW_READ_THRESHOLD_MS: u64 = 2_000;
@@ -224,7 +224,8 @@ impl fmt::Debug for EntrySummary {
 pub struct Retention {
     pub max_entries: usize,
     pub max_age_days: u32,
-    pub max_bytes: u64,
+    /// Optional total history budget. `None` applies only the count and age limits.
+    pub max_bytes: Option<u64>,
 }
 
 impl Default for Retention {
@@ -232,8 +233,14 @@ impl Default for Retention {
         Self {
             max_entries: constants::DEFAULT_MAX_ENTRIES,
             max_age_days: constants::DEFAULT_MAX_AGE_DAYS,
-            max_bytes: constants::DEFAULT_MAX_BYTES,
+            max_bytes: None,
         }
+    }
+}
+
+impl Retention {
+    pub(crate) fn keeps_nothing(&self) -> bool {
+        self.max_entries == 0 || self.max_age_days == 0 || self.max_bytes == Some(0)
     }
 }
 

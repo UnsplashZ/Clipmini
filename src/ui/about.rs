@@ -325,9 +325,9 @@ impl AboutTab {
                     }
                     InstallMode::AdHocReplace => {
                         if ui.strings.zh() {
-                            format!("已下载 {tag}，重启后可能需要重新授权")
+                            format!("已下载 {tag}，重启后可能需要重新授予辅助功能权限")
                         } else {
-                            format!("{tag} ready. macOS may ask to re-authorize after relaunch.")
+                            format!("{tag} ready. macOS may ask to re-authorize Accessibility after relaunch.")
                         }
                     }
                 };
@@ -398,9 +398,10 @@ impl AboutTab {
         let inset = 24.0;
         let width = size.width - 2.0 * inset;
         // Match Settings' top-down grid, with each row positioned by its center.
+        let top = (size.height - 376.0) / 2.0;
         let row = |x: f64, y: f64, width: f64, height: f64| {
             NSRect::new(
-                NSPoint::new(inset + x, (size.height - y - height / 2.0).round()),
+                NSPoint::new(inset + x, (size.height - top - y - height / 2.0).round()),
                 NSSize::new(width, height),
             )
         };

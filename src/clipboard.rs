@@ -12,9 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use clipmini::constants::{
-    LARGE_TEXT_THRESHOLD_BYTES, MAX_STANDARD_CAPTURE_BYTES, MAX_TEXT_CAPTURE_BYTES,
-};
+use clipmini::constants::LARGE_TEXT_THRESHOLD_BYTES;
 use clipmini::{
     now_millis, Capture, Representation, SaveMode, UTI_HTML, UTI_NS_STRING_PBOARD_TYPE,
     UTI_PLAIN_TEXT, UTI_PNG, UTI_RTF, UTI_TIFF, UTI_UTF16_EXTERNAL_PLAIN_TEXT,
@@ -356,38 +354,33 @@ fn capture_mode(table_source: bool, table_mode: TableMode, text_len: Option<usiz
     SaveMode::Standard
 }
 
-fn capture_budget(mode: SaveMode) -> u64 {
-    match mode {
-        SaveMode::Standard => MAX_STANDARD_CAPTURE_BYTES,
-        SaveMode::TextOnly | SaveMode::TableText => MAX_TEXT_CAPTURE_BYTES,
-    }
+fn skip_item(
+    settings: &Settings,
+    types: &[String],
+    read_extension: impl FnOnce() -> Option<String>,
+) -> bool {
+    pasteboard::has_sensitive_marker(types)
+        || (!settings.excluded_file_types.is_empty()
+            && types.iter().any(|uti| uti == pasteboard::FILE_URL_TYPE)
+            && read_extension().is_some_and(|ext| settings.excludes_file_extension(&ext)))
 }
 
-fn choose_text_uti(types: &[String]) -> Option<&'static str> {
-    TYPED_TEXT_ORDER
-        .iter()
-        .copied()
-        .find(|candidate| types.iter().any(|declared| declared == candidate))
+struct CaptureTypes {
+    text: Option<&'static str>,
+    rich: Vec<&'static str>,
+    image: Option<&'static str>,
 }
 
-fn choose_rich_utis(types: &[String]) -> Vec<&'static str> {
-    let mut rich = Vec::new();
-    if types.iter().any(|declared| declared == UTI_RTF) {
-        rich.push(UTI_RTF);
-    }
-    if types.iter().any(|declared| declared == UTI_HTML) {
-        rich.push(UTI_HTML);
-    }
-    rich
-}
-
-fn choose_image_uti(types: &[String]) -> Option<&'static str> {
-    if types.iter().any(|declared| declared == UTI_PNG) {
-        Some(UTI_PNG)
-    } else if types.iter().any(|declared| declared == UTI_TIFF) {
-        Some(UTI_TIFF)
-    } else {
-        None
+impl CaptureTypes {
+    fn select(types: &[String], settings: &Settings) -> Self {
+        let allowed = |uti: &&str| {
+            types.iter().any(|declared| declared == uti) && !settings.excludes_uti(uti)
+        };
+        Self {
+            text: TYPED_TEXT_ORDER.iter().copied().find(allowed),
+            rich: [UTI_RTF, UTI_HTML].into_iter().filter(allowed).collect(),
+            image: [UTI_PNG, UTI_TIFF].into_iter().find(allowed),
+        }
     }
 }
 
@@ -474,12 +467,12 @@ fn source_is_table(source: Option<&FrontmostApp>, hint: Option<&str>) -> bool {
     }
 }
 
-fn wps_table_source(types: &[String], text_uti: Option<&str>) -> Option<&'static str> {
+fn wps_table_source(types: &[String]) -> Option<&'static str> {
     const WPS_CELL_TYPES: [&str; 2] = [
         "com.trolltech.anymime.WPS Spreadsheets 6.0 Format",
         "com.trolltech.anymime.XML Spreadsheet",
     ];
-    (text_uti.is_some()
+    (types.iter().any(|uti| clipmini::is_plain_text_uti(uti))
         && WPS_CELL_TYPES
             .iter()
             .all(|marker| types.iter().any(|declared| declared == marker)))
@@ -538,7 +531,10 @@ pub fn capture_from_board(
     if !reader.still_current() || meta.change_count != job.count || meta.item_count != 1 {
         return None;
     }
-    if pasteboard::has_sensitive_marker(&meta.types) {
+    if skip_item(&settings, &meta.types, || {
+        pasteboard::read_file_extension(board)
+    }) || !reader.still_current()
+    {
         return None;
     }
 
@@ -609,8 +605,8 @@ fn capture_from_types(
     types: &[String],
     mut read: impl FnMut(&str, u64) -> Result<Representation, CaptureError>,
 ) -> Result<Capture, CaptureError> {
-    let text_uti = choose_text_uti(types);
-    let wps_source = wps_table_source(types, text_uti);
+    // Source exclusions use the original declarations, even when text is filtered.
+    let wps_source = wps_table_source(types);
     if source_excluded(settings, source, hint, wps_source) {
         return Err(CaptureError::Skipped);
     }
@@ -620,25 +616,21 @@ fn capture_from_types(
         .map(str::to_owned);
     let table_source = wps_source.is_some() || source_is_table(source, hint);
 
-    let rich_utis = choose_rich_utis(types);
-    let image_uti = choose_image_uti(types);
+    let CaptureTypes {
+        text: text_uti,
+        rich: rich_utis,
+        image: image_uti,
+    } = CaptureTypes::select(types, settings);
     if text_uti.is_none() && rich_utis.is_empty() && image_uti.is_none() {
         // Unsupported stage-one content is skipped without touching history
         // or the clipboard.
         return Err(CaptureError::Skipped);
     }
 
+    let budget = settings.max_entry_bytes();
     let mut representations = Vec::new();
     let text_len = if let Some(uti) = text_uti {
-        // A recognized table source in rich-text mode is a 16 MiB standard
-        // capture from its first format; other sources must read text to learn
-        // whether the 256 KiB text-only rule applies.
-        let text_budget = if table_source && settings.table_mode == TableMode::RichText {
-            MAX_STANDARD_CAPTURE_BYTES
-        } else {
-            MAX_TEXT_CAPTURE_BYTES
-        };
-        let text = read(uti, text_budget)?;
+        let text = read(uti, budget)?;
         let len = text.data.len();
         representations.push(text);
         Some(len)
@@ -662,9 +654,9 @@ fn capture_from_types(
         });
         if let Some(uti) = image {
             representations.clear();
-            representations.push(read(uti, capture_budget(mode))?);
+            representations.push(read(uti, budget)?);
         } else {
-            let mut remaining = capture_budget(mode) - text_len.unwrap_or_default() as u64;
+            let mut remaining = budget - text_len.unwrap_or_default() as u64;
             for uti in rich_utis {
                 match read(uti, remaining) {
                     Ok(representation) => {
@@ -736,6 +728,8 @@ pub fn slow_read_elapsed(runtime: &Runtime) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::parse_excluded_file_types;
+    use clipmini::constants::MIB;
     use clipmini::is_plain_text_uti;
 
     #[test]
@@ -787,39 +781,216 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_budget_is_per_mode() {
-        assert_eq!(
-            capture_budget(SaveMode::Standard),
-            MAX_STANDARD_CAPTURE_BYTES
-        );
-        assert_eq!(capture_budget(SaveMode::TextOnly), MAX_TEXT_CAPTURE_BYTES);
-        assert_eq!(capture_budget(SaveMode::TableText), MAX_TEXT_CAPTURE_BYTES);
-    }
-
-    #[test]
     fn declared_plain_text_types_are_recognized() {
         let declared = vec!["public.html".to_owned(), UTI_UTF16_PLAIN_TEXT.to_owned()];
-        assert_eq!(choose_text_uti(&declared), Some(UTI_UTF16_PLAIN_TEXT));
+        assert_eq!(
+            CaptureTypes::select(&declared, &Settings::default()).text,
+            Some(UTI_UTF16_PLAIN_TEXT)
+        );
         let declared = vec![UTI_UTF8_PLAIN_TEXT.to_owned(), UTI_PLAIN_TEXT.to_owned()];
-        assert_eq!(choose_text_uti(&declared), Some(UTI_UTF8_PLAIN_TEXT));
+        assert_eq!(
+            CaptureTypes::select(&declared, &Settings::default()).text,
+            Some(UTI_UTF8_PLAIN_TEXT)
+        );
         let declared = vec![UTI_NS_STRING_PBOARD_TYPE.to_owned()];
-        assert_eq!(choose_text_uti(&declared), Some(UTI_NS_STRING_PBOARD_TYPE));
-        assert_eq!(choose_text_uti(&["public.png".to_owned()]), None);
+        assert_eq!(
+            CaptureTypes::select(&declared, &Settings::default()).text,
+            Some(UTI_NS_STRING_PBOARD_TYPE)
+        );
+        assert_eq!(
+            CaptureTypes::select(&["public.png".to_owned()], &Settings::default()).text,
+            None
+        );
         assert!(is_plain_text_uti(UTI_UTF16_EXTERNAL_PLAIN_TEXT));
     }
 
     #[test]
     fn standalone_images_prefer_png_without_reading_both() {
         let declared = vec![UTI_TIFF.to_owned(), UTI_PNG.to_owned()];
-        assert_eq!(choose_image_uti(&declared), Some(UTI_PNG));
-        assert_eq!(choose_image_uti(&[UTI_TIFF.to_owned()]), Some(UTI_TIFF));
-        assert_eq!(choose_image_uti(&["public.jpeg".to_owned()]), None);
+        assert_eq!(
+            CaptureTypes::select(&declared, &Settings::default()).image,
+            Some(UTI_PNG)
+        );
+        assert_eq!(
+            CaptureTypes::select(&[UTI_TIFF.to_owned()], &Settings::default()).image,
+            Some(UTI_TIFF)
+        );
+        assert_eq!(
+            CaptureTypes::select(&["public.jpeg".to_owned()], &Settings::default()).image,
+            None
+        );
     }
 
     fn read_fixture(uti: &str, bytes: &[u8]) -> Representation {
         Representation {
             uti: uti.into(),
             data: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn custom_budget_applies_to_text_tables_and_images_before_copying_bytes() {
+        for (uti, source, table_mode, expected) in [
+            (
+                UTI_UTF8_PLAIN_TEXT,
+                None,
+                TableMode::TextFirst,
+                SaveMode::TextOnly,
+            ),
+            (
+                UTI_UTF8_PLAIN_TEXT,
+                Some("com.microsoft.Excel"),
+                TableMode::TextFirst,
+                SaveMode::TableText,
+            ),
+            (
+                UTI_UTF8_PLAIN_TEXT,
+                Some("com.microsoft.Excel"),
+                TableMode::RichText,
+                SaveMode::Standard,
+            ),
+            (UTI_PNG, None, TableMode::TextFirst, SaveMode::Standard),
+        ] {
+            for (max_entry_mib, size) in [(1, 2 * MIB), (128, 65 * MIB)] {
+                let settings = Settings {
+                    max_entry_mib,
+                    table_mode,
+                    ..Settings::default()
+                };
+                let result =
+                    capture_from_types(&settings, None, source, &[uti.into()], |kind, budget| {
+                        assert_eq!(kind, uti);
+                        assert_eq!(budget, u64::from(max_entry_mib) * MIB);
+                        if size > budget {
+                            return Err(CaptureError::OverBudget);
+                        }
+                        Ok(Representation {
+                            uti: kind.to_owned(),
+                            data: vec![0; size as usize],
+                        })
+                    });
+                if max_entry_mib == 1 {
+                    assert_eq!(result.err(), Some(CaptureError::OverBudget));
+                } else {
+                    let capture = result.unwrap();
+                    assert_eq!(capture.mode, expected);
+                    assert_eq!(capture.representations[0].data.len(), size as usize);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rich_formats_share_the_item_budget_and_large_text_stops_early() {
+        let settings = Settings {
+            max_entry_mib: 1,
+            ..Settings::default()
+        };
+        let types = [UTI_UTF8_PLAIN_TEXT, UTI_RTF, UTI_HTML].map(str::to_owned);
+        for extra in [0, 1] {
+            let result = capture_from_types(&settings, None, None, &types, |uti, remaining| {
+                let length = match uti {
+                    UTI_UTF8_PLAIN_TEXT => LARGE_TEXT_THRESHOLD_BYTES,
+                    UTI_RTF => MIB / 2,
+                    UTI_HTML => {
+                        assert_eq!(remaining, MIB / 4);
+                        MIB / 4 + extra
+                    }
+                    _ => unreachable!(),
+                };
+                if length > remaining {
+                    return Err(CaptureError::OverBudget);
+                }
+                Ok(Representation {
+                    uti: uti.into(),
+                    data: vec![0; length as usize],
+                })
+            });
+            if extra == 0 {
+                assert_eq!(result.unwrap().representations.len(), 3);
+            } else {
+                assert_eq!(result.err(), Some(CaptureError::OverBudget));
+            }
+        }
+        let capture = capture_from_types(&settings, None, None, &types, |uti, budget| {
+            assert_eq!(uti, UTI_UTF8_PLAIN_TEXT);
+            assert_eq!(budget, MIB);
+            Ok(Representation {
+                uti: uti.into(),
+                data: vec![0; MIB as usize],
+            })
+        })
+        .unwrap();
+        assert_eq!(capture.mode, SaveMode::TextOnly);
+    }
+
+    #[test]
+    fn excluded_file_urls_skip_all_formats_and_only_read_relevant_metadata() {
+        let settings = Settings {
+            excluded_file_types: parse_excluded_file_types(".pdf"),
+            ..Settings::default()
+        };
+        let file = [pasteboard::FILE_URL_TYPE, UTI_UTF8_PLAIN_TEXT, UTI_PNG].map(str::to_owned);
+        assert!(skip_item(&settings, &file, || Some("PDF".into())));
+        assert!(!skip_item(&settings, &file, || Some("txt".into())));
+        assert!(!skip_item(&settings, &file, || None));
+        assert!(!skip_item(&Settings::default(), &file, || panic!(
+            "empty exclusions"
+        )));
+        assert!(!skip_item(&settings, &file[1..], || panic!("no file URL")));
+        let sensitive =
+            [pasteboard::FILE_URL_TYPE, pasteboard::SENSITIVE_TYPES[0]].map(str::to_owned);
+        assert!(skip_item(&settings, &sensitive, || panic!(
+            "sensitive item"
+        )));
+    }
+
+    #[test]
+    fn excluded_representations_are_never_requested() {
+        for (excluded, declared, kept) in [
+            ("png", vec![UTI_PNG], vec![]),
+            ("pdf", vec!["com.adobe.pdf"], vec![]),
+            ("png", vec![UTI_PNG, UTI_TIFF], vec![UTI_TIFF]),
+            (
+                "html",
+                vec![UTI_UTF8_PLAIN_TEXT, UTI_HTML],
+                vec![UTI_UTF8_PLAIN_TEXT],
+            ),
+            ("rtf", vec![UTI_RTF, UTI_HTML], vec![UTI_HTML]),
+            ("txt", vec![UTI_UTF8_PLAIN_TEXT, UTI_RTF], vec![UTI_RTF]),
+            (
+                "public.utf8-plain-text",
+                vec![UTI_UTF8_PLAIN_TEXT, UTI_PLAIN_TEXT],
+                vec![UTI_PLAIN_TEXT],
+            ),
+            (
+                "txt，html;rtf",
+                vec![UTI_UTF8_PLAIN_TEXT, UTI_RTF, UTI_HTML],
+                vec![],
+            ),
+        ] {
+            let settings = Settings {
+                excluded_file_types: parse_excluded_file_types(excluded),
+                ..Settings::default()
+            };
+            let types: Vec<_> = declared.into_iter().map(str::to_owned).collect();
+            let result = capture_from_types(&settings, None, None, &types, |uti, _| {
+                assert!(kept.contains(&uti), "unexpected read of {uti}");
+                Ok(read_fixture(uti, b"body"))
+            });
+            if kept.is_empty() {
+                assert_eq!(result.err(), Some(CaptureError::Skipped));
+            } else {
+                let capture = result.unwrap();
+                assert_eq!(
+                    capture
+                        .representations
+                        .iter()
+                        .map(|rep| rep.uti.as_str())
+                        .collect::<Vec<_>>(),
+                    kept
+                );
+            }
         }
     }
 
@@ -848,7 +1019,7 @@ mod tests {
                         return Ok(read_fixture(uti, text.unwrap().as_bytes()));
                     }
                     assert_eq!(uti, image);
-                    assert_eq!(budget, MAX_STANDARD_CAPTURE_BYTES);
+                    assert_eq!(budget, 64 * MIB);
                     Ok(read_fixture(uti, b"bitmap"))
                 },
             )
@@ -1017,13 +1188,13 @@ mod tests {
             (
                 TableMode::TextFirst,
                 SaveMode::TableText,
-                MAX_TEXT_CAPTURE_BYTES,
+                64 * MIB,
                 &[UTI_UTF8_PLAIN_TEXT][..],
             ),
             (
                 TableMode::RichText,
                 SaveMode::Standard,
-                MAX_STANDARD_CAPTURE_BYTES,
+                64 * MIB,
                 &[UTI_UTF8_PLAIN_TEXT, UTI_HTML][..],
             ),
         ] {
@@ -1036,7 +1207,7 @@ mod tests {
                             64
                         }
                         UTI_HTML => {
-                            assert_eq!(limit, MAX_STANDARD_CAPTURE_BYTES - 64);
+                            assert_eq!(limit, 64 * MIB - 64);
                             2_030
                         }
                         _ => panic!("unexpected read of {uti}"),
@@ -1124,18 +1295,23 @@ mod tests {
             "org.openwpsformats.spreadsheetml.template",
         ]
         .map(str::to_owned);
-        let text_uti = choose_text_uti(&declared);
-        assert_eq!(text_uti, Some(UTI_UTF8_PLAIN_TEXT));
-        assert_eq!(choose_rich_utis(&declared), [UTI_RTF, UTI_HTML]);
+        let selected = CaptureTypes::select(&declared, &Settings::default());
+        assert_eq!(selected.text, Some(UTI_UTF8_PLAIN_TEXT));
+        assert_eq!(selected.rich, [UTI_RTF, UTI_HTML]);
         assert_eq!(
-            capture_mode(table_source, TableMode::TextFirst, text_uti.map(|_| 10)),
+            capture_mode(
+                table_source,
+                TableMode::TextFirst,
+                selected.text.map(|_| 10)
+            ),
             SaveMode::Standard
         );
 
         let declared = [UTI_PNG, "org.opendpsformats.presentation"].map(str::to_owned);
-        assert_eq!(choose_text_uti(&declared), None);
-        assert!(choose_rich_utis(&declared).is_empty());
-        assert_eq!(choose_image_uti(&declared), Some(UTI_PNG));
+        let selected = CaptureTypes::select(&declared, &Settings::default());
+        assert_eq!(selected.text, None);
+        assert!(selected.rich.is_empty());
+        assert_eq!(selected.image, Some(UTI_PNG));
         assert_eq!(
             capture_mode(table_source, TableMode::TextFirst, None),
             SaveMode::Standard

@@ -15,6 +15,13 @@
 
 Clipmini 常驻 Mac 菜单栏，保存你复制过的文字、图片和表格。按 `⌘⇧V` 打开历史，搜索后即可粘贴到当前应用。
 
+## 0.5.3 更新内容
+
+- 移除 256 MiB 历史总容量上限，保留规则仅按条数与天数清理；“设置 → 历史”新增可自定义的单条大小上限（1–256 MiB，默认 64 MiB）并改为静默保存。
+- “设置 → 隐私”新增文件类型黑名单，支持逗号分隔录入扩展名或 UTI，在读取剪贴板正文前排除指定格式。
+- “设置 → 通用”支持通过清除按钮或录制时按 `⌫` 清除全局快捷键。
+- ad hoc 签名版本改用应用数据目录下 `0600` 权限本地密钥文件（老版本首次升级自动从钥匙串平滑迁移），避免后续更新反复触发钥匙串授权弹窗。
+
 ## 0.5.2 更新内容
 
 - 检查更新改为仅关注正式版；移除独立的“关于”窗口和菜单栏冗余的“检查更新…”“关于 Clipmini”入口，将版本信息与更新功能完整融合进“设置 → 关于”标签页。
@@ -38,7 +45,7 @@ Clipmini 常驻 Mac 菜单栏，保存你复制过的文字、图片和表格。
 
 ## 安装
 
-支持 **Apple 芯片 · macOS 27+**。[下载 Clipmini 0.5.2](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.2/Clipmini-0.5.2-arm64.zip) · [发行说明和 SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.2)
+支持 **Apple 芯片 · macOS 27+**。[下载 Clipmini 0.5.3](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.3/Clipmini-0.5.3-arm64.zip) · [发行说明和 SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.3)
 
 **从 0.1.x 升级前**，请先退出 Clipmini，备份 `~/Library/Application Support/Clipmini/` 整个目录并保留原钥匙串条目。首次启动 0.5.x 会升级历史库，旧版无法直接打开升级后的数据库。
 

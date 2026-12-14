@@ -3,8 +3,10 @@
 //! Byte budgets and polling intervals are re-exported from the core library so
 //! there is exactly one source of truth for them.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
+use clipmini::constants::MIB;
 use clipmini::{EntrySummary, Retention};
 use global_hotkey::hotkey::HotKey;
 
@@ -27,6 +29,9 @@ pub const RETENTION_MIN_ENTRIES: usize = 10;
 pub const RETENTION_MAX_ENTRIES: usize = 2_000;
 pub const RETENTION_MIN_DAYS: u32 = 1;
 pub const RETENTION_MAX_DAYS: u32 = 365;
+pub const MAX_ENTRY_MIN_MIB: u32 = 1;
+pub const MAX_ENTRY_MAX_MIB: u32 = 256;
+pub const DEFAULT_MAX_ENTRY_MIB: u32 = 64;
 pub const SNAPSHOT_LIMIT: usize = RETENTION_MAX_ENTRIES;
 
 pub const PANEL_WIDTH: f64 = 480.0;
@@ -44,7 +49,7 @@ pub const PREVIEW_PADDING: f64 = 14.0;
 pub const TOAST_DURATION: Duration = Duration::from_secs(3);
 pub const ONBOARDING_WIDTH: f64 = 520.0;
 pub const SETTINGS_WIDTH: f64 = 560.0;
-pub const SETTINGS_HEIGHT: f64 = 472.0;
+pub const SETTINGS_HEIGHT: f64 = 520.0;
 pub const SCALE_MIN: isize = 85;
 pub const SCALE_MAX: isize = 135;
 pub const SCALE_STEP: isize = 5;
@@ -91,28 +96,91 @@ impl Shortcut {
     pub const ALL: [Self; 2] = [Self::Panel, Self::Pause];
 }
 
+fn file_extension(value: &str) -> &str {
+    value.trim().trim_start_matches('.').trim_start()
+}
+
+pub fn parse_excluded_file_types(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    raw.split([',', '，', ';', '；', '\n', '\r'])
+        .map(file_extension)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase)
+        .filter(|value| seen.insert(value.clone()))
+        .collect()
+}
+
+pub fn format_excluded_file_types(types: &[String]) -> String {
+    types.join(", ")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub excluded_apps: Vec<String>,
+    pub excluded_file_types: Vec<String>,
+    pub max_entry_mib: u32,
     pub retention: Retention,
     pub table_mode: TableMode,
     pub has_seen_onboarding: bool,
-    pub shortcuts: [HotKey; 2],
+    pub shortcuts: [Option<HotKey>; 2],
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             excluded_apps: Vec::new(),
+            excluded_file_types: Vec::new(),
+            max_entry_mib: DEFAULT_MAX_ENTRY_MIB,
             retention: Retention::default(),
             table_mode: TableMode::TextFirst,
             has_seen_onboarding: false,
-            shortcuts: Shortcut::ALL.map(crate::macos::hotkey::default_hotkey),
+            shortcuts: Shortcut::ALL
+                .map(|action| Some(crate::macos::hotkey::default_hotkey(action))),
         }
     }
 }
 
 impl Settings {
+    pub fn max_entry_bytes(&self) -> u64 {
+        u64::from(self.max_entry_mib) * MIB
+    }
+
+    pub fn excludes_file_extension(&self, ext: &str) -> bool {
+        let ext = file_extension(ext);
+        self.excluded_file_types
+            .iter()
+            .any(|excluded| excluded.eq_ignore_ascii_case(ext))
+    }
+
+    pub fn excludes_uti(&self, uti: &str) -> bool {
+        if self.excluded_file_types.is_empty() {
+            return false;
+        }
+        let uti = uti.to_ascii_lowercase();
+        // Most common UTIs already end in the extension (public.png,
+        // com.adobe.pdf, etc.). Only aliases need an explicit mapping.
+        let alias = match uti.as_str() {
+            clipmini::UTI_TIFF => Some("tif"),
+            "public.jpeg" => Some("jpg"),
+            "public.svg-image" => Some("svg"),
+            clipmini::UTI_HTML => Some("htm"),
+            _ => None,
+        };
+        let plain = clipmini::is_plain_text_uti(&uti)
+            || uti.eq_ignore_ascii_case(clipmini::UTI_NS_STRING_PBOARD_TYPE);
+        let suffix = uti.rsplit_once('.').map(|(_, suffix)| suffix);
+        self.excluded_file_types.iter().any(|ext| {
+            uti.eq_ignore_ascii_case(ext)
+                || suffix.is_some_and(|suffix| suffix.eq_ignore_ascii_case(ext))
+                || alias.is_some_and(|alias| alias.eq_ignore_ascii_case(ext))
+                || (plain && (ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("text")))
+        })
+    }
+
+    pub fn shortcut(&self, action: Shortcut) -> Option<HotKey> {
+        self.shortcuts[action as usize]
+    }
+
     pub fn excludes(&self, bundle_id: Option<&str>) -> bool {
         match bundle_id {
             Some(bundle_id) => self
@@ -348,5 +416,79 @@ impl RowModel {
 
     pub fn has_text(&self) -> bool {
         self.summary.has_text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_limits_match_storage_ceiling() {
+        assert_eq!(Settings::default().max_entry_bytes(), 64 * MIB);
+        assert_eq!(
+            u64::from(MAX_ENTRY_MAX_MIB) * MIB,
+            clipmini::constants::MAX_CONFIGURABLE_CAPTURE_BYTES
+        );
+    }
+
+    #[test]
+    fn file_type_list_round_trips_in_first_seen_order() {
+        let types =
+            parse_excluded_file_types(" .PNG, html，.pdf;..PNG； . \n RTF\r\nHtml, ,Public.JPEG ");
+        assert_eq!(types, ["png", "html", "pdf", "rtf", "public.jpeg"]);
+        let formatted = format_excluded_file_types(&types);
+        assert_eq!(formatted, "png, html, pdf, rtf, public.jpeg");
+        assert_eq!(parse_excluded_file_types(&formatted), types);
+        assert!(parse_excluded_file_types("，.;；\n").is_empty());
+    }
+
+    #[test]
+    fn exclusions_match_extensions_exact_utis_and_dot_delimited_suffixes() {
+        let settings = Settings {
+            excluded_file_types: parse_excluded_file_types(".Pdf, PUBLIC.PNG, custom"),
+            ..Settings::default()
+        };
+        assert!(settings.excludes_file_extension("..pDF"));
+        assert!(!settings.excludes_file_extension("png"));
+        assert!(settings.excludes_uti("Public.PNG"));
+        assert!(settings.excludes_uti("org.example.CUSTOM"));
+        assert!(!settings.excludes_uti("org.example.mycustom"));
+        assert!(!settings.excludes_uti("public.png.preview"));
+    }
+
+    #[test]
+    fn extensions_cover_supported_aliases_and_plain_text_flavors() {
+        for (extensions, uti) in [
+            ("png", "public.png"),
+            ("tif,tiff", "public.tiff"),
+            ("jpg,jpeg", "public.jpeg"),
+            ("gif", "com.compuserve.gif"),
+            ("webp", "org.webmproject.webp"),
+            ("heic", "public.heic"),
+            ("heif", "public.heif"),
+            ("bmp", "com.microsoft.bmp"),
+            ("svg", "public.svg-image"),
+            ("html,htm", "public.html"),
+            ("rtf", "public.rtf"),
+            ("pdf", "com.adobe.pdf"),
+            ("txt,text", clipmini::UTI_UTF8_PLAIN_TEXT),
+            ("txt,text", clipmini::UTI_UTF16_PLAIN_TEXT),
+            ("txt,text", clipmini::UTI_UTF16_EXTERNAL_PLAIN_TEXT),
+            ("txt,text", clipmini::UTI_PLAIN_TEXT),
+            ("txt,text", clipmini::UTI_NS_STRING_PBOARD_TYPE),
+        ] {
+            for extension in extensions.split(',') {
+                let settings = Settings {
+                    excluded_file_types: parse_excluded_file_types(extension),
+                    ..Settings::default()
+                };
+                assert!(
+                    settings.excludes_uti(&uti.to_ascii_uppercase()),
+                    "{extension} {uti}"
+                );
+                assert!(!settings.excludes_uti("public.url"));
+            }
+        }
     }
 }
