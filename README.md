@@ -16,6 +16,11 @@
 
 Clipmini 常驻系统菜单栏 / 托盘，在本地加密保存你复制过的文字、图片和表格。macOS 默认按 `⌘⇧V`、Windows 默认按 `Win+Alt+V` 打开历史，搜索后即可粘贴到当前应用。
 
+## 0.5.6 更新内容
+
+- **Windows 官方安装包**：新增单文件用户级 Inno Setup 安装程序（`Clipmini-0.5.6-windows-x64-setup.exe`），默认安装到 `%LOCALAPPDATA%\Programs\Clipmini`（无需管理员权限），按系统语言自动切换中/英文界面，支持开始菜单、可选桌面快捷方式与开机自启、系统「安装的应用」卸载，并内置 `.clipmini-install-v1` 清单兼容应用内自动更新；同时继续提供便携版 ZIP。
+- **排除应用改为列表**：macOS「设置 → 隐私」将排除应用下拉框重构为带应用图标的原生可滚动列表，支持空列表提示、点击选中或按 `Delete`/`Backspace` 移除；Windows 端同步补齐空列表提示。
+
 ## 0.5.5 更新内容
 
 - **更轻量的静默反馈**：双端移除独立悬浮 Toast 弹窗，面板打开时在底栏短时提示，面板关闭时保持完全静默（仅通过菜单栏图标微反馈与托盘 Tooltip 提示），不再干扰视觉焦点。
@@ -58,7 +63,7 @@ Clipmini 常驻系统菜单栏 / 托盘，在本地加密保存你复制过的�
 
 ## 安装
 
-支持 **Apple 芯片 · macOS 27+**。[下载 Clipmini 0.5.5 (macOS)](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.5/Clipmini-0.5.5-arm64.zip) · [发行说明和 SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.5)
+支持 **Apple 芯片 · macOS 27+**。[下载 Clipmini 0.5.6 (macOS)](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.6/Clipmini-0.5.6-arm64.zip) · [发行说明和 SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.6)
 
 **从 0.1.x 升级前**，请先退出 Clipmini，备份 `~/Library/Application Support/Clipmini/` 整个目录并保留原钥匙串条目。首次启动 0.5.x 会升级历史库，旧版无法直接打开升级后的数据库。
 
@@ -68,7 +73,7 @@ Clipmini 常驻系统菜单栏 / 托盘，在本地加密保存你复制过的�
 
 ### Windows 11 原生版
 
-支持 **Windows 11 22H2+（x64）**，基于 Rust 与 WinUI 3 原生构建，功能与 macOS 版对齐。[下载 Clipmini 0.5.5 (Windows x64)](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.5/Clipmini-0.5.5-windows-x64.zip) · 构建、安装与使用说明见 [`windows/README.md`](windows/README.md) 与 [Windows 实现方案](docs/WINDOWS.md)。
+支持 **Windows 11 22H2+（x64）**，基于 Rust 与 WinUI 3 原生构建，功能与 macOS 版对齐。[下载安装程序 (Windows x64)](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.6/Clipmini-0.5.6-windows-x64-setup.exe) · [便携版 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.6/Clipmini-0.5.6-windows-x64.zip) · 构建、安装与使用说明见 [`windows/README.md`](windows/README.md) 与 [Windows 实现方案](docs/WINDOWS.md)。
 
 ## 帮助与反馈
 

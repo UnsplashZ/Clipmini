@@ -94,7 +94,7 @@ $shortcut.Description = 'Clipmini clipboard history'
 $shortcut.Save()
 
 $cargoToml = Get-Content (Join-Path $PSScriptRoot 'Cargo.toml') -Raw
-$version = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.5.5' }
+$version = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.5.6' }
 
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipmini'
 New-Item -Path $uninstallKey -Force | Out-Null

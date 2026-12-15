@@ -52,7 +52,7 @@ packaging/build-app.sh --output-dir "$clipmini_out"
 
 ### 版本与构建身份
 
-当前默认值为 **0.5.5（构建 13）**。应用版本和默认构建号来自 `packaging/Info.plist`。
+当前默认值为 **0.5.6（构建 14）**。应用版本和默认构建号来自 `packaging/Info.plist`。
 脚本要求 `CFBundleShortVersionString` 与 `Cargo.toml` 中的版本一致。
 `CLIPMINI_BUILD_NUMBER` 可为当次包覆盖 `CFBundleVersion`。源码修订取本地 Git 提交的
 12 位短哈希，工作区有改动时追加 `-dirty`。无法读取提交时省略修订显示。
