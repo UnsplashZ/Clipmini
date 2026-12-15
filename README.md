@@ -16,6 +16,12 @@
 
 Clipmini 常驻系统菜单栏 / 托盘，在本地加密保存你复制过的文字、图片和表格。macOS 默认按 `⌘⇧V`、Windows 默认按 `Win+Alt+V` 打开历史，搜索后即可粘贴到当前应用。
 
+## 0.5.5 更新内容
+
+- **更轻量的静默反馈**：双端移除独立悬浮 Toast 弹窗，面板打开时在底栏短时提示，面板关闭时保持完全静默（仅通过菜单栏图标微反馈与托盘 Tooltip 提示），不再干扰视觉焦点。
+- **macOS OCR 与交互优化**：修复 OCR 窗口多余直角边框；Quick Look 支持默认整图识别与框选区域识别无缝切换，并优化 Vision 识别性能、内存释放、取消竞态与粘贴失败恢复；同步修复应用内复制误消耗“跳过一次”及搜索加载中快捷键误贴问题。
+- **Windows 稳定性与安全加固**：修复失焦隐藏偶发失效及窗口白屏闪现；更新器引入专属目录清单校验与失败自动回滚；加固剪贴板写入锁、多阶段粘贴校验、配置损坏保护及后台按期清理。
+
 ## 0.5.4 更新内容
 
 - **新增 Windows 11 原生版**：基于 Rust 与 WinUI 3（自包含 Windows App Runtime）构建，与 macOS 版功能对齐，支持托盘常驻、Acrylic 历史面板、AES-256-GCM + DPAPI 本地加密、搜索与 `@来源/#日期/#类型` 筛选、悬停预览、Quick Look（文本/表格/图片框选与查找）、Windows.Media.Ocr、多选合并/转换、逐项粘贴及应用内校验更新。
@@ -52,7 +58,7 @@ Clipmini 常驻系统菜单栏 / 托盘，在本地加密保存你复制过的�
 
 ## 安装
 
-支持 **Apple 芯片 · macOS 27+**。[下载 Clipmini 0.5.4 (macOS)](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.4/Clipmini-0.5.4-arm64.zip) · [发行说明和 SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.4)
+支持 **Apple 芯片 · macOS 27+**。[下载 Clipmini 0.5.5 (macOS)](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.5/Clipmini-0.5.5-arm64.zip) · [发行说明和 SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.5)
 
 **从 0.1.x 升级前**，请先退出 Clipmini，备份 `~/Library/Application Support/Clipmini/` 整个目录并保留原钥匙串条目。首次启动 0.5.x 会升级历史库，旧版无法直接打开升级后的数据库。
 
@@ -62,7 +68,7 @@ Clipmini 常驻系统菜单栏 / 托盘，在本地加密保存你复制过的�
 
 ### Windows 11 原生版
 
-支持 **Windows 11 22H2+（x64）**，基于 Rust 与 WinUI 3 原生构建，功能与 macOS 版对齐。[下载 Clipmini 0.5.4 (Windows x64)](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.4/Clipmini-0.5.4-windows-x64.zip) · 构建、安装与使用说明见 [`windows/README.md`](windows/README.md) 与 [Windows 实现方案](docs/WINDOWS.md)。
+支持 **Windows 11 22H2+（x64）**，基于 Rust 与 WinUI 3 原生构建，功能与 macOS 版对齐。[下载 Clipmini 0.5.5 (Windows x64)](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.5/Clipmini-0.5.5-windows-x64.zip) · 构建、安装与使用说明见 [`windows/README.md`](windows/README.md) 与 [Windows 实现方案](docs/WINDOWS.md)。
 
 ## 帮助与反馈
 

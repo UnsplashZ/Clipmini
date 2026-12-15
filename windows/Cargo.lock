@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "clipmini"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "aes-gcm",
  "block2",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "clipmini-windows"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "clipmini",
  "getrandom",
