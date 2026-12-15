@@ -10,6 +10,7 @@ use crate::ui::strings::Strings;
 pub struct OnboardingInput {
     pub strings: Strings,
     pub on_done: Callback<()>,
+    pub visual_epoch: u64,
 }
 
 pub struct OnboardingWindow;

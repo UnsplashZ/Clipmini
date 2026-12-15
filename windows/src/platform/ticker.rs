@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, KillTimer, PostMessageW,
-    RegisterClassW, SetTimer, TranslateMessage, WM_APP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, KillTimer,
+    PostMessageW, RegisterClassW, SetTimer, SetWindowLongPtrW, WM_APP, WM_TIMER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
@@ -98,15 +98,13 @@ impl Drop for Ticker {
             if WAKE_HWND.swap(0, Ordering::SeqCst) == self.hwnd.0 as isize {
                 WAKE_PENDING.store(false, Ordering::SeqCst);
             }
-            KillTimer(Some(self.hwnd), 1);
-            let ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
-                self.hwnd,
-                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-            ) as *mut TickCallback;
+            let _ = KillTimer(Some(self.hwnd), 1);
+            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut TickCallback;
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             if !ptr.is_null() {
                 drop(Box::from_raw(ptr));
             }
-            DestroyWindow(self.hwnd);
+            let _ = DestroyWindow(self.hwnd);
         }
     }
 }
@@ -117,24 +115,17 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    unsafe {
-        if message == WM_TIMER || message == WM_WAKE {
-            if message == WM_WAKE {
-                WAKE_PENDING.store(false, Ordering::SeqCst);
-            }
-            let ptr = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
-                    hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                )
-            } as *mut TickCallback;
-            if !ptr.is_null() {
-                unsafe { (*ptr)() };
-            }
-            return LRESULT(0);
+    if message == WM_TIMER || message == WM_WAKE {
+        if message == WM_WAKE {
+            WAKE_PENDING.store(false, Ordering::SeqCst);
         }
-        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TickCallback;
+        if !ptr.is_null() {
+            unsafe { (*ptr)() };
+        }
+        return LRESULT(0);
     }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
 const NAME: [u16; 22] = [
@@ -161,24 +152,3 @@ const NAME: [u16; 22] = [
     0,
     0,
 ];
-
-// Message loop helpers are only used by the updater/driver thread if one is
-// introduced; keeping the imports explicit avoids a hidden dependency.
-#[allow(dead_code)]
-fn pump_once() {
-    unsafe {
-        let mut message = std::mem::zeroed();
-        if windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
-            &mut message,
-            None,
-            0,
-            0,
-            windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
-        )
-        .as_bool()
-        {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-}

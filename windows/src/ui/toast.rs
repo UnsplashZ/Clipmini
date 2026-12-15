@@ -4,9 +4,7 @@ use std::rc::Rc;
 
 use windows_reactor::*;
 
-use crate::config::TOAST_DURATION;
 use crate::ui::font::WithUiFont;
-use crate::ui::strings::Strings;
 
 #[derive(Clone, PartialEq)]
 pub struct ToastInput {
@@ -14,7 +12,7 @@ pub struct ToastInput {
     pub width: f64,
     pub height: f64,
     pub position: ScreenPoint,
-    pub strings: Strings,
+    pub visual_epoch: u64,
 }
 
 pub struct ToastWindow;
@@ -55,7 +53,7 @@ impl Component for ToastWindow {
             })
             .content(
                 TextBlock::new()
-                    .text(input.text.to_string())
+                    .text(&input.text)
                     .font_size(13.0)
                     .foreground(ThemeBrush::PrimaryText)
                     .text_wrapping(TextWrapping::Wrap)
@@ -69,16 +67,12 @@ impl Component for ToastWindow {
 pub fn toast_geometry(text: &str) -> (f64, f64, ScreenPoint) {
     let visible = (text.chars().count() as f64 * 13.0 + 52.0).clamp(280.0, 560.0);
     let height = 54.0;
-    let (work, dpi) = crate::platform::process::work_area(None);
+    let target = crate::platform::process::foreground_target();
+    let (work, dpi) = crate::platform::process::work_area(target.as_ref());
     let scale = dpi as f64 / 96.0;
     let physical_width = (visible * scale) as i32;
     let physical_height = (height * scale) as i32;
     let x = work[0] + (work[2] - physical_width) / 2;
     let y = work[1] + work[3] - physical_height - (56.0 * scale) as i32;
     (visible, height, ScreenPoint::new(x, y))
-}
-
-#[allow(dead_code)]
-pub fn lifetime() -> std::time::Duration {
-    TOAST_DURATION
 }

@@ -72,10 +72,10 @@ impl Drop for SingleInstance {
                     LPARAM(0),
                 );
             }
-            if let Some(listener) = self.thread.take() {
-                if listener.thread().id() != thread::current().id() {
-                    let _ = listener.join();
-                }
+            if let Some(listener) = self.thread.take()
+                && listener.thread().id() != thread::current().id()
+            {
+                let _ = listener.join();
             }
             if self.mutex != 0 {
                 let _ = CloseHandle(windows::Win32::Foundation::HANDLE(

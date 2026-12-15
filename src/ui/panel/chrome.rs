@@ -211,12 +211,12 @@ pub(super) fn style_shortcut(button: &NSButton, font: &NSFont, colors: &Palette,
     } else {
         &colors.secondary
     };
-    let styled = styled_text(&title, font, color);
+    let label_font = crate::ui::font::regular(font.pointSize());
+    let styled = styled_text(&title, &label_font, color);
     if let Some((key, _)) = title.to_string().split_once(' ') {
         let range = NSRange::new(0, key.encode_utf16().count());
-        let regular = crate::ui::font::regular(font.pointSize());
         unsafe {
-            styled.addAttribute_value_range(NSFontAttributeName, as_any(&*regular), range);
+            styled.addAttribute_value_range(NSFontAttributeName, as_any(font), range);
             styled.addAttribute_value_range(
                 NSForegroundColorAttributeName,
                 as_any(&*colors.text),

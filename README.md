@@ -1,9 +1,10 @@
 <div align="center">
   <img src="packaging/Clipmini.png" alt="Clipmini" width="112" height="112">
   <h1>Clipmini</h1>
-  <p><strong>为 Mac 打造的轻量级本地剪贴板工具</strong></p>
+  <p><strong>轻量级本地加密剪贴板工具（macOS &amp; Windows 11）</strong></p>
   <p>
     <img alt="macOS 27+" src="https://img.shields.io/badge/macOS-27%2B-24292f?style=flat-square&amp;logo=apple&amp;logoColor=white">
+    <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0078d4?style=flat-square&amp;logo=windows11&amp;logoColor=white">
     <img alt="Rust" src="https://img.shields.io/badge/Rust-b7410e?style=flat-square&amp;logo=rust&amp;logoColor=white">
     <img alt="AppKit" src="https://img.shields.io/badge/AppKit-007aff?style=flat-square">
     <img alt="SQLite" src="https://img.shields.io/badge/SQLite-044a64?style=flat-square&amp;logo=sqlite&amp;logoColor=white">
@@ -13,7 +14,7 @@
 
 ## 关于
 
-Clipmini 常驻 Mac 菜单栏，保存你复制过的文字、图片和表格。按 `⌘⇧V` 打开历史，搜索后即可粘贴到当前应用。
+Clipmini 常驻系统菜单栏 / 托盘，在本地加密保存你复制过的文字、图片和表格。macOS 默认按 `⌘⇧V`、Windows 默认按 `Win+Alt+V` 打开历史，搜索后即可粘贴到当前应用。
 
 ## 0.5.3 更新内容
 
@@ -53,6 +54,10 @@ Clipmini 常驻 Mac 菜单栏，保存你复制过的文字、图片和表格。
 下载包使用 ad hoc 签名，**未经 Apple 公证**。解压后将 `Clipmini.app` 放入“应用程序”，更新时完整替换旧应用。macOS 可能阻止首次打开，确认下载来源和校验值后可在“系统设置 → 隐私与安全性”中选择“仍要打开”。更新后可能需要重新授权。使用本机开发证书安装的用户请沿用[源码安装方式](packaging/README.md#本机安装与更新)。
 
 首次启动时启用剪贴板记录；如需自动粘贴，再按提示授予辅助功能权限。
+
+### Windows 11 原生版
+
+支持 **Windows 11 22H2+（x64）**，基于 Rust 与 WinUI 3 原生构建，功能与 macOS 版对齐。构建、安装与使用说明见 [`windows/README.md`](windows/README.md) 与 [Windows 实现方案](docs/WINDOWS.md)。
 
 ## 帮助与反馈
 

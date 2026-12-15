@@ -3074,7 +3074,11 @@ impl App {
             window.update_font_family(family.as_deref(), self.ui.strings);
         }
         // Existing rows adopt the family on their next layout; new windows read
-        // it when they are created.
+        // it when they are created. Drop a hidden OCR singleton so it rebuilds
+        // with the new family on next use.
+        if let Some(ocr) = self.ui.ocr.borrow().as_ref() {
+            ocr.refresh_fonts();
+        }
         self.ui.panel.reload_fonts();
         if self.ui.panel.window.isVisible() {
             self.layout_panel();

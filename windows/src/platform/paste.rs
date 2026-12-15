@@ -1,6 +1,7 @@
 //! One clipboard replay task.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
@@ -19,6 +20,9 @@ pub fn run(
     expected: u32,
     _task: u64,
 ) -> PasteOutcome {
+    if runtime.locked.load(Ordering::SeqCst) || !runtime.session_active.load(Ordering::SeqCst) {
+        return PasteOutcome::CancelStale;
+    }
     let Some(history) = runtime.history() else {
         return PasteOutcome::Failed;
     };
@@ -34,7 +38,7 @@ pub fn run(
     // Copy-only does not inject input: skip modifier/target waits and focus
     // checks so the clipboard updates immediately after decryption.
     if copy_only {
-        return write(runtime, &representations);
+        return write(runtime, &representations).0;
     }
     if clipboard::sequence() != Some(expected) {
         return PasteOutcome::CancelClipboardChanged;
@@ -42,30 +46,39 @@ pub fn run(
     if !process::wait_modifiers_released() {
         return PasteOutcome::CancelModifiersHeld;
     }
-    let target = target.filter(|target| process::is_alive(target));
+    let target = target.filter(process::is_alive);
     let Some(target) = target else {
         return PasteOutcome::CancelTargetExited;
     };
     if !process::restore_foreground(&target) {
-        return write(runtime, &representations);
+        if !process::is_alive(&target) {
+            return PasteOutcome::CancelTargetExited;
+        }
+        return PasteOutcome::CancelTargetChanged;
     }
     thread::sleep(Duration::from_millis(30));
     if !process::is_foreground(&target) {
         return PasteOutcome::CancelTargetChanged;
     }
+    if runtime.locked.load(Ordering::SeqCst) || !runtime.session_active.load(Ordering::SeqCst) {
+        return PasteOutcome::CancelStale;
+    }
     if clipboard::sequence() != Some(expected) {
         return PasteOutcome::CancelClipboardChanged;
     }
-    let outcome = write(runtime, &representations);
+    let (outcome, written_sequence) = write(runtime, &representations);
     if !matches!(outcome, PasteOutcome::Pasted | PasteOutcome::Copied) {
         return outcome;
     }
     if process::target_elevated(&target) && !process::own_elevated() {
-        return PasteOutcome::Copied;
+        return PasteOutcome::CopiedElevation;
     }
     thread::sleep(Duration::from_millis(20));
     if !process::is_foreground(&target) {
         return PasteOutcome::CancelTargetChanged;
+    }
+    if written_sequence.is_some_and(|seq| clipboard::sequence() != Some(seq)) {
+        return PasteOutcome::CancelClipboardChanged;
     }
     if process::send_paste() {
         PasteOutcome::Pasted
@@ -79,23 +92,23 @@ fn select(capture: Capture, text_only: bool) -> Vec<Representation> {
         capture
             .representations
             .into_iter()
-            .filter(|rep| rep.uti == UTI_UTF16_PLAIN_TEXT)
+            .filter(|rep| clipmini::is_plain_text_uti(&rep.uti))
             .collect()
     } else {
         capture.representations
     }
 }
 
-fn write(runtime: &Runtime, representations: &[Representation]) -> PasteOutcome {
+fn write(runtime: &Runtime, representations: &[Representation]) -> (PasteOutcome, Option<u32>) {
     runtime.begin_self_write();
     match clipboard::write(representations) {
         Ok(sequence) => {
             runtime.note_self_write(sequence);
-            PasteOutcome::Copied
+            (PasteOutcome::Copied, Some(sequence))
         }
         Err(_) => {
             runtime.cancel_self_write();
-            PasteOutcome::Failed
+            (PasteOutcome::Failed, None)
         }
     }
 }
@@ -114,5 +127,5 @@ pub fn write_text(runtime: &Runtime, text: &str) -> PasteOutcome {
             data: utf16,
         }],
     };
-    write(runtime, &capture.representations)
+    write(runtime, &capture.representations).0
 }

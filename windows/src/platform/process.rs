@@ -1,6 +1,5 @@
 //! Foreground target capture, focus restoration, elevation checks and key injection.
 
-use std::ffi::OsString;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,23 +26,22 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, SendInput, SetActiveWindow, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
-    VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
+    KEYEVENTF_KEYUP, SendInput, SetActiveWindow, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::Shell::ITaskbarList;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GA_ROOT, GUI_INMENUMODE, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
-    EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible, SW_HIDE, SW_SHOW,
-    SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SwitchToThisWindow, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    BringWindowToTop, EnumWindows, GA_ROOT, GUI_INMENUMODE, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE,
+    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST,
+    IDYES, IsWindow, IsWindowVisible, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    MessageBoxW, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SwitchToThisWindow, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows_reactor::ScreenPoint;
 
 use crate::config::TargetSnapshot;
@@ -99,19 +97,38 @@ pub fn process_path(pid: u32) -> Option<String> {
 }
 
 pub fn app_name(path: &Path) -> Option<String> {
+    let zh = crate::platform::time::preferred_chinese();
     let file = path.file_name()?.to_string_lossy().to_ascii_lowercase();
     let friendly = match file.as_str() {
         "excel.exe" => "Excel",
         "winword.exe" => "Word",
-        "et.exe" => "WPS 表格",
+        "et.exe" => {
+            if zh {
+                "WPS 表格"
+            } else {
+                "WPS Spreadsheets"
+            }
+        }
         "wps.exe" => "WPS",
-        "notepad.exe" => "记事本",
+        "notepad.exe" => {
+            if zh {
+                "记事本"
+            } else {
+                "Notepad"
+            }
+        }
         "chrome.exe" => "Google Chrome",
         "msedge.exe" => "Microsoft Edge",
         "firefox.exe" => "Firefox",
         "code.exe" => "Visual Studio Code",
         "windowsterminal.exe" | "wt.exe" => "Windows Terminal",
-        "explorer.exe" => "文件资源管理器",
+        "explorer.exe" => {
+            if zh {
+                "文件资源管理器"
+            } else {
+                "File Explorer"
+            }
+        }
         "1password.exe" => "1Password",
         "bitwarden.exe" => "Bitwarden",
         _ => return Some(path.file_stem()?.to_string_lossy().to_string()),
@@ -119,8 +136,17 @@ pub fn app_name(path: &Path) -> Option<String> {
     Some(friendly.to_string())
 }
 
-pub fn identity_for(pid: u32) -> Option<String> {
-    process_path(pid)
+pub fn confirm_dialog(title: &str, message: &str) -> bool {
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(message.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+        ) == IDYES
+    }
 }
 
 pub fn is_alive(target: &TargetSnapshot) -> bool {
@@ -185,10 +211,10 @@ pub fn hide_from_taskbar(hwnd: isize) {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 let class = windows::core::GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
-                if let Ok(taskbar) = CoCreateInstance::<_, ITaskbarList>(&class, None, CLSCTX_ALL) {
-                    if taskbar.HrInit().is_ok() {
-                        *slot = Some(taskbar);
-                    }
+                if let Ok(taskbar) = CoCreateInstance::<_, ITaskbarList>(&class, None, CLSCTX_ALL)
+                    && taskbar.HrInit().is_ok()
+                {
+                    *slot = Some(taskbar);
                 }
             }
         }
@@ -232,7 +258,7 @@ pub fn activate_window(hwnd: isize) -> bool {
             SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
         );
         let _ = BringWindowToTop(hwnd);
-        let _ = SwitchToThisWindow(hwnd, true);
+        SwitchToThisWindow(hwnd, true);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetActiveWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
@@ -247,13 +273,18 @@ pub fn activate_window(hwnd: isize) -> bool {
 pub fn make_toast_window(hwnd: isize) {
     make_tool_window(hwnd, true);
     let hwnd = root_hwnd(hwnd);
+    if hwnd == 0 {
+        return;
+    }
     unsafe {
         let hwnd = HWND(hwnd as *mut _);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SetWindowLongPtrW(
             hwnd,
             GWL_EXSTYLE,
-            ex | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize,
+            ex | WS_EX_NOACTIVATE.0 as isize
+                | WS_EX_TOOLWINDOW.0 as isize
+                | WS_EX_TRANSPARENT.0 as isize,
         );
         let _ = SetWindowPos(
             hwnd,
@@ -472,6 +503,9 @@ pub fn window_work_area(hwnd: isize) -> Option<([i32; 4], u32)> {
 
 pub fn make_tool_window(hwnd: isize, borderless: bool) {
     let hwnd = root_hwnd(hwnd);
+    if hwnd == 0 {
+        return;
+    }
     unsafe {
         let hwnd = HWND(hwnd as *mut _);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -726,16 +760,4 @@ pub fn send_paste() -> bool {
         };
         SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32
     }
-}
-
-pub fn sleep_before_paste() {
-    thread::sleep(Duration::from_millis(20));
-}
-
-pub fn wide_path(path: &Path) -> OsString {
-    path.as_os_str().to_os_string()
-}
-
-pub fn virtual_key(code: u16) -> VIRTUAL_KEY {
-    VIRTUAL_KEY(code)
 }

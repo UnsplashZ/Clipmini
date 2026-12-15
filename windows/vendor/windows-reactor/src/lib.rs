@@ -40,6 +40,3 @@ use reconcile::*;
 pub use reference::*;
 pub use window::*;
 pub use windows_time::{DateTime, TimeSpan};
-
-#[cfg(test)]
-mod tests;

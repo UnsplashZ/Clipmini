@@ -15,11 +15,31 @@ use crate::platform::image as imaging;
 use crate::runtime::Runtime;
 
 /// Longest edge handed to the recognizer; larger images keep their aspect ratio.
-const OCR_MAX_EDGE: u32 = 2048;
+const OCR_MAX_EDGE: u32 = clipmini::constants::OCR_INPUT_MAX_EDGE_PX;
 
-const IMAGE_UNREADABLE: &str = "This image could not be read for text.";
-const LANGUAGE_MISSING: &str = "No OCR language is installed on this PC.";
-const RECOGNITION_FAILED: &str = "Text recognition failed.";
+fn msg_image_unreadable() -> String {
+    if crate::platform::time::preferred_chinese() {
+        "无法读取图片，原图已保留".into()
+    } else {
+        "Couldn't read image; original kept.".into()
+    }
+}
+
+fn msg_language_missing() -> String {
+    if crate::platform::time::preferred_chinese() {
+        "此电脑未安装 OCR 语言包".into()
+    } else {
+        "No OCR language is installed on this PC.".into()
+    }
+}
+
+fn msg_recognition_failed() -> String {
+    if crate::platform::time::preferred_chinese() {
+        "文字识别失败，请重试".into()
+    } else {
+        "Text recognition failed.".into()
+    }
+}
 
 /// One queued recognition request. The caller keeps ownership of staleness and
 /// passes [`spawn`] a closure that reports whether the result is still wanted.
@@ -28,21 +48,6 @@ pub struct OcrJob {
     pub generation: u64,
     pub png: Vec<u8>,
     pub selection: Option<[u32; 4]>,
-}
-
-/// Recognizes text in `png`, cropping to `selection` first when given.
-///
-/// Must run on a thread with COM initialized (see [`spawn`]). Returns
-/// `Ok(None)` when the image contains no text and a user-safe message on
-/// failure; recognized text is never logged.
-pub fn recognize(
-    _runtime: &Arc<Runtime>,
-    _id: i64,
-    _generation: u64,
-    png: Vec<u8>,
-    selection: Option<[u32; 4]>,
-) -> Result<Option<String>, String> {
-    recognize_png(&png, selection)
 }
 
 /// Runs a recognition job on a dedicated MTA thread and reports the outcome
@@ -74,14 +79,14 @@ pub fn spawn(runtime: Arc<Runtime>, job: OcrJob, is_current: Arc<dyn Fn() -> boo
         let _ = runtime.ui.send(UiEvent::OcrReady {
             id,
             generation,
-            outcome: OcrOutcome::Failed(RECOGNITION_FAILED.into()),
+            outcome: OcrOutcome::Failed(msg_recognition_failed()),
         });
     }
 }
 
 fn run_job(png: Vec<u8>, selection: Option<[u32; 4]>) -> OcrOutcome {
     if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
-        return OcrOutcome::Failed(RECOGNITION_FAILED.into());
+        return OcrOutcome::Failed(msg_recognition_failed());
     }
     // Every WinRT value lives inside `recognize_png`, so it is released before
     // the apartment is uninitialized.
@@ -97,58 +102,56 @@ fn run_job(png: Vec<u8>, selection: Option<[u32; 4]>) -> OcrOutcome {
 fn recognize_png(png: &[u8], selection: Option<[u32; 4]>) -> Result<Option<String>, String> {
     let cropped;
     let source = if let Some([x, y, width, height]) = selection {
-        cropped = imaging::crop_png(png, x, y, width, height)
-            .ok_or_else(|| IMAGE_UNREADABLE.to_string())?;
+        cropped = imaging::crop_png(png, x, y, width, height).ok_or_else(msg_image_unreadable)?;
         cropped.as_slice()
     } else {
         png
     };
-    let rgba = imaging::thumbnail_for_ocr(source, OCR_MAX_EDGE)
-        .ok_or_else(|| IMAGE_UNREADABLE.to_string())?;
+    let rgba = imaging::thumbnail_for_ocr(source, OCR_MAX_EDGE).ok_or_else(msg_image_unreadable)?;
     let resized = imaging::encode_png(&image::DynamicImage::ImageRgba8(rgba))
-        .ok_or_else(|| IMAGE_UNREADABLE.to_string())?;
+        .ok_or_else(msg_image_unreadable)?;
 
-    let stream = InMemoryRandomAccessStream::new().map_err(|_| IMAGE_UNREADABLE.to_string())?;
+    let stream = InMemoryRandomAccessStream::new().map_err(|_| msg_image_unreadable())?;
     let output = stream
         .GetOutputStreamAt(0)
-        .map_err(|_| IMAGE_UNREADABLE.to_string())?;
-    let writer = DataWriter::CreateDataWriter(&output).map_err(|_| IMAGE_UNREADABLE.to_string())?;
+        .map_err(|_| msg_image_unreadable())?;
+    let writer = DataWriter::CreateDataWriter(&output).map_err(|_| msg_image_unreadable())?;
     writer
         .WriteBytes(&resized)
-        .map_err(|_| IMAGE_UNREADABLE.to_string())?;
+        .map_err(|_| msg_image_unreadable())?;
     writer
         .StoreAsync()
         .and_then(|operation| operation.join())
-        .map_err(|_| IMAGE_UNREADABLE.to_string())?;
+        .map_err(|_| msg_image_unreadable())?;
     drop(writer);
-    stream.Seek(0).map_err(|_| IMAGE_UNREADABLE.to_string())?;
+    stream.Seek(0).map_err(|_| msg_image_unreadable())?;
 
-    let stream: IRandomAccessStream = stream.cast().map_err(|_| IMAGE_UNREADABLE.to_string())?;
+    let stream: IRandomAccessStream = stream.cast().map_err(|_| msg_image_unreadable())?;
     let decoder = BitmapDecoder::CreateAsync(&stream)
         .and_then(|operation| operation.join())
-        .map_err(|_| IMAGE_UNREADABLE.to_string())?;
+        .map_err(|_| msg_image_unreadable())?;
     let bitmap = decoder
         .GetSoftwareBitmapAsync()
         .and_then(|operation| operation.join())
-        .map_err(|_| IMAGE_UNREADABLE.to_string())?;
+        .map_err(|_| msg_image_unreadable())?;
 
     let engine =
-        OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| LANGUAGE_MISSING.to_string())?;
+        OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| msg_language_missing())?;
     let result = engine
         .RecognizeAsync(&bitmap)
         .and_then(|operation| operation.join())
-        .map_err(|_| RECOGNITION_FAILED.to_string())?;
+        .map_err(|_| msg_recognition_failed())?;
 
-    let lines = result.Lines().map_err(|_| RECOGNITION_FAILED.to_string())?;
-    let count = lines.Size().map_err(|_| RECOGNITION_FAILED.to_string())?;
+    let lines = result.Lines().map_err(|_| msg_recognition_failed())?;
+    let count = lines.Size().map_err(|_| msg_recognition_failed())?;
     let mut texts = Vec::with_capacity(count as usize);
     for index in 0..count {
         let line = lines
             .GetAt(index)
-            .map_err(|_| RECOGNITION_FAILED.to_string())?;
+            .map_err(|_| msg_recognition_failed())?;
         texts.push(
             line.Text()
-                .map_err(|_| RECOGNITION_FAILED.to_string())?
+                .map_err(|_| msg_recognition_failed())?
                 .to_string_lossy(),
         );
     }

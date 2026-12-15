@@ -26,11 +26,13 @@ a Start Menu shortcut, registers an uninstall entry and launches the app.
 ## Use
 
 - `Win+Alt+V` opens history; `Win+Alt+Shift+V` pauses/resumes recording.
-- Type to search. `#今天`, `#昨天`, `#文本`, `#富文本`, `#图片`, `#表格`,
-  `@应用名` filter history.
-- `Enter` pastes the selected entry, `Shift+Enter` pastes plain text,
-  `Ctrl+1…0` picks an entry directly, `Ctrl+Space` opens Quick Look,
-  `Ctrl+F` toggles filters, `Ctrl+,` opens Settings, `Shift+Delete` deletes.
+- Type to search. `#今天`/`#today`, `#昨天`/`#yesterday`, `#文本`/`#text`,
+  `#富文本`/`#rich`, `#图片`/`#image`, `#表格`/`#table`, and `@app` filter
+  history.
+- `Enter` pastes the selected entry, `Shift+Enter` or `Ctrl+Shift+Enter` pastes
+  plain text, `Ctrl+1…0` picks an entry directly, `Ctrl+Space` or `Ctrl+Y`
+  opens Quick Look, `Ctrl+F` toggles filters, `Ctrl+,` opens Settings,
+  `Shift+Delete` deletes.
 - Checkboxes select several entries. “逐项粘贴” pastes the first entry, then
   each press of the history hotkey opens a native menu to paste/copy the
   current entry, copy the next, go back, skip or stop; “合并…” opens the
@@ -68,9 +70,8 @@ installed executable for the notification area.
   (`Windows.Media.Ocr`), merge window, settings, toast, single-instance
   handoff, and WinUI Runtime self-contained deployment.
 - Unit tests: `cargo test` covers the shared core plus Quick Look grid/text/image
-  mapping, updater download/redirect/helper logic, and sequential paste state
-  (1 ignored: WinRT JSON activation needs the packaged Windows App Runtime
-  context and faults in the bare test harness).
+  mapping, clipboard UTF-16/HTML parsing, updater release selection, checksum
+  and ZIP validation, and sequential paste state.
 
 ## Known limits
 
@@ -82,8 +83,11 @@ installed executable for the notification area.
 - Quick Look covers text/image/table previews, find, selection, zoom, transpose
   and image rectangle copy/OCR; there is no separate full-screen spreadsheet
   view.
-- The clipboard monitor polls the sequence number every 50 ms instead of
+- The clipboard monitor polls the sequence number every 250 ms instead of
   registering a clipboard-format listener.
+- Panel `Ctrl` shortcuts (`Ctrl+1…0`, `Ctrl+K`, `Ctrl+F`, `Ctrl+,`, `Ctrl+Y`,
+  `Ctrl+Space`) use a low-level keyboard hook that only intercepts keys while
+  the Clipmini history panel is the foreground window.
 - `windows-reactor` only exposes a font family on text controls, so native
   `TextBox`/`ComboBox`/`InfoBar` content keeps the system family; text labels,
   buttons, search results, previews, and the Settings font picker follow the

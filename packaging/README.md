@@ -57,7 +57,7 @@ packaging/build-app.sh --output-dir "$clipmini_out"
 `CLIPMINI_BUILD_NUMBER` 可为当次包覆盖 `CFBundleVersion`。源码修订取本地 Git 提交的
 12 位短哈希，工作区有改动时追加 `-dirty`。无法读取提交时省略修订显示。
 
-“关于 Clipmini”读取正在运行的应用包信息。使用 Developer ID 签名的 release 构建显示
+“设置 → 关于”读取正在运行的应用包信息。使用 Developer ID 签名的 release 构建显示
 “发行构建”，其余打包产物显示“开发构建”。实际签名与公证状态以系统和发布流程的校验结果为准。
 
 可用环境变量：
@@ -83,11 +83,10 @@ Bundle 固定使用 `com.clipmini.Clipmini`，包含 `Contents/MacOS/clipmini`�
 
 Apple Development 签名包用于本机开发，不作为面向普通用户的正式发行包。
 
-## 手动检查与升级
+## 检查更新与升级
 
-在“关于 Clipmini”点击“检查更新…”，阅读隐私提示并确认后，应用才会通过 HTTPS
-向 `api.github.com` 请求公开发行信息。正式版与预发布结果分开显示，离线或查询失败时提示无法确认。
-日常使用没有后台检查。应用只比较版本，用户自行下载并完整替换 `.app`。
+“设置 → 关于”支持默认每 24 小时自动检查新正式版（可在该页关闭），也可随时点击“立即检查”通过 HTTPS 向 `api.github.com` 请求公开发行信息，离线或查询失败时提示无法确认。
+发现新版后可在关于页主动触发应用内下载、SHA-256 与代码签名校验以及原子替换并重启；下载与安装均需用户手动确认，不在后台自动下载。
 请求及访问 IP 对 GitHub 可见，历史、搜索词和设备标识留在本机。详见 [隐私与权限](../docs/PRIVACY.md)。
 构建期间 Cargo 获取依赖、Developer ID 时间戳和 Apple 公证属于开发或发布流程。
 

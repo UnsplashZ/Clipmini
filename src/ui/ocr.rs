@@ -314,6 +314,18 @@ impl OcrWindow {
         window
     }
 
+    pub fn refresh_fonts(&self) {
+        self.title_label.setFont(Some(&font::bold(15.0)));
+        self.status_label.setFont(Some(&font::regular(11.0)));
+        let fields = self.editor.ivars();
+        fields.text.setFont(Some(&font::regular(13.0)));
+        let button_font = font::regular(NSFont::systemFontSize());
+        fields.copy.setFont(Some(&button_font));
+        fields.paste.setFont(Some(&button_font));
+        self.close_button.setFont(Some(&button_font));
+        self.layout();
+    }
+
     fn clear_text(&self) {
         let text = &self.editor.ivars().text;
         text.setString(ns_string!(""));

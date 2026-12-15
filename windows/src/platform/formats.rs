@@ -5,7 +5,10 @@ const START_FRAGMENT: &str = "<!--StartFragment-->";
 const END_FRAGMENT: &str = "<!--EndFragment-->";
 
 fn field(data: &[u8], name: &str) -> Option<usize> {
-    let text = std::str::from_utf8(data).ok()?;
+    // Only the ASCII header needs to be parsed; a clipboard GlobalAlloc block
+    // can carry trailing non-UTF-8 bytes past the HTML body.
+    let head_len = data.len().min(512);
+    let text = String::from_utf8_lossy(&data[..head_len]);
     let marker = format!("{name}:");
     let start = text.find(&marker)? + marker.len();
     let digits: String = text[start..]
@@ -57,7 +60,7 @@ pub fn build(fragment: &str) -> Vec<u8> {
     let mut header = String::new();
     let mut payload = Vec::new();
     let base = placeholder.len();
-    let start_html = 0usize;
+    let start_html = base;
     let end_html = base + body.len();
     let start_fragment = base + body.find(START_FRAGMENT).unwrap_or(0) + START_FRAGMENT.len();
     let end_fragment = start_fragment + fragment.len();
@@ -106,6 +109,9 @@ pub fn plain_text(data: &[u8]) -> String {
         } else if ch == '\n' || ch == '\t' || !ch.is_control() {
             text.push(ch);
         }
+    }
+    if !in_entity.is_empty() {
+        text.push_str(&in_entity);
     }
     while text.contains("\n\n") {
         text = text.replace("\n\n", "\n");

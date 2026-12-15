@@ -29,6 +29,7 @@ pub struct HoverInput {
     pub indicator_side: i8,
     pub hwnd: Rc<Cell<isize>>,
     pub strings: Strings,
+    pub visual_epoch: u64,
 }
 
 pub type WindowInput = HoverInput;
@@ -54,6 +55,7 @@ impl PartialEq for HoverInput {
             && self.indicator_side == other.indicator_side
             && Rc::ptr_eq(&self.hwnd, &other.hwnd)
             && self.strings == other.strings
+            && self.visual_epoch == other.visual_epoch
     }
 }
 
@@ -325,9 +327,4 @@ impl Component for HoverWindow {
         };
         Grid::new().children((card_border, indicator)).into()
     }
-}
-
-/// Logical width used for both hover placement and window creation.
-pub fn hover_width(scale: f64) -> f64 {
-    HOVER_WIDTH * scale
 }

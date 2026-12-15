@@ -52,18 +52,22 @@ impl ThumbnailCache {
         }
     }
 
+    #[cfg(test)]
     pub fn budget(&self) -> usize {
         self.budget
     }
 
+    #[cfg(test)]
     pub fn bytes(&self) -> usize {
         self.bytes
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -227,7 +231,7 @@ impl ThumbnailQueue {
     }
 
     fn execute(&self, job: ThumbnailJob, generation: u64) {
-        let token = job.token;
+        let _ = job.token;
 
         let cached = {
             let mut state = self
@@ -243,7 +247,6 @@ impl ThumbnailQueue {
             if self.still_wanted(job.id, generation) {
                 let _ = self.ui.send(UiEvent::ThumbnailReady {
                     id: job.id,
-                    token,
                     image: Some((*cached).clone()),
                 });
             }
@@ -258,16 +261,9 @@ impl ThumbnailQueue {
         if state.generation != generation || state.revoked.contains(&job.id) {
             return;
         }
-        let image = match decoded {
-            Some(thumbnail) => Some((*state.cache.insert(job.id, thumbnail)).clone()),
-            None => None,
-        };
+        let image = decoded.map(|thumbnail| (*state.cache.insert(job.id, thumbnail)).clone());
         drop(state);
-        let _ = self.ui.send(UiEvent::ThumbnailReady {
-            id: job.id,
-            token,
-            image,
-        });
+        let _ = self.ui.send(UiEvent::ThumbnailReady { id: job.id, image });
     }
 
     fn still_wanted(&self, id: i64, generation: u64) -> bool {

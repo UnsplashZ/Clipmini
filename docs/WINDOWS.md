@@ -516,15 +516,15 @@ CF_HTML：
 | 粘贴第 1–9 条 | `Ctrl+1`–`Ctrl+9` |
 | 粘贴第 10 条 | `Ctrl+0` |
 | 粘贴当前项 | `Enter` |
-| 纯文本粘贴 | `Ctrl+Shift+Enter` |
+| 纯文本粘贴 | `Shift+Enter` / `Ctrl+Shift+Enter` |
 | 上下选择 | `↑` / `↓`，`PageUp`/`PageDown`，`Home`/`End` |
-| 快速查看 | `Space`（搜索框有文字时 `Ctrl+Y`） |
+| 快速查看 | `Space`（悬停行或搜索框为空时）、`Ctrl+Space` / `Ctrl+Y` |
 | 操作菜单 | `Ctrl+K` / `Shift+F10` / 右键 |
 | 筛选 | `Ctrl+F` / `Tab` 确认 `@来源`、`#日期` |
 | 多选 | `Ctrl` 单击 / `Shift` 连选 |
 | 设置 | `Ctrl+,` |
 | 关闭 | `Esc` / `Alt+F4` |
-| 删除 | `Delete` |
+| 删除 | `Shift+Delete`（或右键菜单） |
 | 复制当前项 | `Ctrl+C` |
 | 预览内查找 | `Ctrl+F`，`F3` / `Shift+F3` |
 | 图片缩放 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
@@ -568,7 +568,7 @@ search_generation 每次查询递增；旧结果不得覆盖新结果
 - 历史只在本机；内容、摘要、图片、富文本加密；密钥 DPAPI 保护。
 - 不记录剪贴板正文、搜索词、OCR 文字到日志；release 不输出调试日志。
 - 排除应用、文件类型、隐私标记、锁屏/会话断开在读正文前生效；在途任务在提交前复查。
-- 不申请管理员权限，不安装键盘钩子，不读取其他应用窗口内容。
+- 不申请管理员权限，不读取其他应用窗口内容；仅在历史面板处于前台时通过低级键盘钩子响应面板内 `Ctrl` 快捷键，不拦截也不记录其他应用的输入。
 - 全局热键只注册两个组合；自动粘贴仅由用户选择记录触发。
 - 目标 UIPI 更高时只复制，不尝试绕过或提权。
 - 更新检查只访问 GitHub 公开 API；不发送历史、设备标识、Cookie；校验 SHA-256 与签名。
@@ -728,15 +728,18 @@ macOS 侧在提升 `table`/`transform` 后至少运行一次 `cargo check --all-
 
 ## 实现状态
 
-已落地：WinUI 3 历史面板（搜索命中高亮、悬停预览与指向标记、空格预览悬停行）、搜索与 `@来源/#日期/#类型` 筛选、文本/RTF/HTML/PNG/DIB/TIFF 采集与加密存储、图片缩略图、Quick Look（文本选区与查找高亮、表格网格/框选/转置/查找、图片选区复制与 OCR 裁剪、缩放）、Windows.Media.Ocr、合并/转换窗口、多选与交互式逐项粘贴（原生弹出菜单）、设置四页、托盘菜单、全局热键录制与回退、多实例唤醒、会话锁定暂停、开机启动、DPAPI 密钥、更新检查、应用内下载校验与替换安装、首次使用页和自包含按用户安装脚本。
+已落地：WinUI 3 历史面板（搜索命中高亮、悬停预览与指向标记、空格预览悬停行）、搜索与 `@来源/#日期/#类型` 筛选、文本/RTF/HTML/PNG/DIB/TIFF 采集与加密存储、图片缩略图、Quick Look（文本选区与查找高亮、表格网格/框选/转置/查找、图片选区复制与 OCR 裁剪、缩放）、Windows.Media.Ocr、合并/转换窗口、多选与交互式逐项粘贴（原生弹出菜单）、设置四页（含剪贴板记录开关与字体选择）、托盘菜单、全局热键录制/清除与冲突回退、多实例唤醒、会话锁定暂停、开机启动、DPAPI 密钥、更新检查、应用内下载校验与替换安装、首次使用页和自包含按用户安装脚本。
 
 与设计稿的差异：
 - 通用设置新增已安装字体家族选择，默认系统字体；Reactor 只暴露文本控件的字体家族，原生 `TextBox`/`ComboBox`/`InfoBar` 内容仍用系统字体，标签、按钮、列表、预览和字体选择器跟随设置。
 - 历史面板为工具窗口并移除任务栏按钮；exe 与通知区域图标由 `packaging/Clipmini.png` 生成，安装时复制到 exe 旁。
-- 剪贴板监视采用 50 ms 序列号轮询，未注册 `WM_CLIPBOARDUPDATE` 监听器。
-- 更新会下载 Windows ZIP、校验 `SHA256SUMS.txt`，再通过 `clipmini.exe --apply-update` 助手目录替换并重启；缺少校验清单或不可信下载地址时拒绝安装，尚未强制校验 Authenticode 签名。
-- 悬停预览已移植；Quick Look 覆盖文本/图片/表格网格与选区，但没有独立全屏表格视图。
+- 剪贴板监视采用 250 ms 序列号轮询（配合自写序列号抑制），未注册 `WM_CLIPBOARDUPDATE` 监听器。
+- 图片解码、DIB/TIFF 转换、缩略图生成与框选裁剪由 Rust `image` crate 完成，未使用 WIC；GitHub Releases JSON 由 `serde_json` 解析，未使用 WinRT `Windows.Data.Json`。
+- 面板内 `Ctrl+1…0`、`Ctrl+K`、`Ctrl+F`、`Ctrl+,`、`Ctrl+Y`、`Ctrl+Space` 快捷键由仅在历史面板为前台窗口时生效的 `WH_KEYBOARD_LL` 钩子处理（`platform/panel_keys.rs`），不拦截其他应用输入。
+- 设置文件 `%LOCALAPPDATA%\Clipmini\settings.json` 字段使用 `snake_case` 命名。
+- 安装与卸载通过 `windows/install.ps1` / `windows/uninstall.ps1` 实现（尚无 Inno Setup 安装包）；应用内更新下载 Windows ZIP、校验 `SHA256SUMS.txt`（拒绝重复条目与不可信下载地址），校验 ZIP 路径安全后通过复制的 `clipmini.exe --apply-update` 助手目录替换并重启（尚无独立 `clipmini-updater.exe`，尚未强制校验 Authenticode 签名）。
+- 悬停预览已移植；Quick Look 使用无边框 Acrylic 窗口，覆盖文本/图片/表格网格与选区，无独立全屏表格视图。
 - 搜索/缩略图线程、OCR、回贴、采集均通过 `mpsc` 事件回到 WinUI UI 线程；UI 线程不读剪贴板、不解码图片、不查库。
-- 面板/提示窗为无标题栏顶层窗口；设置、Quick Look、合并和 OCR 使用原生 WinUI 标题栏。
+- 面板、悬停预览、Quick Look 与提示窗为无标题栏窗口；设置、合并和 OCR 使用原生 WinUI 标题栏。
 
 构建、安装和验证命令见 [`windows/README.md`](../windows/README.md)。

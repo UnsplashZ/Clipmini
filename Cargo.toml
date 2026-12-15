@@ -4,7 +4,7 @@ version = "0.5.3"
 authors = ["UnsplashZ"]
 edition = "2021"
 license = "MIT"
-description = "Local encrypted clipboard history for macOS"
+description = "Local encrypted clipboard history for macOS and Windows"
 
 [lib]
 name = "clipmini"

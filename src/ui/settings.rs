@@ -46,6 +46,8 @@ struct Page {
     height: f64,
 }
 
+const BOLD_TAG: isize = 700;
+
 impl Page {
     const INSET: f64 = 24.0;
     const CONTROL: f64 = 224.0;
@@ -65,6 +67,7 @@ impl Page {
         for (text, row) in [(first, Self::FIRST), (second, second_row)] {
             let title = page.label(text, page.leading(row - 34.0, page.width, 20.0));
             title.setFont(Some(&font::bold(NSFont::systemFontSize())));
+            title.setTag(BOLD_TAG);
         }
         let divider = NSBox::initWithFrame(
             NSBox::alloc(tabs.mtm()),
@@ -131,15 +134,17 @@ impl Page {
 }
 
 /// Re-applies the family to text already on screen, keeping each point size
-/// and whether the control was bold.
+/// and whether the control was bold (tracked by `BOLD_TAG` so switching through
+/// a family without a bold face does not permanently strip section headings).
 fn refresh_fonts(view: &NSView, mtm: MainThreadMarker) {
     let manager = NSFontManager::sharedFontManager(mtm);
     for subview in view.subviews().iter() {
         if let Some(control) = subview.downcast_ref::<NSControl>() {
             if let Some(font) = control.font() {
-                let bold = manager
-                    .traitsOfFont(&font)
-                    .contains(NSFontTraitMask::BoldFontMask);
+                let bold = control.tag() == BOLD_TAG
+                    || manager
+                        .traitsOfFont(&font)
+                        .contains(NSFontTraitMask::BoldFontMask);
                 let size = font.pointSize();
                 let replacement = if bold {
                     font::bold(size)

@@ -14,7 +14,6 @@ pub enum PanelKey {
     Digit(u8, bool),
     Filters,
     QuickLook,
-    Copy,
     Settings,
     Actions,
 }
@@ -44,7 +43,7 @@ pub enum UiEvent {
         text: Option<String>,
     },
     StorageError(String),
-    Captured(i64),
+    Captured,
     CaptureProblem(CaptureProblem),
     CaptureSlow,
     CaptureFinished,
@@ -62,7 +61,6 @@ pub enum UiEvent {
     },
     ThumbnailReady {
         id: i64,
-        token: u64,
         image: Option<Thumbnail>,
     },
     PasteOutcome {
@@ -96,11 +94,11 @@ impl UiSender {
         Self(sender)
     }
 
-    pub fn send(&self, event: UiEvent) -> Result<(), std::sync::mpsc::SendError<UiEvent>> {
-        let result = self.0.send(event);
-        if result.is_ok() {
+    pub fn send(&self, event: UiEvent) -> bool {
+        let ok = self.0.send(event).is_ok();
+        if ok {
             crate::platform::ticker::wake();
         }
-        result
+        ok
     }
 }

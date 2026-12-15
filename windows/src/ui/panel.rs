@@ -15,24 +15,19 @@ pub enum PanelEvent {
     Select(usize),
     Paste(usize, bool),
     Copy(usize),
-    Close,
     Escape,
     Settings,
     Filters,
-    Actions(usize),
     Action(String),
     QuickLook(usize),
     QuickLookHover(usize),
     Delete(usize),
-    TogglePause,
     Toggle(usize),
     ToggleFilters,
     SetFilter(String),
     Sequence,
     Compose,
-    Tray,
-    HoverEnter(usize),
-    HoverLeave(usize),
+    ClearSelection,
     CloseHover,
     RowContext(usize),
     OpenActions,
@@ -53,6 +48,7 @@ pub struct PanelInput {
     pub scale: f64,
     pub focus_serial: u64,
     pub actions_serial: u64,
+    pub visual_epoch: u64,
     pub details: Option<String>,
     pub position: ScreenPoint,
     pub strings: Strings,
@@ -83,22 +79,11 @@ pub struct Panel {
 pub enum PanelMessage {
     Query(String),
     Select(Option<usize>),
-    Close,
-    Settings,
-    Filters,
-    TogglePause,
     Paste(usize, bool),
-    Copy(usize),
     QuickLook(usize),
-    Delete(usize),
-    Key(EscapeSentinel),
     Action(String),
-    HoverEnter(usize),
-    HoverLeave(usize),
     CloseHover,
     RowContext(usize),
-    Escape,
-    OpenActions,
     CloseDetails,
     Noop,
     Ready,
@@ -108,10 +93,8 @@ pub enum PanelMessage {
     SetFilter(String),
     Sequence,
     Compose,
+    ClearSelection,
 }
-
-#[derive(Clone, Copy)]
-pub struct EscapeSentinel;
 
 impl Component for Panel {
     type Input = PanelInput;
@@ -143,35 +126,18 @@ impl Component for Panel {
                     input.on_event.call(PanelEvent::Select(index));
                 }
             }
-            PanelMessage::Close => input.on_event.call(PanelEvent::Close),
-            PanelMessage::Escape => input.on_event.call(PanelEvent::Escape),
-            PanelMessage::Settings => input.on_event.call(PanelEvent::Settings),
-            PanelMessage::Filters => input.on_event.call(PanelEvent::Filters),
             PanelMessage::Action(key) => input.on_event.call(PanelEvent::Action(key)),
-            PanelMessage::HoverEnter(index) => input.on_event.call(PanelEvent::HoverEnter(index)),
-            PanelMessage::HoverLeave(index) => input.on_event.call(PanelEvent::HoverLeave(index)),
             PanelMessage::CloseHover => input.on_event.call(PanelEvent::CloseHover),
             PanelMessage::RowContext(index) => input.on_event.call(PanelEvent::RowContext(index)),
-            PanelMessage::OpenActions => input.on_event.call(PanelEvent::OpenActions),
             PanelMessage::CloseDetails => input.on_event.call(PanelEvent::CloseDetails),
-            PanelMessage::TogglePause => input.on_event.call(PanelEvent::TogglePause),
-            PanelMessage::Paste(index, plain) => {
-                let index = if index == usize::MAX {
-                    input.selected.unwrap_or(0)
-                } else {
-                    index
-                };
-                input.on_event.call(PanelEvent::Paste(index, plain))
-            }
-            PanelMessage::Copy(index) => input.on_event.call(PanelEvent::Copy(index)),
+            PanelMessage::Paste(index, plain) => input.on_event.call(PanelEvent::Paste(index, plain)),
             PanelMessage::QuickLook(index) => input.on_event.call(PanelEvent::QuickLook(index)),
-            PanelMessage::Delete(index) => input.on_event.call(PanelEvent::Delete(index)),
-            PanelMessage::Key(_) => input.on_event.call(PanelEvent::Close),
             PanelMessage::Toggle(index) => input.on_event.call(PanelEvent::Toggle(index)),
             PanelMessage::ToggleFilters => input.on_event.call(PanelEvent::ToggleFilters),
             PanelMessage::SetFilter(filter) => input.on_event.call(PanelEvent::SetFilter(filter)),
             PanelMessage::Sequence => input.on_event.call(PanelEvent::Sequence),
             PanelMessage::Compose => input.on_event.call(PanelEvent::Compose),
+            PanelMessage::ClearSelection => input.on_event.call(PanelEvent::ClearSelection),
             PanelMessage::Noop => {}
             PanelMessage::Ready => {
                 crate::platform::process::make_tool_window(self.hwnd.get(), true);
@@ -231,9 +197,9 @@ impl Component for Panel {
         let panel_hwnd = self.hwnd.get();
         let key_handler = {
             let on_event = on_event.clone();
-            let selected = selected;
             let query_empty = input.query.trim().is_empty();
             let quicklook_open = input.quicklook_open;
+            let multi_count = checked.len();
             RoutedCallback::new(move |event: KeyEventInfo| {
                 let ctrl = event.modifiers.contains(InputModifiers::CONTROL);
                 let shift = event.modifiers.contains(InputModifiers::SHIFT);
@@ -256,10 +222,20 @@ impl Component for Panel {
                     return true;
                 }
                 if event.key == VirtualKey::ENTER {
-                    if ctrl {
-                        on_event.call(PanelEvent::Sequence);
+                    if shift {
+                        if let Some(index) = selected {
+                            on_event.call(PanelEvent::Paste(index, true));
+                        }
+                    } else if ctrl {
+                        if multi_count >= 2 {
+                            on_event.call(PanelEvent::Sequence);
+                        } else if let Some(index) = selected {
+                            on_event.call(PanelEvent::Paste(index, false));
+                        }
+                    } else if multi_count >= 2 {
+                        on_event.call(PanelEvent::Compose);
                     } else if let Some(index) = selected {
-                        on_event.call(PanelEvent::Paste(index, shift));
+                        on_event.call(PanelEvent::Paste(index, false));
                     }
                     return true;
                 }
@@ -288,7 +264,9 @@ impl Component for Panel {
                         _ => None,
                     };
                     if let Some(index) = index {
-                        on_event.call(PanelEvent::Paste(index, shift));
+                        if multi_count == 0 {
+                            on_event.call(PanelEvent::Paste(index, shift));
+                        }
                         return true;
                     }
                     match event.key {
@@ -303,12 +281,6 @@ impl Component for Panel {
                         VirtualKey::Y => {
                             if let Some(index) = selected {
                                 on_event.call(PanelEvent::QuickLook(index));
-                            }
-                            return true;
-                        }
-                        VirtualKey::C => {
-                            if let Some(index) = selected {
-                                on_event.call(PanelEvent::Copy(index));
                             }
                             return true;
                         }
@@ -416,12 +388,48 @@ impl Component for Panel {
                 })
                 .children(vec![
                     filter_button(strings.t("全部", "All"), "", s, context).into(),
-                    filter_button(strings.t("#今天", "#Today"), "#今天", s, context).into(),
-                    filter_button(strings.t("#昨天", "#Yesterday"), "#昨天", s, context).into(),
-                    filter_button(strings.t("#图片", "#Image"), "#图片", s, context).into(),
-                    filter_button(strings.t("#表格", "#Table"), "#表格", s, context).into(),
-                    filter_button(strings.t("#富文本", "#Rich"), "#富文本", s, context).into(),
-                    filter_button(strings.t("#文本", "#Text"), "#文本", s, context).into(),
+                    filter_button(
+                        strings.t("#今天", "#Today"),
+                        strings.t("#今天", "#today"),
+                        s,
+                        context,
+                    )
+                    .into(),
+                    filter_button(
+                        strings.t("#昨天", "#Yesterday"),
+                        strings.t("#昨天", "#yesterday"),
+                        s,
+                        context,
+                    )
+                    .into(),
+                    filter_button(
+                        strings.t("#图片", "#Image"),
+                        strings.t("#图片", "#image"),
+                        s,
+                        context,
+                    )
+                    .into(),
+                    filter_button(
+                        strings.t("#表格", "#Table"),
+                        strings.t("#表格", "#table"),
+                        s,
+                        context,
+                    )
+                    .into(),
+                    filter_button(
+                        strings.t("#富文本", "#Rich"),
+                        strings.t("#富文本", "#rich"),
+                        s,
+                        context,
+                    )
+                    .into(),
+                    filter_button(
+                        strings.t("#文本", "#Text"),
+                        strings.t("#文本", "#text"),
+                        s,
+                        context,
+                    )
+                    .into(),
                 ])
                 .into()
         } else {
@@ -430,14 +438,16 @@ impl Component for Panel {
         let menu_click: Callback<Key> = context.callback(|key: Key| {
             PanelMessage::Action(key.as_str().unwrap_or_default().to_owned())
         });
+        let multi_active = !checked.is_empty();
         let items: Vec<DataItem> = rows
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                DataItem::new(index.to_string(), summary_text(row)).content(row_view(
+                DataItem::new(index.to_string(), summary_text(row, strings)).content(row_view(
                     row,
                     index,
                     checked.contains(&row.summary.id),
+                    multi_active,
                     s,
                     strings,
                     menu_click.clone(),
@@ -500,8 +510,7 @@ impl Component for Panel {
             .content(panel_label(strings.actions(), 13.0 * s))
             .element_ref(&self.actions_ref)
             .on_click(context.message(PanelMessage::CloseHover))
-            .menu(actions_menu)
-            .into();
+            .menu(actions_menu);
         let preview_button: View = Button::new()
             .style(ButtonStyle::Subtle)
             .min_height(0.0)
@@ -519,6 +528,7 @@ impl Component for Panel {
             }))
             .into();
         let footer_actions: View = if checked_count > 0 {
+            let can_batch = checked_count >= 2;
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(8.0 * s)
@@ -534,12 +544,10 @@ impl Component for Panel {
                             bottom: 0.0,
                         })
                         .content(panel_label(
-                            format!(
-                                "{} ({checked_count})",
-                                strings.t("逐项粘贴", "Sequential Paste")
-                            ),
+                            format!("{} ({checked_count})", strings.paste_sequence()),
                             14.0 * s,
                         ))
+                        .is_enabled(can_batch)
                         .on_click(context.message(PanelMessage::Sequence))
                         .into(),
                     Button::new()
@@ -552,7 +560,21 @@ impl Component for Panel {
                             bottom: 0.0,
                         })
                         .content(panel_label(strings.merge_selected(), 14.0 * s))
+                        .is_enabled(can_batch)
                         .on_click(context.message(PanelMessage::Compose))
+                        .into(),
+                    Button::new()
+                        .style(ButtonStyle::Subtle)
+                        .min_height(0.0)
+                        .height(32.0 * s)
+                        .padding(Thickness {
+                            left: 10.0 * s,
+                            top: 0.0,
+                            right: 10.0 * s,
+                            bottom: 0.0,
+                        })
+                        .content(panel_label(strings.cancel(), 13.0 * s))
+                        .on_click(context.message(PanelMessage::ClearSelection))
                         .into(),
                     actions_button,
                 ])
@@ -674,8 +696,7 @@ impl Component for Panel {
                             .font_family("Consolas")
                             .font_size(13.0 * s)
                             .is_text_selection_enabled(true)
-                            .text_wrapping(TextWrapping::Wrap)
-                            .ui_font(),
+                            .text_wrapping(TextWrapping::Wrap),
                     ),
             )
             .close_button_text(strings.close())
@@ -690,12 +711,11 @@ impl Component for Panel {
             .content(content)
             .on_preview_key_down(key_handler)
             .content_dialog(details_dialog)
-            .into()
     }
 }
 
-fn summary_text(row: &RowModel) -> String {
-    row_title(row, crate::ui::strings::Strings::new(false)).0
+fn summary_text(row: &RowModel, strings: Strings) -> String {
+    row_title(row, strings).0
 }
 
 /// Returns the single-line row title and the byte range of the first search
@@ -705,7 +725,11 @@ fn row_title(
     row: &RowModel,
     strings: Strings,
 ) -> (String, Option<std::ops::Range<usize>>) {
-    if let Some(hit) = row.hit.as_ref().filter(|hit| !hit.snippet.is_empty()) {
+    if let Some(hit) = row
+        .hit
+        .as_ref()
+        .filter(|hit| !hit.source && !hit.snippet.is_empty())
+    {
         let text = hit.snippet.replace(['\r', '\n', '\t'], " ");
         let range = (hit.range.start < hit.range.end
             && hit.range.end <= text.len()
@@ -743,33 +767,63 @@ fn row_title_view(
             font * 1.08
         }
     };
-    let mut cut = text.len();
+    // If the highlighted match starts past the visible budget, trim leading
+    // context with an ellipsis so the match itself remains visible.
+    let mut lead_start = 0usize;
+    if let Some(range) = highlight.as_ref()
+        && range.start < range.end
+        && range.end <= text.len()
+        && text.is_char_boundary(range.start)
+    {
+        let width_to_end: f64 = text[..range.end].chars().map(measure).sum();
+        if width_to_end > budget {
+            let lead_budget = (budget * 0.35).max(font * 2.0);
+            let mut acc = 0.0;
+            for (offset, ch) in text[..range.start].char_indices().rev() {
+                acc += measure(ch);
+                if acc > lead_budget {
+                    break;
+                }
+                lead_start = offset;
+            }
+        }
+    }
+    let slice = &text[lead_start..];
+    let prefix = if lead_start > 0 { "…" } else { "" };
+    let available = (budget - if lead_start > 0 { font * 0.85 } else { 0.0 }).max(40.0);
+    let mut cut = slice.len();
     let mut used = 0.0;
     let mut truncated = false;
-    for (offset, ch) in text.char_indices() {
+    for (offset, ch) in slice.char_indices() {
         let width = measure(ch);
-        if used + width > budget {
+        if used + width > available {
             cut = offset;
             truncated = true;
             break;
         }
         used += width;
     }
-    let (display, highlight) = if truncated {
-        let mut display = String::with_capacity(cut + 3);
-        display.push_str(&text[..cut]);
-        display.push('…');
-        let clamp = |offset: usize| {
-            let offset = offset.min(cut);
-            if display.is_char_boundary(offset) {
-                offset
-            } else {
-                cut
-            }
-        };
+    let (display, highlight) = if lead_start > 0 || truncated {
+        let mut display = String::with_capacity(prefix.len() + cut + 3);
+        display.push_str(prefix);
+        display.push_str(&slice[..cut]);
+        if truncated {
+            display.push('…');
+        }
+        let shift = prefix.len();
         let range = highlight.and_then(|range| {
-            let start = clamp(range.start);
-            let end = clamp(range.end);
+            let start = range.start.saturating_sub(lead_start).min(cut);
+            let end = range.end.saturating_sub(lead_start).min(cut);
+            let start = if slice.is_char_boundary(start) {
+                start + shift
+            } else {
+                cut + shift
+            };
+            let end = if slice.is_char_boundary(end) {
+                end + shift
+            } else {
+                cut + shift
+            };
             (start < end).then_some(start..end)
         });
         (display, range)
@@ -910,6 +964,7 @@ fn row_view(
     row: &RowModel,
     index: usize,
     checked: bool,
+    multi_active: bool,
     s: f64,
     strings: Strings,
     menu_click: Callback<Key>,
@@ -940,14 +995,25 @@ fn row_view(
     };
     let (title, highlight) = row_title(row, strings);
     let title_view = row_title_view(&title, highlight, s);
+    let size_suffix = row
+        .thumbnail
+        .as_ref()
+        .map(|thumb| format!(" · {} × {}", thumb.width, thumb.height))
+        .unwrap_or_default();
     let meta = format!(
-        "{} · {} · {}",
+        "{} · {} · {}{}",
         row.source_label,
         row.time_label,
-        strings.mode_label(row.summary.mode, row.summary.kind)
+        strings.mode_label(row.summary.mode, row.summary.kind),
+        size_suffix,
     );
+    let shortcut_label = if multi_active {
+        String::new()
+    } else {
+        strings.shortcut_number(index).unwrap_or_default()
+    };
     let shortcut = TextBlock::new()
-        .text(strings.shortcut_number(index))
+        .text(shortcut_label)
         .font_size(12.0 * s)
         .foreground(ThemeBrush::PrimaryText)
         .opacity(0.65)
@@ -1047,7 +1113,6 @@ fn row_view(
         }))
         .on_double_tapped(context.callback(move |_| PanelMessage::Paste(index, false)))
         .menu(row_menu)
-        .into()
 }
 
 fn filter_button(

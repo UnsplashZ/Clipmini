@@ -10,7 +10,6 @@ use clipmini::{EntryKind, EntrySummary, SaveMode};
 
 use crate::platform::process::app_name;
 use crate::platform::time::start_of_day;
-use crate::ui::strings::Strings;
 
 /// Entry kinds exposed as filters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,15 +29,6 @@ impl Kind {
             EntryKind::Text => Self::Text,
         }
     }
-
-    pub fn label(self, strings: Strings) -> &'static str {
-        match self {
-            Self::Text => strings.t("文本", "Text"),
-            Self::Rich => strings.t("富文本", "Rich Text"),
-            Self::Image => strings.t("图片", "Images"),
-            Self::Table => strings.t("表格", "Tables"),
-        }
-    }
 }
 
 /// Calendar filters resolved against the local day.
@@ -49,13 +39,6 @@ pub enum Day {
 }
 
 impl Day {
-    pub fn label(self, strings: Strings) -> &'static str {
-        match self {
-            Self::Today => strings.t("今天", "Today"),
-            Self::Yesterday => strings.t("昨天", "Yesterday"),
-        }
-    }
-
     fn range(self, now_ms: i64) -> std::ops::Range<i64> {
         let today = start_of_day(now_ms);
         match self {
@@ -70,6 +53,7 @@ impl Day {
 pub enum Filter {
     Kind(Kind),
     Day(Day),
+    #[cfg(test)]
     Source(String),
 }
 
@@ -133,6 +117,7 @@ impl Filters {
                 match named_filter(name) {
                     Some(Filter::Kind(kind)) => filters.kind = Some(kind),
                     Some(Filter::Day(day)) => filters.day = Some(day),
+                    #[cfg(test)]
                     Some(Filter::Source(source)) => filters.source = Some(source),
                     None => text.push(token),
                 }
@@ -149,10 +134,12 @@ impl Filters {
         (text.join(" "), filters)
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.kind.is_none() && self.day.is_none() && self.source.is_none()
     }
 
+    #[cfg(test)]
     pub fn contains(&self, filter: &Filter) -> bool {
         match filter {
             Filter::Kind(kind) => self.kind == Some(*kind),
@@ -357,8 +344,10 @@ mod tests {
         let midnight = start_of_day(now);
         // A local day may be 23 or 25 hours long around DST changes.
         assert!(start_of_day(midnight - 1) < midnight);
-        let mut filters = Filters::default();
-        filters.day = Some(Day::Today);
+        let mut filters = Filters {
+            day: Some(Day::Today),
+            ..Default::default()
+        };
         assert!(filters.matches(
             &entry(midnight, EntryKind::Text, SaveMode::Standard, None),
             now
@@ -380,8 +369,10 @@ mod tests {
 
     #[test]
     fn toggled_filters_report_membership() {
-        let mut filters = Filters::default();
-        filters.kind = Some(Kind::Text);
+        let mut filters = Filters {
+            kind: Some(Kind::Text),
+            ..Default::default()
+        };
         assert!(filters.contains(&Filter::Kind(Kind::Text)));
         assert!(!filters.contains(&Filter::Kind(Kind::Rich)));
         filters.source = Some("chrome".into());

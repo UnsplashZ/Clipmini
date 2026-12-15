@@ -22,6 +22,7 @@ pub struct OcrInput {
     pub on_copy: Callback<String>,
     pub on_paste: Callback<String>,
     pub on_close: Callback<()>,
+    pub visual_epoch: u64,
 }
 
 pub type WindowInput = OcrInput;
@@ -38,24 +39,54 @@ impl PartialEq for OcrInput {
             && self.on_copy == other.on_copy
             && self.on_paste == other.on_paste
             && self.on_close == other.on_close
+            && self.visual_epoch == other.visual_epoch
     }
 }
 
-pub struct OcrWindow;
+pub struct OcrWindow {
+    edited: String,
+    source: Rc<str>,
+}
+
+#[derive(Clone)]
+pub enum OcrMessage {
+    Edit(Rc<str>),
+    Copy,
+    Paste,
+    Close,
+}
 
 impl Component for OcrWindow {
     type Input = WindowInput;
-    type Message = ();
+    type Message = OcrMessage;
 
     fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
         let hwnd = Rc::clone(&input.hwnd);
         let _ = context.run_window(move |handle| {
             hwnd.set(handle.as_raw() as isize);
         });
-        Self
+        Self {
+            edited: input.text.to_string(),
+            source: Rc::clone(&input.text),
+        }
     }
 
-    fn update(&mut self, _: (), _: &ComponentContext<Self>) {}
+    fn input_changed(&mut self, input: &Self::Input, _: &ComponentContext<Self>) {
+        if !Rc::ptr_eq(&self.source, &input.text) {
+            self.source = Rc::clone(&input.text);
+            self.edited = input.text.to_string();
+        }
+    }
+
+    fn update(&mut self, message: OcrMessage, context: &ComponentContext<Self>) {
+        let input = context.input();
+        match message {
+            OcrMessage::Edit(text) => self.edited = text.to_string(),
+            OcrMessage::Copy => input.on_copy.call(self.edited.clone()),
+            OcrMessage::Paste => input.on_paste.call(self.edited.clone()),
+            OcrMessage::Close => input.on_close.call(()),
+        }
+    }
 
     fn view(&self, input: &Self::Input, context: &mut ViewContext<Self>) -> View {
         let strings = input.strings;
@@ -93,23 +124,19 @@ impl Component for OcrWindow {
             .is_open(input.error.is_some())
             .is_closable(false);
 
-        let has_text = !input.text.is_empty();
-        let copy_text = input.text.clone();
-        let on_copy = input.on_copy.clone();
+        let has_text = !self.edited.is_empty();
         let copy = Button::new()
-            .content(font::label(strings.t("复制", "Copy")))
+            .content(font::label(strings.copy()))
+            .is_enabled(has_text)
+            .on_click(context.message(OcrMessage::Copy));
+        let paste = Button::new()
+            .content(font::label(strings.paste()))
             .style(ButtonStyle::Accent)
             .is_enabled(has_text)
-            .on_click(move || on_copy.call(copy_text.to_string()));
-        let paste_text = input.text.clone();
-        let on_paste = input.on_paste.clone();
-        let paste = Button::new()
-            .content(font::label(strings.t("粘贴", "Paste")))
-            .is_enabled(has_text)
-            .on_click(move || on_paste.call(paste_text.to_string()));
+            .on_click(context.message(OcrMessage::Paste));
         let close = Button::new()
-            .content(font::label(strings.t("关闭", "Close")))
-            .on_click(input.on_close.clone());
+            .content(font::label(strings.close()))
+            .on_click(context.message(OcrMessage::Close));
         let buttons = StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(8.0)
@@ -117,10 +144,21 @@ impl Component for OcrWindow {
             .children((copy, paste, close));
 
         let text = TextBox::new()
-            .text(input.text.as_ref())
-            .is_read_only(true)
+            .text(&self.edited)
+            .is_read_only(input.busy)
             .accepts_return(true)
-            .text_wrapping(TextWrapping::Wrap);
+            .text_wrapping(TextWrapping::Wrap)
+            .on_text_changed(context.callback(OcrMessage::Edit));
+
+        let on_close = input.on_close.clone();
+        let key_handler = RoutedCallback::new(move |event: KeyEventInfo| {
+            if event.key == VirtualKey::ESCAPE {
+                on_close.call(());
+                true
+            } else {
+                false
+            }
+        });
 
         let content = Grid::new()
             .rows([
@@ -136,6 +174,10 @@ impl Component for OcrWindow {
                 text.grid_row(2),
                 buttons.grid_row(3),
             ));
-        content.margin(20.0).into()
+        Border::new()
+            .background(Color::transparent())
+            .padding(20.0)
+            .content(content)
+            .on_preview_key_down(key_handler)
     }
 }

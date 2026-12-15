@@ -53,15 +53,15 @@ pub fn encode_png(image: &DynamicImage) -> Option<Vec<u8>> {
     Some(output.into_inner())
 }
 
-pub fn decode_rgba(data: &[u8]) -> Option<RgbaImage> {
-    let image = image::load_from_memory(data).ok()?;
-    if u64::from(image.width()) * u64::from(image.height()) > MAX_IMAGE_PIXELS {
-        return None;
-    }
-    Some(image.to_rgba8())
+pub fn within_pixel_limit(data: &[u8]) -> bool {
+    dimensions(data)
+        .is_some_and(|(width, height)| u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS)
 }
 
 pub fn crop_png(data: &[u8], x: u32, y: u32, width: u32, height: u32) -> Option<Vec<u8>> {
+    if !within_pixel_limit(data) {
+        return None;
+    }
     let image = image::load_from_memory(data).ok()?.to_rgba8();
     let width = width.min(image.width().saturating_sub(x));
     let height = height.min(image.height().saturating_sub(y));
@@ -72,29 +72,32 @@ pub fn crop_png(data: &[u8], x: u32, y: u32, width: u32, height: u32) -> Option<
     encode_png(&DynamicImage::ImageRgba8(cropped))
 }
 
+pub fn tiff_to_png(data: &[u8]) -> Option<Vec<u8>> {
+    let reader = image::ImageReader::with_format(Cursor::new(data), ImageFormat::Tiff);
+    let (width, height) = reader.into_dimensions().ok()?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    let image = image::load_from_memory_with_format(data, ImageFormat::Tiff).ok()?;
+    encode_png(&image)
+}
+
 pub fn dib_to_png(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 40 {
         return None;
     }
     let header_size = u32::from_le_bytes(data[0..4].try_into().ok()?) as usize;
-    if header_size < 12 || data.len() < header_size {
+    if header_size < 40 || data.len() < header_size {
         return None;
     }
-    let bit_count = if header_size >= 40 {
-        u16::from_le_bytes(data[14..16].try_into().ok()?)
-    } else {
-        u16::from_le_bytes(data[10..12].try_into().ok()?)
-    } as u32;
-    let compression = if header_size >= 40 {
-        u32::from_le_bytes(data[16..20].try_into().ok()?)
-    } else {
-        0
-    };
-    let colors = if header_size >= 40 {
-        u32::from_le_bytes(data[32..36].try_into().ok()?)
-    } else {
-        0
-    };
+    let width = i32::from_le_bytes(data[4..8].try_into().ok()?).unsigned_abs();
+    let height = i32::from_le_bytes(data[8..12].try_into().ok()?).unsigned_abs();
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+        return None;
+    }
+    let bit_count = u16::from_le_bytes(data[14..16].try_into().ok()?) as u32;
+    let compression = u32::from_le_bytes(data[16..20].try_into().ok()?);
+    let colors = u32::from_le_bytes(data[32..36].try_into().ok()?);
     let palette_entries = if bit_count <= 8 {
         if colors == 0 {
             1u32 << bit_count
@@ -131,12 +134,13 @@ pub fn dib_to_png(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn png_to_dib(data: &[u8]) -> Option<Vec<u8>> {
-    let image = image::load_from_memory(data).ok()?.to_rgba8();
-    let width = image.width();
-    let height = image.height();
+    let (width, height) = dimensions(data)?;
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
         return None;
     }
+    let image = image::load_from_memory(data).ok()?.to_rgba8();
+    let width = image.width();
+    let height = image.height();
     let pixel_bytes = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)?;

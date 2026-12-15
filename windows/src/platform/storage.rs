@@ -9,8 +9,9 @@ use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
-use windows::Win32::System::Com::CoInitializeEx;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
 use windows::core::PCWSTR;
 
@@ -21,11 +22,18 @@ const KEY_LEN: usize = 32;
 
 pub fn data_dir() -> Option<PathBuf> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let raw = SHGetKnownFolderPath(&FOLDERID_LocalAppData, Default::default(), None).ok()?;
-        let path = raw.to_string().ok()?;
-        CoTaskMemFree(Some(raw.0 as _));
-        Some(PathBuf::from(path).join("Clipmini"))
+        let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let result = (|| {
+            let raw =
+                SHGetKnownFolderPath(&FOLDERID_LocalAppData, Default::default(), None).ok()?;
+            let path = raw.to_string().ok();
+            CoTaskMemFree(Some(raw.0 as _));
+            Some(PathBuf::from(path?).join("Clipmini"))
+        })();
+        if com_init {
+            CoUninitialize();
+        }
+        result
     }
 }
 
@@ -37,14 +45,6 @@ pub fn ensure_data_dir() -> Option<PathBuf> {
 
 pub fn settings_path() -> Option<PathBuf> {
     Some(data_dir()?.join(SETTINGS_FILE))
-}
-
-pub fn history_path() -> Option<PathBuf> {
-    Some(data_dir()?.join(HISTORY_DB_FILE))
-}
-
-pub fn key_path() -> Option<PathBuf> {
-    Some(data_dir()?.join("history.key"))
 }
 
 pub fn load_settings() -> Settings {
@@ -112,13 +112,19 @@ pub fn load_or_create_history() -> Result<History, String> {
     let dir = ensure_data_dir()
         .ok_or_else(|| "Cannot create the Clipmini data directory.".to_string())?;
     let path = dir.join(HISTORY_DB_FILE);
-    let key = load_or_create_key(&dir.join("history.key"))?;
+    let key = load_or_create_key(&dir.join("history.key"), path.exists())?;
     History::open(&path, key).map_err(|error| error.to_string())
 }
 
-fn load_or_create_key(path: &Path) -> Result<[u8; KEY_LEN], String> {
+fn load_or_create_key(path: &Path, db_exists: bool) -> Result<[u8; KEY_LEN], String> {
     if path.exists() {
         return read_key(path);
+    }
+    if db_exists {
+        return Err(
+            "The Clipmini history key file is missing; keeping the existing history database."
+                .into(),
+        );
     }
     let mut key = [0u8; KEY_LEN];
     getrandom::fill(&mut key).map_err(|error| error.to_string())?;
@@ -127,8 +133,18 @@ fn load_or_create_key(path: &Path) -> Result<[u8; KEY_LEN], String> {
     file.extend_from_slice(KEY_MAGIC);
     file.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
     file.extend_from_slice(&sealed);
-    fs::write(path, file).map_err(|error| error.to_string())?;
-    restrict_key_file(path);
+    let temp = path.with_extension("key.tmp");
+    fs::write(&temp, file).map_err(|error| error.to_string())?;
+    let existing = wide(temp.as_os_str());
+    let replacement = wide(path.as_os_str());
+    unsafe {
+        MoveFileExW(
+            PCWSTR(existing.as_ptr()),
+            PCWSTR(replacement.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+        .map_err(|error| error.to_string())?;
+    }
     Ok(key)
 }
 
@@ -191,11 +207,6 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
         let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
         Ok(bytes)
     }
-}
-
-fn restrict_key_file(_path: &Path) {
-    // The key lives below the current user's LocalAppData, whose inherited ACL is
-    // already user-scoped. A dedicated DACL is added with the packaging pass.
 }
 
 pub fn open_data_dir() {

@@ -90,8 +90,10 @@ fn load_installed_families() -> Vec<String> {
         if dc.is_invalid() {
             return Vec::new();
         }
-        let mut query = LOGFONTW::default();
-        query.lfCharSet = DEFAULT_CHARSET;
+        let query = LOGFONTW {
+            lfCharSet: DEFAULT_CHARSET,
+            ..Default::default()
+        };
         let sink = LPARAM((&mut faces as *mut Vec<(String, u32)>) as isize);
         EnumFontFamiliesExW(dc, &query, Some(collect_face), sink, 0);
         ReleaseDC(None, dc);

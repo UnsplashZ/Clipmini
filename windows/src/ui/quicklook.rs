@@ -58,6 +58,7 @@ pub struct QuickLookInput {
     /// Crops the original image to `[x, y, w, h]` pixels and copies the PNG.
     pub on_copy_image_selection: Callback<[u32; 4]>,
     pub on_navigate: Callback<i32>,
+    pub visual_epoch: u64,
 }
 
 pub type WindowInput = QuickLookInput;
@@ -77,6 +78,7 @@ impl PartialEq for QuickLookInput {
             && self.on_paste_text == other.on_paste_text
             && self.on_copy_image_selection == other.on_copy_image_selection
             && self.on_navigate == other.on_navigate
+            && self.visual_epoch == other.visual_epoch
     }
 }
 
@@ -172,14 +174,12 @@ pub struct QuickLookWindow {
     image: Option<EncodedImage>,
     image_size: Option<(u32, u32)>,
     table: Option<Table>,
-    text_lines: usize,
     zoom: f64,
     find_open: bool,
     find_query: String,
     find_matches: Vec<(usize, usize)>,
     find_count: usize,
     find_index: usize,
-    find_offset: usize,
     find_line: usize,
     find_revision: u64,
     find_serial: u64,
@@ -262,14 +262,12 @@ impl Component for QuickLookWindow {
             image: None,
             image_size: None,
             table: None,
-            text_lines: 1,
             zoom: 1.0,
             find_open: false,
             find_query: String::new(),
             find_matches: Vec::new(),
             find_count: 0,
             find_index: 0,
-            find_offset: 0,
             find_line: 0,
             find_revision: 0,
             find_serial: 0,
@@ -307,8 +305,7 @@ impl Component for QuickLookWindow {
         // The first render carries the summary; the worker delivers the full
         // payload later under the same id and kind.
         match &*input.preview {
-            Preview::Text(text) => {
-                self.text_lines = line_spans(text).len();
+            Preview::Text(_) => {
                 self.clear_text_selection();
                 let query = self.find_query.clone();
                 if self.find_open && !query.is_empty() {
@@ -365,7 +362,7 @@ impl Component for QuickLookWindow {
                 }
             }
             QuickLookMessage::CloseFind => {
-                self.find_open = false;
+                self.clear_find();
                 self.find_serial = self.find_serial.wrapping_add(1);
                 let _ = self.root_ref.request_focus();
             }
@@ -376,23 +373,36 @@ impl Component for QuickLookWindow {
             QuickLookMessage::Previous => self.step_find(input, false),
             QuickLookMessage::Escape => {
                 if self.find_open {
-                    self.find_open = false;
+                    self.clear_find();
                     self.find_serial = self.find_serial.wrapping_add(1);
                     let _ = self.root_ref.request_focus();
+                } else if self.selection.is_some()
+                    || self.grid_selection.is_some()
+                    || self.image_selection.is_some()
+                {
+                    self.clear_text_selection();
+                    self.clear_grid_selection();
+                    self.clear_image_state();
                 } else {
                     input.on_close.call(());
                 }
             }
             QuickLookMessage::ZoomIn => {
-                self.clear_image_state();
+                self.image_drag_anchor = None;
+                self.image_drag_rect = None;
+                self.image_dragging = false;
                 self.zoom = (self.zoom * ZOOM_STEP).min(ZOOM_MAX);
             }
             QuickLookMessage::ZoomOut => {
-                self.clear_image_state();
+                self.image_drag_anchor = None;
+                self.image_drag_rect = None;
+                self.image_dragging = false;
                 self.zoom = (self.zoom / ZOOM_STEP).max(ZOOM_MIN);
             }
             QuickLookMessage::ResetZoom => {
-                self.clear_image_state();
+                self.image_drag_anchor = None;
+                self.image_drag_rect = None;
+                self.image_dragging = false;
                 self.zoom = 1.0;
             }
             QuickLookMessage::ToggleTranspose => {
@@ -976,12 +986,9 @@ impl QuickLookWindow {
         self.image = None;
         self.image_size = None;
         self.table = None;
-        self.text_lines = 1;
         self.scroll_serial = self.scroll_serial.wrapping_add(1);
         match &*input.preview {
-            Preview::Text(text) => {
-                self.text_lines = line_spans(text).len();
-            }
+            Preview::Text(_) => {}
             Preview::Image(data) => {
                 self.image = Some(EncodedImage::new(data.clone()));
                 self.image_size = crate::platform::image::dimensions(data);
@@ -1021,7 +1028,6 @@ impl QuickLookWindow {
         self.find_matches.clear();
         self.find_count = 0;
         self.find_index = 0;
-        self.find_offset = 0;
         self.find_line = 0;
         self.grid_find_count = 0;
         self.grid_find_index = 0;
@@ -1054,7 +1060,6 @@ impl QuickLookWindow {
     }
 
     fn assign_text_matches(&mut self, matches: Vec<(usize, usize)>, line: usize) {
-        self.find_offset = matches.first().map_or(0, |&(offset, _)| offset);
         self.find_count = matches.len();
         self.find_index = 0;
         self.find_line = if matches.is_empty() { 0 } else { line };
@@ -1067,7 +1072,6 @@ impl QuickLookWindow {
         self.find_matches.clear();
         self.find_count = 0;
         self.find_index = 0;
-        self.find_offset = 0;
         self.find_line = 0;
         self.grid_find_count = 0;
         self.grid_find_index = 0;
@@ -1173,7 +1177,6 @@ impl QuickLookWindow {
                     _ => 0,
                 };
                 self.find_index = index;
-                self.find_offset = offset;
                 self.find_line = line;
                 self.find_revision = self.find_revision.wrapping_add(1);
             }
@@ -1531,12 +1534,11 @@ impl QuickLookWindow {
     fn text_surface_view(&self, source: &str, context: &mut ViewContext<Self>) -> View {
         let spans = line_spans(source);
         let line_count = spans.len().max(1);
-        let max_chars = spans
+        let max_width = spans
             .iter()
-            .map(|&(start, end)| source[start..end].chars().count())
-            .max()
-            .unwrap_or(0);
-        let content_width = max_chars as f64 * TEXT_CELL_WIDTH + TEXT_PADDING * 2.0 + 2.0;
+            .map(|&(start, end)| line_visual_width(&source[start..end]))
+            .fold(0.0_f64, f64::max);
+        let content_width = max_width + TEXT_PADDING * 2.0 + 4.0;
         let content_height = line_count as f64 * TEXT_LINE_HEIGHT + TEXT_PADDING * 2.0;
         let query_active = !self.find_query.is_empty();
         let mut lines: Vec<View> = Vec::with_capacity(spans.len());
@@ -1645,7 +1647,7 @@ impl QuickLookWindow {
             cols,
         );
         let query_active = !self.find_query.is_empty();
-        let query = self.find_query.as_str();
+        let query_lower = self.find_query.to_lowercase();
         let mut cells: Vec<(usize, usize, String, bool)> =
             Vec::with_capacity(visible_rows.len().saturating_mul(visible_cols.len()));
         table.visit_range(
@@ -1654,7 +1656,7 @@ impl QuickLookWindow {
             visible_cols.clone(),
             |row, col, value| {
                 let label = cell_label(&value);
-                let matched = query_active && value.contains(query);
+                let matched = query_active && value.to_lowercase().contains(&query_lower);
                 cells.push((row, col, label, matched));
                 Some(())
             },
@@ -1669,14 +1671,18 @@ impl QuickLookWindow {
             let current = query_active && self.grid_find_cell == Some((row, col));
             let view = grid_cell_view(
                 &label,
-                GRID_GUTTER + col as f64 * GRID_CELL_WIDTH,
-                GRID_CELL_HEIGHT + row as f64 * GRID_CELL_HEIGHT,
-                GRID_CELL_WIDTH,
-                GRID_CELL_HEIGHT,
-                selected,
-                current,
-                query_active && matched,
-                false,
+                GridCellBox {
+                    x: GRID_GUTTER + col as f64 * GRID_CELL_WIDTH,
+                    y: GRID_CELL_HEIGHT + row as f64 * GRID_CELL_HEIGHT,
+                    width: GRID_CELL_WIDTH,
+                    height: GRID_CELL_HEIGHT,
+                },
+                GridCellState {
+                    selected,
+                    current,
+                    matched: query_active && matched,
+                    header: false,
+                },
             );
             children.push(view);
         }
@@ -1686,17 +1692,21 @@ impl QuickLookWindow {
                     && region.rows.start == 0
                     && region.rows.end == rows
             });
-            let label = (col + 1).to_string();
+            let label = column_label(col);
             children.push(grid_cell_view(
                 &label,
-                GRID_GUTTER + col as f64 * GRID_CELL_WIDTH,
-                0.0,
-                GRID_CELL_WIDTH,
-                GRID_CELL_HEIGHT,
-                selected,
-                false,
-                false,
-                true,
+                GridCellBox {
+                    x: GRID_GUTTER + col as f64 * GRID_CELL_WIDTH,
+                    y: 0.0,
+                    width: GRID_CELL_WIDTH,
+                    height: GRID_CELL_HEIGHT,
+                },
+                GridCellState {
+                    selected,
+                    current: false,
+                    matched: false,
+                    header: true,
+                },
             ));
         }
         for row in visible_rows {
@@ -1708,14 +1718,18 @@ impl QuickLookWindow {
             let label = (row + 1).to_string();
             children.push(grid_cell_view(
                 &label,
-                0.0,
-                GRID_CELL_HEIGHT + row as f64 * GRID_CELL_HEIGHT,
-                GRID_GUTTER,
-                GRID_CELL_HEIGHT,
-                selected,
-                false,
-                false,
-                true,
+                GridCellBox {
+                    x: 0.0,
+                    y: GRID_CELL_HEIGHT + row as f64 * GRID_CELL_HEIGHT,
+                    width: GRID_GUTTER,
+                    height: GRID_CELL_HEIGHT,
+                },
+                GridCellState {
+                    selected,
+                    current: false,
+                    matched: false,
+                    header: true,
+                },
             ));
         }
         let all_selected = self.grid_selection.as_ref().is_some_and(|region| {
@@ -1726,14 +1740,18 @@ impl QuickLookWindow {
         });
         children.push(grid_cell_view(
             "",
-            0.0,
-            0.0,
-            GRID_GUTTER,
-            GRID_CELL_HEIGHT,
-            all_selected,
-            false,
-            false,
-            true,
+            GridCellBox {
+                x: 0.0,
+                y: 0.0,
+                width: GRID_GUTTER,
+                height: GRID_CELL_HEIGHT,
+            },
+            GridCellState {
+                selected: all_selected,
+                current: false,
+                matched: false,
+                header: true,
+            },
         ));
 
         let canvas = Canvas::new()
@@ -1904,6 +1922,20 @@ fn offset_to_cell(source: &str, offset: usize) -> (usize, usize) {
     (line, source[start..clamped].chars().count())
 }
 
+fn char_visual_width(ch: char) -> f64 {
+    if ch == '\t' {
+        TEXT_CELL_WIDTH * 4.0
+    } else if ch.is_ascii() {
+        TEXT_CELL_WIDTH
+    } else {
+        TEXT_CELL_WIDTH * 1.75
+    }
+}
+
+fn line_visual_width(line: &str) -> f64 {
+    line.chars().map(char_visual_width).sum()
+}
+
 fn text_offset_at(source: &str, x: f64, y: f64) -> usize {
     let spans = line_spans(source);
     let line = if y <= TEXT_PADDING {
@@ -1912,12 +1944,23 @@ fn text_offset_at(source: &str, x: f64, y: f64) -> usize {
         ((y - TEXT_PADDING) / TEXT_LINE_HEIGHT).floor().max(0.0) as usize
     };
     let line = line.min(spans.len().saturating_sub(1));
-    let col = if x <= TEXT_PADDING {
-        0
-    } else {
-        ((x - TEXT_PADDING) / TEXT_CELL_WIDTH).floor().max(0.0) as usize
+    let Some(&(start, end)) = spans.get(line) else {
+        return source.len();
     };
-    cell_to_offset(source, line, col)
+    if x <= TEXT_PADDING {
+        return start;
+    }
+    let target = x - TEXT_PADDING;
+    let slice = &source[start..end];
+    let mut acc = 0.0;
+    for (byte_index, ch) in slice.char_indices() {
+        let w = char_visual_width(ch);
+        if acc + w > target {
+            return start + byte_index;
+        }
+        acc += w;
+    }
+    end
 }
 
 fn selected_text(source: &str, range: Option<(usize, usize)>) -> Option<String> {
@@ -1937,8 +1980,30 @@ fn collect_matches(source: &str, query: &str) -> Vec<(usize, usize)> {
     if query.is_empty() {
         return matches;
     }
-    for (offset, matched) in source.match_indices(query) {
-        matches.push((offset, offset + matched.len()));
+    let query_lower = query.to_lowercase();
+    if query_lower.is_empty() {
+        return matches;
+    }
+    let mut lowered = String::with_capacity(source.len());
+    let mut starts = Vec::with_capacity(source.len());
+    let mut ends = Vec::with_capacity(source.len());
+    for (byte_pos, ch) in source.char_indices() {
+        let byte_end = byte_pos + ch.len_utf8();
+        for lch in ch.to_lowercase() {
+            let lstart = lowered.len();
+            lowered.push(lch);
+            for _ in lstart..lowered.len() {
+                starts.push(byte_pos);
+                ends.push(byte_end);
+            }
+        }
+    }
+    for (offset, matched) in lowered.match_indices(&query_lower) {
+        if let (Some(&orig_start), Some(&orig_end)) =
+            (starts.get(offset), ends.get(offset + matched.len() - 1))
+        {
+            matches.push((orig_start, orig_end));
+        }
     }
     matches
 }
@@ -2114,10 +2179,11 @@ fn grid_find_scan(table: &Table, text: &str, query: &str) -> (usize, Option<(usi
     if query.is_empty() || table.rows() == 0 || table.cols() == 0 {
         return (0, None);
     }
+    let query_lower = query.to_lowercase();
     let mut count = 0usize;
     let mut first = None;
     table.visit_range(text, 0..table.rows(), 0..table.cols(), |row, col, value| {
-        if value.contains(query) {
+        if value.to_lowercase().contains(&query_lower) {
             count += 1;
             if first.is_none() {
                 first = Some((row, col));
@@ -2138,6 +2204,7 @@ fn grid_find_step(
     if query.is_empty() || table.rows() == 0 || table.cols() == 0 {
         return None;
     }
+    let query_lower = query.to_lowercase();
     let cols = table.cols();
     let total = table.rows() * cols;
     let current_index = current.map(|(row, col)| row * cols + col);
@@ -2148,7 +2215,7 @@ fn grid_find_step(
     if forward {
         let start = current_index.map_or(0, |index| index + 1);
         table.visit_range(text, 0..table.rows(), 0..table.cols(), |row, col, value| {
-            if value.contains(query) {
+            if value.to_lowercase().contains(&query_lower) {
                 let index = row * cols + col;
                 if first.is_none() {
                     first = Some((row, col));
@@ -2163,7 +2230,7 @@ fn grid_find_step(
     } else {
         let start = current_index.unwrap_or(total);
         table.visit_range(text, 0..table.rows(), 0..table.cols(), |row, col, value| {
-            if value.contains(query) {
+            if value.to_lowercase().contains(&query_lower) {
                 let index = row * cols + col;
                 if index < start {
                     before = Some((row, col));
@@ -2176,17 +2243,45 @@ fn grid_find_step(
     }
 }
 
-fn grid_cell_view(
-    label: &str,
+fn column_label(mut index: usize) -> String {
+    let mut chars = Vec::new();
+    loop {
+        chars.push((b'A' + (index % 26) as u8) as char);
+        if index < 26 {
+            break;
+        }
+        index = index / 26 - 1;
+    }
+    chars.into_iter().rev().collect()
+}
+
+struct GridCellBox {
     x: f64,
     y: f64,
     width: f64,
     height: f64,
+}
+
+struct GridCellState {
     selected: bool,
     current: bool,
     matched: bool,
     header: bool,
-) -> View {
+}
+
+fn grid_cell_view(label: &str, rect: GridCellBox, state: GridCellState) -> View {
+    let GridCellBox {
+        x,
+        y,
+        width,
+        height,
+    } = rect;
+    let GridCellState {
+        selected,
+        current,
+        matched,
+        header,
+    } = state;
     let background: Brush = if selected || current {
         ThemeBrush::Accent.into()
     } else if matched {

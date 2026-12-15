@@ -12,10 +12,6 @@ impl Strings {
         Self { zh }
     }
 
-    pub fn chinese(&self) -> bool {
-        self.zh
-    }
-
     pub fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
         if self.zh { zh } else { en }
     }
@@ -45,6 +41,26 @@ impl Strings {
         self.t("刚刚", "just now")
     }
 
+    pub fn minutes_ago(&self, minutes: i64) -> String {
+        if self.zh {
+            format!("{minutes} 分钟前")
+        } else if minutes == 1 {
+            "1 minute ago".to_owned()
+        } else {
+            format!("{minutes} minutes ago")
+        }
+    }
+
+    pub fn hours_ago(&self, hours: i64) -> String {
+        if self.zh {
+            format!("{hours} 小时前")
+        } else if hours == 1 {
+            "1 hour ago".to_owned()
+        } else {
+            format!("{hours} hours ago")
+        }
+    }
+
     pub fn search_placeholder(&self) -> &'static str {
         self.t("搜索历史", "Search history")
     }
@@ -58,7 +74,7 @@ impl Strings {
     }
 
     pub fn empty_history(&self) -> &'static str {
-        self.t("还没有复制记录", "No clipboard history yet")
+        self.t("暂无复制记录", "No entries yet")
     }
 
     pub fn paused(&self) -> &'static str {
@@ -137,9 +153,25 @@ impl Strings {
 
     pub fn paste_requires_elevation(&self) -> &'static str {
         self.t(
-            "目标窗口以管理员权限运行，已取消自动粘贴",
-            "The target runs elevated; automatic paste was cancelled",
+            "已复制。目标窗口以管理员权限运行，请按 Ctrl+V 粘贴",
+            "Copied. The target runs elevated; press Ctrl+V to paste",
         )
+    }
+
+    pub fn hotkey_unavailable(&self, display: &str) -> String {
+        if self.zh {
+            format!("{display} 已被占用，请在设置中更换")
+        } else {
+            format!("{display} is unavailable. Choose another in Settings")
+        }
+    }
+
+    pub fn settings_with_update(&self, version: &str) -> String {
+        if self.zh {
+            format!("设置…（新版本 v{version}）")
+        } else {
+            format!("Settings… (New v{version})")
+        }
     }
 
     pub fn paste_failed(&self) -> &'static str {
@@ -247,24 +279,12 @@ impl Strings {
         }
     }
 
-    pub fn paste_selected(&self) -> &'static str {
-        self.t("粘贴所选", "Paste selected")
-    }
-
     pub fn merge_selected(&self) -> &'static str {
         self.t("合并…", "Merge…")
     }
 
     pub fn select_items_first(&self) -> &'static str {
         self.t("先勾选要处理的项目", "Select items first")
-    }
-
-    pub fn pasted_many(&self, count: usize) -> String {
-        if self.zh {
-            format!("已按顺序粘贴 {count} 项")
-        } else {
-            format!("Pasted {count} items")
-        }
     }
 
     pub fn usage_summary(&self, entries: usize, bytes: u64) -> String {
@@ -284,20 +304,18 @@ impl Strings {
         self.t("筛选", "Filters")
     }
 
-    pub fn shortcut_number(&self, index: usize) -> String {
+    pub fn shortcut_number(&self, index: usize) -> Option<String> {
         if index < 9 {
-            format!("Ctrl+{}", index + 1)
+            Some(format!("Ctrl+{}", index + 1))
+        } else if index == 9 {
+            Some("Ctrl+0".to_owned())
         } else {
-            "Ctrl+0".to_owned()
+            None
         }
     }
 
     pub fn paste_sequence(&self) -> &'static str {
-        self.t("逐项粘贴", "Paste Sequentially")
-    }
-
-    pub fn cancel_selection(&self) -> &'static str {
-        self.t("取消选择", "Cancel Selection")
+        self.t("逐项粘贴", "Sequential Paste")
     }
 
     pub fn actions(&self) -> &'static str {

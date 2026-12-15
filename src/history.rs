@@ -581,6 +581,7 @@ fn read_existing_version(path: &Path) -> Result<i64> {
     // Let SQLite replay committed frames privately. user_version needs only
     // page one of the main file (at most 64 KiB), even for a large history.
     let dir = std::env::temp_dir().join(format!("clipmini-version-{:016x}", getrandom::u64()?));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

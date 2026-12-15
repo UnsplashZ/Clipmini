@@ -105,7 +105,7 @@ unsafe extern "system" fn window_proc(
             if context != 0 {
                 let runtime = &*(context as *const Runtime);
                 if message == WM_WTSSESSION_CHANGE {
-                    session_changed(runtime, lparam.0 as u32);
+                    session_changed(runtime, wparam.0 as u32);
                 } else if message == WM_POWERBROADCAST {
                     match wparam.0 as u32 {
                         PBT_APMSUSPEND => set_power_active(runtime, false),
@@ -138,7 +138,6 @@ fn session_changed(runtime: &Runtime, event: u32) {
 fn set_state(runtime: &Runtime, locked: bool, active: bool) {
     runtime.locked.store(locked, Ordering::SeqCst);
     runtime.session_active.store(active, Ordering::SeqCst);
-    runtime.invalidate();
     runtime.reset_baseline();
 }
 
@@ -147,7 +146,6 @@ fn set_state(runtime: &Runtime, locked: bool, active: bool) {
 /// and a resume after a remote disconnect stays paused as well.
 fn set_power_active(runtime: &Runtime, active: bool) {
     runtime.session_active.store(active, Ordering::SeqCst);
-    runtime.invalidate();
     runtime.reset_baseline();
 }
 

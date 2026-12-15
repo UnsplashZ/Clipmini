@@ -6,22 +6,13 @@ use std::sync::{Arc, Mutex};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
-use crate::config::{Shortcut, display_hotkey};
+use crate::config::Shortcut;
 use crate::events::{UiEvent, UiSender};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
     Panel,
     Pause,
-}
-
-impl HotkeyAction {
-    pub fn shortcut(self) -> Shortcut {
-        match self {
-            Self::Panel => Shortcut::Panel,
-            Self::Pause => Shortcut::Pause,
-        }
-    }
 }
 
 pub struct Hotkeys {
@@ -60,26 +51,30 @@ impl Hotkeys {
         key: Option<HotKey>,
     ) -> Result<(), global_hotkey::Error> {
         let index = action as usize;
-        if let Some(old) = self.registered[index].take() {
+        if self.registered[index] == key {
+            return Ok(());
+        }
+        let previous = self.registered[index];
+        // Register the replacement before dropping the old binding so a conflict
+        // leaves the existing shortcut active.
+        if let Some(key) = key {
+            if let Err(error) = self.manager.register(key) {
+                return Err(error);
+            }
+            self.ids
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(key.id(), action.into());
+        }
+        if let Some(old) = previous {
             let _ = self.manager.unregister(old);
             self.ids
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .remove(&old.id());
         }
-        if let Some(key) = key {
-            self.manager.register(key)?;
-            self.ids
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert(key.id(), action.into());
-            self.registered[index] = Some(key);
-        }
+        self.registered[index] = key;
         Ok(())
-    }
-
-    pub fn registered(&self, action: Shortcut) -> Option<HotKey> {
-        self.registered[action as usize]
     }
 }
 
@@ -90,8 +85,4 @@ impl From<Shortcut> for HotkeyAction {
             Shortcut::Pause => Self::Pause,
         }
     }
-}
-
-pub fn label(key: HotKey) -> String {
-    display_hotkey(key)
 }

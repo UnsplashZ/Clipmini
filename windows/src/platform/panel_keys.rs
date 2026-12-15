@@ -13,14 +13,14 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_LBUTTON, VK_SHIFT,
+    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, IsWindow,
+    CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HHOOK, IsWindow,
     KBDLLHOOKSTRUCT, MSG, PostMessageW, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowPos, SetWindowsHookExW, WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_EXITSIZEMOVE,
-    WM_KEYDOWN, WM_STYLECHANGING, WM_SYSKEYDOWN,
+    SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP,
+    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_STYLECHANGING, WM_SYSKEYDOWN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
@@ -97,16 +97,24 @@ pub fn begin_drag(hwnd: isize) {
 
 fn notify_panel_moved(hwnd: HWND) {
     let mut rect = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
-        if let Some(sender) = SENDER
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+        && let Some(sender) = SENDER
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
-        {
-            let _ = sender.send(UiEvent::PanelMoved {
-                x: rect.left,
-                y: rect.top,
-            });
+    {
+        let _ = sender.send(UiEvent::PanelMoved {
+            x: rect.left,
+            y: rect.top,
+        });
+    }
+}
+
+pub fn uninstall() {
+    let raw = HOOK.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void));
         }
     }
 }
@@ -170,21 +178,21 @@ extern "system" fn panel_proc(
     if message == WM_EXITSIZEMOVE {
         notify_panel_moved(hwnd);
     }
-    if message == WM_STYLECHANGING && wparam.0 as i32 == GWL_EXSTYLE.0 as i32 {
+    if message == WM_STYLECHANGING && wparam.0 as i32 == GWL_EXSTYLE.0 {
         // Reactor rewrites window styles when it shows and activates windows.
         // Keep the panel a tool window so Windows never adds a taskbar button.
         let styles = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };
         styles.styleNew |= WS_EX_TOOLWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0;
         styles.styleNew &= !WS_EX_APPWINDOW.0;
     }
-    if message == WM_ACTIVATE && (wparam.0 as u32 & 0xffff) == 0 {
-        if let Some(sender) = SENDER
+    if message == WM_ACTIVATE
+        && (wparam.0 as u32 & 0xffff) == 0
+        && let Some(sender) = SENDER
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
-        {
-            let _ = sender.send(UiEvent::PanelDeactivated);
-        }
+    {
+        let _ = sender.send(UiEvent::PanelDeactivated);
     }
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
@@ -198,17 +206,23 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 && foreground == panel
                 && IsWindow(Some(HWND(panel as *mut core::ffi::c_void))).as_bool()
             {
-                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
-                if ctrl {
+                // Low-level hook runs on its own non-GUI thread; GetAsyncKeyState
+                // reads the real hardware modifier state rather than a thread queue.
+                let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                let win = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+                if ctrl && !alt && !win {
                     let key = (*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode;
+                    // Leave Ctrl+C unhandled at the hook level so TextBox and
+                    // ContentDialog text selection keep standard clipboard copy.
                     let event = match key {
                         0x31..=0x39 => Some(PanelKey::Digit((key - 0x30) as u8, shift)),
                         0x30 => Some(PanelKey::Digit(10, shift)),
                         0x46 => Some(PanelKey::Filters),
                         0x4B => Some(PanelKey::Actions),
                         0x59 => Some(PanelKey::QuickLook),
-                        0x43 => Some(PanelKey::Copy),
                         0xBC => Some(PanelKey::Settings),
                         _ => None,
                     };

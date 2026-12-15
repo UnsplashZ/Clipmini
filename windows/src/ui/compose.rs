@@ -29,6 +29,7 @@ pub struct ComposeInput {
     pub on_copy: Callback<String>,
     pub on_paste: Callback<String>,
     pub on_cancel: Callback<()>,
+    pub visual_epoch: u64,
 }
 
 pub type WindowInput = ComposeInput;
@@ -46,6 +47,7 @@ impl PartialEq for ComposeInput {
             && self.on_copy == other.on_copy
             && self.on_paste == other.on_paste
             && self.on_cancel == other.on_cancel
+            && self.visual_epoch == other.visual_epoch
     }
 }
 
@@ -211,16 +213,22 @@ impl Component for ComposeWindow {
                         .and_then(|index| Transform::ALL.get(index).copied()),
                 )
             }));
-        let controls = Grid::new()
-            .columns([GridLength::STAR, GridLength::STAR, GridLength::STAR])
-            .column_spacing(8.0)
-            .children((
-                order.grid_column(0),
-                separator.grid_column(1),
-                transform.grid_column(2),
-            ));
+        let single_entry = input.entries.len() <= 1;
+        let controls: View = if single_entry {
+            transform.into()
+        } else {
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::STAR, GridLength::STAR])
+                .column_spacing(8.0)
+                .children((
+                    order.grid_column(0),
+                    separator.grid_column(1),
+                    transform.grid_column(2),
+                ))
+                .into()
+        };
 
-        let custom_row: View = if matches!(input.separator, Separator::Custom(_)) {
+        let custom_row: View = if !single_entry && matches!(input.separator, Separator::Custom(_)) {
             TextBox::new()
                 .placeholder_text(strings.t("自定义分隔符", "Custom separator"))
                 .text(self.custom.clone())
@@ -237,12 +245,12 @@ impl Component for ComposeWindow {
             .text_wrapping(TextWrapping::Wrap);
 
         let copy = Button::new()
-            .content(font::label(strings.t("复制", "Copy")))
-            .style(ButtonStyle::Accent)
+            .content(font::label(strings.copy()))
             .is_enabled(can_submit)
             .on_click(context.message(ComposeMessage::Copy));
         let paste = Button::new()
-            .content(font::label(strings.t("粘贴", "Paste")))
+            .content(font::label(strings.paste()))
+            .style(ButtonStyle::Accent)
             .is_enabled(can_submit)
             .on_click(context.message(ComposeMessage::Paste));
         let cancel = Button::new()
@@ -276,7 +284,7 @@ impl Component for ComposeWindow {
             .row_spacing(8.0)
             .children((
                 sources.grid_row(0),
-                controls.grid_row(1),
+                Border::new().content(controls).grid_row(1),
                 Border::new().content(custom_row).grid_row(2),
                 TextBlock::new()
                     .text(strings.t("结果预览", "Preview"))

@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 
 use clipmini::now_millis;
-use clipmini::{EntrySummary, History, Retention};
+use clipmini::{History, Retention};
 
 use crate::config::{CaptureProblem, FrontmostApp, POLL_INTERVAL, SLOW_READ_THRESHOLD, Settings};
 use crate::events::{UiEvent, UiSender};
@@ -65,9 +65,12 @@ impl CaptureQueue {
         self.ready.notify_one();
     }
 
-    fn pop(&self) -> Option<CaptureJob> {
+    fn pop(&self, stopped: &AtomicBool) -> Option<CaptureJob> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            if stopped.load(Ordering::SeqCst) {
+                return None;
+            }
             if let Some(job) = pending.take() {
                 return Some(job);
             }
@@ -157,19 +160,11 @@ impl Runtime {
 
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
-        self.invalidate();
-        self.reset_baseline();
-    }
-
-    pub fn set_locked(&self, locked: bool) {
-        self.locked.store(locked, Ordering::SeqCst);
-        self.invalidate();
         self.reset_baseline();
     }
 
     pub fn set_capture_enabled(&self, enabled: bool) {
         self.capture_enabled.store(enabled, Ordering::SeqCst);
-        self.invalidate();
         self.reset_baseline();
     }
 
@@ -224,35 +219,19 @@ fn monitor(runtime: Arc<Runtime>) {
             last_gate = gate;
         }
         if !gate {
-            if let Some(sequence) = clipboard::sequence() {
-                if let Ok(mut coord) = runtime.coord.lock() {
-                    coord.last_seen = sequence;
-                    coord.baseline_ready = true;
-                    coord.self_write = None;
-                    coord.self_write_active = false;
-                }
+            if let Some(sequence) = clipboard::sequence()
+                && let Ok(mut coord) = runtime.coord.lock()
+            {
+                coord.last_seen = sequence;
+                coord.baseline_ready = true;
+                coord.self_write = None;
+                coord.self_write_active = false;
             }
             continue;
         }
         let Some(sequence) = clipboard::sequence() else {
             continue;
         };
-        if !runtime
-            .coord
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .baseline_ready
-        {
-            let mut coord = runtime
-                .coord
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if !coord.baseline_ready {
-                coord.last_seen = sequence;
-                coord.baseline_ready = true;
-            }
-            continue;
-        }
         if runtime.capture_busy.load(Ordering::SeqCst) {
             let started = runtime.capture_started_ms.load(Ordering::SeqCst);
             let elapsed = (now_millis().max(0) as u64).saturating_sub(started);
@@ -263,6 +242,11 @@ fn monitor(runtime: Arc<Runtime>) {
             }
         }
         let mut coord = runtime.coord.lock().unwrap_or_else(|e| e.into_inner());
+        if !coord.baseline_ready {
+            coord.last_seen = sequence;
+            coord.baseline_ready = true;
+            continue;
+        }
         if sequence == coord.last_seen {
             continue;
         }
@@ -281,6 +265,10 @@ fn monitor(runtime: Arc<Runtime>) {
             let _ = runtime.ui.send(UiEvent::SkippedCopy);
             continue;
         }
+        drop(coord);
+        if process::foreground_is_own() {
+            continue;
+        }
         let epoch = runtime.epoch.load(Ordering::SeqCst);
         let source = process::foreground_target().map(|target| FrontmostApp {
             pid: target.pid,
@@ -288,6 +276,9 @@ fn monitor(runtime: Arc<Runtime>) {
             exe: target.exe.clone(),
             name: target.name.clone(),
         });
+        if source.as_ref().is_some_and(|app| app.pid == runtime.own_pid) {
+            continue;
+        }
         runtime.capture_queue.push(CaptureJob {
             sequence,
             epoch,
@@ -297,11 +288,14 @@ fn monitor(runtime: Arc<Runtime>) {
 }
 
 fn worker(runtime: Arc<Runtime>) {
-    while let Some(job) = runtime.capture_queue.pop() {
+    while let Some(job) = runtime.capture_queue.pop(&runtime.stopped) {
         if runtime.stopped.load(Ordering::SeqCst) {
             return;
         }
-        if job.epoch != runtime.epoch.load(Ordering::SeqCst) || !runtime.gate_open() {
+        if job.epoch != runtime.epoch.load(Ordering::SeqCst)
+            || !runtime.gate_open()
+            || clipboard::sequence() != Some(job.sequence)
+        {
             continue;
         }
         runtime.capture_busy.store(true, Ordering::SeqCst);
@@ -310,18 +304,21 @@ fn worker(runtime: Arc<Runtime>) {
             .store(now_millis().max(0) as u64, Ordering::SeqCst);
         runtime.slow_reported.store(false, Ordering::SeqCst);
         let settings = runtime.settings();
-        let mut capture = clipboard::capture(&settings, job.source.clone());
+        let mut capture = clipboard::capture(&settings, job.source.clone(), job.sequence);
         // Screenshot tools can hold or finish populating the clipboard a few
         // milliseconds after publishing the first sequence change. Retry a
         // transient read failure instead of reporting it while the image is
         // still arriving.
         if matches!(capture, Err(CaptureProblem::ReadFailed)) {
             for _ in 0..3 {
-                if clipboard::sequence() != Some(job.sequence) {
+                if job.epoch != runtime.epoch.load(Ordering::SeqCst)
+                    || !runtime.gate_open()
+                    || clipboard::sequence() != Some(job.sequence)
+                {
                     break;
                 }
                 thread::sleep(std::time::Duration::from_millis(40));
-                capture = clipboard::capture(&settings, job.source.clone());
+                capture = clipboard::capture(&settings, job.source.clone(), job.sequence);
                 if !matches!(capture, Err(CaptureProblem::ReadFailed)) {
                     break;
                 }
@@ -337,17 +334,15 @@ fn worker(runtime: Arc<Runtime>) {
                         .send(UiEvent::CaptureProblem(CaptureProblem::StorageUnavailable));
                     continue;
                 };
-                if job.epoch != runtime.epoch.load(Ordering::SeqCst) || !runtime.gate_open() {
+                if job.epoch != runtime.epoch.load(Ordering::SeqCst)
+                    || !runtime.gate_open()
+                    || clipboard::sequence() != Some(job.sequence)
+                {
                     continue;
                 }
                 match history.save(capture, &runtime.retention(), job.epoch, &runtime.epoch) {
-                    Ok(Some(id)) => {
-                        if let Some(sequence) = clipboard::sequence() {
-                            if let Ok(mut coord) = runtime.coord.lock() {
-                                coord.last_seen = sequence;
-                            }
-                        }
-                        let _ = runtime.ui.send(UiEvent::Captured(id));
+                    Ok(Some(_)) => {
+                        let _ = runtime.ui.send(UiEvent::Captured);
                     }
                     Ok(None) => {}
                     Err(_) => {
@@ -365,12 +360,6 @@ fn worker(runtime: Arc<Runtime>) {
             }
         }
     }
-}
-
-pub fn latest_summaries(history: &History) -> Vec<EntrySummary> {
-    history
-        .summaries(crate::config::SNAPSHOT_LIMIT, 0)
-        .unwrap_or_default()
 }
 
 pub fn save_settings_file(settings: &Settings) -> Result<(), String> {

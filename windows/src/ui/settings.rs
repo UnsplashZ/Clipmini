@@ -98,6 +98,7 @@ pub struct SettingsWindow {
     autostart: bool,
     autostart_error: Option<String>,
     app_input: String,
+    file_types_input: String,
     clear_dialog_open: bool,
 }
 
@@ -110,6 +111,7 @@ pub enum SettingsMessage {
     ClearClosed(ContentDialogResult),
     AskClear,
     AppInput(Rc<str>),
+    FileTypesInput(Rc<str>),
     AddApp,
     RemoveApp(String),
 }
@@ -118,7 +120,7 @@ impl Component for SettingsWindow {
     type Input = SettingsInput;
     type Message = SettingsMessage;
 
-    fn create(_: &Self::Input, _: &ComponentContext<Self>) -> Self {
+    fn create(input: &Self::Input, _: &ComponentContext<Self>) -> Self {
         Self {
             page: SettingsPage::General,
             recording: None,
@@ -126,6 +128,7 @@ impl Component for SettingsWindow {
             autostart: autostart::enabled(),
             autostart_error: None,
             app_input: String::new(),
+            file_types_input: format_excluded_file_types(&input.settings.excluded_file_types),
             clear_dialog_open: false,
         }
     }
@@ -135,6 +138,8 @@ impl Component for SettingsWindow {
         match message {
             SettingsMessage::SelectPage(tag) => {
                 let Some(tag) = tag else { return };
+                self.recording = None;
+                self.record_hint = None;
                 self.page = match tag.as_ref() {
                     "history" => SettingsPage::History,
                     "privacy" => SettingsPage::Privacy,
@@ -147,7 +152,17 @@ impl Component for SettingsWindow {
                     self.autostart = value;
                     self.autostart_error = None;
                 }
-                Err(error) => self.autostart_error = Some(error),
+                Err(_) => {
+                    self.autostart_error = Some(
+                        input
+                            .strings
+                            .t(
+                                "无法更改开机启动，请检查系统启动项设置",
+                                "Couldn't update Start with Windows",
+                            )
+                            .to_owned(),
+                    );
+                }
             },
             SettingsMessage::Record(action) => {
                 if self.recording == Some(action) {
@@ -165,10 +180,18 @@ impl Component for SettingsWindow {
                 self.clear_dialog_open = false;
                 if result == ContentDialogResult::Primary {
                     input.on_clear.call(());
-                    input.on_event.call(Box::new(input.settings.clone()));
                 }
             }
             SettingsMessage::AppInput(value) => self.app_input = value.to_string(),
+            SettingsMessage::FileTypesInput(value) => {
+                self.file_types_input = value.to_string();
+                let types = parse_excluded_file_types(&self.file_types_input);
+                if types != input.settings.excluded_file_types {
+                    let mut next = input.settings.clone();
+                    next.excluded_file_types = types;
+                    input.on_event.call(Box::new(next));
+                }
+            }
             SettingsMessage::AddApp => {
                 let value = self.app_input.trim();
                 if value.is_empty() {
@@ -306,6 +329,14 @@ impl SettingsWindow {
             self.record_hint = None;
             return;
         }
+        if event.key == VirtualKey::BACK || event.key == VirtualKey::DELETE {
+            let mut next = input.settings.clone();
+            next.set_shortcut(action, None);
+            input.on_event.call(Box::new(next));
+            self.recording = None;
+            self.record_hint = None;
+            return;
+        }
         if is_modifier_key(event.key) || event.status.repeat_count > 1 {
             return;
         }
@@ -339,6 +370,18 @@ impl SettingsWindow {
             return;
         };
         let hotkey = HotKey::new(Some(modifiers), code);
+        let other = match action {
+            Shortcut::Panel => Shortcut::Pause,
+            Shortcut::Pause => Shortcut::Panel,
+        };
+        if input.settings.shortcut(other) == Some(hotkey) {
+            self.record_hint = Some(
+                strings
+                    .t("快捷键与另一项冲突", "Shortcut is already used by another action")
+                    .to_owned(),
+            );
+            return;
+        }
         let mut next = input.settings.clone();
         next.set_shortcut(action, Some(hotkey));
         input.on_event.call(Box::new(next));
@@ -792,23 +835,35 @@ impl SettingsWindow {
             .width(CONTROL_WIDTH)
             .on_text_changed(context.callback(SettingsMessage::AppInput));
 
-        let file_types = format_excluded_file_types(&settings.excluded_file_types);
-        let files_setting = settings.clone();
-        let files_event = input.on_event.clone();
-        let file_box = TextBox::new()
-            .placeholder_text("png, rtf, html")
-            .text(file_types)
-            .width(CONTROL_WIDTH)
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .on_text_changed(Callback::new(move |raw: Rc<str>| {
-                let types = parse_excluded_file_types(&raw);
-                if types == files_setting.excluded_file_types {
+        let capture_setting = settings.clone();
+        let capture_event = input.on_event.clone();
+        let capture_toggle = ToggleSwitch::new()
+            .header(
+                TextBlock::new()
+                    .text(strings.t("启用剪贴板记录", "Enable clipboard recording"))
+                    .ui_font(),
+            )
+            .on_content(font::label(strings.t("开", "On")))
+            .off_content(font::label(strings.t("关", "Off")))
+            .is_on(settings.capture_enabled)
+            .on_toggled(Callback::new(move |value: bool| {
+                if value == capture_setting.capture_enabled {
                     return;
                 }
-                let mut next = files_setting.clone();
-                next.excluded_file_types = types;
-                files_event.call(Box::new(next));
+                let mut next = capture_setting.clone();
+                next.capture_enabled = value;
+                capture_event.call(Box::new(next));
             }));
+
+        let file_box = TextBox::new()
+            .placeholder_text(strings.t(
+                "逗号分隔，如 png, html, pdf",
+                "Comma-separated, e.g. png, html, pdf",
+            ))
+            .text(self.file_types_input.clone())
+            .width(CONTROL_WIDTH)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .on_text_changed(context.callback(SettingsMessage::FileTypesInput));
 
         let mut excluded_apps = vec![
             StackPanel::new()
@@ -824,6 +879,30 @@ impl SettingsWindow {
                 .into(),
         ];
         excluded_apps.extend(app_children);
+        let mut data_children: Vec<View> = vec![capture_toggle.into()];
+        if let Some(dir) = crate::platform::storage::data_dir() {
+            data_children.push(
+                TextBlock::new()
+                    .text(dir.display().to_string())
+                    .font_size(12.0)
+                    .foreground(ThemeBrush::PrimaryText)
+                    .opacity(0.65)
+                    .is_text_selection_enabled(true)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .ui_font()
+                    .into(),
+            );
+        }
+        data_children.push(
+            Button::new()
+                .content(font::label(strings.t("打开数据文件夹", "Open data folder")))
+                .on_click(input.on_open_dir.clone())
+                .into(),
+        );
+        data_children.push(hint(strings.t(
+            "历史仅保存在本机并加密。",
+            "History stays on this PC and is encrypted.",
+        )));
         page(vec![
             page_title(strings.t("隐私", "Privacy")),
             section(strings.t("排除应用", "Excluded apps"), excluded_apps),
@@ -831,19 +910,7 @@ impl SettingsWindow {
                 strings.t("排除文件类型", "Excluded file types"),
                 vec![file_box.into()],
             ),
-            section(
-                strings.t("数据", "Data"),
-                vec![
-                    Button::new()
-                        .content(font::label(strings.t("打开数据文件夹", "Open data folder")))
-                        .on_click(input.on_open_dir.clone())
-                        .into(),
-                    hint(strings.t(
-                        "历史仅保存在本机并加密。",
-                        "History stays on this PC and is encrypted.",
-                    )),
-                ],
-            ),
+            section(strings.t("数据", "Data"), data_children),
         ])
     }
 
@@ -917,6 +984,7 @@ impl SettingsWindow {
                             let mut row: Vec<View> = vec![
                                 Button::new()
                                     .content(font::label(strings.t("立即检查", "Check now")))
+                                    .is_enabled(!input.update_busy)
                                     .on_click(input.on_check_updates.clone())
                                     .into(),
                             ];

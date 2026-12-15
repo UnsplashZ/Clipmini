@@ -32,7 +32,6 @@ pub const SNAPSHOT_LIMIT: usize = RETENTION_MAX_ENTRIES;
 
 pub const PANEL_WIDTH: f64 = 480.0;
 pub const PANEL_TOP_MARGIN: f64 = 64.0;
-pub const PANEL_BOTTOM_MARGIN: f64 = 32.0;
 pub const PANEL_SIDE_MARGIN: f64 = 24.0;
 pub const ROW_HEIGHT: f64 = 60.0;
 pub const DEFAULT_VISIBLE_ROWS: usize = 7;
@@ -64,9 +63,6 @@ pub const COMPOSE_HEIGHT: f64 = 520.0;
 pub const SCALE_MIN: isize = 85;
 pub const SCALE_MAX: isize = 135;
 pub const SCALE_STEP: isize = 5;
-pub const STATUS_TRANSIENT_DURATION: Duration = Duration::from_secs(6);
-pub const TABLE_MODE_TEXT_FIRST: &str = "textFirst";
-pub const TABLE_MODE_RICH_TEXT: &str = "richText";
 
 pub const TABLE_APP_EXECUTABLES: &[&str] = &["excel.exe", "et.exe"];
 
@@ -96,15 +92,6 @@ impl<'de> Deserialize<'de> for AppTheme {
             Some("dark") => Self::Dark,
             _ => Self::System,
         })
-    }
-}
-
-impl TableMode {
-    pub fn setting_value(self) -> &'static str {
-        match self {
-            Self::TextFirst => TABLE_MODE_TEXT_FIRST,
-            Self::RichText => TABLE_MODE_RICH_TEXT,
-        }
     }
 }
 
@@ -159,11 +146,6 @@ pub fn display_hotkey(hotkey: HotKey) -> String {
 fn key_label(code: Code) -> String {
     let text = code.to_string();
     match text.as_str() {
-        "KeyV" => "V".into(),
-        "KeyC" => "C".into(),
-        "KeyX" => "X".into(),
-        "Digit1" => "1".into(),
-        "Digit0" => "0".into(),
         "Space" => "Space".into(),
         "Backquote" => "`".into(),
         "Minus" => "-".into(),
@@ -350,12 +332,13 @@ impl Settings {
         }
         let value = format.to_ascii_lowercase();
         let suffix = value.rsplit_once('.').map(|(_, suffix)| suffix);
-        let alias = match value.as_str() {
-            "public.png" | "png" => Some("png"),
-            "public.rtf" | "rich text format" | "rich_text" => Some("rtf"),
-            "windows.cf-html" | "html format" => Some("html"),
-            "cf_dib" | "cf_dibv5" => Some("bmp"),
-            _ => None,
+        let aliases: &[&str] = match value.as_str() {
+            "public.png" | "png" => &["png"],
+            "public.tiff" | "tiff" | "tif" => &["tiff", "tif"],
+            "public.rtf" | "rich text format" | "rich_text" | "rtf" => &["rtf"],
+            "windows.cf-html" | "html format" | "html" | "htm" => &["html", "htm"],
+            "cf_dib" | "cf_dibv5" | "bmp" | "dib" => &["bmp", "dib"],
+            _ => &[],
         };
         let plain = matches!(
             value.as_str(),
@@ -371,7 +354,7 @@ impl Settings {
         self.excluded_file_types.iter().any(|excluded| {
             value.eq_ignore_ascii_case(excluded)
                 || suffix.is_some_and(|s| s.eq_ignore_ascii_case(excluded))
-                || alias.is_some_and(|a| a.eq_ignore_ascii_case(excluded))
+                || aliases.iter().any(|a| a.eq_ignore_ascii_case(excluded))
                 || (plain
                     && (excluded.eq_ignore_ascii_case("txt")
                         || excluded.eq_ignore_ascii_case("text")))
@@ -459,6 +442,7 @@ pub enum CaptureProblem {
 pub enum PasteOutcome {
     Pasted,
     Copied,
+    CopiedElevation,
     Failed,
     CancelStale,
     CancelClipboardChanged,
@@ -472,35 +456,6 @@ pub enum OcrOutcome {
     Text(String),
     NoText,
     Failed(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PreviewKind {
-    Text,
-    Table,
-    Image,
-}
-
-#[derive(Clone)]
-pub enum PreviewBody {
-    Text(String),
-    Image(std::rc::Rc<Vec<u8>>),
-}
-
-pub struct SizedImage<T> {
-    pub image: T,
-    pub width: u32,
-    pub height: u32,
-    pub decoded_bytes: usize,
-}
-
-pub type ThumbnailImage = SizedImage<std::rc::Rc<Vec<u8>>>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HistoryAction {
-    DeleteRange { start: i64, end: i64 },
-    DeleteIds,
-    Clear,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -532,6 +487,12 @@ mod tests {
         assert!(settings.excludes_format("text"));
         assert!(settings.excludes_format("public.utf8-plain-text"));
         assert!(!settings.excludes_format("html"));
+
+        settings.excluded_file_types = vec!["htm".into(), "tif".into(), "dib".into()];
+        assert!(settings.excludes_format("html"));
+        assert!(settings.excludes_format("tiff"));
+        assert!(settings.excludes_format("bmp"));
+        assert!(settings.excludes_format("dib"));
     }
 
     #[test]
