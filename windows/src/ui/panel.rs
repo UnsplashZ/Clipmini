@@ -14,7 +14,6 @@ pub enum PanelEvent {
     Query(String),
     Select(usize),
     Paste(usize, bool),
-    Copy(usize),
     Escape,
     Settings,
     Filters,
@@ -445,11 +444,13 @@ impl Component for Panel {
             .map(|(index, row)| {
                 DataItem::new(index.to_string(), summary_text(row, strings)).content(row_view(
                     row,
-                    index,
-                    checked.contains(&row.summary.id),
-                    multi_active,
-                    s,
-                    strings,
+                    RowViewParams {
+                        index,
+                        checked: checked.contains(&row.summary.id),
+                        multi_active,
+                        scale: s,
+                        strings,
+                    },
                     menu_click.clone(),
                     context,
                 ))
@@ -960,16 +961,27 @@ fn build_row_menu(
     Menu::new(items, on_click)
 }
 
-fn row_view(
-    row: &RowModel,
+struct RowViewParams {
     index: usize,
     checked: bool,
     multi_active: bool,
-    s: f64,
+    scale: f64,
     strings: Strings,
+}
+
+fn row_view(
+    row: &RowModel,
+    params: RowViewParams,
     menu_click: Callback<Key>,
     context: &mut ViewContext<Panel>,
 ) -> View {
+    let RowViewParams {
+        index,
+        checked,
+        multi_active,
+        scale: s,
+        strings,
+    } = params;
     let icon: View = match row.kind {
         crate::config::RowKind::Image => FontIcon::new()
             .glyph("\u{E91B}")

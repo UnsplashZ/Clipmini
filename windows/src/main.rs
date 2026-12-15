@@ -1876,7 +1876,7 @@ impl RootApp {
                 self.reload_rows();
                 self.runtime.start_capture();
             }
-            UiEvent::StorageError(_) => {
+            UiEvent::StorageError => {
                 self.toast(self.strings.storage_error());
             }
             UiEvent::Captured => {
@@ -2434,8 +2434,8 @@ impl Application for RootApp {
                     init_runtime.install_history(Arc::new(history));
                     let _ = init_tx.send(UiEvent::StorageReady);
                 }
-                Err(error) => {
-                    let _ = init_tx.send(UiEvent::StorageError(error));
+                Err(_) => {
+                    let _ = init_tx.send(UiEvent::StorageError);
                 }
             })
             .ok();
@@ -2573,7 +2573,6 @@ impl Application for RootApp {
                     self.panel_focus_serial = self.panel_focus_serial.wrapping_add(1);
                 }
                 PanelEvent::Paste(index, plain) => self.paste(index, plain, false, context),
-                PanelEvent::Copy(index) => self.copy(index, context),
                 PanelEvent::Escape => self.escape_panel(context),
                 PanelEvent::Settings => {
                     self.close_panel(true);

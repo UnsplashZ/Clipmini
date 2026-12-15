@@ -42,7 +42,7 @@ pub enum UiEvent {
         token: u64,
         text: Option<String>,
     },
-    StorageError(String),
+    StorageError,
     Captured,
     CaptureProblem(CaptureProblem),
     CaptureSlow,

@@ -1896,6 +1896,7 @@ fn line_of(source: &str, offset: usize) -> usize {
         .count()
 }
 
+#[cfg(test)]
 fn cell_to_offset(source: &str, line: usize, col: usize) -> usize {
     let spans = line_spans(source);
     let Some(&(start, end)) = spans.get(line) else {

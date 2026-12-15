@@ -58,9 +58,7 @@ impl Hotkeys {
         // Register the replacement before dropping the old binding so a conflict
         // leaves the existing shortcut active.
         if let Some(key) = key {
-            if let Err(error) = self.manager.register(key) {
-                return Err(error);
-            }
+            self.manager.register(key)?;
             self.ids
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
