@@ -584,7 +584,7 @@ search_generation 每次查询递增；旧结果不得覆盖新结果
   ```toml
   [package]
   name = "clipmini-windows"
-  version = "0.5.3"
+  version = "0.5.4"
   edition = "2024"
 
   [dependencies]
