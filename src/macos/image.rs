@@ -6,8 +6,8 @@ use objc2_core_foundation::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize, Type};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
-    CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality,
+    kCGColorSpaceSRGB, CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext,
+    CGImage, CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality,
 };
 use objc2_foundation::NSData;
 use objc2_image_io::{
@@ -190,30 +190,49 @@ fn decode_bounded_image(
     })
 }
 
-/// Reuse an already bounded crop, or render it once at the OCR input size.
-pub(super) fn scaled_to_fit(image: &CGImage, max_edge: u32) -> Option<CFRetained<CGImage>> {
+/// Materializes a cropped or oversized bitmap into a contiguous 8-bit sRGB
+/// `CGImage` bounded to `max_edge`, avoiding Vision issues with sub-images or
+/// non-standard pixel layouts.
+pub(super) fn prepare_ocr_image(
+    image: &CGImage,
+    max_edge: u32,
+    force_materialize: bool,
+) -> Option<CFRetained<CGImage>> {
     let width = CGImage::width(Some(image));
     let height = CGImage::height(Some(image));
     let edge = width.max(height);
-    if edge <= max_edge as usize {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if !force_materialize && edge <= max_edge as usize {
         return Some(image.retain());
     }
-    let scale = f64::from(max_edge) / edge as f64;
-    let width = ((width as f64 * scale).round() as usize).max(1);
-    let height = ((height as f64 * scale).round() as usize).max(1);
-    let color = CGColorSpace::new_device_rgb()?;
+    let (target_w, target_h) = if edge <= max_edge as usize {
+        (width, height)
+    } else {
+        let scale = f64::from(max_edge) / edge as f64;
+        (
+            ((width as f64 * scale).round() as usize).max(1),
+            ((height as f64 * scale).round() as usize).max(1),
+        )
+    };
+    let color = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+        .or_else(CGColorSpace::new_device_rgb)?;
     let context = unsafe {
         CGBitmapContextCreate(
             std::ptr::null_mut(),
-            width,
-            height,
+            target_w,
+            target_h,
             8,
-            width * 4,
+            target_w * 4,
             Some(&color),
             CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
         )
     }?;
-    let rect = CGRect::new(CGPoint::default(), CGSize::new(width as f64, height as f64));
+    let rect = CGRect::new(
+        CGPoint::default(),
+        CGSize::new(target_w as f64, target_h as f64),
+    );
     CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
     CGContext::draw_image(Some(&context), rect, Some(image));
     CGBitmapContextCreateImage(Some(&context))
@@ -234,16 +253,6 @@ pub(crate) fn decode_thumbnail_cgimage(
         },
     )
     .map(|decoded| decoded.image)
-}
-
-pub(crate) fn with_bounded_image<T>(
-    data: Vec<u8>,
-    max_edge: u32,
-    reuse_embedded: bool,
-    decode: impl FnOnce(&CGImage) -> T,
-) -> Result<T, BoundedImageError> {
-    let image = decode_thumbnail_cgimage(data, max_edge, reuse_embedded)?;
-    Ok(decode(&image))
 }
 
 /// Decodes a display-sized preview from the original pixels on the worker.
@@ -417,9 +426,12 @@ mod tests {
     #[test]
     fn bounded_crops_reuse_the_bitmap_and_larger_crops_keep_orientation() {
         let source = two_bands();
-        let same = scaled_to_fit(&source, 80).unwrap();
+        let same = prepare_ocr_image(&source, 80, false).unwrap();
         assert!(std::ptr::eq(&*source, &*same));
-        let scaled = scaled_to_fit(&source, 40).unwrap();
+        let materialized = prepare_ocr_image(&source, 80, true).unwrap();
+        assert_eq!(CGImage::width(Some(&materialized)), 80);
+        assert_eq!(CGImage::height(Some(&materialized)), 40);
+        let scaled = prepare_ocr_image(&source, 40, false).unwrap();
         assert_eq!(CGImage::width(Some(&scaled)), 40);
         assert_eq!(CGImage::height(Some(&scaled)), 20);
         assert_eq!(pixel(&scaled, 5.0, 2.0), [255, 0, 0, 255]);

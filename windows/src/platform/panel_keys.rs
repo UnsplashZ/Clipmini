@@ -6,21 +6,23 @@
 //! scoped to the foreground panel swallows only Ctrl combinations. It never
 //! touches Enter/Space/arrows and never sees an IME candidate selection.
 
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HHOOK, IsWindow,
-    KBDLLHOOKSTRUCT, MSG, PostMessageW, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP,
-    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_STYLECHANGING, WM_SYSKEYDOWN,
+    KBDLLHOOKSTRUCT, MSG, PostMessageW, STYLESTRUCT, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WM_ACTIVATE, WM_APP, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_NCDESTROY, WM_STYLECHANGING,
+    WM_SYSKEYDOWN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
@@ -30,11 +32,59 @@ use crate::events::{PanelKey, UiEvent, UiSender};
 
 static SENDER: Mutex<Option<UiSender>> = Mutex::new(None);
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+static DEACTIVATED: AtomicBool = AtomicBool::new(false);
+static DETAILS_OPEN: AtomicBool = AtomicBool::new(false);
+const SUBCLASS_ID: usize = 0x50414E4C;
 static HOOK: AtomicIsize = AtomicIsize::new(0);
 
 const WM_PANEL_DRAG_MOVE: u32 = WM_APP + 0x41;
 const WM_PANEL_DRAG_END: u32 = WM_APP + 0x42;
 static DRAG_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static READY: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+pub fn mark_panel_opened(generation: u64) {
+    DEACTIVATED.store(false, Ordering::SeqCst);
+    set_details(false);
+    GENERATION.store(generation, Ordering::SeqCst);
+}
+
+pub fn set_details(open: bool) {
+    DETAILS_OPEN.store(open, Ordering::SeqCst);
+}
+
+pub fn ready_for() -> Option<Duration> {
+    READY.get().map(|start| start.elapsed())
+}
+
+pub fn current(generation: u64) -> bool {
+    generation != 0 && GENERATION.load(Ordering::SeqCst) == generation
+}
+
+pub fn can_focus(generation: u64) -> bool {
+    current(generation)
+        && !DEACTIVATED.load(Ordering::SeqCst)
+        && !DETAILS_OPEN.load(Ordering::SeqCst)
+        && !crate::platform::process::menu_active()
+}
+
+pub fn detach(generation: u64) {
+    if !current(generation) {
+        return;
+    }
+    GENERATION.store(0, Ordering::SeqCst);
+    READY.set(None);
+    DRAG_GENERATION.fetch_add(1, Ordering::SeqCst);
+    let hwnd = PANEL_HWND.swap(0, Ordering::SeqCst);
+    if hwnd != 0 {
+        unsafe {
+            let _ = RemoveWindowSubclass(HWND(hwnd as *mut _), Some(panel_proc), SUBCLASS_ID);
+        }
+    }
+}
 
 /// Begins a press-hold window drag from the routed PointerPressed handler.
 /// A short-lived worker polls the cursor and posts moves to the UI thread, so
@@ -136,14 +186,23 @@ pub fn install(sender: UiSender) {
     });
 }
 
-pub fn attach(hwnd: isize) {
+pub fn attach(hwnd: isize, generation: u64) {
+    if !current(generation) {
+        return;
+    }
     let hwnd = crate::platform::process::root_hwnd(hwnd);
     PANEL_HWND.store(hwnd, Ordering::SeqCst);
     if hwnd == 0 {
         return;
     }
+    READY.set(Some(Instant::now()));
     unsafe {
-        let _ = SetWindowSubclass(HWND(hwnd as *mut _), Some(panel_proc), 0x50414E4C, 0);
+        let _ = SetWindowSubclass(
+            HWND(hwnd as *mut _),
+            Some(panel_proc),
+            SUBCLASS_ID,
+            generation as usize,
+        );
     }
 }
 
@@ -153,8 +212,16 @@ extern "system" fn panel_proc(
     wparam: WPARAM,
     lparam: LPARAM,
     _id: usize,
-    _data: usize,
+    data: usize,
 ) -> LRESULT {
+    let generation = data as u64;
+    let raw = hwnd.0 as isize;
+    if !current(generation) || PANEL_HWND.load(Ordering::SeqCst) != raw {
+        return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+    }
+    if message == WM_NCDESTROY {
+        detach(generation);
+    }
     if message == WM_PANEL_DRAG_MOVE {
         let x = wparam.0 as i32;
         let y = lparam.0 as i32;
@@ -185,14 +252,34 @@ extern "system" fn panel_proc(
         styles.styleNew |= WS_EX_TOOLWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0;
         styles.styleNew &= !WS_EX_APPWINDOW.0;
     }
-    if message == WM_ACTIVATE
-        && (wparam.0 as u32 & 0xffff) == 0
-        && let Some(sender) = SENDER
+    if message == WM_ACTIVATE && (wparam.0 as u32 & 0xffff) == 0 {
+        let activated_own = crate::platform::process::hwnd_is_own(lparam.0);
+        DEACTIVATED.store(true, Ordering::SeqCst);
+        let settled = ready_for().is_some_and(|age| age >= Duration::from_millis(150));
+        let mut hid = false;
+        if !activated_own
+            && settled
+            && !crate::platform::process::foreground_is_own()
+            && !crate::platform::process::menu_active()
+        {
+            // Hide synchronously BEFORE WinUI handles WA_INACTIVE so Desktop
+            // Acrylic never paints its opaque white inactive fallback frame.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                hid = !crate::platform::process::visible(raw);
+            }
+        }
+        if let Some(sender) = SENDER
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .as_ref()
-    {
-        let _ = sender.send(UiEvent::PanelDeactivated);
+        {
+            let _ = sender.send(UiEvent::PanelDeactivated {
+                hwnd: raw,
+                generation,
+                hid,
+            });
+        }
     }
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
@@ -200,6 +287,7 @@ extern "system" fn panel_proc(
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
+            let generation = GENERATION.load(Ordering::SeqCst);
             let panel = PANEL_HWND.load(Ordering::SeqCst);
             let foreground = GetForegroundWindow().0 as isize;
             if panel != 0
@@ -226,13 +314,20 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                         0xBC => Some(PanelKey::Settings),
                         _ => None,
                     };
-                    if let Some(event) = event {
+                    if let Some(event) = event
+                        && current(generation)
+                        && !DETAILS_OPEN.load(Ordering::SeqCst)
+                        && !crate::platform::process::menu_active()
+                    {
                         if let Some(sender) = SENDER
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
                             .as_ref()
                         {
-                            let _ = sender.send(UiEvent::PanelKey(event));
+                            let _ = sender.send(UiEvent::PanelKey {
+                                generation,
+                                key: event,
+                            });
                         }
                         return LRESULT(1);
                     }
@@ -240,5 +335,25 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             }
         }
         CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_detach_cannot_clear_reopened_panel() {
+        mark_panel_opened(1);
+        detach(1);
+        mark_panel_opened(2);
+        detach(1);
+        assert!(current(2));
+        assert!(!current(1));
+        DEACTIVATED.store(true, Ordering::SeqCst);
+        assert!(!can_focus(2));
+        detach(2);
+        assert!(!current(2));
+        assert_eq!(PANEL_HWND.load(Ordering::SeqCst), 0);
     }
 }

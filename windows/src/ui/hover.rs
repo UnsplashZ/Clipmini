@@ -80,14 +80,10 @@ impl Component for HoverWindow {
         let s = input.scale;
         let hwnd = Rc::clone(&input.hwnd);
         let position = input.position;
-        context.use_effect(
-            "hover-position",
-            (position.x, position.y),
-            move || {
-                crate::platform::process::move_window(hwnd.get(), position);
-                None
-            },
-        );
+        context.use_effect("hover-position", (position.x, position.y), move || {
+            crate::platform::process::move_window(hwnd.get(), position);
+            None
+        });
         context.window_visuals(
             WindowVisuals::new()
                 .client_size(input.width, input.height)

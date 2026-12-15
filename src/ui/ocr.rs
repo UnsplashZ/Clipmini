@@ -84,9 +84,7 @@ impl OcrEditor {
 impl OcrPanel {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(OCR_WIDTH, OCR_HEIGHT));
-        let style = NSWindowStyleMask::Borderless
-            | NSWindowStyleMask::Resizable
-            | NSWindowStyleMask::NonactivatingPanel;
+        let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
         let this = Self::alloc(mtm).set_ivars(OcrPanelIvars);
         let window: Retained<Self> = unsafe {
             msg_send![
@@ -102,7 +100,6 @@ impl OcrPanel {
             window.setStyleMask(style);
         }
         window.setMovableByWindowBackground(true);
-        window.setContentMinSize(NSSize::new(360.0, 260.0));
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setHasShadow(true);
@@ -149,7 +146,7 @@ impl OcrWindow {
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         glass.setContentView(Some(&content));
-        window.setContentView(Some(&glass));
+        glass::set_rounded_window_content(mtm, &window, &glass);
 
         let title_label =
             NSTextField::labelWithString(&NSString::from_str(strings.ocr_title()), mtm);
@@ -350,6 +347,7 @@ impl OcrWindow {
         self.status_label
             .setStringValue(&NSString::from_str(strings.ocr_progress()));
         self.start_progress();
+        self.window.invalidateShadow();
         self.window.makeKeyAndOrderFront(None);
         objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
     }
@@ -385,6 +383,28 @@ impl OcrWindow {
         self.editor.ivars().text.string().to_string()
     }
 
+    #[cfg(test)]
+    pub(crate) fn status_text(&self) -> String {
+        self.status_label.stringValue().to_string()
+    }
+
+    pub fn set_status(&self, message: &str) {
+        self.status_label
+            .setStringValue(&NSString::from_str(message));
+    }
+
+    pub fn hide_for_paste(&self) {
+        self.window.orderOut(None);
+    }
+
+    pub fn restore_after_failure(&self, message: &str) {
+        self.set_status(message);
+        if !self.window.isVisible() {
+            // A late failure must not steal focus from the paste target.
+            self.window.orderFront(None);
+        }
+    }
+
     pub fn hide_and_clear(&self) {
         self.stop_progress();
         self.window.orderOut(None);
@@ -403,6 +423,7 @@ impl OcrWindow {
             true,
         );
         self.layout();
+        self.window.invalidateShadow();
     }
 
     pub fn layout(&self) {

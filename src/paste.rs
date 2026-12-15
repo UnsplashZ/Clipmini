@@ -29,7 +29,7 @@ use crate::macos::{bridge, keys, pasteboard, system, window};
 pub enum PasteSource {
     History(i64),
     Sequence(i64),
-    Text(String),
+    Ocr(i64, String),
     Selection(Vec<i64>, String),
     Image(
         i64,
@@ -40,9 +40,10 @@ pub enum PasteSource {
 impl PasteSource {
     fn history_ids(&self) -> &[i64] {
         match self {
-            Self::History(id) | Self::Sequence(id) | Self::Image(id, _) => std::slice::from_ref(id),
+            Self::History(id) | Self::Sequence(id) | Self::Ocr(id, _) | Self::Image(id, _) => {
+                std::slice::from_ref(id)
+            }
             Self::Selection(ids, _) => ids,
-            Self::Text(_) => &[],
         }
     }
 
@@ -125,7 +126,7 @@ pub fn run_with_board(runtime: &Runtime, request: &PasteRequest, board: &NSPaste
                 }],
             }
         }
-        PasteSource::Text(text) | PasteSource::Selection(_, text) => Capture {
+        PasteSource::Ocr(_, text) | PasteSource::Selection(_, text) => Capture {
             created_at: now_millis(),
             source_app: None,
             mode: SaveMode::TextOnly,

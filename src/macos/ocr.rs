@@ -3,12 +3,14 @@
 //! Recognition runs synchronously on the caller's background thread. Both
 //! encoded images and native crops use the same maximum edge for Vision.
 
+use std::sync::Mutex;
+
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{sel, AllocAnyThread};
-use objc2_core_foundation::CGRect;
+use objc2::AllocAnyThread;
+use objc2_core_foundation::{CFRetained, CGRect};
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSArray, NSDictionary, NSObjectProtocol, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSString};
 use objc2_vision::{
     VNImageOption, VNImageRequestHandler, VNRecognizeTextRequest, VNRequest,
     VNRequestTextRecognitionLevel,
@@ -18,6 +20,52 @@ use clipmini::constants::OCR_INPUT_MAX_EDGE_PX;
 
 use super::bridge;
 use super::image;
+
+struct ActiveRequest(Retained<VNRequest>);
+
+// SAFETY: Only cancel() crosses threads. The worker retains the request
+// throughout synchronous execution and is the sole reader of its results.
+unsafe impl Send for ActiveRequest {}
+
+/// Cancels an in-flight Vision OCR request immediately when the user closes
+/// the OCR window or triggers a newer recognition job.
+#[derive(Default)]
+pub struct OcrCancel {
+    active: Mutex<Option<ActiveRequest>>,
+}
+
+impl OcrCancel {
+    pub fn cancel(&self) {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(active) = active {
+            let _ = bridge::guard(|| unsafe { active.0.cancel() });
+        }
+    }
+
+    fn attach(
+        &self,
+        request: Retained<VNRequest>,
+        is_current: &dyn Fn() -> bool,
+    ) -> Option<CancelGuard<'_>> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        // Check the job generation under the same lock used by cancel().
+        if !is_current() {
+            return None;
+        }
+        *active = Some(ActiveRequest(request));
+        Some(CancelGuard { owner: self })
+    }
+}
+
+struct CancelGuard<'a> {
+    owner: &'a OcrCancel,
+}
+
+impl Drop for CancelGuard<'_> {
+    fn drop(&mut self) {
+        *self.owner.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 
 /// Why one stored image could not be sent through Vision.
 #[derive(Debug)]
@@ -34,50 +82,80 @@ pub enum OcrError {
 /// image with no recognized text. The generator is checked around both the
 /// image work and the synchronous Vision call. Recognition text is never
 /// logged.
-pub fn recognize(data: Vec<u8>, is_current: impl Fn() -> bool) -> Result<Option<String>, OcrError> {
+pub fn recognize(
+    data: Vec<u8>,
+    prefer_chinese: bool,
+    cancel: &OcrCancel,
+    is_current: impl Fn() -> bool,
+) -> Result<Option<String>, OcrError> {
     if !is_current() {
         return Ok(None);
     }
-    let text = bridge::pool(|| {
-        bridge::guard(|| {
-            image::with_bounded_image(data, OCR_INPUT_MAX_EDGE_PX, false, |image| {
-                is_current().then(|| recognize_cgimage(image)).transpose()
-            })
-        })
-        .ok_or(OcrError::Image)?
-        .map_err(|_| OcrError::Image)?
-    })?;
-    Ok(text.filter(|_| is_current()))
-}
-
-/// Recognizes a native crop without encoding or re-decoding its pixels.
-pub fn recognize_cgimage(image: &CGImage) -> Result<String, OcrError> {
     bridge::pool(|| {
         bridge::guard(|| {
-            let bounded =
-                image::scaled_to_fit(image, OCR_INPUT_MAX_EDGE_PX).ok_or(OcrError::Image)?;
-            recognize_image(&bounded)
+            let image = image::decode_thumbnail_cgimage(data, OCR_INPUT_MAX_EDGE_PX, false)
+                .map_err(|_| OcrError::Image)?;
+            recognize_prepared(image, false, prefer_chinese, cancel, &is_current)
         })
-        .unwrap_or_else(|| {
-            Err(OcrError::Recognition(
-                "Vision text recognition raised an Objective-C exception".to_string(),
-            ))
-        })
+        .ok_or(OcrError::Image)?
     })
 }
 
-fn recognize_image(image: &CGImage) -> Result<String, OcrError> {
+/// Recognizes a native preview image or crop without re-encoding PNG bytes.
+pub fn recognize_cgimage(
+    image: CFRetained<CGImage>,
+    prefer_chinese: bool,
+    cancel: &OcrCancel,
+    is_current: impl Fn() -> bool,
+) -> Result<Option<String>, OcrError> {
+    if !is_current() {
+        return Ok(None);
+    }
+    bridge::pool(|| {
+        bridge::guard(|| recognize_prepared(image, true, prefer_chinese, cancel, &is_current))
+            .unwrap_or_else(|| {
+                Err(OcrError::Recognition(
+                    "Vision text recognition raised an Objective-C exception".to_string(),
+                ))
+            })
+    })
+}
+
+fn recognize_prepared(
+    image: CFRetained<CGImage>,
+    force_materialize: bool,
+    prefer_chinese: bool,
+    cancel: &OcrCancel,
+    is_current: &dyn Fn() -> bool,
+) -> Result<Option<String>, OcrError> {
+    if !is_current() {
+        return Ok(None);
+    }
+    let bounded = image::prepare_ocr_image(&image, OCR_INPUT_MAX_EDGE_PX, force_materialize)
+        .ok_or(OcrError::Image)?;
+    drop(image);
+    if !is_current() {
+        return Ok(None);
+    }
+    recognize_image(&bounded, prefer_chinese, cancel, is_current)
+}
+
+fn recognize_image(
+    image: &CGImage,
+    prefer_chinese: bool,
+    cancel: &OcrCancel,
+    is_current: &dyn Fn() -> bool,
+) -> Result<Option<String>, OcrError> {
     let request = VNRecognizeTextRequest::new();
     request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
     request.setUsesLanguageCorrection(true);
-    let languages: Vec<Retained<NSString>> = ["zh-Hans", "zh-Hant", "en-US"]
-        .into_iter()
-        .map(NSString::from_str)
-        .collect();
+    let ordered = if prefer_chinese {
+        ["zh-Hans", "en-US", "zh-Hant"]
+    } else {
+        ["en-US", "zh-Hans", "zh-Hant"]
+    };
+    let languages: Vec<Retained<NSString>> = ordered.into_iter().map(NSString::from_str).collect();
     request.setRecognitionLanguages(&NSArray::from_retained_slice(&languages));
-    if request.respondsToSelector(sel!(setAutomaticallyDetectsLanguage:)) {
-        request.setAutomaticallyDetectsLanguage(true);
-    }
 
     let options = NSDictionary::<VNImageOption, AnyObject>::new();
     let handler = unsafe {
@@ -88,11 +166,22 @@ fn recognize_image(image: &CGImage) -> Result<String, OcrError> {
         )
     };
     let super_request = request.clone().into_super().into_super();
-    let requests = NSArray::<VNRequest>::from_retained_slice(&[super_request]);
-    if let Err(error) = handler.performRequests_error(&requests) {
+    let requests = NSArray::<VNRequest>::from_retained_slice(std::slice::from_ref(&super_request));
+    let Some(guard) = cancel.attach(super_request, is_current) else {
+        return Ok(None);
+    };
+    let result = handler.performRequests_error(&requests);
+    drop(guard);
+    if let Err(error) = result {
+        if !is_current() {
+            return Ok(None);
+        }
         return Err(OcrError::Recognition(
             error.localizedDescription().to_string(),
         ));
+    }
+    if !is_current() {
+        return Ok(None);
     }
 
     let results = request.results().ok_or_else(|| {
@@ -107,7 +196,7 @@ fn recognize_image(image: &CGImage) -> Result<String, OcrError> {
         let bounds = unsafe { observation.boundingBox() };
         lines.push((bounds, candidate.string().to_string()));
     }
-    Ok(reading_order_text(lines))
+    Ok(Some(reading_order_text(lines)))
 }
 
 fn same_visual_line(first: CGRect, other: CGRect) -> bool {
@@ -193,11 +282,31 @@ mod tests {
     }
 
     #[test]
+    fn stale_generation_cannot_register_a_vision_request() {
+        super::bridge::pool(|| {
+            let cancel = super::OcrCancel::default();
+            let request = super::VNRecognizeTextRequest::new()
+                .into_super()
+                .into_super();
+            assert!(cancel.attach(request.clone(), &|| false).is_none());
+            assert!(cancel.active.lock().unwrap().is_none());
+            let guard = cancel.attach(request, &|| true).unwrap();
+            assert!(cancel.active.lock().unwrap().is_some());
+            drop(guard);
+            assert!(cancel.active.lock().unwrap().is_none());
+        });
+    }
+
+    #[test]
     fn empty_and_stale_inputs_do_not_reach_vision() {
+        let cancel = super::OcrCancel::default();
         assert_eq!(reading_order_text(Vec::new()), "");
-        assert_eq!(super::recognize(Vec::new(), || false).unwrap(), None);
+        assert_eq!(
+            super::recognize(Vec::new(), true, &cancel, || false).unwrap(),
+            None
+        );
         assert!(matches!(
-            super::recognize(Vec::new(), || true),
+            super::recognize(Vec::new(), true, &cancel, || true),
             Err(super::OcrError::Image)
         ));
     }

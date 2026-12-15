@@ -39,6 +39,7 @@ pub enum Preview {
 #[derive(Clone)]
 pub struct QuickLookInput {
     pub id: i64,
+    pub loaded: bool,
     /// Shared so rebuilding the root view does not copy a large preview.
     pub preview: Rc<Preview>,
     pub title: String,
@@ -47,7 +48,7 @@ pub struct QuickLookInput {
     pub hwnd: Rc<Cell<isize>>,
     pub on_close: Callback<()>,
     /// `Some` copies the given text; `None` lets the parent copy the entry
-    /// (an image) by [`QuickLookInput::id`].
+    /// in its original formats by [`QuickLookInput::id`].
     pub on_copy: Callback<Option<String>>,
     pub on_paste: Callback<()>,
     /// `None` selects the whole image, `Some([x, y, w, h])` a rectangle in
@@ -66,6 +67,7 @@ pub type WindowInput = QuickLookInput;
 impl PartialEq for QuickLookInput {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
+            && self.loaded == other.loaded
             && Rc::ptr_eq(&self.preview, &other.preview)
             && self.title == other.title
             && self.strings == other.strings
@@ -131,7 +133,10 @@ impl GridAnchor {
 
     fn region(self, to: (usize, usize), rows: usize, cols: usize) -> GridRegion {
         if rows == 0 || cols == 0 {
-            return GridRegion { rows: 0..0, cols: 0..0 };
+            return GridRegion {
+                rows: 0..0,
+                cols: 0..0,
+            };
         }
         match self {
             Self::Cell(row, col) => GridRegion::corners((row, col), to),
@@ -307,6 +312,7 @@ impl Component for QuickLookWindow {
         match &*input.preview {
             Preview::Text(_) => {
                 self.clear_text_selection();
+                self.selection_status = None;
                 let query = self.find_query.clone();
                 if self.find_open && !query.is_empty() {
                     self.apply_query(input, &query);
@@ -410,8 +416,19 @@ impl Component for QuickLookWindow {
                     self.toggle_transpose(input.strings, input);
                 }
             }
-            QuickLookMessage::Copy => input.on_copy.call(self.copy_text(input)),
+            QuickLookMessage::Copy => input.on_copy.call(None),
+            QuickLookMessage::CopyKey if !input.loaded && self.selection.is_some() => {
+                self.selection_status = Some(
+                    input
+                        .strings
+                        .t("请等待完整内容加载", "Wait for the full preview to load.")
+                        .to_owned(),
+                );
+            }
+            QuickLookMessage::CopyKey if !input.loaded => input.on_copy.call(None),
             QuickLookMessage::CopyKey => self.copy_key(input),
+            QuickLookMessage::CopySelection | QuickLookMessage::PasteSelection if !input.loaded => {
+            }
             QuickLookMessage::CopySelection => self.copy_selection(input, mode),
             QuickLookMessage::Paste => input.on_paste.call(()),
             QuickLookMessage::PasteSelection => self.paste_selection(input, mode),
@@ -464,8 +481,8 @@ impl Component for QuickLookWindow {
                     && let Some(anchor) = self.text_anchor
                     && let Some(offset) = self.pointer_text_offset(input, event.x, event.y)
                 {
-                    self.selection = (anchor != offset)
-                        .then_some((anchor.min(offset), anchor.max(offset)));
+                    self.selection =
+                        (anchor != offset).then_some((anchor.min(offset), anchor.max(offset)));
                 }
             }
             QuickLookMessage::TextReleased(event) => {
@@ -473,8 +490,8 @@ impl Component for QuickLookWindow {
                     if let Some(anchor) = self.text_anchor
                         && let Some(offset) = self.pointer_text_offset(input, event.x, event.y)
                     {
-                        self.selection = (anchor != offset)
-                            .then_some((anchor.min(offset), anchor.max(offset)));
+                        self.selection =
+                            (anchor != offset).then_some((anchor.min(offset), anchor.max(offset)));
                     }
                     self.text_anchor = None;
                     self.text_dragging = false;
@@ -696,10 +713,9 @@ impl Component for QuickLookWindow {
                 );
                 selection_actions.push(
                     Button::new()
-                        .content(font::label(strings.t(
-                            "识别选区文字",
-                            "Recognize Selection",
-                        )))
+                        .content(font::label(
+                            strings.t("识别选区文字", "Recognize Selection"),
+                        ))
                         .on_click(context.message(QuickLookMessage::OcrSelection))
                         .into(),
                 );
@@ -733,12 +749,14 @@ impl Component for QuickLookWindow {
             selection_actions.push(
                 Button::new()
                     .content(font::label(strings.t("复制选区", "Copy Selection")))
+                    .is_enabled(input.loaded)
                     .on_click(context.message(QuickLookMessage::CopySelection))
                     .into(),
             );
             selection_actions.push(
                 Button::new()
                     .content(font::label(strings.t("粘贴选区", "Paste Selection")))
+                    .is_enabled(input.loaded)
                     .on_click(context.message(QuickLookMessage::PasteSelection))
                     .into(),
             );
@@ -758,12 +776,14 @@ impl Component for QuickLookWindow {
             selection_actions.push(
                 Button::new()
                     .content(font::label(strings.t("复制选区", "Copy Selection")))
+                    .is_enabled(input.loaded)
                     .on_click(context.message(QuickLookMessage::CopySelection))
                     .into(),
             );
             selection_actions.push(
                 Button::new()
                     .content(font::label(strings.t("粘贴选区", "Paste Selection")))
+                    .is_enabled(input.loaded)
                     .on_click(context.message(QuickLookMessage::PasteSelection))
                     .into(),
             );
@@ -805,9 +825,7 @@ impl Component for QuickLookWindow {
             );
         }
         footer_children.push(main_row.into());
-        let footer = StackPanel::new()
-            .spacing(8.0)
-            .children(footer_children);
+        let footer = StackPanel::new().spacing(8.0).children(footer_children);
 
         let find_ref = self.find_ref.clone();
         let root_focus_ref = self.root_ref.clone();
@@ -833,16 +851,9 @@ impl Component for QuickLookWindow {
         let should_scroll = self.find_open && scroll_target.is_some();
         context.use_effect(
             "quicklook-find-scroll",
-            (
-                find_revision,
-                scroll_mode,
-                scroll_serial,
-                self.find_open,
-            ),
+            (find_revision, scroll_mode, scroll_serial, self.find_open),
             move || {
-                if should_scroll
-                    && let Some((x, y)) = scroll_target
-                {
+                if should_scroll && let Some((x, y)) = scroll_target {
                     let _ = scroll_ref.request_scroll_to(x, y, false, |_| {});
                 }
                 None
@@ -851,14 +862,10 @@ impl Component for QuickLookWindow {
 
         let reset_scroll_ref = self.scroll_ref.clone();
         let reset_scroll_serial = self.scroll_serial;
-        context.use_effect(
-            "quicklook-scroll-reset",
-            reset_scroll_serial,
-            move || {
-                let _ = reset_scroll_ref.request_scroll_to(0.0, 0.0, false, |_| {});
-                None
-            },
-        );
+        context.use_effect("quicklook-scroll-reset", reset_scroll_serial, move || {
+            let _ = reset_scroll_ref.request_scroll_to(0.0, 0.0, false, |_| {});
+            None
+        });
 
         let grid_scroll_ref = self.scroll_ref.clone();
         let grid_observe = is_grid;
@@ -1012,14 +1019,6 @@ impl QuickLookWindow {
                     BodyMode::TableRaw
                 }
             }
-        }
-    }
-
-    fn copy_text(&self, input: &QuickLookInput) -> Option<String> {
-        match &*input.preview {
-            Preview::Text(text) => Some(text.clone()),
-            Preview::Table(text) => Some(text.clone()),
-            Preview::Image(_) => None,
         }
     }
 
@@ -1266,12 +1265,7 @@ impl QuickLookWindow {
         }
     }
 
-    fn pointer_text_offset(
-        &self,
-        input: &QuickLookInput,
-        x: f64,
-        y: f64,
-    ) -> Option<usize> {
+    fn pointer_text_offset(&self, input: &QuickLookInput, x: f64, y: f64) -> Option<usize> {
         match self.body_mode(input) {
             BodyMode::Text => match &*input.preview {
                 Preview::Text(text) => Some(text_offset_at(text, x, y)),
@@ -1316,8 +1310,17 @@ impl QuickLookWindow {
                     input.on_copy.call(Some(text));
                     self.selection_status = None;
                 } else {
-                    self.selection_status =
-                        Some(strings.t("请选择单元格或整列", "Select cells or a whole column first").to_owned());
+                    self.selection_status = Some(
+                        if self.grid_selection.is_some() {
+                            strings.t(
+                                "选区超过 64 MiB，请缩小选区",
+                                "Selection exceeds 64 MiB. Select fewer cells.",
+                            )
+                        } else {
+                            strings.t("请选择单元格或整列", "Select cells or a whole column first")
+                        }
+                        .to_owned(),
+                    );
                 }
             }
             BodyMode::Text | BodyMode::TableRaw | BodyMode::TableOutput => {
@@ -1341,8 +1344,17 @@ impl QuickLookWindow {
                     input.on_paste_text.call(text);
                     self.selection_status = None;
                 } else {
-                    self.selection_status =
-                        Some(strings.t("请选择单元格或整列", "Select cells or a whole column first").to_owned());
+                    self.selection_status = Some(
+                        if self.grid_selection.is_some() {
+                            strings.t(
+                                "选区超过 64 MiB，请缩小选区",
+                                "Selection exceeds 64 MiB. Select fewer cells.",
+                            )
+                        } else {
+                            strings.t("请选择单元格或整列", "Select cells or a whole column first")
+                        }
+                        .to_owned(),
+                    );
                 }
             }
             BodyMode::Text | BodyMode::TableRaw | BodyMode::TableOutput => {
@@ -1361,13 +1373,10 @@ impl QuickLookWindow {
     fn copy_key(&mut self, input: &QuickLookInput) {
         match self.body_mode(input) {
             BodyMode::Grid => {
-                if self.grid_selection.is_some()
-                    && let Some(text) = self.export_grid_selection(input, false)
-                {
-                    input.on_copy.call(Some(text));
-                    self.selection_status = None;
+                if self.grid_selection.is_some() {
+                    self.copy_selection(input, BodyMode::Grid);
                 } else {
-                    input.on_copy.call(self.copy_text(input));
+                    input.on_copy.call(None);
                 }
             }
             BodyMode::Text | BodyMode::TableRaw => {
@@ -1375,7 +1384,7 @@ impl QuickLookWindow {
                     input.on_copy.call(Some(text));
                     self.selection_status = None;
                 } else {
-                    input.on_copy.call(self.copy_text(input));
+                    input.on_copy.call(None);
                 }
             }
             BodyMode::TableOutput => {
@@ -1386,7 +1395,7 @@ impl QuickLookWindow {
                     input.on_copy.call(Some(output));
                     self.selection_status = None;
                 } else {
-                    input.on_copy.call(self.copy_text(input));
+                    input.on_copy.call(None);
                 }
             }
             BodyMode::Image => {
@@ -1458,7 +1467,10 @@ impl QuickLookWindow {
     }
 
     fn grid_pointer_down(&mut self, event: PointerEventInfo) {
-        let Some((rows, cols)) = self.table.as_ref().map(|table| (table.rows(), table.cols()))
+        let Some((rows, cols)) = self
+            .table
+            .as_ref()
+            .map(|table| (table.rows(), table.cols()))
         else {
             return;
         };
@@ -1479,7 +1491,10 @@ impl QuickLookWindow {
         let Some(anchor) = self.grid_anchor else {
             return;
         };
-        let Some((rows, cols)) = self.table.as_ref().map(|table| (table.rows(), table.cols()))
+        let Some((rows, cols)) = self
+            .table
+            .as_ref()
+            .map(|table| (table.rows(), table.cols()))
         else {
             return;
         };
@@ -1526,8 +1541,7 @@ impl QuickLookWindow {
             (anchor, self.image_point(x, y), self.image_size)
         {
             let rect = (ax.min(px), ay.min(py), ax.max(px), ay.max(py));
-            self.image_selection =
-                display_rect_to_image_pixels(rect, self.zoom, width, height);
+            self.image_selection = display_rect_to_image_pixels(rect, self.zoom, width, height);
         }
     }
 
@@ -1688,9 +1702,7 @@ impl QuickLookWindow {
         }
         for col in visible_cols {
             let selected = self.grid_selection.as_ref().is_some_and(|region| {
-                region.cols.contains(&col)
-                    && region.rows.start == 0
-                    && region.rows.end == rows
+                region.cols.contains(&col) && region.rows.start == 0 && region.rows.end == rows
             });
             let label = column_label(col);
             children.push(grid_cell_view(
@@ -1711,9 +1723,7 @@ impl QuickLookWindow {
         }
         for row in visible_rows {
             let selected = self.grid_selection.as_ref().is_some_and(|region| {
-                region.rows.contains(&row)
-                    && region.cols.start == 0
-                    && region.cols.end == cols
+                region.rows.contains(&row) && region.cols.start == 0 && region.cols.end == cols
             });
             let label = (row + 1).to_string();
             children.push(grid_cell_view(
@@ -1803,22 +1813,20 @@ impl QuickLookWindow {
             self.image_drag_rect
         } else {
             self.image_selection.map(|rect| {
-                let (x, y, w, h) =
-                    image_pixels_to_display(rect, self.zoom, width, height);
+                let (x, y, w, h) = image_pixels_to_display(rect, self.zoom, width, height);
                 (x, y, x + w, y + h)
             })
         };
-        let (overlay_x, overlay_y, overlay_w, overlay_h, overlay_visible) =
-            match selection_rect {
-                Some((x0, y0, x1, y1)) => (
-                    IMAGE_MARGIN + x0.min(x1),
-                    IMAGE_MARGIN + y0.min(y1),
-                    (x1 - x0).abs(),
-                    (y1 - y0).abs(),
-                    true,
-                ),
-                None => (IMAGE_MARGIN, IMAGE_MARGIN, 0.0, 0.0, false),
-            };
+        let (overlay_x, overlay_y, overlay_w, overlay_h, overlay_visible) = match selection_rect {
+            Some((x0, y0, x1, y1)) => (
+                IMAGE_MARGIN + x0.min(x1),
+                IMAGE_MARGIN + y0.min(y1),
+                (x1 - x0).abs(),
+                (y1 - y0).abs(),
+                true,
+            ),
+            None => (IMAGE_MARGIN, IMAGE_MARGIN, 0.0, 0.0, false),
+        };
         let image = Image::new()
             .source_data(encoded)
             .stretch(Stretch::Uniform)
@@ -2504,10 +2512,7 @@ mod tests {
     #[test]
     fn grid_point_clamps_to_table_bounds() {
         assert_eq!(grid_point_to_cell(-50.0, -50.0, 4, 3), (0, 0));
-        assert_eq!(
-            grid_point_to_cell(100_000.0, 100_000.0, 4, 3),
-            (3, 2)
-        );
+        assert_eq!(grid_point_to_cell(100_000.0, 100_000.0, 4, 3), (3, 2));
         assert_eq!(
             grid_point_to_cell(
                 GRID_GUTTER + GRID_CELL_WIDTH * 1.1,
@@ -2526,7 +2531,14 @@ mod tests {
         assert!(rows.end > 10);
         assert_eq!(cols.start, 0);
         assert!(cols.end > 3);
-        let (rows, cols) = grid_visible_range(0.0, GRID_CELL_HEIGHT + GRID_CELL_HEIGHT * 50.0, 500.0, 300.0, 100, 20);
+        let (rows, cols) = grid_visible_range(
+            0.0,
+            GRID_CELL_HEIGHT + GRID_CELL_HEIGHT * 50.0,
+            500.0,
+            300.0,
+            100,
+            20,
+        );
         assert!(rows.start > 40 && rows.start < 51);
         assert!(rows.end > 60 && rows.end <= 100);
         assert!(cols.end <= 20);

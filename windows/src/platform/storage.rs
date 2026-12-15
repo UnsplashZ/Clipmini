@@ -47,16 +47,28 @@ pub fn settings_path() -> Option<PathBuf> {
     Some(data_dir()?.join(SETTINGS_FILE))
 }
 
-pub fn load_settings() -> Settings {
+pub enum SettingsLoad {
+    Loaded(Box<Settings>),
+    Missing,
+    Failed(String),
+}
+
+pub fn load_settings() -> SettingsLoad {
     let Some(path) = settings_path() else {
-        return Settings::default();
+        return SettingsLoad::Failed("Cannot locate the Clipmini data directory.".into());
     };
-    let Ok(bytes) = fs::read(path) else {
-        return Settings::default();
+    load_settings_from(&path)
+}
+
+fn load_settings_from(path: &Path) -> SettingsLoad {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return SettingsLoad::Missing,
+        Err(error) => return SettingsLoad::Failed(error.to_string()),
     };
     let mut settings: Settings = match serde_json::from_slice(&bytes) {
         Ok(settings) => settings,
-        Err(_) => return Settings::default(),
+        Err(error) => return SettingsLoad::Failed(error.to_string()),
     };
     settings.max_entry_mib = settings.max_entry_mib.clamp(
         crate::config::MAX_ENTRY_MIN_MIB,
@@ -78,7 +90,7 @@ pub fn load_settings() -> Settings {
         .panel_scale
         .clamp(crate::config::SCALE_MIN, crate::config::SCALE_MAX);
     settings.font_family = crate::ui::font::validate(settings.font_family.as_deref());
-    settings
+    SettingsLoad::Loaded(Box::new(settings))
 }
 
 pub fn save_settings(settings: &Settings) -> Result<(), String> {
@@ -212,5 +224,23 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
 pub fn open_data_dir() {
     if let Some(dir) = data_dir() {
         let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn missing_and_broken_settings_are_distinct() {
+        let path = std::env::temp_dir().join(format!(
+            "clipmini-settings-{}.json",
+            getrandom::u64().unwrap()
+        ));
+        assert!(matches!(load_settings_from(&path), SettingsLoad::Missing));
+        fs::write(&path, b"{").unwrap();
+        assert!(matches!(load_settings_from(&path), SettingsLoad::Failed(_)));
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        fs::remove_file(path).unwrap();
     }
 }

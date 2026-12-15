@@ -46,8 +46,8 @@ impl<A: Application> ApplicationContext<A> {
 
     /// Opens, restores, or activates the declared window without creating duplicate instances.
     ///
-    /// Requests are applied after the next application declaration is committed. An unknown key
-    /// is an application error. A request during closure reopens after the old instance closes.
+    /// Requests are applied after the next application declaration is committed. Keys absent from the
+    /// committed declaration are skipped. A request during closure reopens after the old instance closes.
     pub fn show_window(&self, key: impl Into<Key>) {
         let key = key.into();
         let mut commands = self.commands.borrow_mut();

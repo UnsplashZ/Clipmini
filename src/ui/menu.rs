@@ -1,6 +1,6 @@
 //! Native application menus and the menu-bar status item.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
@@ -13,7 +13,7 @@ use objc2_foundation::{ns_string, MainThreadMarker, NSString};
 
 use global_hotkey::hotkey::HotKey;
 
-use crate::config::Shortcut;
+use crate::config::{FeedbackKind, Shortcut};
 use crate::ui::actions::Actions;
 use crate::ui::strings::Strings;
 
@@ -46,6 +46,7 @@ pub struct StatusMenu {
     item: Retained<NSStatusItem>,
     strings: Strings,
     indicator: Cell<Option<(bool, bool, bool)>>,
+    feedback: RefCell<Option<(FeedbackKind, String)>>,
     _menu: Retained<NSMenu>,
     file_menu: Retained<NSMenu>,
     open_item: Retained<NSMenuItem>,
@@ -221,6 +222,7 @@ impl StatusMenu {
             item,
             strings,
             indicator: Cell::new(None),
+            feedback: RefCell::new(None),
             _menu: menu,
             file_menu,
             open_item,
@@ -244,12 +246,8 @@ impl StatusMenu {
         self.app_settings_item.setTitle(&title);
     }
 
-    fn status_indicator(
-        &self,
-        paused: bool,
-        skip_next: bool,
-        sequence_active: bool,
-    ) -> (&'static str, String) {
+    fn status_indicator(&self) -> (&'static str, String, bool) {
+        let (paused, skip_next, sequence_active) = self.indicator.get().unwrap_or_default();
         let strings = self.strings;
         let mut labels = vec!["Clipmini"];
         let mut symbol = "doc.on.clipboard";
@@ -268,7 +266,17 @@ impl StatusMenu {
         if labels.len() == 1 {
             labels.push(strings.t("剪贴板历史", "Clipboard history"));
         }
-        (symbol, labels.join(" · "))
+        let feedback = self.feedback.borrow();
+        if let Some((kind, text)) = feedback.as_ref() {
+            if !paused && !skip_next && !sequence_active {
+                symbol = match kind {
+                    FeedbackKind::Success => "checkmark.circle",
+                    FeedbackKind::Warning => "exclamationmark.triangle",
+                };
+            }
+            labels.push(text);
+        }
+        (symbol, labels.join(" · "), paused)
     }
 
     pub fn set_status_indicator(&self, paused: bool, skip_next: bool, sequence_active: bool) {
@@ -276,11 +284,15 @@ impl StatusMenu {
         if self.indicator.get() == Some(state) {
             return;
         }
+        self.indicator.set(Some(state));
+        self.apply_indicator();
+    }
+
+    fn apply_indicator(&self) {
         let Some(button) = self.item.button(self.file_menu.mtm()) else {
             return;
         };
-        self.indicator.set(Some(state));
-        let (symbol, tooltip) = self.status_indicator(paused, skip_next, sequence_active);
+        let (symbol, tooltip, disabled) = self.status_indicator();
         let tip = NSString::from_str(&tooltip);
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             &NSString::from_str(symbol),
@@ -293,8 +305,19 @@ impl StatusMenu {
             button.setTitle(ns_string!("C"));
         }
         button.setImage(image.as_deref());
-        button.setAppearsDisabled(paused);
+        button.setAppearsDisabled(disabled);
         button.setToolTip(Some(&tip));
+    }
+
+    pub fn flash_feedback(&self, text: &str, kind: FeedbackKind) {
+        self.feedback.replace(Some((kind, text.to_owned())));
+        self.apply_indicator();
+    }
+
+    pub fn clear_feedback(&self) {
+        if self.feedback.take().is_some() {
+            self.apply_indicator();
+        }
     }
 
     pub(crate) fn perform_close_key_equivalent(&self, event: &NSEvent) -> bool {
@@ -458,7 +481,29 @@ pub(crate) mod tests {
         );
         status.set_paused(false, strings);
         assert!(status.skip_item.isEnabled());
-        let (_, tip) = status.status_indicator(false, false, true);
+        for (kind, idle) in [
+            (FeedbackKind::Success, "checkmark.circle"),
+            (FeedbackKind::Warning, "exclamationmark.triangle"),
+        ] {
+            status.flash_feedback("message", kind);
+            for (paused, skip, sequence, symbol) in [
+                (false, false, false, idle),
+                (true, false, false, "pause.circle.fill"),
+                (false, true, false, "forward.end.fill"),
+                (false, false, true, "list.number"),
+                (true, true, true, "list.number"),
+            ] {
+                status.set_status_indicator(paused, skip, sequence);
+                let (actual, tip, disabled) = status.status_indicator();
+                assert_eq!(actual, symbol);
+                assert!(tip.ends_with(" · message"));
+                assert_eq!(disabled, paused);
+            }
+            status.set_status_indicator(false, false, true);
+            status.clear_feedback();
+            assert_eq!(status.status_indicator().0, "list.number");
+        }
+        let (_, tip, _) = status.status_indicator();
         assert_eq!(
             tip,
             strings.t(

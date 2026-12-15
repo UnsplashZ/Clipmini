@@ -38,12 +38,12 @@ use settings_tests::TestHotKeyManager as GlobalHotKeyManager;
 
 use crate::clipboard;
 use crate::config::{
-    parse_excluded_file_types, ClipboardAccess, FrontmostApp, HistoryAction, OcrOutcome,
-    PasteOutcome, PreviewBody, PreviewKind, RowModel, Settings, Shortcut, SizedImage,
-    TargetSnapshot, Thumbnail, UiEvent, HISTORY_DB_FILE, MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB,
-    MODIFIER_POLL_INTERVAL, PANEL_BOTTOM_MARGIN, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN,
-    RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES,
-    SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION, TOAST_DURATION,
+    parse_excluded_file_types, CaptureProblem, ClipboardAccess, FeedbackKind, FrontmostApp,
+    HistoryAction, OcrOutcome, PasteOutcome, PreviewBody, PreviewKind, RowModel, Settings,
+    Shortcut, SizedImage, TargetSnapshot, Thumbnail, UiEvent, HISTORY_DB_FILE, MAX_ENTRY_MAX_MIB,
+    MAX_ENTRY_MIN_MIB, MENU_FEEDBACK_DURATION, MODIFIER_POLL_INTERVAL, PANEL_BOTTOM_MARGIN,
+    PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES,
+    RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION,
 };
 use crate::macos::{
     defaults, hotkey, image, keychain, keys, login, ocr, pasteboard, screen, system, text_input,
@@ -129,6 +129,7 @@ pub struct Runtime {
     pub search_version: AtomicU64,
     pub thumbnail_generation: AtomicU64,
     pub ocr_generation: AtomicU64,
+    pub ocr_cancel: ocr::OcrCancel,
     pub capture_busy: AtomicBool,
     pub capture_serial: AtomicU64,
     pub capture_serial_last: AtomicU64,
@@ -168,6 +169,7 @@ impl Runtime {
             search_version: AtomicU64::new(0),
             thumbnail_generation: AtomicU64::new(0),
             ocr_generation: AtomicU64::new(0),
+            ocr_cancel: ocr::OcrCancel::default(),
             capture_busy: AtomicBool::new(false),
             capture_serial: AtomicU64::new(0),
             capture_serial_last: AtomicU64::new(0),
@@ -365,6 +367,41 @@ impl SearchQueue {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
+}
+
+impl PasteOutcome {
+    fn feedback(self, strings: Strings) -> (FeedbackKind, Option<&'static str>) {
+        let warning = match self {
+            Self::AutoPasted(_) => return (FeedbackKind::Success, None),
+            Self::CopiedForManualPaste(_) => {
+                return (FeedbackKind::Success, Some(strings.paste_copied()))
+            }
+            Self::CancelTargetChanged => strings.paste_target_changed(),
+            Self::CancelTargetExited => strings.paste_target_exited(),
+            Self::CancelClipboardChanged => strings.paste_clipboard_changed(),
+            Self::CancelModifiersHeld => strings.paste_modifiers_held(),
+            Self::CancelStale => strings.paste_stale(),
+            Self::Failed => strings.paste_failed(),
+        };
+        (FeedbackKind::Warning, Some(warning))
+    }
+}
+
+impl CaptureProblem {
+    fn feedback(self, strings: Strings) -> (FeedbackKind, &'static str) {
+        let text = match self {
+            Self::TooLarge => strings.capture_too_large(),
+            Self::ReadFailed => strings.capture_read_failed(),
+        };
+        (FeedbackKind::Warning, text)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OcrTransfer {
+    generation: u64,
+    serial: u64,
+    copy_only: bool,
 }
 
 const PASTE_DIGITS: [u32; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
@@ -707,11 +744,7 @@ fn spawn_thumbnail_worker(
                         }
                         continue;
                     }
-                    UiEvent::ThumbnailReady {
-                        id,
-                        generation,
-                        png: None,
-                    }
+                    UiEvent::ThumbnailFailed { id, generation }
                 }
             };
             if runtime.thumbnail_generation.load(Ordering::SeqCst) == generation
@@ -728,6 +761,7 @@ fn spawn_ocr_worker(
     history: Arc<History>,
     queue: Arc<OcrQueue>,
     ui: Sender<UiEvent>,
+    prefer_chinese: bool,
 ) -> bool {
     thread::Builder::new()
         .name("clipmini-ocr".into())
@@ -738,7 +772,7 @@ fn spawn_ocr_worker(
                 }
                 let current = || runtime.ocr_generation.load(Ordering::SeqCst) == job.generation;
                 let result = if let Some(selection) = job.selection {
-                    ocr::recognize_cgimage(&selection).map(Some)
+                    ocr::recognize_cgimage(selection, prefer_chinese, &runtime.ocr_cancel, current)
                 } else {
                     match history.load(job.id) {
                         Ok(Some(capture)) => capture
@@ -746,7 +780,14 @@ fn spawn_ocr_worker(
                             .into_iter()
                             .find(|rep| is_image_uti(&rep.uti))
                             .ok_or(ocr::OcrError::Image)
-                            .and_then(|rep| ocr::recognize(rep.data, current)),
+                            .and_then(|rep| {
+                                ocr::recognize(
+                                    rep.data,
+                                    prefer_chinese,
+                                    &runtime.ocr_cancel,
+                                    current,
+                                )
+                            }),
                         Ok(None) => Ok(None),
                         Err(_) => Err(ocr::OcrError::Image),
                     }
@@ -761,10 +802,10 @@ fn spawn_ocr_worker(
                     Err(ocr::OcrError::Image) => OcrOutcome::ImageError,
                     Err(ocr::OcrError::Recognition(detail)) => OcrOutcome::RecognitionError(detail),
                 };
-                let outcome = if matches!(history.exists(job.id), Ok(true)) {
-                    outcome
-                } else {
-                    OcrOutcome::Canceled
+                let outcome = match history.exists(job.id) {
+                    Ok(true) => outcome,
+                    Ok(false) => OcrOutcome::Canceled,
+                    Err(_) => OcrOutcome::HistoryError,
                 };
                 let _ = ui.send(UiEvent::OcrFinished {
                     id: job.id,
@@ -897,7 +938,7 @@ pub struct App {
     modal_or_menu_active: Cell<bool>,
     ticking: Cell<bool>,
     hotkeys: RefCell<VecDeque<GlobalHotKeyEvent>>,
-    toast_until: Cell<Option<Instant>>,
+    feedback_until: Cell<Option<Instant>>,
     observers: RefCell<Option<system::SystemObservers>>,
     seen_onboarding: Cell<bool>,
     authorizing: Cell<bool>,
@@ -924,6 +965,8 @@ pub struct App {
     thumbnail_pending: RefCell<HashSet<i64>>,
     ocr_queue: RefCell<Option<Arc<OcrQueue>>>,
     ocr_source: Cell<Option<i64>>,
+    ocr_transfer: Cell<Option<OcrTransfer>>,
+    ocr_copied_until: Cell<Option<Instant>>,
     ocr_target: RefCell<Option<TargetSnapshot>>,
     usage: Cell<Option<(usize, u64)>>,
     next_expiration: Cell<Option<i64>>,
@@ -1024,7 +1067,7 @@ impl App {
                 modal_or_menu_active: Cell::new(false),
                 ticking: Cell::new(false),
                 hotkeys: RefCell::default(),
-                toast_until: Cell::new(None),
+                feedback_until: Cell::new(None),
                 observers: RefCell::new(None),
                 seen_onboarding: Cell::new(seen_onboarding),
                 authorizing: Cell::new(false),
@@ -1050,6 +1093,8 @@ impl App {
                 thumbnail_pending: RefCell::new(HashSet::new()),
                 ocr_queue: RefCell::new(None),
                 ocr_source: Cell::new(None),
+                ocr_transfer: Cell::new(None),
+                ocr_copied_until: Cell::new(None),
                 ocr_target: RefCell::new(None),
                 usage: Cell::new(None),
                 next_expiration: Cell::new(None),
@@ -1174,6 +1219,7 @@ impl App {
                 Arc::clone(&history),
                 Arc::clone(&queue),
                 self.ui_tx.clone(),
+                self.ui.strings.zh(),
             ) {
                 *self.ocr_queue.borrow_mut() = Some(queue);
             }
@@ -1324,19 +1370,30 @@ impl App {
             }
         }
         if self
-            .toast_until
+            .ocr_copied_until
             .get()
             .is_some_and(|until| Instant::now() >= until)
         {
-            self.ui.expire_toast(TOAST_DURATION);
-            self.toast_until.set(None);
+            self.ocr_copied_until.set(None);
+            if let Some(window) = self.ui.ocr.borrow().as_ref() {
+                window.set_status(self.ui.strings.ocr_done());
+            }
+        }
+        if self
+            .feedback_until
+            .get()
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.ui.menu.clear_feedback();
+            self.feedback_until.set(None);
         }
         let visible = self.ui.panel.window.isVisible();
         if visible {
             self.refresh_status();
         }
         let active = visible
-            || self.toast_until.get().is_some()
+            || self.feedback_until.get().is_some()
+            || self.ocr_copied_until.get().is_some()
             || self.sequence.borrow().is_some()
             || self.runtime.capture_busy.load(Ordering::SeqCst)
             || self.authorizing.get();
@@ -1410,7 +1467,7 @@ impl App {
                 self.snapshot_ready.set(false);
                 self.snapshot_dirty.set(true);
                 self.update_empty_label();
-                self.refresh_status();
+                self.show_feedback(FeedbackKind::Warning, self.ui.strings.storage_unavailable());
             }
             UiEvent::SummariesLoaded { token, rows } => {
                 let request = self.summary_request.get();
@@ -1457,8 +1514,7 @@ impl App {
                     }
                     Err(_) => {
                         self.summary_failed.set(true);
-                        self.set_transient(self.ui.strings.history_error());
-                        self.refresh_status();
+                        self.history_error();
                     }
                 }
             }
@@ -1481,24 +1537,9 @@ impl App {
                     self.ui.panel.set_preview(id, request, body);
                 }
             }
-            UiEvent::ThumbnailReady {
-                id,
-                generation,
-                png,
-            } => {
+            UiEvent::ThumbnailFailed { id, generation } => {
                 if generation == self.runtime.thumbnail_generation.load(Ordering::SeqCst) {
                     self.thumbnail_pending.borrow_mut().remove(&id);
-                    if let Some(png) = png {
-                        let runtime = Arc::clone(&self.runtime);
-                        thread::spawn(move || {
-                            if let Some(mut thumbnail) = image::thumbnail_cgimage(png.image) {
-                                thumbnail.pixels = png.pixels;
-                                on_main(&runtime, move |app| {
-                                    app.handle_thumbnail_ready(id, generation, &thumbnail)
-                                });
-                            }
-                        });
-                    }
                 }
             }
             UiEvent::OcrFinished {
@@ -1601,25 +1642,24 @@ impl App {
                 self.refresh_status();
             }
             UiEvent::CaptureProblem(problem) => {
-                use crate::config::CaptureProblem;
-                let text = match problem {
-                    CaptureProblem::TooLarge => self.ui.strings.capture_too_large(),
-                    CaptureProblem::ReadFailed => self.ui.strings.capture_read_failed(),
-                };
-                self.set_transient(text);
-                if !self.ui.panel.window.isVisible() {
-                    self.show_toast(text);
-                }
-                self.refresh_status();
+                let (kind, text) = problem.feedback(self.ui.strings);
+                self.show_feedback(kind, text);
             }
             UiEvent::PasteOutcome(serial, outcome) => {
-                if serial == self.runtime.paste_serial.load(Ordering::SeqCst) {
+                // Cancellation can advance the global serial before the worker replies.
+                if let Some(transfer) = self.ocr_transfer.get().filter(|t| t.serial == serial) {
+                    self.ocr_transfer.set(None);
+                    self.finish_ocr_transfer(transfer, outcome);
+                } else if serial == self.runtime.paste_serial.load(Ordering::SeqCst) {
                     self.sequence_outcome(serial, outcome);
                     self.handle_paste_outcome(outcome);
                 }
             }
             UiEvent::HotkeyUnavailable(key) => {
-                self.show_toast(&self.ui.strings.hotkey_unavailable(&hotkey::display(&key)));
+                self.show_feedback(
+                    FeedbackKind::Warning,
+                    &self.ui.strings.hotkey_unavailable(&hotkey::display(&key)),
+                );
             }
         }
     }
@@ -1637,8 +1677,7 @@ impl App {
     }
 
     fn history_error(&self) {
-        self.set_transient(self.ui.strings.history_error());
-        self.show_toast(self.ui.strings.history_error());
+        self.show_feedback(FeedbackKind::Warning, self.ui.strings.history_error());
     }
 
     fn submit_history(&self, action: HistoryAction) -> bool {
@@ -1650,7 +1689,7 @@ impl App {
         {
             true
         } else {
-            self.show_toast(self.ui.strings.storage_unavailable());
+            self.show_feedback(FeedbackKind::Warning, self.ui.strings.storage_unavailable());
             false
         }
     }
@@ -1674,10 +1713,16 @@ impl App {
         }
         if let HistoryAction::DeleteSource(source) = &action {
             let name = self.app_name(source);
-            self.exclusion_status(&self.ui.strings.exclude_result(&name, result.is_ok()));
+            let kind = if result.is_ok() {
+                FeedbackKind::Success
+            } else {
+                FeedbackKind::Warning
+            };
+            self.exclusion_status(kind, &self.ui.strings.exclude_result(&name, result.is_ok()));
+        } else if result.is_err() {
+            self.history_error();
         }
         if result.is_err() {
-            self.history_error();
             if matches!(action, HistoryAction::Prune) {
                 self.next_expiration.set(None);
                 self.invalidate_usage_requests();
@@ -1687,7 +1732,9 @@ impl App {
             }
         } else {
             match action {
-                HistoryAction::Clear => self.set_transient(self.ui.strings.history_cleared()),
+                HistoryAction::Clear => {
+                    self.show_feedback(FeedbackKind::Success, self.ui.strings.history_cleared())
+                }
                 HistoryAction::Delete(id) => {
                     self.remove_history(|entry| entry.id == id);
                     self.set_transient(self.ui.strings.deleted());
@@ -1708,10 +1755,7 @@ impl App {
                         };
                         format!("Deleted {} {unit}", deleted.len())
                     };
-                    self.set_transient(&message);
-                    if !self.ui.panel.window.isVisible() {
-                        self.show_toast(&message);
-                    }
+                    self.show_feedback(FeedbackKind::Success, &message);
                 }
                 HistoryAction::Prune => {}
             }
@@ -1736,6 +1780,13 @@ impl App {
             .filter(|entry| removed(entry))
             .map(|entry| entry.id)
             .collect();
+        if self
+            .ocr_source
+            .get()
+            .is_some_and(|id| removed_ids.contains(&id))
+        {
+            self.cancel_ocr_window(false);
+        }
         if !removed_ids.is_empty() {
             self.forget_ids(&removed_ids);
         }
@@ -1747,13 +1798,6 @@ impl App {
         let selected_id = self.ui.panel.selected().map(|row| row.summary.id);
         self.fixed_history.borrow_mut().retain(|row| !removed(row));
         self.refresh_candidates_from_fixed_history();
-        if self
-            .ocr_source
-            .get()
-            .is_some_and(|id| !self.search_candidates.borrow().contains(&id))
-        {
-            self.cancel_ocr_window(false);
-        }
         if let Some(results) = self.search_results.borrow_mut().as_mut() {
             results.retain(|row| !removed(&row.summary));
         }
@@ -2054,6 +2098,7 @@ impl App {
         match outcome {
             OcrOutcome::Text(text) => window.present_result(&text, strings),
             OcrOutcome::NoText => window.present_empty(strings),
+            OcrOutcome::HistoryError => window.present_error(strings.history_error()),
             OcrOutcome::ImageError => window.present_error(strings.ocr_image_error()),
             OcrOutcome::RecognitionError(detail) => {
                 window.present_error(&strings.ocr_vision_error(&detail))
@@ -2106,18 +2151,10 @@ impl App {
     }
 
     fn handle_paste_outcome(&self, outcome: PasteOutcome) {
-        let text = match outcome {
-            PasteOutcome::AutoPasted(_) => return,
-            PasteOutcome::CopiedForManualPaste(_) => self.ui.strings.paste_copied(),
-            PasteOutcome::CancelTargetChanged => self.ui.strings.paste_target_changed(),
-            PasteOutcome::CancelTargetExited => self.ui.strings.paste_target_exited(),
-            PasteOutcome::CancelClipboardChanged => self.ui.strings.paste_clipboard_changed(),
-            PasteOutcome::CancelModifiersHeld => self.ui.strings.paste_modifiers_held(),
-            PasteOutcome::CancelStale => self.ui.strings.paste_stale(),
-            PasteOutcome::Failed => self.ui.strings.paste_failed(),
-        };
-        self.show_toast(text);
-        self.set_transient(text);
+        let (kind, text) = outcome.feedback(self.ui.strings);
+        if let Some(text) = text {
+            self.show_feedback(kind, text);
+        }
     }
 
     // --- Panel lifecycle -------------------------------------------------
@@ -2388,7 +2425,7 @@ impl App {
             return;
         };
         if text_only && !row.has_text() {
-            self.show_toast(self.ui.strings.paste_no_text());
+            self.show_feedback(FeedbackKind::Warning, self.ui.strings.paste_no_text());
             return;
         }
         self.begin_paste_source(PasteSource::History(row.summary.id), text_only, false);
@@ -2414,7 +2451,10 @@ impl App {
         target: Option<TargetSnapshot>,
     ) {
         let Some(count) = pasteboard::change_count(&self.runtime.board()) else {
-            self.handle_paste_outcome(PasteOutcome::Failed);
+            self.report_paste_failure(
+                matches!(source, PasteSource::Ocr(..)),
+                self.ui.strings.paste_failed(),
+            );
             return;
         };
         self.dispatch_paste(source, text_only, force_copy, target, count);
@@ -2428,8 +2468,9 @@ impl App {
         target: Option<TargetSnapshot>,
         expected_change_count: i64,
     ) -> Option<u64> {
+        let from_ocr = matches!(source, PasteSource::Ocr(..));
         if self.runtime.history().is_none() || !self.runtime.storage_ready.load(Ordering::SeqCst) {
-            self.show_toast(self.ui.strings.storage_unavailable());
+            self.report_paste_failure(from_ocr, self.ui.strings.storage_unavailable());
             return None;
         }
 
@@ -2443,12 +2484,14 @@ impl App {
             pid != self.runtime.own_pid && target.as_ref().is_none_or(|target| pid != target.pid)
         }) {
             self.hide_panel_only();
-            self.show_toast(self.ui.strings.paste_target_changed());
+            self.report_paste_failure(from_ocr, self.ui.strings.paste_target_changed());
             return None;
         }
 
-        if matches!(source, PasteSource::Text(_)) && !force_copy {
-            self.cancel_ocr_window(false);
+        if from_ocr && !force_copy {
+            if let Some(window) = self.ui.ocr.borrow().as_ref() {
+                window.hide_for_paste();
+            }
         }
         self.hide_panel_only();
         let target_available = !force_copy
@@ -2468,8 +2511,15 @@ impl App {
             target,
         };
         if paste::start(Arc::clone(&self.runtime), request).is_err() {
-            self.handle_paste_outcome(PasteOutcome::Failed);
+            self.report_paste_failure(from_ocr, self.ui.strings.paste_failed());
             return None;
+        }
+        if from_ocr {
+            self.ocr_transfer.set(Some(OcrTransfer {
+                generation: self.runtime.ocr_generation.load(Ordering::SeqCst),
+                serial: task_generation,
+                copy_only: force_copy,
+            }));
         }
         Some(task_generation)
     }
@@ -2491,7 +2541,7 @@ impl App {
             return;
         }
         if self.runtime.history().is_none() || !self.runtime.storage_ready.load(Ordering::SeqCst) {
-            self.show_toast(self.ui.strings.storage_unavailable());
+            self.show_feedback(FeedbackKind::Warning, self.ui.strings.storage_unavailable());
             return;
         }
         let id = row.summary.id;
@@ -2504,6 +2554,8 @@ impl App {
             .ocr_generation
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1);
+        self.runtime.ocr_cancel.cancel();
+        self.discard_ocr_transfer();
         self.ocr_source.set(Some(id));
         let target = self.current_target();
         *self.ocr_target.borrow_mut() = target.clone();
@@ -2543,30 +2595,83 @@ impl App {
         }
     }
 
-    fn ocr_text(&self) -> Option<String> {
-        let slot = self.ui.ocr.borrow();
-        slot.as_ref().map(|window| window.text())
-    }
-
     pub fn copy_ocr_text(&self) {
-        let Some(text) = self.ocr_text() else {
-            return;
-        };
-        if text.is_empty() {
-            return;
-        }
-        self.begin_paste_source_to(PasteSource::Text(text), true, true, None);
+        self.submit_ocr_text(true);
     }
 
     pub fn paste_ocr_text(&self) {
-        let Some(text) = self.ocr_text() else {
+        self.submit_ocr_text(false);
+    }
+
+    fn submit_ocr_text(&self, copy_only: bool) {
+        let Some(id) = self.ocr_source.get() else {
+            return;
+        };
+        if self.ocr_transfer.get().is_some() {
+            return;
+        }
+        let Some(text) = self.ui.ocr.borrow().as_ref().map(OcrWindow::text) else {
             return;
         };
         if text.is_empty() {
             return;
         }
-        let target = self.ocr_target.borrow().clone();
-        self.begin_paste_source_to(PasteSource::Text(text), true, false, target);
+        let target = if copy_only {
+            None
+        } else {
+            self.ocr_target.borrow().clone()
+        };
+        self.begin_paste_source_to(PasteSource::Ocr(id, text), true, copy_only, target);
+    }
+
+    fn report_paste_failure(&self, from_ocr: bool, message: &str) {
+        if from_ocr {
+            self.ocr_copied_until.set(None);
+            if let Some(window) = self.ui.ocr.borrow().as_ref() {
+                window.restore_after_failure(message);
+            }
+        }
+        self.show_feedback(FeedbackKind::Warning, message);
+    }
+
+    fn finish_ocr_transfer(&self, transfer: OcrTransfer, outcome: PasteOutcome) {
+        if transfer.generation != self.runtime.ocr_generation.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.runtime.locked.load(Ordering::SeqCst)
+            || !self.runtime.session_active.load(Ordering::SeqCst)
+        {
+            self.cancel_ocr_window(false);
+            return;
+        }
+        let (kind, message) = outcome.feedback(self.ui.strings);
+        match kind {
+            FeedbackKind::Success if transfer.copy_only => {
+                if let Some(window) = self.ui.ocr.borrow().as_ref() {
+                    window.set_status(self.ui.strings.t("已复制", "Copied"));
+                    self.ocr_copied_until
+                        .set(Some(Instant::now() + STATUS_TRANSIENT_DURATION));
+                }
+            }
+            FeedbackKind::Success => {
+                self.cancel_ocr_window(false);
+                self.handle_paste_outcome(outcome);
+            }
+            FeedbackKind::Warning => {
+                if let Some(message) = message {
+                    self.report_paste_failure(true, message);
+                }
+            }
+        }
+    }
+
+    fn discard_ocr_transfer(&self) {
+        self.ocr_copied_until.set(None);
+        if let Some(transfer) = self.ocr_transfer.take() {
+            if transfer.serial == self.runtime.paste_serial.load(Ordering::SeqCst) {
+                self.runtime.cancel_paste_tasks();
+            }
+        }
     }
 
     pub fn close_ocr_window(&self, restore_focus: bool) {
@@ -2576,10 +2681,12 @@ impl App {
     fn cancel_ocr_window(&self, restore_focus: bool) {
         let target = self.ocr_target.borrow_mut().take();
         self.runtime.ocr_generation.fetch_add(1, Ordering::SeqCst);
+        self.runtime.ocr_cancel.cancel();
         if let Some(queue) = self.ocr_queue.borrow().as_ref() {
             queue.clear_pending();
         }
 
+        self.discard_ocr_transfer();
         self.ocr_source.set(None);
         if let Some(window) = self.ui.ocr.borrow().as_ref() {
             window.hide_and_clear();
@@ -2613,9 +2720,6 @@ impl App {
             .as_deref()
             .unwrap_or_else(|| self.ui.strings.resumed());
         self.set_transient(message);
-        if !self.ui.panel.window.isVisible() {
-            self.show_toast(message);
-        }
     }
 
     pub fn request_clear_history(&self) {
@@ -2624,7 +2728,7 @@ impl App {
         }
         self.ui.panel.close_preview();
         if !self.runtime.storage_ready.load(Ordering::SeqCst) || self.runtime.history().is_none() {
-            self.show_toast(self.ui.strings.storage_unavailable());
+            self.show_feedback(FeedbackKind::Warning, self.ui.strings.storage_unavailable());
             return;
         }
         let alert = NSAlert::new(self.mtm);
@@ -3245,10 +3349,13 @@ impl App {
                             on_main(&runtime, move |app| {
                                 app.handle_ui_event(UiEvent::AuthorizationFinished(access));
                                 if probe == pasteboard::AuthorizationProbe::Empty {
-                                    app.show_toast(app.ui.strings.t(
-                                        "剪贴板为空，请复制内容后重试",
-                                        "Clipboard is empty. Copy something and try again",
-                                    ));
+                                    app.show_feedback(
+                                        FeedbackKind::Warning,
+                                        app.ui.strings.t(
+                                            "剪贴板为空，请复制内容后重试",
+                                            "Clipboard is empty. Copy something and try again",
+                                        ),
+                                    );
                                 }
                             });
                         });
@@ -3256,7 +3363,10 @@ impl App {
                     .is_err()
                 {
                     self.authorizing.set(false);
-                    self.show_toast(self.ui.strings.capture_read_failed());
+                    self.show_feedback(
+                        FeedbackKind::Warning,
+                        self.ui.strings.capture_read_failed(),
+                    );
                 }
             }
             ClipboardAccess::Ask | ClipboardAccess::AlwaysDeny => {
@@ -3361,17 +3471,23 @@ impl App {
         }
         self.runtime.reset_clipboard_baseline_current();
         self.runtime.cancel_paste_tasks();
-        let status = if !delete_old {
-            self.ui.strings.exclude_added(&name)
+        let (kind, status) = if !delete_old {
+            (FeedbackKind::Success, self.ui.strings.exclude_added(&name))
         } else if self.submit_history(HistoryAction::DeleteSource(bundle_id)) {
-            self.ui.strings.deleting_source().to_owned()
+            (
+                FeedbackKind::Success,
+                self.ui.strings.deleting_source().to_owned(),
+            )
         } else {
-            self.ui.strings.exclude_result(&name, false)
+            (
+                FeedbackKind::Warning,
+                self.ui.strings.exclude_result(&name, false),
+            )
         };
-        self.exclusion_status(&status);
+        self.exclusion_status(kind, &status);
     }
 
-    fn exclusion_status(&self, status: &str) {
+    fn exclusion_status(&self, kind: FeedbackKind, status: &str) {
         if let Some(window) = self.ui.settings.borrow().as_ref() {
             window.set_exclusions_status(Some(status));
         }
@@ -3384,7 +3500,7 @@ impl App {
             .as_ref()
             .is_some_and(|window| window.window.isVisible())
         {
-            self.show_toast(status);
+            self.show_feedback(kind, status);
         }
     }
 
@@ -3467,6 +3583,14 @@ impl App {
     }
 
     fn status_text(&self) -> Option<String> {
+        if let Some((text, started)) = self.transient.borrow().as_ref() {
+            if started.elapsed() <= STATUS_TRANSIENT_DURATION {
+                return Some(text.clone());
+            }
+        }
+        if self.search_failed.get() {
+            return Some(self.ui.strings.search_failed().into());
+        }
         if self
             .search_query
             .borrow()
@@ -3475,14 +3599,6 @@ impl App {
         {
             if let Some(label) = self.filter_label() {
                 return Some(label);
-            }
-        }
-        if self.search_failed.get() {
-            return Some(self.ui.strings.search_failed().into());
-        }
-        if let Some((text, started)) = self.transient.borrow().as_ref() {
-            if started.elapsed() <= STATUS_TRANSIENT_DURATION {
-                return Some(text.clone());
             }
         }
         if self.runtime.storage_failed.load(Ordering::SeqCst) {
@@ -3517,10 +3633,12 @@ impl App {
         self.filter_label()
     }
 
-    fn show_toast(&self, text: &str) {
-        if let Some(screen) = screen::active_screen(self.mtm) {
-            self.ui.show_toast(text, screen.visibleFrame());
-            self.toast_until.set(Some(Instant::now() + TOAST_DURATION));
+    fn show_feedback(&self, kind: FeedbackKind, text: &str) {
+        self.set_transient(text);
+        if !self.ui.panel.window.isVisible() {
+            self.ui.menu.flash_feedback(text, kind);
+            self.feedback_until
+                .set(Some(Instant::now() + MENU_FEEDBACK_DURATION));
         }
     }
 
@@ -3637,7 +3755,6 @@ impl App {
         if result.is_err() {
             self.runtime.storage_failed.store(true, Ordering::SeqCst);
             let _ = self.ui_tx.send(UiEvent::StorageFailed);
-            self.set_transient(self.ui.strings.storage_unavailable());
         }
     }
 
@@ -3821,7 +3938,7 @@ impl App {
                 if let Some(index) =
                     paste_shortcut_index(&chars.to_string(), self.ui.panel.row_count())
                 {
-                    if multi {
+                    if multi || self.search_pending.get() || self.search_failed.get() {
                         return true;
                     }
                     self.ui.panel.select_index(index);
@@ -4020,6 +4137,52 @@ mod tests {
     };
     use clipmini::{EntryKind, EntrySummary, SaveMode};
     use std::collections::HashSet;
+
+    #[test]
+    fn feedback_is_independent_of_language() {
+        use super::{CaptureProblem, FeedbackKind, PasteOutcome, Strings};
+        for strings in [Strings::new(true), Strings::new(false)] {
+            assert_eq!(
+                PasteOutcome::AutoPasted(1).feedback(strings),
+                (FeedbackKind::Success, None)
+            );
+            assert_eq!(
+                PasteOutcome::CopiedForManualPaste(1).feedback(strings),
+                (FeedbackKind::Success, Some(strings.paste_copied()))
+            );
+            for (outcome, text) in [
+                (
+                    PasteOutcome::CancelTargetChanged,
+                    strings.paste_target_changed(),
+                ),
+                (
+                    PasteOutcome::CancelTargetExited,
+                    strings.paste_target_exited(),
+                ),
+                (
+                    PasteOutcome::CancelClipboardChanged,
+                    strings.paste_clipboard_changed(),
+                ),
+                (
+                    PasteOutcome::CancelModifiersHeld,
+                    strings.paste_modifiers_held(),
+                ),
+                (PasteOutcome::CancelStale, strings.paste_stale()),
+                (PasteOutcome::Failed, strings.paste_failed()),
+            ] {
+                assert_eq!(
+                    outcome.feedback(strings),
+                    (FeedbackKind::Warning, Some(text))
+                );
+            }
+            for (problem, text) in [
+                (CaptureProblem::TooLarge, strings.capture_too_large()),
+                (CaptureProblem::ReadFailed, strings.capture_read_failed()),
+            ] {
+                assert_eq!(problem.feedback(strings), (FeedbackKind::Warning, text));
+            }
+        }
+    }
 
     #[test]
     fn first_update_check_waits_thirty_seconds() {
@@ -4376,6 +4539,7 @@ mod settings_tests {
                         settings::tests::check_shortcut_controls(mtm, &actions, Strings::new(zh));
                     }
                 }
+                "ocr_transfer" => check_ocr_transfer(mtm),
                 "edits" => check_settings_edits(mtm),
                 "menus" => {
                     for zh in [true, false] {
@@ -4415,6 +4579,70 @@ mod settings_tests {
     #[test]
     fn shortcut_clearing_and_history_autosave_reach_preferences() {
         run_native("edits");
+    }
+
+    #[test]
+    fn ocr_transfer_retains_edits_until_success_or_explicit_close() {
+        run_native("ocr_transfer");
+    }
+
+    fn check_ocr_transfer(mtm: MainThreadMarker) {
+        let app = App::with_clipboard_baseline(
+            mtm,
+            Settings::default(),
+            ClipboardAccess::AlwaysDeny,
+            None,
+            None,
+            0,
+        );
+        app.ensure_ocr_window();
+        let slot = app.ui.ocr.borrow();
+        let window = slot.as_ref().unwrap();
+        let submit = |copy_only| {
+            let serial = app.runtime.next_paste_serial();
+            app.ocr_transfer.set(Some(OcrTransfer {
+                generation: app.runtime.ocr_generation.load(Ordering::SeqCst),
+                serial,
+                copy_only,
+            }));
+            if !copy_only {
+                window.hide_for_paste();
+            }
+            serial
+        };
+        for success in [
+            PasteOutcome::AutoPasted(1),
+            PasteOutcome::CopiedForManualPaste(1),
+        ] {
+            app.ocr_source.set(Some(5));
+            window.present_result("edited text", app.ui.strings);
+            let serial = submit(false);
+            app.runtime.cancel_paste_tasks();
+            app.handle_ui_event(UiEvent::PasteOutcome(serial, PasteOutcome::CancelStale));
+            assert!(window.window.isVisible());
+            assert_eq!(window.text(), "edited text");
+            assert_eq!(window.status_text(), app.ui.strings.paste_stale());
+            let copy = submit(true);
+            app.handle_ui_event(UiEvent::PasteOutcome(
+                copy,
+                PasteOutcome::CopiedForManualPaste(2),
+            ));
+            assert_eq!(window.status_text(), app.ui.strings.t("已复制", "Copied"));
+            assert_eq!(window.text(), "edited text");
+            let retry = submit(false);
+            app.handle_ui_event(UiEvent::PasteOutcome(serial, PasteOutcome::Failed));
+            assert!(!window.window.isVisible());
+            app.handle_ui_event(UiEvent::PasteOutcome(retry, success));
+            assert!(window.text().is_empty());
+            assert!(app.ocr_source.get().is_none());
+        }
+        app.ocr_source.set(Some(6));
+        window.present_result("discard", app.ui.strings);
+        let serial = submit(false);
+        app.close_ocr_window(false);
+        app.handle_ui_event(UiEvent::PasteOutcome(serial, PasteOutcome::Failed));
+        assert!(!window.window.isVisible());
+        assert!(window.text().is_empty());
     }
 
     fn check_settings_edits(mtm: MainThreadMarker) {

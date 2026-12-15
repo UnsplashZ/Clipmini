@@ -21,13 +21,16 @@ impl App {
         coord.skip_once = armed.then(|| self.ui_tx.clone());
         drop(coord);
         self.refresh_pause_menu();
-        self.show_toast(if armed {
-            self.ui
-                .strings
-                .t("将跳过下次复制", "Skipping the next copy")
-        } else {
-            self.ui.strings.t("已取消跳过", "Skip canceled")
-        });
+        self.show_feedback(
+            FeedbackKind::Success,
+            if armed {
+                self.ui
+                    .strings
+                    .t("将跳过下次复制", "Skipping the next copy")
+            } else {
+                self.ui.strings.t("已取消跳过", "Skip canceled")
+            },
+        );
     }
 
     pub(super) fn refresh_pause_menu(&self) {
@@ -66,10 +69,13 @@ impl App {
     fn confirm_range(&self, start: i64, end: i64) {
         if self.clear_pending.get() || !self.snapshot_ready.get() || self.snapshot_dirty.get() {
             self.request_cached_summaries();
-            self.show_toast(self.ui.strings.t(
-                "正在更新历史，请稍后重试",
-                "Updating history. Try again shortly",
-            ));
+            self.show_feedback(
+                FeedbackKind::Warning,
+                self.ui.strings.t(
+                    "正在更新历史，请稍后重试",
+                    "Updating history. Try again shortly",
+                ),
+            );
             return;
         }
         let ids: Vec<_> = self
@@ -81,7 +87,10 @@ impl App {
             .collect();
         let strings = self.ui.strings;
         if ids.is_empty() {
-            self.show_toast(strings.t("这段时间没有记录", "No entries in this time range"));
+            self.show_feedback(
+                FeedbackKind::Warning,
+                strings.t("这段时间没有记录", "No entries in this time range"),
+            );
             return;
         }
         let format = |millis: i64| {

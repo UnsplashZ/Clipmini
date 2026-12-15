@@ -50,6 +50,39 @@ pub fn fragment(data: &[u8]) -> Option<&[u8]> {
     }
 }
 
+pub fn replay_html(data: &[u8]) -> Vec<u8> {
+    let data = data.split(|byte| *byte == 0).next().unwrap_or_default();
+    if !data.starts_with(b"Version:") {
+        return build(&String::from_utf8_lossy(data));
+    }
+    let text = String::from_utf8_lossy(data);
+    let marked = text
+        .split_once(START_FRAGMENT)
+        .and_then(|(_, body)| body.split_once(END_FRAGMENT).map(|(part, _)| part));
+    if let (Some(start), Some(end), Some(first), Some(last)) = (
+        field(data, "StartHTML"),
+        field(data, "EndHTML"),
+        field(data, "StartFragment"),
+        field(data, "EndFragment"),
+    ) && start > 0
+        && start <= first
+        && first <= last
+        && last <= end
+        && end <= data.len()
+        && data.get(start) == Some(&b'<')
+        && let Ok(body) = std::str::from_utf8(&data[start..end])
+        && let Some(part) = body.get(first - start..last - start)
+        && marked.is_none_or(|value| value == part)
+    {
+        return data[..end].to_vec();
+    }
+    let html = text
+        .find('<')
+        .map(|start| &text[start..])
+        .unwrap_or_default();
+    build(marked.unwrap_or(html))
+}
+
 /// Builds a standards-compliant CF_HTML payload around a fragment.
 pub fn build(fragment: &str) -> Vec<u8> {
     let body = format!(
@@ -162,6 +195,23 @@ mod tests {
             "<p>Hello &amp; 世界</p>"
         );
         assert_eq!(plain_text(&payload), "Hello & 世界");
+    }
+
+    #[test]
+    fn replay_rebuilds_invalid_byte_offsets() {
+        let payload = build("<b>中文😀</b>");
+        assert_eq!(replay_html(&payload), payload);
+        for field_name in ["StartHTML", "EndHTML", "StartFragment", "EndFragment"] {
+            let mut broken = payload.clone();
+            let index = std::str::from_utf8(&broken)
+                .unwrap()
+                .find(field_name)
+                .unwrap()
+                + field_name.len()
+                + 1;
+            broken[index..index + 10].fill(b'9');
+            assert_eq!(replay_html(&broken), payload);
+        }
     }
 
     #[test]

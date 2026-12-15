@@ -22,7 +22,7 @@ pub fn active_screen(mtm: MainThreadMarker) -> Option<objc2::rc::Retained<NSScre
     })
 }
 
-/// Chooses the screen containing the target window's center.
+/// Chooses the screen with the largest overlap with the target window.
 ///
 /// CoreGraphics window bounds use a top-left global display origin; AppKit
 /// screen frames use the bottom-left origin of the primary display. The first

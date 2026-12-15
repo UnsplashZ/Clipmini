@@ -26,7 +26,10 @@ pub struct Runtime {
     pub ui: UiSender,
     pub history: OnceLock<Arc<History>>,
     pub coord: Mutex<Coord>,
-    pub epoch: AtomicU64,
+    pub capture_epoch: AtomicU64,
+    pub history_version: AtomicU64,
+    pub paste_serial: AtomicU64,
+    writer: Mutex<()>,
     pub paused: AtomicBool,
     pub locked: AtomicBool,
     pub session_active: AtomicBool,
@@ -98,7 +101,10 @@ impl Runtime {
                 baseline_ready,
                 ..Coord::default()
             }),
-            epoch: AtomicU64::new(0),
+            capture_epoch: AtomicU64::new(0),
+            history_version: AtomicU64::new(0),
+            paste_serial: AtomicU64::new(0),
+            writer: Mutex::new(()),
             paused: AtomicBool::new(paused),
             locked: AtomicBool::new(false),
             session_active: AtomicBool::new(true),
@@ -151,11 +157,12 @@ impl Runtime {
         }
         coord.self_write = None;
         coord.baseline_generation = coord.baseline_generation.wrapping_add(1);
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.capture_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn invalidate(&self) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.history_version.fetch_add(1, Ordering::SeqCst);
+        self.capture_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -168,13 +175,27 @@ impl Runtime {
         self.reset_baseline();
     }
 
-    pub fn begin_self_write(&self) {
+    pub fn self_write(
+        &self,
+        write: impl FnOnce() -> Result<u32, crate::config::PasteOutcome>,
+    ) -> Result<u32, crate::config::PasteOutcome> {
+        let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        self.begin_self_write();
+        let result = write();
+        match result {
+            Ok(sequence) => self.note_self_write(sequence),
+            Err(_) => self.cancel_self_write(),
+        }
+        result
+    }
+
+    fn begin_self_write(&self) {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
         coord.self_write_active = true;
         coord.self_write = None;
     }
 
-    pub fn note_self_write(&self, sequence: u32) {
+    fn note_self_write(&self, sequence: u32) {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
         coord.self_write = Some(sequence);
         coord.self_write_active = false;
@@ -182,7 +203,7 @@ impl Runtime {
         coord.baseline_ready = true;
     }
 
-    pub fn cancel_self_write(&self) {
+    fn cancel_self_write(&self) {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
         coord.self_write_active = false;
     }
@@ -225,7 +246,6 @@ fn monitor(runtime: Arc<Runtime>) {
                 coord.last_seen = sequence;
                 coord.baseline_ready = true;
                 coord.self_write = None;
-                coord.self_write_active = false;
             }
             continue;
         }
@@ -242,6 +262,9 @@ fn monitor(runtime: Arc<Runtime>) {
             }
         }
         let mut coord = runtime.coord.lock().unwrap_or_else(|e| e.into_inner());
+        if clipboard::sequence() != Some(sequence) {
+            continue;
+        }
         if !coord.baseline_ready {
             coord.last_seen = sequence;
             coord.baseline_ready = true;
@@ -269,14 +292,17 @@ fn monitor(runtime: Arc<Runtime>) {
         if process::foreground_is_own() {
             continue;
         }
-        let epoch = runtime.epoch.load(Ordering::SeqCst);
+        let epoch = runtime.capture_epoch.load(Ordering::SeqCst);
         let source = process::foreground_target().map(|target| FrontmostApp {
             pid: target.pid,
             identity: target.identity.clone(),
             exe: target.exe.clone(),
             name: target.name.clone(),
         });
-        if source.as_ref().is_some_and(|app| app.pid == runtime.own_pid) {
+        if source
+            .as_ref()
+            .is_some_and(|app| app.pid == runtime.own_pid)
+        {
             continue;
         }
         runtime.capture_queue.push(CaptureJob {
@@ -292,7 +318,7 @@ fn worker(runtime: Arc<Runtime>) {
         if runtime.stopped.load(Ordering::SeqCst) {
             return;
         }
-        if job.epoch != runtime.epoch.load(Ordering::SeqCst)
+        if job.epoch != runtime.capture_epoch.load(Ordering::SeqCst)
             || !runtime.gate_open()
             || clipboard::sequence() != Some(job.sequence)
         {
@@ -304,6 +330,15 @@ fn worker(runtime: Arc<Runtime>) {
             .store(now_millis().max(0) as u64, Ordering::SeqCst);
         runtime.slow_reported.store(false, Ordering::SeqCst);
         let settings = runtime.settings();
+        if job
+            .source
+            .as_ref()
+            .is_some_and(|app| clipboard::excluded_source(&settings, app))
+        {
+            runtime.capture_busy.store(false, Ordering::SeqCst);
+            let _ = runtime.ui.send(UiEvent::CaptureFinished);
+            continue;
+        }
         let mut capture = clipboard::capture(&settings, job.source.clone(), job.sequence);
         // Screenshot tools can hold or finish populating the clipboard a few
         // milliseconds after publishing the first sequence change. Retry a
@@ -311,7 +346,7 @@ fn worker(runtime: Arc<Runtime>) {
         // still arriving.
         if matches!(capture, Err(CaptureProblem::ReadFailed)) {
             for _ in 0..3 {
-                if job.epoch != runtime.epoch.load(Ordering::SeqCst)
+                if job.epoch != runtime.capture_epoch.load(Ordering::SeqCst)
                     || !runtime.gate_open()
                     || clipboard::sequence() != Some(job.sequence)
                 {
@@ -334,14 +369,20 @@ fn worker(runtime: Arc<Runtime>) {
                         .send(UiEvent::CaptureProblem(CaptureProblem::StorageUnavailable));
                     continue;
                 };
-                if job.epoch != runtime.epoch.load(Ordering::SeqCst)
+                if job.epoch != runtime.capture_epoch.load(Ordering::SeqCst)
                     || !runtime.gate_open()
                     || clipboard::sequence() != Some(job.sequence)
                 {
                     continue;
                 }
-                match history.save(capture, &runtime.retention(), job.epoch, &runtime.epoch) {
+                match history.save(
+                    capture,
+                    &runtime.retention(),
+                    job.epoch,
+                    &runtime.capture_epoch,
+                ) {
                     Ok(Some(_)) => {
+                        runtime.history_version.fetch_add(1, Ordering::SeqCst);
                         let _ = runtime.ui.send(UiEvent::Captured);
                     }
                     Ok(None) => {}
@@ -364,4 +405,28 @@ fn worker(runtime: Arc<Runtime>) {
 
 pub fn save_settings_file(settings: &Settings) -> Result<(), String> {
     storage::save_settings(settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::PasteOutcome;
+
+    #[test]
+    fn writer_holds_lock_through_failure_and_records_next_sequence() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let runtime = Runtime::new(Settings::default(), UiSender::new(tx));
+        let failed = runtime.self_write(|| {
+            assert!(runtime.writer.try_lock().is_err());
+            assert!(runtime.coord.lock().unwrap().self_write_active);
+            Err(PasteOutcome::Failed)
+        });
+        assert_eq!(failed, Err(PasteOutcome::Failed));
+        assert!(!runtime.coord.lock().unwrap().self_write_active);
+        assert_eq!(runtime.self_write(|| Ok(42)), Ok(42));
+        let coord = runtime.coord.lock().unwrap();
+        assert!(!coord.self_write_active);
+        assert_eq!(coord.self_write, Some(42));
+        assert_eq!(coord.last_seen, 42);
+    }
 }

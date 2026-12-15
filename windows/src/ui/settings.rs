@@ -69,6 +69,8 @@ fn hint(text: impl Into<String>) -> View {
 
 #[derive(Clone, PartialEq)]
 pub struct SettingsInput {
+    pub load_error: Option<String>,
+    pub on_recover: Callback<()>,
     pub settings: Settings,
     pub strings: Strings,
     pub on_event: Callback<Box<Settings>>,
@@ -307,9 +309,29 @@ impl Component for SettingsWindow {
                 .content(font::label(strings.t("关闭", "Close")))
                 .on_click(input.on_close.clone()),));
 
+        let mut banner_items: Vec<View> = Vec::new();
+        if let Some(error) = &input.load_error {
+            let warning = strings.t("无法读取 settings.json。采集已暂停。保存将覆盖原设置。", "Cannot read settings.json. Recording paused. Saving replaces the original settings.");
+            banner_items.push(
+                TextBlock::new()
+                    .text(format!("{warning} {error}"))
+                    .text_wrapping(TextWrapping::Wrap)
+                    .ui_font()
+                    .into(),
+            );
+            banner_items.push(
+                Button::new()
+                    .content(font::label(
+                        strings.t("保存当前设置", "Save current settings"),
+                    ))
+                    .on_click(input.on_recover.clone())
+                    .into(),
+            );
+        }
+        let banner = StackPanel::new().children(banner_items);
         let root = Grid::new()
-            .rows([GridLength::STAR, GridLength::Auto])
-            .children((nav.grid_row(0), footer.grid_row(1)));
+            .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .children((banner.grid_row(0), nav.grid_row(1), footer.grid_row(2)));
 
         Border::new()
             .content(root)
@@ -377,7 +399,10 @@ impl SettingsWindow {
         if input.settings.shortcut(other) == Some(hotkey) {
             self.record_hint = Some(
                 strings
-                    .t("快捷键与另一项冲突", "Shortcut is already used by another action")
+                    .t(
+                        "快捷键与另一项冲突",
+                        "Shortcut is already used by another action",
+                    )
                     .to_owned(),
             );
             return;

@@ -22,12 +22,19 @@ pub enum PanelKey {
 pub enum UiEvent {
     StorageReady,
     OpenRequested,
-    PanelDeactivated,
+    PanelDeactivated {
+        hwnd: isize,
+        generation: u64,
+        hid: bool,
+    },
     PanelMoved {
         x: i32,
         y: i32,
     },
-    PanelKey(PanelKey),
+    PanelKey {
+        generation: u64,
+        key: PanelKey,
+    },
     QuickLookReady {
         id: i64,
         token: u64,
@@ -71,6 +78,7 @@ pub enum UiEvent {
     SequenceOutcome {
         task: u64,
         item: usize,
+        written_sequence: Option<u32>,
         outcome: PasteOutcome,
     },
     OcrReady {

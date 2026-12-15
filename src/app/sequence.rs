@@ -81,10 +81,13 @@ impl App {
             .current_target()
             .filter(|target| target.window_id.is_some())
         else {
-            self.show_toast(self.ui.strings.t(
-                "请在要粘贴的窗口中打开历史",
-                "Open history where you want to paste",
-            ));
+            self.show_feedback(
+                FeedbackKind::Warning,
+                self.ui.strings.t(
+                    "请在要粘贴的窗口中打开历史",
+                    "Open history where you want to paste",
+                ),
+            );
             return;
         };
         let Some(expected_count) = pasteboard::change_count(&self.runtime.board()) else {
@@ -149,7 +152,8 @@ impl App {
         }
         drop(slot);
         self.stop_sequence();
-        self.show_toast(
+        self.show_feedback(
+            FeedbackKind::Warning,
             self.ui
                 .strings
                 .t("逐项粘贴已停止", "Sequential paste stopped"),
@@ -311,7 +315,10 @@ impl App {
         if !sequence.advance(forward) {
             drop(slot);
             self.stop_sequence();
-            self.show_toast(strings.t("逐项粘贴已结束", "Sequential paste finished"));
+            self.show_feedback(
+                FeedbackKind::Success,
+                strings.t("逐项粘贴已结束", "Sequential paste finished"),
+            );
             return;
         }
         let item = sequence.item + 1;
@@ -329,10 +336,13 @@ impl App {
                 },
                 hotkey::display,
             );
-        self.show_toast(&format!(
-            "{}  {item} / {total} · {binding}",
-            strings.t("逐项粘贴", "Sequential Paste"),
-        ));
+        self.show_feedback(
+            FeedbackKind::Success,
+            &format!(
+                "{}  {item} / {total} · {binding}",
+                strings.t("逐项粘贴", "Sequential Paste"),
+            ),
+        );
     }
 
     pub(super) fn stop_sequence(&self) {

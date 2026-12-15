@@ -95,12 +95,7 @@ pub fn show(hwnd: isize, entries: &[Entry]) -> Option<u32> {
                     } else {
                         MF_STRING | MF_GRAYED
                     };
-                    let _ = AppendMenuW(
-                        menu,
-                        flags,
-                        command as usize,
-                        PCWSTR(wide.as_ptr()),
-                    );
+                    let _ = AppendMenuW(menu, flags, command as usize, PCWSTR(wide.as_ptr()));
                 }
             }
         }

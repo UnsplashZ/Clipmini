@@ -371,7 +371,10 @@ impl Strings {
     }
 
     pub fn no_transform_text(&self) -> &'static str {
-        self.t("这条记录没有可转换的文本", "This entry has no text to transform")
+        self.t(
+            "这条记录没有可转换的文本",
+            "This entry has no text to transform",
+        )
     }
 
     pub fn hover_text_note(&self) -> &'static str {

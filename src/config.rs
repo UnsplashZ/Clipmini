@@ -46,14 +46,14 @@ pub const EMPTY_LIST_HEIGHT: f64 = 132.0;
 pub const FOOTER_HEIGHT: f64 = 20.0;
 pub const PANEL_CORNER_RADIUS: f64 = 24.0;
 pub const PREVIEW_PADDING: f64 = 14.0;
-pub const TOAST_DURATION: Duration = Duration::from_secs(3);
+pub const MENU_FEEDBACK_DURATION: Duration = Duration::from_millis(1200);
 pub const ONBOARDING_WIDTH: f64 = 520.0;
 pub const SETTINGS_WIDTH: f64 = 560.0;
 pub const SETTINGS_HEIGHT: f64 = 520.0;
 pub const SCALE_MIN: isize = 85;
 pub const SCALE_MAX: isize = 135;
 pub const SCALE_STEP: isize = 5;
-pub const STATUS_TRANSIENT_DURATION: Duration = Duration::from_secs(6);
+pub const STATUS_TRANSIENT_DURATION: Duration = Duration::from_millis(1500);
 
 pub const OCR_WIDTH: f64 = 480.0;
 pub const OCR_HEIGHT: f64 = 380.0;
@@ -259,6 +259,12 @@ pub struct TargetSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedbackKind {
+    Success,
+    Warning,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureProblem {
     TooLarge,
     ReadFailed,
@@ -283,6 +289,7 @@ pub enum OcrOutcome {
     Text(String),
     NoText,
     ImageError,
+    HistoryError,
     RecognitionError(String),
     Canceled,
 }
@@ -355,10 +362,9 @@ pub enum UiEvent {
         generation: u64,
         body: Option<PreviewBody>,
     },
-    ThumbnailReady {
+    ThumbnailFailed {
         id: i64,
         generation: u64,
-        png: Option<SizedImage<Vec<u8>>>,
     },
     OcrFinished {
         id: i64,

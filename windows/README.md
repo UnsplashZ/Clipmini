@@ -20,6 +20,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 `install.ps1` copies the runtime to `%LOCALAPPDATA%\Programs\Clipmini`, creates
 a Start Menu shortcut, registers an uninstall entry and launches the app.
+It records installed paths and SHA-256 hashes in `.clipmini-install-v1`.
+Move an older unmarked installation aside before reinstalling. Extra or
+modified files block replacement. Cargo builds require manual updates.
 `uninstall.ps1` removes the app and its data; `-KeepData` keeps
 `%LOCALAPPDATA%\Clipmini`.
 
@@ -52,8 +55,11 @@ a Start Menu shortcut, registers an uninstall entry and launches the app.
 
 History lives in `%LOCALAPPDATA%\Clipmini\history.db`. Clipboard bodies are
 encrypted with AES-256-GCM; the 32-byte key is wrapped with Windows DPAPI
-(current user). No network access except checking the fixed GitHub releases
-endpoint, only when auto-check is enabled. Password-manager and
+(current user). At startup, automatic checks contact GitHub Releases when enabled
+and the last check is more than 24 hours old or missing. Settings also offers
+a manual check. Installing an update downloads the checksum manifest and
+Windows ZIP from GitHub release hosts. The project link opens in your browser.
+Password-manager and
 `CanIncludeInClipboardHistory=0` opt-out formats are ignored. Excluded
 applications and file types are checked before reading the clipboard body.
 
@@ -67,7 +73,7 @@ installed executable for the notification area.
 - Installed and smoke-tested locally: hotkey activation, search highlight,
   hover preview and Space-on-hover, text/image capture, Quick Look (find bar,
   navigation, zoom), replayed paste into an active application, image OCR
-  (`Windows.Media.Ocr`), merge window, settings, toast, single-instance
+  (`Windows.Media.Ocr`), merge window, settings, single-instance
   handoff, and WinUI Runtime self-contained deployment.
 - Unit tests: `cargo test` covers the shared core plus Quick Look grid/text/image
   mapping, clipboard UTF-16/HTML parsing, updater release selection, checksum
@@ -77,7 +83,9 @@ installed executable for the notification area.
 
 - In-app update downloads the Windows ZIP from the trusted release asset,
   verifies `SHA256SUMS.txt`, stages it, and swaps the install directory through
-  a copied `clipmini.exe --apply-update` helper. Releases without a checksum
+  a copied `clipmini.exe --apply-update` helper. The helper verifies the install
+  inventory and retains the backup until the new process survives three seconds.
+  Releases without a checksum
   manifest or trusted download are rejected; Authenticode signing is not yet
   enforced.
 - Quick Look covers text/image/table previews, find, selection, zoom, transpose
@@ -85,9 +93,11 @@ installed executable for the notification area.
   view.
 - The clipboard monitor polls the sequence number every 250 ms instead of
   registering a clipboard-format listener.
-- Panel `Ctrl` shortcuts (`Ctrl+1…0`, `Ctrl+K`, `Ctrl+F`, `Ctrl+,`, `Ctrl+Y`,
-  `Ctrl+Space`) use a low-level keyboard hook that only intercepts keys while
-  the Clipmini history panel is the foreground window.
+- The foreground panel hook handles Ctrl+1…0, Ctrl+K, Ctrl+F, Ctrl+, and
+  Ctrl+Y. XAML handles Ctrl+Space and defers to active IME composition.
+- Search, capture and OCR run on workers. The UI thread reads history
+  summaries and usage, loads entries for merge and transform, and performs
+  retention cleanup and deletion.
 - `windows-reactor` only exposes a font family on text controls, so native
   `TextBox`/`ComboBox`/`InfoBar` content keeps the system family; text labels,
   buttons, search results, previews, and the Settings font picker follow the

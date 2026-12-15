@@ -117,12 +117,15 @@ impl CaptureQueue {
         false
     }
 
-    fn observe(&self, coord: &mut CoordInner, job: CaptureJob) {
+    fn observe(&self, coord: &mut CoordInner, own_pid: i32, job: CaptureJob) {
         if coord.last_seen == job.count {
             return;
         }
         coord.last_seen = job.count;
-        if coord.self_write.take() == Some(job.count) {
+        // Native text editors copy directly through AppKit, without a self_write count.
+        if coord.self_write.take() == Some(job.count)
+            || job.source.as_ref().is_some_and(|app| app.pid == own_pid)
+        {
             return;
         }
         if let Some(notify) = coord.skip_once.take() {
@@ -175,6 +178,7 @@ pub fn observe_before_activation(runtime: &Runtime, source: Option<FrontmostApp>
         let epoch = runtime.epoch.load(Ordering::SeqCst);
         runtime.capture_queue.observe(
             &mut coord,
+            runtime.own_pid,
             CaptureJob {
                 count,
                 epoch,
@@ -273,6 +277,7 @@ fn spawn_monitor(runtime: Arc<Runtime>) {
                     }
                     runtime.capture_queue.observe(
                         &mut coord,
+                        runtime.own_pid,
                         CaptureJob {
                             count,
                             epoch: observed_epoch,
@@ -1363,6 +1368,40 @@ mod tests {
     }
 
     #[test]
+    fn native_editor_changes_preserve_skip_for_the_next_external_copy() {
+        let queue = CaptureQueue::new();
+        let (notify, skipped) = mpsc::channel();
+        let mut coord = CoordInner {
+            last_seen: 0,
+            self_write: None,
+            skip_once: Some(notify),
+            baseline_generation: 0,
+        };
+        for count in [1, 2] {
+            let mut job = test_job(count);
+            job.source = Some(FrontmostApp {
+                pid: 42,
+                bundle_id: None,
+                name: None,
+            });
+            queue.observe(&mut coord, 42, job);
+            queue.observe(&mut coord, 42, test_job(count));
+            assert!(coord.skip_once.is_some());
+            assert_eq!(coord.last_seen, count);
+        }
+        let mut external = test_job(3);
+        external.source = Some(FrontmostApp {
+            pid: 7,
+            bundle_id: None,
+            name: None,
+        });
+        queue.observe(&mut coord, 42, external);
+        assert!(matches!(skipped.try_recv(), Ok(UiEvent::SkippedCopy)));
+        assert!(coord.skip_once.is_none());
+        assert!(queue.pending.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn panel_and_monitor_keep_the_first_source_for_each_change() {
         let queue = CaptureQueue::new();
         let mut coord = CoordInner {
@@ -1378,8 +1417,8 @@ mod tests {
         };
         let mut job = test_job(1);
         job.source = Some(external.clone());
-        queue.observe(&mut coord, job);
-        queue.observe(&mut coord, test_job(1));
+        queue.observe(&mut coord, 42, job);
+        queue.observe(&mut coord, 42, test_job(1));
         assert_eq!(
             queue.pending.lock().unwrap().take().unwrap().source,
             Some(external)
@@ -1388,19 +1427,19 @@ mod tests {
         let (notify, skipped) = mpsc::channel();
         coord.skip_once = Some(notify);
         coord.self_write = Some(2);
-        queue.observe(&mut coord, test_job(2));
-        queue.observe(&mut coord, test_job(2));
+        queue.observe(&mut coord, 42, test_job(2));
+        queue.observe(&mut coord, 42, test_job(2));
         assert!(queue.pending.lock().unwrap().is_none());
         assert!(coord.skip_once.is_some());
         assert!(matches!(skipped.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
-        queue.observe(&mut coord, test_job(3));
-        queue.observe(&mut coord, test_job(3));
+        queue.observe(&mut coord, 42, test_job(3));
+        queue.observe(&mut coord, 42, test_job(3));
         assert!(queue.pending.lock().unwrap().is_none());
         assert!(coord.skip_once.is_none());
         assert!(matches!(skipped.try_recv(), Ok(UiEvent::SkippedCopy)));
 
-        queue.observe(&mut coord, test_job(4));
+        queue.observe(&mut coord, 42, test_job(4));
         assert_eq!(queue.pending.lock().unwrap().take().unwrap().count, 4);
         assert!(skipped.try_iter().next().is_none());
     }

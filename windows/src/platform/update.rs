@@ -14,6 +14,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::mem::size_of;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -258,6 +259,8 @@ pub fn spawn_install(runtime: Arc<Runtime>, release: ReleaseInfo) {
 /// data. Progress is reported through [`UiEvent::UpdateStatus`].
 pub fn install(runtime: Arc<Runtime>, release: ReleaseInfo) -> Result<(), String> {
     let plan = plan_install(&release)?;
+    let exe = std::env::current_exe().map_err(|_| MANUAL_UPDATE)?;
+    verify_install(exe.parent().ok_or(MANUAL_UPDATE)?)?;
     send_status(&runtime, "Downloading update…");
     let manifest_bytes = http_get(
         &plan.checksums_url,
@@ -291,6 +294,7 @@ pub fn install(runtime: Arc<Runtime>, release: ReleaseInfo) -> Result<(), String
         std::process::id(),
         &data_dir,
     ))?;
+    prepare_staging_dir(&staging_dir)?;
     let result = stage_and_launch(&runtime, &staging_dir, asset);
     if result.is_err() {
         remove_path_best_effort(&staging_dir, CLEANUP_RETRY_ATTEMPTS);
@@ -339,7 +343,6 @@ fn is_update_asset_name(name: &str) -> bool {
 }
 
 fn stage_and_launch(runtime: &Runtime, staging_dir: &Path, asset: Vec<u8>) -> Result<(), String> {
-    prepare_staging_dir(staging_dir)?;
     let zip_path = staging_dir.join("update.zip");
     fs::write(&zip_path, &asset)
         .map_err(|error| format!("Cannot save the downloaded update: {error}"))?;
@@ -356,11 +359,9 @@ fn stage_and_launch(runtime: &Runtime, staging_dir: &Path, asset: Vec<u8>) -> Re
 }
 
 fn prepare_staging_dir(staging_dir: &Path) -> Result<(), String> {
-    if staging_dir.exists() {
-        fs::remove_dir_all(staging_dir)
-            .map_err(|error| format!("Cannot prepare the update staging directory: {error}"))?;
-    }
-    fs::create_dir_all(staging_dir)
+    let parent = staging_dir.parent().ok_or(MANUAL_UPDATE)?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    fs::create_dir(staging_dir)
         .map_err(|error| format!("Cannot create the update staging directory: {error}"))
 }
 
@@ -471,6 +472,81 @@ fn find_app_dir(root: &Path) -> Option<PathBuf> {
     found
 }
 
+const INSTALL_MARKER: &str = ".clipmini-install-v1";
+const MANUAL_UPDATE: &str = "Cannot verify this Clipmini installation. Replace Clipmini manually or reinstall with install.ps1 in a dedicated folder.";
+
+// Only files shipped by the installer or verified release may be replaced.
+// Include empty directories and reject junctions before descending into them.
+fn installation_inventory(root: &Path) -> std::io::Result<Vec<String>> {
+    if fs::symlink_metadata(root)?.file_attributes() & 0x400 != 0 {
+        return Err(std::io::Error::other(
+            "Installation root is a reparse point",
+        ));
+    }
+    let mut entries = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err(std::io::Error::other(
+                    "Installation contains a reparse point",
+                ));
+            }
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .ok_or_else(|| std::io::Error::other("Invalid file name"))?
+                .replace('\\', "/");
+            if metadata.is_dir() {
+                entries.push(format!("dir {name}"));
+                pending.push(path);
+            } else if !metadata.is_file() {
+                return Err(std::io::Error::other("Unknown file type"));
+            } else if name != INSTALL_MARKER {
+                let mut file = fs::File::open(path)?;
+                let mut digest = Sha256::new();
+                std::io::copy(&mut file, &mut digest)?;
+                entries.push(format!("{:x} {name}", digest.finalize()));
+            }
+        }
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+fn inventory_matches(dir: &Path) -> bool {
+    let Ok(manifest) = fs::read_to_string(dir.join(INSTALL_MARKER)) else {
+        return false;
+    };
+    let mut expected: Vec<_> = manifest.lines().map(str::to_owned).collect();
+    expected.sort();
+    dir.join("clipmini.exe").is_file()
+        && installation_inventory(dir).is_ok_and(|entries| entries == expected)
+}
+
+fn verify_install_dir(dir: &Path, dedicated: &Path) -> Result<(), String> {
+    if dir != dedicated
+        || dir
+            .components()
+            .any(|part| part.as_os_str().eq_ignore_ascii_case(OsStr::new("target")))
+        || !fs::symlink_metadata(dir)
+            .is_ok_and(|meta| meta.is_dir() && meta.file_attributes() & 0x400 == 0)
+        || !inventory_matches(dir)
+    {
+        return Err(MANUAL_UPDATE.into());
+    }
+    Ok(())
+}
+
+fn verify_install(dir: &Path) -> Result<(), String> {
+    let data = clipmini_data_dir().ok_or(MANUAL_UPDATE)?;
+    let local = data.parent().ok_or(MANUAL_UPDATE)?;
+    verify_install_dir(dir, &local.join("Programs").join("Clipmini"))
+}
+
 fn launch_helper(staged_app_dir: &Path, staging_dir: &Path) -> Result<(), String> {
     let current_exe = std::env::current_exe()
         .map_err(|error| format!("Cannot locate the running Clipmini executable: {error}"))?;
@@ -478,14 +554,10 @@ fn launch_helper(staged_app_dir: &Path, staging_dir: &Path) -> Result<(), String
         .parent()
         .ok_or_else(|| "Cannot locate the Clipmini install directory.".to_string())?;
     let install_dir = absolute_path(install_dir)?;
-    // Verify the install directory is writable before exiting the running app.
-    let probe = install_dir.join(format!(".clipmini-write-probe-{}", std::process::id()));
-    if fs::write(&probe, b"").is_err() {
-        return Err(
-            "Clipmini's install folder is not writable. Download and replace it manually.".into(),
-        );
+    verify_install(&install_dir)?;
+    if current_exe.file_name() != Some(OsStr::new("clipmini.exe")) {
+        return Err(MANUAL_UPDATE.into());
     }
-    let _ = fs::remove_file(&probe);
     let staging_dir = absolute_path(staging_dir)?;
     let helper_path = std::env::temp_dir().join(format!(
         "clipmini-updater-{}-{:016x}.exe",
@@ -842,6 +914,10 @@ pub fn run_helper_if_requested() -> Option<i32> {
     let Some(helper) = parse_helper_args(args) else {
         return Some(2);
     };
+    if !valid_helper_paths(&helper) {
+        show_helper_error(MANUAL_UPDATE);
+        return Some(2);
+    }
     let result = apply_update(&helper);
     remove_path_best_effort(&helper.staging_dir, CLEANUP_RETRY_ATTEMPTS);
     schedule_self_delete(&helper.helper_exe_path);
@@ -892,6 +968,37 @@ fn non_empty_path(value: OsString) -> Option<PathBuf> {
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
+fn valid_helper_paths(helper: &HelperArgs) -> bool {
+    let Some(data) = clipmini_data_dir() else {
+        return false;
+    };
+    let Some(staging) = helper.staging_dir.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let Some(version) = staging
+        .strip_suffix(&format!("-{}", helper.parent_pid))
+        .and_then(Version::parse)
+    else {
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    helper.staging_dir == staging_dir_for(&version, helper.parent_pid, &data)
+        && helper
+            .staged_app_dir
+            .components()
+            .all(|c| c != std::path::Component::ParentDir)
+        && helper
+            .staged_app_dir
+            .starts_with(helper.staging_dir.join("extracted"))
+        && helper.helper_exe_path == exe
+        && exe.parent() == Some(std::env::temp_dir().as_path())
+        && exe.file_name().and_then(OsStr::to_str).is_some_and(|name| {
+            name.starts_with(&format!("clipmini-updater-{}-", helper.parent_pid))
+        })
+}
+
 fn apply_update(helper: &HelperArgs) -> Result<(), String> {
     wait_for_process_exit(helper.parent_pid)?;
     let install_dir = absolute_path(&helper.install_dir)?;
@@ -899,16 +1006,34 @@ fn apply_update(helper: &HelperArgs) -> Result<(), String> {
     if !staged_app_dir.join("clipmini.exe").is_file() {
         return Err("The staged update is incomplete.".into());
     }
-    let swap = swap_install_dirs(&install_dir, &staged_app_dir, std::process::id())?;
-    if let Err(message) = spawn_updated_app(&install_dir) {
-        return Err(
-            match restore_previous_install(&install_dir, swap.backup.as_deref()) {
-                Ok(()) => message,
-                Err(rollback_error) => format!("{message}. {rollback_error}"),
-            },
-        );
+    verify_install(&install_dir)?;
+    // Portable ZIPs may omit the assets referenced by the Start menu and
+    // uninstall registration. Retain them from the verified installation.
+    for name in ["uninstall.ps1", "Clipmini.ico"] {
+        let destination = staged_app_dir.join(name);
+        if !destination.try_exists().map_err(|_| MANUAL_UPDATE)? {
+            fs::copy(install_dir.join(name), destination).map_err(|_| MANUAL_UPDATE)?;
+        }
     }
-    if let Some(backup) = swap.backup {
+    let entries = installation_inventory(&staged_app_dir).map_err(|_| MANUAL_UPDATE)?;
+    fs::write(staged_app_dir.join(INSTALL_MARKER), entries.join("\n"))
+        .map_err(|_| MANUAL_UPDATE)?;
+    let backup = swap_install_dirs(&install_dir, &staged_app_dir, std::process::id())?;
+    if let Err(message) = spawn_updated_app(&install_dir) {
+        // Move the failed version back to staging. Never recursively remove a
+        // path that another process may have populated during the swap.
+        if !inventory_matches(&install_dir)
+            || fs::rename(&install_dir, &staged_app_dir).is_err()
+            || fs::rename(&backup, &install_dir).is_err()
+        {
+            return Err(format!(
+                "{message} Previous files remain at {}.",
+                backup.display()
+            ));
+        }
+        return Err(message);
+    }
+    if inventory_matches(&backup) {
         remove_path_best_effort(&backup, CLEANUP_RETRY_ATTEMPTS);
     }
     Ok(())
@@ -932,10 +1057,6 @@ fn wait_for_process_exit(pid: u32) -> Result<(), String> {
     }
 }
 
-struct SwapOutcome {
-    backup: Option<PathBuf>,
-}
-
 fn backup_path(install_dir: &Path, pid: u32) -> PathBuf {
     let trimmed = install_dir.to_string_lossy();
     let trimmed = trimmed.trim_end_matches(['\\', '/']);
@@ -946,144 +1067,37 @@ fn swap_install_dirs(
     install_dir: &Path,
     staged_app_dir: &Path,
     pid: u32,
-) -> Result<SwapOutcome, String> {
+) -> Result<PathBuf, String> {
     let backup = backup_path(install_dir, pid);
+    if backup.try_exists().map_err(|_| MANUAL_UPDATE)? {
+        return Err(
+            "An earlier update backup exists. Keep it and replace Clipmini manually.".into(),
+        );
+    }
     let deadline = Instant::now() + SWAP_RETRY_DELAY * SWAP_RETRY_ATTEMPTS as u32;
-    let mut last_error: String;
     loop {
-        // Remove a stale backup only while a live install exists; if the install
-        // is missing, restore the backup instead of deleting the only copy.
-        if backup.exists() && install_dir.exists() {
-            let _ = fs::remove_dir_all(&backup);
-        }
-        if backup.exists()
-            && !install_dir.exists()
-            && let Err(error) = fs::rename(&backup, install_dir)
-        {
-            last_error = format!("Cannot restore the previous Clipmini install: {error}");
-            if Instant::now() >= deadline {
-                return Err(last_error);
+        match fs::rename(install_dir, &backup) {
+            Ok(()) => break,
+            Err(error) if Instant::now() >= deadline => {
+                return Err(format!(
+                    "Cannot replace the existing Clipmini install: {error}"
+                ));
             }
-            thread::sleep(SWAP_RETRY_DELAY);
-            continue;
-        }
-
-        let had_install = install_dir.exists();
-        if had_install {
-            if backup.exists() {
-                last_error = "Cannot remove a stale Clipmini update backup.".into();
-                if Instant::now() >= deadline {
-                    return Err(last_error);
-                }
-                thread::sleep(SWAP_RETRY_DELAY);
-                continue;
-            }
-            if let Err(error) = fs::rename(install_dir, &backup) {
-                last_error = format!("Cannot replace the existing Clipmini install: {error}");
-                if Instant::now() >= deadline {
-                    return Err(last_error);
-                }
-                thread::sleep(SWAP_RETRY_DELAY);
-                continue;
-            }
-        }
-
-        match move_dir_or_copy(staged_app_dir, install_dir) {
-            Ok(()) => {
-                return Ok(SwapOutcome {
-                    backup: had_install.then_some(backup),
-                });
-            }
-            Err(error) => {
-                last_error = format!("Cannot install the new Clipmini files: {error}");
-                if had_install {
-                    if install_dir.exists() {
-                        let _ = fs::remove_dir_all(install_dir);
-                    }
-                    if let Err(rollback_error) = restore_backup(&backup, install_dir) {
-                        return Err(format!(
-                            "{last_error}. {rollback_error} The previous files remain at {}.",
-                            backup.display()
-                        ));
-                    }
-                } else if install_dir.exists() {
-                    let _ = fs::remove_dir_all(install_dir);
-                }
-                if Instant::now() >= deadline {
-                    return Err(last_error);
-                }
-                thread::sleep(SWAP_RETRY_DELAY);
-            }
+            Err(_) => thread::sleep(SWAP_RETRY_DELAY),
         }
     }
-}
-
-fn move_dir_or_copy(source: &Path, destination: &Path) -> std::io::Result<()> {
-    match fs::rename(source, destination) {
-        Ok(()) => Ok(()),
-        Err(error) if error.raw_os_error() == Some(17) => {
-            copy_dir_recursive(source, destination)?;
-            let _ = fs::remove_dir_all(source);
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn copy_dir_recursive(source: &Path, destination: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(destination)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "symbolic links are not permitted in updates",
+    // Both paths live under LocalAppData. Refuse cross-volume moves instead
+    // of copying into a partially populated destination.
+    if !inventory_matches(&backup) || fs::rename(staged_app_dir, install_dir).is_err() {
+        if fs::rename(&backup, install_dir).is_err() {
+            return Err(format!(
+                "{MANUAL_UPDATE} Previous files remain at {}.",
+                backup.display()
             ));
         }
-        let target = destination.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
-        } else {
-            fs::copy(entry.path(), &target)?;
-        }
+        return Err(MANUAL_UPDATE.into());
     }
-    Ok(())
-}
-
-fn restore_backup(backup: &Path, install_dir: &Path) -> Result<(), String> {
-    let mut last_error = None;
-    for attempt in 0..SWAP_RETRY_ATTEMPTS {
-        if install_dir.exists() {
-            let _ = fs::remove_dir_all(install_dir);
-        }
-        if !install_dir.exists() {
-            match fs::rename(backup, install_dir) {
-                Ok(()) => return Ok(()),
-                Err(error) => last_error = Some(error),
-            }
-        }
-        if attempt + 1 < SWAP_RETRY_ATTEMPTS {
-            thread::sleep(SWAP_RETRY_DELAY);
-        }
-    }
-    Err(format!(
-        "Cannot restore the previous Clipmini install: {}",
-        last_error
-            .map(|error| error.to_string())
-            .unwrap_or_else(|| "unknown error".to_string())
-    ))
-}
-
-fn restore_previous_install(install_dir: &Path, backup: Option<&Path>) -> Result<(), String> {
-    match backup {
-        Some(backup) => restore_backup(backup, install_dir)
-            .map_err(|_| format!("The previous files remain at {}.", backup.display())),
-        None => {
-            let _ = fs::remove_dir_all(install_dir);
-            Ok(())
-        }
-    }
+    Ok(backup)
 }
 
 fn spawn_updated_app(install_dir: &Path) -> Result<(), String> {
@@ -1091,14 +1105,21 @@ fn spawn_updated_app(install_dir: &Path) -> Result<(), String> {
     if !executable.is_file() {
         return Err("The updated Clipmini executable is missing.".into());
     }
-    Command::new(&executable)
+    let mut child = Command::new(&executable)
         .current_dir(install_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Cannot start the updated Clipmini: {error}"))
+        .map_err(|error| format!("Cannot start the updated Clipmini: {error}"))?;
+    thread::sleep(Duration::from_secs(3));
+    match child.try_wait() {
+        Ok(None) => Ok(()),
+        Ok(Some(status)) => Err(format!(
+            "Updated Clipmini exited during startup ({status})."
+        )),
+        Err(error) => Err(format!("Cannot confirm updated Clipmini startup: {error}")),
+    }
 }
 
 fn remove_path_best_effort(path: &Path, attempts: usize) {
@@ -1360,11 +1381,9 @@ fn archive_rank(name: &str) -> u8 {
     {
         return 0;
     }
-    if [
-        "arm64", "aarch64", "macos", "darwin", "osx", "linux",
-    ]
-    .iter()
-    .any(|excluded| lower.contains(excluded))
+    if ["arm64", "aarch64", "macos", "darwin", "osx", "linux"]
+        .iter()
+        .any(|excluded| lower.contains(excluded))
     {
         return 0;
     }
@@ -1511,7 +1530,12 @@ mod tests {
             Some("Clipmini-0.10.0-windows-x64.zip")
         );
         assert!(release.checksums_url.is_some());
-        assert!(parse_releases_page(fixture, &tagged("0.10.0")).unwrap().0.is_none());
+        assert!(
+            parse_releases_page(fixture, &tagged("0.10.0"))
+                .unwrap()
+                .0
+                .is_none()
+        );
     }
 
     #[test]
@@ -1560,9 +1584,7 @@ mod tests {
             validate_zip_listing("-rw-r--r-- 0 0 0 1234 Jan 01 00:00 clipmini/clipmini.exe\n")
                 .is_ok()
         );
-        assert!(
-            validate_zip_listing("-rw-r--r-- 0 0 0 1234 Jan 01 00:00 ../evil.exe\n").is_err()
-        );
+        assert!(validate_zip_listing("-rw-r--r-- 0 0 0 1234 Jan 01 00:00 ../evil.exe\n").is_err());
         assert!(
             validate_zip_listing("lrwxrwxrwx 0 0 0 0 Jan 01 00:00 clipmini/link -> target\n")
                 .is_err()
@@ -1611,6 +1633,42 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn update_refuses_unmanaged_mixed_and_cargo_directories() {
+        let root = TestDir::new("inventory");
+        let dir = root.path().join("Clipmini");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("clipmini.exe"), b"app").unwrap();
+        assert!(verify_install_dir(&dir, &dir).is_err());
+        let manifest = installation_inventory(&dir).unwrap().join("\n");
+        fs::write(dir.join(INSTALL_MARKER), &manifest).unwrap();
+        verify_install_dir(&dir, &dir).unwrap();
+        assert!(verify_install_dir(&dir, root.path()).is_err());
+        fs::create_dir(dir.join("photos")).unwrap();
+        assert!(verify_install_dir(&dir, &dir).is_err());
+        fs::remove_dir(dir.join("photos")).unwrap();
+        fs::write(dir.join("notes.txt"), b"personal").unwrap();
+        assert!(verify_install_dir(&dir, &dir).is_err());
+        let cargo = root.path().join("target/release");
+        fs::create_dir_all(&cargo).unwrap();
+        fs::write(cargo.join("clipmini.exe"), b"app").unwrap();
+        fs::write(cargo.join(INSTALL_MARKER), manifest).unwrap();
+        assert!(verify_install_dir(&cargo, &cargo).is_err());
+    }
+
+    #[test]
+    fn failed_swap_restores_original_install() {
+        let root = TestDir::new("restore");
+        let dir = root.path().join("Clipmini");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("clipmini.exe"), b"app").unwrap();
+        let manifest = installation_inventory(&dir).unwrap().join("\n");
+        fs::write(dir.join(INSTALL_MARKER), manifest).unwrap();
+        assert!(swap_install_dirs(&dir, &root.path().join("missing"), 1234).is_err());
+        assert!(inventory_matches(&dir));
+        assert!(!backup_path(&dir, 1234).exists());
     }
 
     #[test]
@@ -1800,28 +1858,20 @@ mod tests {
     }
 
     #[test]
-    fn backup_path_and_recursive_copy() {
+    fn backup_path_and_swap_refuse_existing_backup() {
         let install = Path::new(r"C:\Users\test\AppData\Local\Programs\Clipmini");
         assert_eq!(
             backup_path(install, 4321),
             PathBuf::from(r"C:\Users\test\AppData\Local\Programs\Clipmini.old-4321")
         );
 
-        let source = TestDir::new("copy-source");
-        let destination_root = TestDir::new("copy-destination");
-        let destination = destination_root.path().join("copied");
-        std::fs::create_dir_all(source.path().join("runtime")).unwrap();
-        std::fs::write(source.path().join("clipmini.exe"), b"exe").unwrap();
-        std::fs::write(source.path().join("runtime").join("dll"), b"dll").unwrap();
-        copy_dir_recursive(source.path(), &destination).unwrap();
-        assert_eq!(
-            std::fs::read(destination.join("clipmini.exe")).unwrap(),
-            b"exe"
-        );
-        assert_eq!(
-            std::fs::read(destination.join("runtime").join("dll")).unwrap(),
-            b"dll"
-        );
+        let root = TestDir::new("collision");
+        let install = root.path().join("Clipmini");
+        let backup = backup_path(&install, 4321);
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("personal.txt"), b"keep").unwrap();
+        assert!(swap_install_dirs(&install, root.path(), 4321).is_err());
+        assert_eq!(fs::read(backup.join("personal.txt")).unwrap(), b"keep");
     }
 
     #[test]

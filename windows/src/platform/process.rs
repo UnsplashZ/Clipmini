@@ -34,12 +34,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GA_ROOT, GUI_INMENUMODE, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE,
     GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST,
-    IDYES, IsWindow, IsWindowVisible, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
-    MessageBoxW, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    IDYES, IsWindowVisible, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SwitchToThisWindow, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows_reactor::ScreenPoint;
@@ -149,34 +148,28 @@ pub fn confirm_dialog(title: &str, message: &str) -> bool {
     }
 }
 
+pub fn window_pid(hwnd: isize) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid)) };
+    pid
+}
+
 pub fn is_alive(target: &TargetSnapshot) -> bool {
-    if target.pid == 0 {
-        return false;
-    }
-    unsafe {
-        if !IsWindow(Some(HWND(target.hwnd as *mut _))).as_bool() {
-            return process_path(target.pid).is_some();
-        }
-    }
-    true
+    target.pid != 0 && target.hwnd != 0 && window_pid(target.hwnd) == target.pid
 }
 
 pub fn is_foreground(target: &TargetSnapshot) -> bool {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0 as isize == target.hwnd {
-            return true;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        pid == target.pid
-    }
+    foreground_hwnd() == target.hwnd && is_alive(target)
+}
+
+pub fn visible(hwnd: isize) -> bool {
+    hwnd_is_own(hwnd) && unsafe { IsWindowVisible(HWND(hwnd as *mut _)) }.as_bool()
 }
 
 pub fn restore_foreground(target: &TargetSnapshot) -> bool {
     unsafe {
         let hwnd = HWND(target.hwnd as *mut _);
-        if !IsWindow(Some(hwnd)).as_bool() {
+        if !is_alive(target) {
             return false;
         }
         if SetForegroundWindow(hwnd).as_bool() {
@@ -185,7 +178,7 @@ pub fn restore_foreground(target: &TargetSnapshot) -> bool {
         let mut pid = 0u32;
         let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let current = GetCurrentThreadId();
-        if tid != 0 && AttachThreadInput(current, tid, true).as_bool() {
+        if tid != 0 && pid == target.pid && AttachThreadInput(current, tid, true).as_bool() {
             let ok = SetForegroundWindow(hwnd).as_bool();
             let _ = AttachThreadInput(current, tid, false);
             return ok;
@@ -270,34 +263,6 @@ pub fn activate_window(hwnd: isize) -> bool {
     }
 }
 
-pub fn make_toast_window(hwnd: isize) {
-    make_tool_window(hwnd, true);
-    let hwnd = root_hwnd(hwnd);
-    if hwnd == 0 {
-        return;
-    }
-    unsafe {
-        let hwnd = HWND(hwnd as *mut _);
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(
-            hwnd,
-            GWL_EXSTYLE,
-            ex | WS_EX_NOACTIVATE.0 as isize
-                | WS_EX_TOOLWINDOW.0 as isize
-                | WS_EX_TRANSPARENT.0 as isize,
-        );
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-    }
-}
-
 /// Styles the floating Quick Look preview: a borderless, rounded tool window
 /// owned by the clipboard panel so it stays above it and out of the taskbar.
 /// It remains click-activatable (for find), but is initially shown without
@@ -351,18 +316,15 @@ pub fn foreground_hwnd() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
 
+/// True when `hwnd` is a valid window owned by this process.
+pub fn hwnd_is_own(hwnd: isize) -> bool {
+    hwnd != 0 && window_pid(hwnd) == own_pid()
+}
+
 /// True when the foreground window belongs to this process (panel, preview,
 /// OCR, settings or a WinUI popup owned by the app).
 pub fn foreground_is_own() -> bool {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        pid == own_pid()
-    }
+    hwnd_is_own(foreground_hwnd())
 }
 
 struct PopupSearch {
@@ -404,8 +366,9 @@ pub fn menu_active() -> bool {
         if foreground.0.is_null() {
             return false;
         }
-        let thread = GetWindowThreadProcessId(foreground, None);
-        if thread == 0 {
+        let mut pid = 0;
+        let thread = GetWindowThreadProcessId(foreground, Some(&mut pid));
+        if thread == 0 || pid != own_pid() {
             return false;
         }
         let mut info = GUITHREADINFO {

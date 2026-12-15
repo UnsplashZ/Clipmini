@@ -35,6 +35,7 @@ pub enum PanelEvent {
 
 #[derive(Clone, PartialEq)]
 pub struct PanelInput {
+    pub generation: u64,
     pub rows: Rc<Vec<RowModel>>,
     pub checked: Rc<std::collections::HashSet<i64>>,
     pub filters_open: bool,
@@ -85,8 +86,8 @@ pub enum PanelMessage {
     RowContext(usize),
     CloseDetails,
     Noop,
-    Ready,
-    Focus,
+    Ready(u64, isize),
+    Focus(u64),
     Toggle(usize),
     ToggleFilters,
     SetFilter(String),
@@ -95,24 +96,32 @@ pub enum PanelMessage {
     ClearSelection,
 }
 
+impl Panel {
+    fn bind_window(generation: u64, context: &ComponentContext<Self>) {
+        let _ = context
+            .run_window(move |handle| PanelMessage::Ready(generation, handle.as_raw() as isize));
+    }
+}
+
 impl Component for Panel {
     type Input = PanelInput;
     type Message = PanelMessage;
 
     fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
         let hwnd = Rc::clone(&input.hwnd);
-        let window_hwnd = Rc::clone(&hwnd);
-        let _ = context.run_window(move |handle| {
-            let raw = handle.as_raw() as isize;
-            window_hwnd.set(raw);
-            crate::platform::process::make_tool_window(raw, true);
-            PanelMessage::Ready
-        });
+        Self::bind_window(input.generation, context);
         Self {
             search_ref: ElementRef::new(),
             actions_ref: ElementRef::new(),
             hwnd,
             focus_attempts: 0,
+        }
+    }
+
+    fn input_changed(&mut self, input: &Self::Input, context: &ComponentContext<Self>) {
+        if !Rc::ptr_eq(&self.hwnd, &input.hwnd) {
+            self.hwnd = Rc::clone(&input.hwnd);
+            Self::bind_window(input.generation, context);
         }
     }
 
@@ -129,7 +138,9 @@ impl Component for Panel {
             PanelMessage::CloseHover => input.on_event.call(PanelEvent::CloseHover),
             PanelMessage::RowContext(index) => input.on_event.call(PanelEvent::RowContext(index)),
             PanelMessage::CloseDetails => input.on_event.call(PanelEvent::CloseDetails),
-            PanelMessage::Paste(index, plain) => input.on_event.call(PanelEvent::Paste(index, plain)),
+            PanelMessage::Paste(index, plain) => {
+                input.on_event.call(PanelEvent::Paste(index, plain))
+            }
             PanelMessage::QuickLook(index) => input.on_event.call(PanelEvent::QuickLook(index)),
             PanelMessage::Toggle(index) => input.on_event.call(PanelEvent::Toggle(index)),
             PanelMessage::ToggleFilters => input.on_event.call(PanelEvent::ToggleFilters),
@@ -138,9 +149,16 @@ impl Component for Panel {
             PanelMessage::Compose => input.on_event.call(PanelEvent::Compose),
             PanelMessage::ClearSelection => input.on_event.call(PanelEvent::ClearSelection),
             PanelMessage::Noop => {}
-            PanelMessage::Ready => {
+            PanelMessage::Ready(generation, raw) => {
+                if input.generation != generation
+                    || !crate::platform::panel_keys::current(generation)
+                {
+                    return;
+                }
+                let hwnd = crate::platform::process::root_hwnd(raw);
+                self.hwnd.set(hwnd);
                 crate::platform::process::make_tool_window(self.hwnd.get(), true);
-                crate::platform::panel_keys::attach(self.hwnd.get());
+                crate::platform::panel_keys::attach(hwnd, generation);
                 let _ = context.activate_window();
                 crate::platform::process::activate_window(self.hwnd.get());
                 crate::platform::process::enforce_tool_window(self.hwnd.get());
@@ -152,18 +170,25 @@ impl Component for Panel {
                 crate::platform::process::hide_from_taskbar(self.hwnd.get());
                 let _ = self.search_ref.request_focus();
                 self.focus_attempts = 1;
-                let _ =
-                    context.set_timeout(std::time::Duration::from_millis(25), PanelMessage::Focus);
+                let _ = context.set_timeout(
+                    std::time::Duration::from_millis(25),
+                    PanelMessage::Focus(generation),
+                );
             }
-            PanelMessage::Focus => {
+            PanelMessage::Focus(generation) => {
+                if !crate::platform::panel_keys::can_focus(generation) {
+                    return;
+                }
                 crate::platform::process::make_tool_window(self.hwnd.get(), true);
                 crate::platform::process::hide_from_taskbar(self.hwnd.get());
                 crate::platform::process::activate_window(self.hwnd.get());
                 let _ = self.search_ref.request_focus();
                 self.focus_attempts = self.focus_attempts.saturating_add(1);
                 if self.focus_attempts < 3 {
-                    let _ = context
-                        .set_timeout(std::time::Duration::from_millis(25), PanelMessage::Focus);
+                    let _ = context.set_timeout(
+                        std::time::Duration::from_millis(25),
+                        PanelMessage::Focus(generation),
+                    );
                 }
             }
         }
@@ -196,10 +221,14 @@ impl Component for Panel {
         let panel_hwnd = self.hwnd.get();
         let key_handler = {
             let on_event = on_event.clone();
+            let details = input.details.is_some();
             let query_empty = input.query.trim().is_empty();
             let quicklook_open = input.quicklook_open;
             let multi_count = checked.len();
             RoutedCallback::new(move |event: KeyEventInfo| {
+                if details || crate::platform::process::menu_active() {
+                    return false;
+                }
                 let ctrl = event.modifiers.contains(InputModifiers::CONTROL);
                 let shift = event.modifiers.contains(InputModifiers::SHIFT);
                 // An active IME owns Enter/Escape/arrows/Delete/Space for its
@@ -434,9 +463,8 @@ impl Component for Panel {
         } else {
             Grid::new().into()
         };
-        let menu_click: Callback<Key> = context.callback(|key: Key| {
-            PanelMessage::Action(key.as_str().unwrap_or_default().to_owned())
-        });
+        let menu_click: Callback<Key> = context
+            .callback(|key: Key| PanelMessage::Action(key.as_str().unwrap_or_default().to_owned()));
         let multi_active = !checked.is_empty();
         let items: Vec<DataItem> = rows
             .iter()
@@ -524,9 +552,7 @@ impl Component for Panel {
             })
             .content(panel_label(strings.preview(), 13.0 * s))
             .is_enabled(selected.is_some())
-            .on_click(context.callback(move |_| {
-                PanelMessage::QuickLook(selected.unwrap_or(0))
-            }))
+            .on_click(context.callback(move |_| PanelMessage::QuickLook(selected.unwrap_or(0))))
             .into();
         let footer_actions: View = if checked_count > 0 {
             let can_batch = checked_count >= 2;
@@ -689,16 +715,14 @@ impl Component for Panel {
         let details_dialog = ContentDialog::new()
             .title(strings.entry_details())
             .content(
-                ScrollViewer::new()
-                    .max_height(360.0 * s)
-                    .content(
-                        TextBlock::new()
-                            .text(input.details.clone().unwrap_or_default())
-                            .font_family("Consolas")
-                            .font_size(13.0 * s)
-                            .is_text_selection_enabled(true)
-                            .text_wrapping(TextWrapping::Wrap),
-                    ),
+                ScrollViewer::new().max_height(360.0 * s).content(
+                    TextBlock::new()
+                        .text(input.details.clone().unwrap_or_default())
+                        .font_family("Consolas")
+                        .font_size(13.0 * s)
+                        .is_text_selection_enabled(true)
+                        .text_wrapping(TextWrapping::Wrap),
+                ),
             )
             .close_button_text(strings.close())
             .default_button(ContentDialogButton::Close)
@@ -722,10 +746,7 @@ fn summary_text(row: &RowModel, strings: Strings) -> String {
 /// Returns the single-line row title and the byte range of the first search
 /// match. Newlines and tabs are replaced one-for-one with spaces so a
 /// `SearchHit::range` stays valid.
-fn row_title(
-    row: &RowModel,
-    strings: Strings,
-) -> (String, Option<std::ops::Range<usize>>) {
+fn row_title(row: &RowModel, strings: Strings) -> (String, Option<std::ops::Range<usize>>) {
     if let Some(hit) = row
         .hit
         .as_ref()
@@ -745,7 +766,9 @@ fn row_title(
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         (
-            strings.mode_label(row.summary.mode, row.summary.kind).to_owned(),
+            strings
+                .mode_label(row.summary.mode, row.summary.kind)
+                .to_owned(),
             None,
         )
     } else {
@@ -753,11 +776,7 @@ fn row_title(
     }
 }
 
-fn row_title_view(
-    text: &str,
-    highlight: Option<std::ops::Range<usize>>,
-    s: f64,
-) -> View {
+fn row_title_view(text: &str, highlight: Option<std::ops::Range<usize>>, s: f64) -> View {
     let font = 14.0 * s;
     let max_width = ((PANEL_WIDTH - 176.0) * s).max(80.0);
     let budget = (max_width - font * 0.85).max(40.0);
@@ -930,12 +949,7 @@ fn build_actions_menu(
     Menu::new(items, on_click)
 }
 
-fn build_row_menu(
-    row: &RowModel,
-    index: usize,
-    strings: Strings,
-    on_click: Callback<Key>,
-) -> Menu {
+fn build_row_menu(row: &RowModel, index: usize, strings: Strings, on_click: Callback<Key>) -> Menu {
     let mut items = vec![
         MenuItem::item(format!("c:{index}:paste"), strings.paste()),
         if row.has_text() {
@@ -952,7 +966,10 @@ fn build_row_menu(
         ));
     }
     items.push(MenuItem::separator("c:sep1"));
-    items.push(MenuItem::item(format!("c:{index}:delete"), strings.delete()));
+    items.push(MenuItem::item(
+        format!("c:{index}:delete"),
+        strings.delete(),
+    ));
     items.push(MenuItem::separator("c:sep2"));
     items.push(MenuItem::item(
         format!("c:{index}:actions"),

@@ -10,6 +10,7 @@ pub(super) enum Command {
     Filter(Filter),
     ClearFilters,
     Select(i64),
+    Ocr(i64),
     Transform(i64, Transform),
     Details(EntrySummary),
     Exclude(String),
@@ -254,6 +255,7 @@ impl App {
             Command::Filter(filter) => self.toggle_filter(filter),
             Command::ClearFilters => self.clear_filters(),
             Command::Select(id) => self.toggle_multi(id, false),
+            Command::Ocr(id) => self.start_ocr(id, None),
             Command::Transform(id, transform) => self.begin_compose(vec![id], Some(transform)),
             Command::Details(row) => self.show_details(row),
             Command::Exclude(bundle) => self.exclude_application(bundle),
@@ -282,6 +284,10 @@ impl App {
             true,
             false,
         );
+        if row.summary.kind == EntryKind::Image {
+            menu.separator();
+            menu.add(strings.ocr_action(), Command::Ocr(id), true, false);
+        }
         if row.has_text() {
             menu.separator();
             for &transform in Transform::ALL {
@@ -410,7 +416,7 @@ impl App {
             } else {
                 format!("Deselect #{} (no plain text)", unsupported.join(", #"))
             };
-            self.show_toast(&message);
+            self.show_feedback(FeedbackKind::Warning, &message);
             return;
         }
         self.begin_compose(ids, None);
@@ -462,10 +468,13 @@ impl App {
         }
         let Some(entries) = entries else {
             self.cancel_composition();
-            self.show_toast(self.ui.strings.t(
-                "记录无法读取或文本过长",
-                "Selection unavailable or text too long",
-            ));
+            self.show_feedback(
+                FeedbackKind::Warning,
+                self.ui.strings.t(
+                    "记录无法读取或文本过长",
+                    "Selection unavailable or text too long",
+                ),
+            );
             return;
         };
         let (transform, times) = {

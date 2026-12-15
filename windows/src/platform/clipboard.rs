@@ -6,7 +6,7 @@ use clipmini::{
     Capture, Representation, SaveMode, UTI_PNG, UTI_RTF, UTI_UTF16_PLAIN_TEXT, UTI_WINDOWS_CF_HTML,
     now_millis,
 };
-use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::Globalization::{
     CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar, WideCharToMultiByte,
 };
@@ -20,10 +20,13 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_TIFF, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::DragQueryFileW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WS_POPUP,
+};
 use windows::core::PCSTR;
 use windows::core::PCWSTR;
 
-use crate::config::{CaptureProblem, FrontmostApp, Settings, TableMode};
+use crate::config::{CaptureProblem, FrontmostApp, PasteOutcome, Settings, TableMode};
 
 const LARGE_TEXT_THRESHOLD: usize = clipmini::constants::LARGE_TEXT_THRESHOLD_BYTES as usize;
 const OPEN_ATTEMPTS: usize = 12;
@@ -41,10 +44,8 @@ pub const PRESENCE_OPT_OUT_FORMATS: &[&str] = &[
 
 /// Windows history/cloud opt-out formats that carry a DWORD `0` to exclude
 /// and non-zero (`1`) to allow.
-pub const DWORD_ZERO_OPT_OUT_FORMATS: &[&str] = &[
-    "CanIncludeInClipboardHistory",
-    "CanUploadToCloudClipboard",
-];
+pub const DWORD_ZERO_OPT_OUT_FORMATS: &[&str] =
+    &["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"];
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Formats {
@@ -83,15 +84,13 @@ pub fn sequence() -> Option<u32> {
     (value != 0).then_some(value)
 }
 
-struct Board {
-    open: bool,
-}
+struct Board;
 
 impl Board {
-    fn open() -> Option<Self> {
+    fn open(owner: Option<HWND>) -> Option<Self> {
         for attempt in 0..OPEN_ATTEMPTS {
-            if unsafe { OpenClipboard(None) }.is_ok() {
-                return Some(Self { open: true });
+            if unsafe { OpenClipboard(owner) }.is_ok() {
+                return Some(Self);
             }
             if attempt + 1 < OPEN_ATTEMPTS {
                 std::thread::sleep(OPEN_RETRY_DELAY);
@@ -103,9 +102,7 @@ impl Board {
 
 impl Drop for Board {
     fn drop(&mut self) {
-        if self.open {
-            let _ = unsafe { CloseClipboard() };
-        }
+        let _ = unsafe { CloseClipboard() };
     }
 }
 
@@ -322,17 +319,56 @@ fn office_source(source: Option<&FrontmostApp>) -> bool {
         })
 }
 
+pub fn excluded_source(settings: &Settings, app: &FrontmostApp) -> bool {
+    settings.excludes_app(app.identity.as_deref())
+        || settings.excludes_app(app.exe.as_deref())
+        || settings.excludes_app(app.name.as_deref())
+}
+
+// A null owner is valid for data published without an owner window.
+fn owner_window() -> Option<HWND> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        #[link_name = "GetClipboardOwner"]
+        fn get_clipboard_owner() -> HWND;
+    }
+    let hwnd = unsafe { get_clipboard_owner() };
+    (!hwnd.0.is_null()).then_some(hwnd)
+}
+
+fn clipboard_owner() -> Option<FrontmostApp> {
+    use crate::platform::process;
+    let hwnd = owner_window()?;
+    let pid = process::window_pid(hwnd.0 as isize);
+    let exe = process::process_path(pid);
+    Some(FrontmostApp {
+        pid,
+        identity: exe.clone(),
+        name: exe
+            .as_deref()
+            .and_then(|path| process::app_name(std::path::Path::new(path))),
+        exe,
+    })
+}
+
 pub fn capture(
     settings: &Settings,
     source: Option<FrontmostApp>,
     expected_sequence: u32,
 ) -> Result<Option<Capture>, CaptureProblem> {
-    let Some(_board) = Board::open() else {
+    let Some(_board) = Board::open(None) else {
         return Err(CaptureProblem::ReadFailed);
     };
     if sequence() != Some(expected_sequence) {
         return Ok(None);
     }
+    let owner = clipboard_owner();
+    if owner.as_ref().is_some_and(|app| {
+        app.pid == crate::platform::process::own_pid() || excluded_source(settings, app)
+    }) {
+        return Ok(None);
+    }
+    let source = owner.filter(|app| app.exe.is_some()).or(source);
     let formats = Formats::register();
     let available = list_formats();
     if available.is_empty() {
@@ -346,11 +382,6 @@ pub fn capture(
         .filter_map(|format| format_name(*format))
         .collect();
     if hdrop_excluded(formats.hdrop, settings) {
-        return Ok(None);
-    }
-    if source.as_ref().is_some_and(|app| {
-        settings.excludes_app(app.identity.as_deref()) || settings.excludes_app(app.name.as_deref())
-    }) {
         return Ok(None);
     }
     let wps = wps_table_source(&names);
@@ -449,8 +480,8 @@ pub fn capture(
                 }
                 if tiff {
                     let raw = read_handle(CF_TIFF.0 as u32, budget)?;
-                    let encoded = crate::platform::image::tiff_to_png(&raw)
-                        .ok_or(ReadError::Missing)?;
+                    let encoded =
+                        crate::platform::image::tiff_to_png(&raw).ok_or(ReadError::Missing)?;
                     if encoded.len() as u64 > budget {
                         return Err(ReadError::OverBudget);
                     }
@@ -537,12 +568,45 @@ fn set_bytes(format: u32, bytes: &[u8]) -> bool {
     }
 }
 
-pub fn write(representations: &[Representation]) -> Result<u32, String> {
+struct WriteOwner(HWND);
+
+impl Drop for WriteOwner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+pub fn write(
+    representations: &[Representation],
+    validate: impl FnOnce() -> Result<(), PasteOutcome>,
+) -> Result<u32, PasteOutcome> {
     let formats = Formats::register();
-    let Some(_board) = Board::open() else {
-        return Err("The clipboard is busy.".into());
-    };
-    unsafe { EmptyClipboard() }.map_err(|error| error.to_string())?;
+    // The built-in STATIC class needs no registration. Drop the board before
+    // destroying its message-only owner on this same thread.
+    let owner = WriteOwner(
+        unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(|_| PasteOutcome::Failed)?,
+    );
+    let board = Board::open(Some(owner.0)).ok_or(PasteOutcome::Failed)?;
+    validate()?;
+    unsafe { EmptyClipboard() }.map_err(|_| PasteOutcome::Failed)?;
     // Publish rich/image formats before plain text so receivers pick the
     // highest-fidelity representation first, matching macOS replay ordering.
     let ordered = representations
@@ -567,23 +631,14 @@ pub fn write(representations: &[Representation]) -> Result<u32, String> {
             let mut utf16: Vec<u16> = text.encode_utf16().collect();
             let units = utf16.clone();
             utf16.push(0);
-            let bytes = unsafe {
-                std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2)
-            };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2) };
             wrote |= set_bytes(formats.unicode, bytes);
-            let len =
-                unsafe { WideCharToMultiByte(CP_ACP, 0, &units, None, PCSTR::null(), None) };
+            let len = unsafe { WideCharToMultiByte(CP_ACP, 0, &units, None, PCSTR::null(), None) };
             if len > 0 {
                 let mut ansi = vec![0u8; len as usize];
                 let written = unsafe {
-                    WideCharToMultiByte(
-                        CP_ACP,
-                        0,
-                        &units,
-                        Some(&mut ansi),
-                        PCSTR::null(),
-                        None,
-                    )
+                    WideCharToMultiByte(CP_ACP, 0, &units, Some(&mut ansi), PCSTR::null(), None)
                 };
                 if written > 0 {
                     ansi.truncate(written as usize);
@@ -603,11 +658,7 @@ pub fn write(representations: &[Representation]) -> Result<u32, String> {
                 wrote |= set_bytes(formats.rtf, &bytes);
             }
             UTI_WINDOWS_CF_HTML => {
-                let mut payload = if rep.data.starts_with(b"Version:") {
-                    rep.data.clone()
-                } else {
-                    crate::platform::formats::build(&String::from_utf8_lossy(&rep.data))
-                };
+                let mut payload = crate::platform::formats::replay_html(&rep.data);
                 if payload.last() != Some(&0) {
                     payload.push(0);
                 }
@@ -623,18 +674,42 @@ pub fn write(representations: &[Representation]) -> Result<u32, String> {
         }
     }
     if !wrote {
-        return Err("No supported clipboard format was written.".into());
+        return Err(PasteOutcome::Failed);
     }
-    // The sequence changes again when the clipboard closes; read it only
-    // after releasing ownership so the self-write guard matches what the
-    // monitor observes.
-    drop(_board);
-    Ok(sequence().unwrap_or(0))
+    drop(board);
+    // Reject an intervening external writer before accepting the final sequence.
+    let written = sequence().ok_or(PasteOutcome::Failed)?;
+    if owner_window() != Some(owner.0) {
+        return Err(PasteOutcome::CancelClipboardChanged);
+    }
+    Ok(written)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exclusions_match_the_owner_even_after_a_focus_change() {
+        let settings = Settings {
+            excluded_apps: vec!["private.exe".into()],
+            ..Settings::default()
+        };
+        let foreground = FrontmostApp {
+            pid: 1,
+            identity: None,
+            exe: Some("editor.exe".into()),
+            name: None,
+        };
+        let owner = FrontmostApp {
+            pid: 2,
+            identity: Some(r"C:\Apps\Private.exe".into()),
+            exe: None,
+            name: None,
+        };
+        assert!(!excluded_source(&settings, &foreground));
+        assert!(excluded_source(&settings, &owner));
+    }
 
     #[test]
     fn utf16_truncates_at_first_nul_ignoring_heap_garbage() {

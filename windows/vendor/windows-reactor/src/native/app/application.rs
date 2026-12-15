@@ -352,10 +352,10 @@ impl<A: Application> ApplicationState<A> {
         }
         for command in commands {
             if let ApplicationCommand::Show(key) = command {
-                assert!(
-                    self.windows.contains_key(&key),
-                    "application window key {key:?} is not declared"
-                );
+                // A later message in the same drain can withdraw a transient window.
+                if !self.windows.contains_key(&key) {
+                    continue;
+                }
                 if !self.pending_show.contains(&key) {
                     self.pending_show.push(key);
                 }

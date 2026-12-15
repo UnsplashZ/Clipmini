@@ -146,6 +146,10 @@ if [ -e "$CLIPMINI_DESTINATION" ]; then
     fi
     case "$CLIPMINI_EXISTING_SIGNATURE" in
         *"Signature=adhoc"*)
+            CLIPMINI_HISTORY_DIR="$HOME/Library/Application Support/Clipmini"
+            if [ -e "$CLIPMINI_HISTORY_DIR/history.db" ] && [ -e "$CLIPMINI_HISTORY_DIR/.history.key" ]; then
+                fail "the ad hoc installation has history.db and .history.key. Certificate-signed builds only use Keychain. Verify and migrate the history key before replacing this app."
+            fi
             printf 'install: the installed app is ad hoc signed. This is a one-time transition to a certificate-signed build; macOS may ask once for Accessibility and history-key access, and later updates will reuse the same requirement.\n' >&2
             ;;
         *)

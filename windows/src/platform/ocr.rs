@@ -146,9 +146,7 @@ fn recognize_png(png: &[u8], selection: Option<[u32; 4]>) -> Result<Option<Strin
     let count = lines.Size().map_err(|_| msg_recognition_failed())?;
     let mut texts = Vec::with_capacity(count as usize);
     for index in 0..count {
-        let line = lines
-            .GetAt(index)
-            .map_err(|_| msg_recognition_failed())?;
+        let line = lines.GetAt(index).map_err(|_| msg_recognition_failed())?;
         texts.push(
             line.Text()
                 .map_err(|_| msg_recognition_failed())?

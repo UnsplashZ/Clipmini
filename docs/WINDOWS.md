@@ -73,7 +73,7 @@ flowchart LR
 
 | 线程 | 职责 | 约束 |
 | --- | --- | --- |
-| UI 线程 | WinUI 3 窗口、输入、渲染、状态机 | 不做剪贴板读取、数据库、图片解码、OCR |
+| UI 线程 | WinUI 3 窗口、输入、渲染、状态机 | 同步读取摘要和用量，加载合并与转换内容，执行删除和过期清理 |
 | 剪贴板监视线程 | 消息窗口，接收 `WM_CLIPBOARDUPDATE`；250 ms 兜底轮询 | 只取序列号，不读正文 |
 | 采集线程 | 单在途读取、格式选择、DIB→PNG、入库 | 与历史粘贴不共用线程 |
 | 存储线程 | 串行写连接、清理、事务 | 唯一写入者 |
@@ -145,7 +145,6 @@ Clipmini/
 │   │       ├── strings.rs         # 中英文文案
 │   │       ├── theme.rs           # 材质、颜色、缩放、辅助功能
 │   │       └── time.rs            # 相对时间
-│   ├── updater/                   # 独立小更新助手（clipmini-updater.exe）
 │   │   ├── Cargo.toml
 │   │   └── src/main.rs
 │   ├── packaging/
@@ -420,13 +419,13 @@ CF_HTML：
 
 ### 5.11 版本检查与更新
 
-- 默认每 24 小时静默检查 GitHub 正式版；设置页可关闭。请求不包含历史、搜索词、设备标识。
-- 网络使用 `WinHTTP`（系统 Schannel），不用 Tokio/reqwest；JSON 用 `Windows.Data.Json` 解析。
+- 启动时若已开启自动检查，且距上次检查超过 24 小时或从未检查，应用会请求 GitHub Releases。设置页也支持手动检查。用户选择安装后才下载校验清单和 ZIP。仓库链接由浏览器打开。
+- 通过 WinHTTP 请求更新，使用 serde_json 解析响应。
 - 只接受 `https://api.github.com/repos/UnsplashZ/Clipmini/releases`、`github.com`、`objects.githubusercontent.com` 等允许域；拒绝重定向到其他主机。
-- 分页上限 10 页、每页 8 MiB；ZIP 上限 128 MiB；校验文件上限 1 MiB。
+- 分页上限 10 页、每页 8 MiB；ZIP 和解压内容各限 512 MiB；校验文件上限 1 MiB。
 - 版本比较沿用现有 `Version` 规则（三段数字、预发布排序），只提示高于当前版本的正式版。
-- 下载到 `%LOCALAPPDATA%\Clipmini\updates\<version>\`；校验 `SHA256SUMS`，若发布签名则用 `WinVerifyTrust` 验证 Authenticode。
-- 更新安装：退出前启动同目录的 `clipmini-updater.exe`。助手等待主进程退出，把当前目录重命名为 `.old`，解压新包，失败时回滚，成功后重启并删除 `.old`；助手只接受已通过 SHA-256（和可选签名）校验的 ZIP。首版可先只提供“下载并打开所在文件夹”，但最终交付包含应用内更新。
+- 下载到 `%LOCALAPPDATA%\Clipmini\updates\<version>-<pid>\`，用 `SHA256SUMS.txt` 校验 ZIP。
+- 安装脚本为专用目录生成文件清单和 SHA-256 摘要。应用和更新助手分别校验清单，遇到 Cargo 构建目录、缺少清单或文件不匹配时提示手动替换。新进程存活 3 秒后才清理旧备份。
 - 不在后台自动下载；下载和安装均由用户确认。
 
 ## 6. UI 方案
@@ -571,7 +570,7 @@ search_generation 每次查询递增；旧结果不得覆盖新结果
 - 不申请管理员权限，不读取其他应用窗口内容；仅在历史面板处于前台时通过低级键盘钩子响应面板内 `Ctrl` 快捷键，不拦截也不记录其他应用的输入。
 - 全局热键只注册两个组合；自动粘贴仅由用户选择记录触发。
 - 目标 UIPI 更高时只复制，不尝试绕过或提权。
-- 更新检查只访问 GitHub 公开 API；不发送历史、设备标识、Cookie；校验 SHA-256 与签名。
+- 自动和手动检查访问 GitHub API。安装时从允许的 GitHub 发布域名下载校验清单和 ZIP，校验 SHA-256。
 - 单实例互斥量和 IPC 消息只限当前用户会话（`Local\` 命名空间）。
 - 退出、锁屏、清理时等待已接收的写入；数据库失败保留原文件。
 
@@ -584,7 +583,7 @@ search_generation 每次查询递增；旧结果不得覆盖新结果
   ```toml
   [package]
   name = "clipmini-windows"
-  version = "0.5.4"
+  version = "0.5.5"
   edition = "2024"
 
   [dependencies]
@@ -595,7 +594,6 @@ search_generation 每次查询递增；旧结果不得覆盖新结果
   serde = { version = "1", features = ["derive"] }
   serde_json = "1"
   sha2 = "0.10"
-  # zip 只给 updater/ 使用；主程序不引入解压代码。
 
   [build-dependencies]
   windows-reactor-setup = "=0.101.0"
@@ -605,7 +603,7 @@ search_generation 每次查询递增；旧结果不得覆盖新结果
 - `build.rs` 调用 `as_self_contained()`，并嵌入图标、版本信息、`app.manifest`。
 - 首次构建需要网络与系统 `curl.exe`、`tar.exe`；运行时会暂存到 Cargo 输出目录。
 - 自包含产物把 exe 与运行时 DLL/子目录一起分发，不能只拷 exe。
-- `updater/` 单独编译为 `clipmini-updater.exe`，不链接 WinUI 或 Reactor，降低更新时被旧运行时锁住的风险；ZIP 解压用 `zip` crate，仅此目标依赖。
+- 更新助手使用临时复制的 `clipmini.exe --apply-update`，由系统 `tar.exe` 解压 ZIP。
 
 ### 9.2 产物
 
@@ -613,8 +611,8 @@ search_generation 每次查询递增；旧结果不得覆盖新结果
 | --- | --- |
 | `Clipmini-<ver>-x64.zip` | 自包含便携版，解压即用；约 65–80 MB |
 | `Clipmini-<ver>-x64-setup.exe` | Inno Setup 按用户安装到 `%LOCALAPPDATA%\Programs\Clipmini`，含卸载项 |
-| `SHA256SUMS` | 校验文件 |
-| 签名（可选） | Authenticode 签名 exe/安装包；更新时用 `WinVerifyTrust` |
+| `SHA256SUMS.txt` | 校验文件 |
+| 签名（可选） | 当前应用内更新仅校验 SHA-256，尚未强制验证 Authenticode |
 
 - 安装包不请求管理员权限；提供“开机启动”复选项，写入 HKCU Run。
 - 图标由 `packaging/Clipmini.png` 生成多尺寸 `.ico`。
@@ -664,7 +662,7 @@ search_generation 每次查询递增；旧结果不得覆盖新结果
 | W15 | OCR | 中文/英文、无文字、断网、关闭结果页、删除原图 |
 | W16 | 显示 | 深/浅色、高对比度、减少透明度/动画、125%/150%/200% DPI、双屏 |
 | W17 | 输入法 | 中文/日文组合输入时方向键/Enter/Esc 不误触发 |
-| W18 | 更新 | 确认后才请求；只访问允许域；SHA-256/签名校验；失败保留原版 |
+| W18 | 更新 | 自动与手动检查，用户触发下载，允许域与 SHA-256 校验，目录归属校验及启动失败回滚 |
 | W19 | 安装 | 干净机自包含 ZIP；按用户安装/卸载；升级保留历史与密钥 |
 
 ### 11.2 大表格性能
@@ -735,11 +733,11 @@ macOS 侧在提升 `table`/`transform` 后至少运行一次 `cargo check --all-
 - 历史面板为工具窗口并移除任务栏按钮；exe 与通知区域图标由 `packaging/Clipmini.png` 生成，安装时复制到 exe 旁。
 - 剪贴板监视采用 250 ms 序列号轮询（配合自写序列号抑制），未注册 `WM_CLIPBOARDUPDATE` 监听器。
 - 图片解码、DIB/TIFF 转换、缩略图生成与框选裁剪由 Rust `image` crate 完成，未使用 WIC；GitHub Releases JSON 由 `serde_json` 解析，未使用 WinRT `Windows.Data.Json`。
-- 面板内 `Ctrl+1…0`、`Ctrl+K`、`Ctrl+F`、`Ctrl+,`、`Ctrl+Y`、`Ctrl+Space` 快捷键由仅在历史面板为前台窗口时生效的 `WH_KEYBOARD_LL` 钩子处理（`platform/panel_keys.rs`），不拦截其他应用输入。
+- 面板内 `Ctrl+1…0`、`Ctrl+K`、`Ctrl+F`、`Ctrl+,`、`Ctrl+Y` 快捷键由仅在历史面板为前台窗口时生效的 `WH_KEYBOARD_LL` 钩子处理（`platform/panel_keys.rs`），不拦截其他应用输入。 `Ctrl+Space` 由 XAML 路由按键处理，输入法组词时交给输入法。
 - 设置文件 `%LOCALAPPDATA%\Clipmini\settings.json` 字段使用 `snake_case` 命名。
 - 安装与卸载通过 `windows/install.ps1` / `windows/uninstall.ps1` 实现（尚无 Inno Setup 安装包）；应用内更新下载 Windows ZIP、校验 `SHA256SUMS.txt`（拒绝重复条目与不可信下载地址），校验 ZIP 路径安全后通过复制的 `clipmini.exe --apply-update` 助手目录替换并重启（尚无独立 `clipmini-updater.exe`，尚未强制校验 Authenticode 签名）。
 - 悬停预览已移植；Quick Look 使用无边框 Acrylic 窗口，覆盖文本/图片/表格网格与选区，无独立全屏表格视图。
-- 搜索/缩略图线程、OCR、回贴、采集均通过 `mpsc` 事件回到 WinUI UI 线程；UI 线程不读剪贴板、不解码图片、不查库。
-- 面板、悬停预览、Quick Look 与提示窗为无标题栏窗口；设置、合并和 OCR 使用原生 WinUI 标题栏。
+- 搜索/缩略图线程、OCR、回贴、采集均通过 `mpsc` 事件回到 WinUI UI 线程。UI 线程同步读取历史摘要、用量及合并与转换所需条目，执行删除和过期清理。
+- 面板、悬停预览与 Quick Look 为无标题栏窗口；设置、合并和 OCR 使用原生 WinUI 标题栏。状态提示改为面板底栏 1.5 秒轻提示与托盘 Tooltip 静默反馈，不再弹出独立 Toast 窗口。
 
 构建、安装和验证命令见 [`windows/README.md`](../windows/README.md)。

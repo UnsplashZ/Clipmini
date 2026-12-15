@@ -262,10 +262,21 @@ impl ClipZoomImage {
         let ui = self.ivars();
         let selected = ui.selection.get();
         let dragging = ui.drag.get().is_some();
-        let ready = selected.is_some() && !dragging && ui.app.borrow().strong_count() > 0;
-        ui.bar.copy.setEnabled(ready);
-        ui.bar.ocr.setEnabled(ready);
+        let has_app = ui.app.borrow().strong_count() > 0;
+        let selection_ready = selected.is_some() && !dragging && has_app;
+        ui.bar.copy.setEnabled(selection_ready);
+        ui.bar.ocr.setEnabled(!dragging && has_app);
         ui.bar.cancel.setEnabled(selected.is_some() || dragging);
+        let ocr_title = if selected.is_some() {
+            ui.strings.t("识别选区文字", "Recognize Selection")
+        } else {
+            ui.strings.t("识别文字", "Recognize Text")
+        };
+        let title = NSString::from_str(ocr_title);
+        if !ui.bar.ocr.title().isEqualToString(&title) {
+            ui.bar.ocr.setTitle(&title);
+            layout_selection_bar(&ui.bar);
+        }
         let hint = match selected {
             Some(rect) => format!(
                 "{} × {} {}",
@@ -293,26 +304,29 @@ impl ClipZoomImage {
 
     fn use_selection(&self, ocr: bool) {
         let ui = self.ivars();
-        let Some((rect, app)) = ui.selection.get().zip(ui.app.borrow().upgrade()) else {
+        let Some(app) = ui.app.borrow().upgrade() else {
             return;
         };
-        let Some(image) = CGImage::with_image_in_rect(Some(&ui.image), rect) else {
-            ui.bar.hint.setStringValue(&NSString::from_str(
-                ui.strings.t("无法裁剪选区", "Couldn't crop the selection"),
-            ));
-            return;
+        let image = match ui.selection.get() {
+            Some(rect) => {
+                let Some(cropped) = CGImage::with_image_in_rect(Some(&ui.image), rect) else {
+                    ui.bar.hint.setStringValue(&NSString::from_str(
+                        ui.strings.t("无法裁剪选区", "Couldn't crop the selection"),
+                    ));
+                    return;
+                };
+                cropped
+            }
+            None if ocr => ui.image.retain(),
+            None => return,
         };
         app.use_preview_image(image, ocr);
     }
 }
 
-fn selection_bar(container: &NSView, mtm: MainThreadMarker, strings: Strings) -> SelectionBar {
+fn layout_selection_bar(bar: &SelectionBar) {
     let mut left = 0.0;
-    let mut button = |title: &str| {
-        let button = unsafe {
-            NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm)
-        };
-        button.setFont(Some(&font::regular(NSFont::systemFontSize())));
+    for button in [&bar.copy, &bar.ocr, &bar.cancel] {
         button.sizeToFit();
         let size = button.frame().size;
         button.setFrameOrigin(NSPoint::new(
@@ -320,28 +334,41 @@ fn selection_bar(container: &NSView, mtm: MainThreadMarker, strings: Strings) ->
             (SELECTION_BAR_HEIGHT - size.height) * 0.5,
         ));
         left += size.width + 5.0;
+    }
+    let container_width =
+        unsafe { bar.hint.superview() }.map_or(0.0, |view| view.bounds().size.width);
+    bar.hint.setFrame(NSRect::new(
+        NSPoint::new(left + 4.0, (SELECTION_BAR_HEIGHT - 18.0) * 0.5),
+        NSSize::new((container_width - left - 4.0).max(0.0), 18.0),
+    ));
+}
+
+fn selection_bar(container: &NSView, mtm: MainThreadMarker, strings: Strings) -> SelectionBar {
+    let button = |title: &str| {
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm)
+        };
+        button.setFont(Some(&font::regular(NSFont::systemFontSize())));
         container.addSubview(&button);
         button
     };
     let copy = button(strings.t("复制选区", "Copy Selection"));
-    let ocr = button(strings.t("识别选区文字", "Recognize Text"));
+    let ocr = button(strings.t("识别文字", "Recognize Text"));
     let cancel = button(strings.t("取消选择", "Deselect"));
     let hint = NSTextField::labelWithString(&NSString::from_str(""), mtm);
     hint.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
     hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
     hint.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-    hint.setFrame(NSRect::new(
-        NSPoint::new(left + 4.0, (SELECTION_BAR_HEIGHT - 18.0) * 0.5),
-        NSSize::new((container.bounds().size.width - left - 4.0).max(0.0), 18.0),
-    ));
     hint.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
     container.addSubview(&hint);
-    SelectionBar {
+    let bar = SelectionBar {
         copy,
         ocr,
         cancel,
         hint,
-    }
+    };
+    layout_selection_bar(&bar);
+    bar
 }
 
 fn fit_scale(room: NSSize, image: NSSize) -> f64 {
