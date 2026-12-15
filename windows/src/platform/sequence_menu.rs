@@ -1,6 +1,6 @@
 //! Native Win32 popup menu for interactive sequential paste.
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -18,13 +18,22 @@ pub struct Entry {
     pub command: Option<u32>,
 }
 
+unsafe extern "system" fn menu_owner_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
 fn create_menu_owner(x: i32, y: i32) -> Option<HWND> {
     unsafe {
         let module = GetModuleHandleW(PCWSTR::null()).ok()?;
         let hinstance = HINSTANCE::from(module);
         let class_name: Vec<u16> = "ClipminiSequenceMenuOwner\0".encode_utf16().collect();
         let wc = WNDCLASSW {
-            lpfnWndProc: Some(DefWindowProcW),
+            lpfnWndProc: Some(menu_owner_wnd_proc),
             hInstance: hinstance,
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()

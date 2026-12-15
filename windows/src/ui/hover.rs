@@ -5,9 +5,7 @@ use std::rc::Rc;
 
 use windows_reactor::*;
 
-use crate::config::{
-    HOVER_HEADER_GAP, HOVER_HEADER_HEIGHT, HOVER_PADDING, HOVER_WIDTH, RowKind,
-};
+use crate::config::{HOVER_HEADER_GAP, HOVER_HEADER_HEIGHT, HOVER_PADDING, RowKind};
 use crate::ui::font::WithUiFont;
 use crate::ui::strings::Strings;
 

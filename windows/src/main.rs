@@ -235,7 +235,7 @@ impl RootApp {
                         is_current,
                     )
                 } else {
-                    history.search_hits_filtered(
+                    history.search_hits_matching(
                         &text,
                         SNAPSHOT_LIMIT,
                         |summary| filters.matches(summary, now),
@@ -424,7 +424,7 @@ impl RootApp {
                 self.hover_leave_at = None;
                 return;
             }
-            let Some(row) = self.filtered_rows().get(index).cloned() else {
+            let Some(row) = self.rows.get(index).cloned() else {
                 return;
             };
             let id = row.summary.id;
@@ -878,13 +878,14 @@ impl RootApp {
         context.show_window("ocr");
         let runtime = Arc::clone(&self.runtime);
         let generations = Arc::clone(&self.ocr_generation);
+        let fail_generations = Arc::clone(&self.ocr_generation);
         let strings = self.strings;
         let is_current = Arc::new(move || generations.load(Ordering::SeqCst) == generation);
         let _ = std::thread::Builder::new()
             .name("clipmini-ocr-load".into())
             .spawn(move || {
                 let fail = |message: &str| {
-                    if generations.load(Ordering::SeqCst) == generation {
+                    if fail_generations.load(Ordering::SeqCst) == generation {
                         let _ = runtime.ui.send(UiEvent::OcrReady {
                             id,
                             generation,
@@ -2786,7 +2787,7 @@ impl Application for RootApp {
         let settings_label = self
             .update_release
             .as_ref()
-            .map(|release| strings.settings_with_update(&release.version))
+            .map(|release| strings.settings_with_update(&release.version.to_string()))
             .unwrap_or_else(|| strings.settings().to_owned());
         let menu = Menu::new(
             [
@@ -3109,7 +3110,12 @@ fn details_text(
 
 fn decode_representations(rep: &clipmini::Representation) -> Option<String> {
     if clipmini::is_plain_text_uti(&rep.uti) {
-        Some(clipmini::model::decode_plain_text(rep.clone()))
+        Some(clipmini::model::decode_plain_text(
+            clipmini::Representation {
+                uti: rep.uti.clone(),
+                data: rep.data.clone(),
+            },
+        ))
     } else {
         None
     }

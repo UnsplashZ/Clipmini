@@ -72,6 +72,19 @@ impl History {
         self.search_impl(query, limit, |_| true, include, None, is_current)
     }
 
+    /// Filters summaries before matching and limiting, resolving stored source
+    /// identifiers through `resolve_source` when provided.
+    pub fn search_hits_matching(
+        &self,
+        query: &str,
+        limit: usize,
+        include: impl Fn(&EntrySummary) -> bool,
+        resolve_source: Option<&mut SourceNameResolver<'_>>,
+        is_current: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<SearchResult>>> {
+        self.search_impl(query, limit, |_| true, include, resolve_source, is_current)
+    }
+
     /// Checks candidate IDs before decrypting summaries. Without a resolver
     /// the stored identifier is searchable. With one, only its returned name
     /// is searchable; returning `None` suppresses source matching for that ID.

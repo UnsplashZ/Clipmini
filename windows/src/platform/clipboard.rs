@@ -420,7 +420,7 @@ pub fn capture(
                     .first()
                     .is_none_or(|rep| is_image_copy_text(&rep.data)));
         if use_image && (png || dib || tiff) {
-            let mut read_image = || -> Result<Vec<u8>, ReadError> {
+            let read_image = || -> Result<Vec<u8>, ReadError> {
                 if png {
                     match read_handle(formats.png, budget) {
                         Ok(raw) => return Ok(raw),
@@ -560,7 +560,10 @@ pub fn write(representations: &[Representation]) -> Result<u32, String> {
             if wrote_text {
                 continue;
             }
-            let text = clipmini::model::decode_plain_text(rep.clone());
+            let text = clipmini::model::decode_plain_text(Representation {
+                uti: rep.uti.clone(),
+                data: rep.data.clone(),
+            });
             let mut utf16: Vec<u16> = text.encode_utf16().collect();
             let units = utf16.clone();
             utf16.push(0);

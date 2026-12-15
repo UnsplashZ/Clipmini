@@ -54,6 +54,7 @@ pub enum OcrMessage {
     Copy,
     Paste,
     Close,
+    Noop,
 }
 
 impl Component for OcrWindow {
@@ -64,6 +65,7 @@ impl Component for OcrWindow {
         let hwnd = Rc::clone(&input.hwnd);
         let _ = context.run_window(move |handle| {
             hwnd.set(handle.as_raw() as isize);
+            OcrMessage::Noop
         });
         Self {
             edited: input.text.to_string(),
@@ -85,6 +87,7 @@ impl Component for OcrWindow {
             OcrMessage::Copy => input.on_copy.call(self.edited.clone()),
             OcrMessage::Paste => input.on_paste.call(self.edited.clone()),
             OcrMessage::Close => input.on_close.call(()),
+            OcrMessage::Noop => {}
         }
     }
 
@@ -179,5 +182,6 @@ impl Component for OcrWindow {
             .padding(20.0)
             .content(content)
             .on_preview_key_down(key_handler)
+            .into()
     }
 }
