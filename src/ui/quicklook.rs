@@ -28,7 +28,8 @@ use super::zoom::ZoomView;
 use crate::app::App;
 use crate::config::{PreviewBody, RowModel, PANEL_CORNER_RADIUS, PANEL_HORIZONTAL_INSET};
 use crate::macos::{glass, text_input};
-use crate::table::Table;
+use crate::ui::font;
+use clipmini::table::Table;
 
 mod grid;
 mod task;
@@ -257,9 +258,7 @@ impl QuickPanel {
                 NSSize::new(width - 240.0, 20.0),
             ),
         );
-        title.setFont(Some(
-            &NSFont::boldSystemFontOfSize(NSFont::systemFontSize()),
-        ));
+        title.setFont(Some(&font::bold(NSFont::systemFontSize())));
         let message = label(
             mtm,
             NSRect::new(
@@ -267,6 +266,7 @@ impl QuickPanel {
                 NSSize::new(viewport.size.width, 20.0),
             ),
         );
+        message.setFont(Some(&font::regular(NSFont::systemFontSize())));
         let hints = label(
             mtm,
             NSRect::new(
@@ -279,9 +279,7 @@ impl QuickPanel {
             "↑↓ Browse    ↩ Paste    Space or Esc to return",
         )));
         hints.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        hints.setFont(Some(&NSFont::systemFontOfSize(
-            NSFont::smallSystemFontSize(),
-        )));
+        hints.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
         let controls = NSView::initWithFrame(
             NSView::alloc(mtm),
             NSRect::new(
@@ -465,9 +463,7 @@ impl QuickPanel {
         let status = label(mtm, NSRect::ZERO);
         status.setAlignment(NSTextAlignment::Right);
         status.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        status.setFont(Some(&NSFont::systemFontOfSize(
-            NSFont::smallSystemFontSize(),
-        )));
+        status.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
         footer.addSubview(&status);
         header.setHidden(true);
         footer.setHidden(true);

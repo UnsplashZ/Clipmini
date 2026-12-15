@@ -28,11 +28,12 @@ use self::job::{Job, JOB_FAILED};
 use self::merge::{prefix, Merge, Order};
 use crate::app::App;
 use crate::macos::screen::active_screen;
-use crate::table::MAX_OUTPUT_BYTES;
-use crate::transform::{
+use crate::ui::font;
+use crate::ui::strings::Strings;
+use clipmini::table::MAX_OUTPUT_BYTES;
+use clipmini::transform::{
     Transform, INVALID_JSON, INVALID_TABLE, INVALID_URL_ESCAPE, INVALID_URL_UTF8, OUTPUT_TOO_LARGE,
 };
-use crate::ui::strings::Strings;
 
 const WIDTH: f64 = 640.0;
 const INSET: f64 = 18.0;
@@ -95,11 +96,12 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), drawRect: dirty] };
             if self.string().length() == 0 {
                 let placeholder = NSString::from_str(self.ivars().t("例如 “,” 或 “|”", "Try “,” or “|”"));
-                let font = NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0);
+                // Follow the separator field's own face so the hint matches it.
+                let hint_font = self.font().unwrap_or_else(|| font::regular(12.0));
                 unsafe {
                     let attributes = NSDictionary::<NSString, AnyObject>::from_slices(
                         &[NSFontAttributeName, NSForegroundColorAttributeName],
-                        &[&font, &NSColor::placeholderTextColor()],
+                        &[&hint_font, &NSColor::placeholderTextColor()],
                     );
                     placeholder.drawAtPoint_withAttributes(NSPoint::new(10.0, 4.0), Some(&attributes));
                 }
@@ -177,6 +179,7 @@ impl MergeControls {
             rect(376.0, y, WIDTH - INSET - 376.0, 32.0),
             strings.t("自定义分隔符", "Custom Separator"),
             Some(strings),
+            &font::regular(12.0),
         );
         custom.setAllowsUndo(true);
         custom.setAutomaticQuoteSubstitutionEnabled(false);
@@ -190,6 +193,7 @@ impl MergeControls {
             &NSString::from_str(strings.t("合并顺序", "Merge Order")),
             content.mtm(),
         );
+        heading.setFont(Some(&font::regular(NSFont::systemFontSize())));
         heading.setFrame(rect(INSET, height - 74.0, CONTENT_WIDTH, 20.0));
         content.addSubview(&heading);
         let (source_scroll, sources) = text_box(
@@ -197,6 +201,7 @@ impl MergeControls {
             rect(INSET, height - 165.0, CONTENT_WIDTH, 88.0),
             strings.t("待合并的记录", "Entries in merge order"),
             None,
+            &font::regular(12.0),
         );
         for popup in [&order, &separator] {
             popup.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
@@ -407,17 +412,28 @@ impl Compose {
             height - 53.0
         };
         let status = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
+        status.setFont(Some(&font::regular(NSFont::systemFontSize())));
         status.setFrame(rect(INSET, status_y, CONTENT_WIDTH, 36.0));
         status.setMaximumNumberOfLines(2);
         content.addSubview(&status);
         status.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
         );
+        // JSON indentation and transposed tables only line up in a fixed-pitch face.
+        let preview_font = if matches!(
+            transform,
+            Some(Transform::FormatJson | Transform::Transpose)
+        ) {
+            font::monospaced(12.0)
+        } else {
+            font::regular(12.0)
+        };
         let (preview_scroll, preview) = text_box(
             &content,
             rect(INSET, 57.0, CONTENT_WIDTH, status_y - 60.0),
             strings.t("结果预览", "Result Preview"),
             None,
+            &preview_font,
         );
         preview_scroll.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
@@ -468,7 +484,7 @@ impl Compose {
         );
         let title = transform.map_or_else(
             || strings.t("合并预览", "Merge Preview"),
-            |op| op.label(strings),
+            |op| op.label(strings.zh()),
         );
         window.setTitle(&NSString::from_str(title));
         window.setAccessibilityLabel(Some(&NSString::from_str(title)));
@@ -838,6 +854,7 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
 fn popup(content: &NSView, frame: NSRect, label: &str, items: &[&str]) -> Retained<NSPopUpButton> {
     let popup =
         NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(content.mtm()), frame, false);
+    popup.setFont(Some(&font::regular(NSFont::systemFontSize())));
     popup.setAccessibilityLabel(Some(&NSString::from_str(label)));
     for item in items {
         popup.addItemWithTitle(&NSString::from_str(item));
@@ -851,6 +868,7 @@ fn text_box(
     frame: NSRect,
     label: &str,
     separator: Option<Strings>,
+    text_font: &NSFont,
 ) -> (Retained<NSScrollView>, Retained<NSTextView>) {
     let mtm = content.mtm();
     let bounds = rect(0.0, 0.0, frame.size.width, frame.size.height);
@@ -866,7 +884,7 @@ fn text_box(
     text.setSelectable(true);
     text.setRichText(false);
     text.setImportsGraphics(false);
-    text.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0)));
+    text.setFont(Some(text_font));
     text.setTextContainerInset(NSSize::new(5.0, 4.0));
     text.setVerticallyResizable(true);
     text.setHorizontallyResizable(false);
@@ -906,6 +924,7 @@ fn footer(
                 content.mtm(),
             )
         };
+        button.setFont(Some(&font::regular(NSFont::systemFontSize())));
         button.setBezelStyle(NSBezelStyle::Push);
         button.setFrame(rect(x, 13.0, width, 30.0));
         content.addSubview(&button);

@@ -55,6 +55,8 @@ pub const UTI_RTF: &str = "public.rtf";
 pub const UTI_HTML: &str = "public.html";
 pub const UTI_PNG: &str = "public.png";
 pub const UTI_TIFF: &str = "public.tiff";
+/// Raw Windows CF_HTML bytes, including the CF_HTML header.
+pub const UTI_WINDOWS_CF_HTML: &str = "windows.cf-html";
 
 /// Returns whether `uti` is a plain-text representation understood by the
 /// summary and text-availability rules.
@@ -68,7 +70,7 @@ pub fn is_plain_text_uti(uti: &str) -> bool {
 
 /// Returns whether `uti` is a rich-text representation.
 pub fn is_rich_text_uti(uti: &str) -> bool {
-    uti == UTI_RTF || uti == UTI_HTML
+    uti == UTI_RTF || uti == UTI_HTML || uti == UTI_WINDOWS_CF_HTML
 }
 
 /// Returns whether `uti` is an image representation accepted by stage one.

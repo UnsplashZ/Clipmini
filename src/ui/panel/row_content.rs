@@ -15,7 +15,7 @@ use objc2_foundation::{
 };
 
 use super::{as_any, centered, Palette, RowModel, Strings};
-use crate::table::Table;
+use clipmini::table::Table;
 
 pub(super) const CHECKBOX_HEIGHT: f64 = 24.0;
 

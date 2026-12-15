@@ -11,6 +11,7 @@ use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSS
 
 use crate::config::{ClipboardAccess, ONBOARDING_WIDTH};
 use crate::ui::actions::Actions;
+use crate::ui::font;
 use crate::ui::strings::Strings;
 
 fn as_any<T: objc2::Message>(value: &T) -> &AnyObject {
@@ -52,7 +53,7 @@ impl OnboardingWindow {
             &NSString::from_str(strings.t("欢迎使用 Clipmini", "Welcome to Clipmini")),
             mtm,
         );
-        title.setFont(Some(&NSFont::boldSystemFontOfSize(20.0)));
+        title.setFont(Some(&font::bold(20.0)));
         title.setFrame(NSRect::new(
             NSPoint::new(24.0, 288.0),
             NSSize::new(472.0, 28.0),
@@ -65,7 +66,7 @@ impl OnboardingWindow {
             )),
             mtm,
         );
-        body.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        body.setFont(Some(&font::regular(12.0)));
         body.setTextColor(Some(&NSColor::secondaryLabelColor()));
         body.setFrame(NSRect::new(
             NSPoint::new(24.0, 228.0),
@@ -73,14 +74,14 @@ impl OnboardingWindow {
         ));
 
         let status = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
-        status.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        status.setFont(Some(&font::regular(12.0)));
         status.setFrame(NSRect::new(
             NSPoint::new(24.0, 176.0),
             NSSize::new(472.0, 36.0),
         ));
 
         let guidance = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
-        guidance.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        guidance.setFont(Some(&font::regular(11.0)));
         guidance.setTextColor(Some(&NSColor::secondaryLabelColor()));
         guidance.setFrame(NSRect::new(
             NSPoint::new(24.0, 134.0),
@@ -95,6 +96,7 @@ impl OnboardingWindow {
                 mtm,
             )
         };
+        enable_button.setFont(Some(&font::regular(NSFont::systemFontSize())));
         enable_button.setFrame(NSRect::new(
             NSPoint::new(24.0, 58.0),
             NSSize::new(190.0, 30.0),
@@ -110,6 +112,7 @@ impl OnboardingWindow {
                 mtm,
             )
         };
+        later_button.setFont(Some(&font::regular(NSFont::systemFontSize())));
         later_button.setFrame(NSRect::new(
             NSPoint::new(382.0, 16.0),
             NSSize::new(114.0, 28.0),
@@ -117,7 +120,7 @@ impl OnboardingWindow {
         later_button.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
 
         let accessibility_status = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
-        accessibility_status.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        accessibility_status.setFont(Some(&font::regular(11.0)));
         accessibility_status.setTextColor(Some(&NSColor::secondaryLabelColor()));
         accessibility_status.setMaximumNumberOfLines(2);
         accessibility_status.setFrame(NSRect::new(
@@ -133,6 +136,7 @@ impl OnboardingWindow {
                 mtm,
             )
         };
+        accessibility_button.setFont(Some(&font::regular(NSFont::systemFontSize())));
         accessibility_button.setFrame(NSRect::new(
             NSPoint::new(286.0, 99.0),
             NSSize::new(210.0, 24.0),

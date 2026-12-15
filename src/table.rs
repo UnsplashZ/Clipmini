@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-pub(crate) const MAX_OUTPUT_BYTES: usize = clipmini::constants::MAX_TEXT_OUTPUT_BYTES as usize;
+pub const MAX_OUTPUT_BYTES: usize = crate::constants::MAX_TEXT_OUTPUT_BYTES as usize;
 const ROWS_PER_CHECKPOINT: usize = 64;
 
 pub struct Table {

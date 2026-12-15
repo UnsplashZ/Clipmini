@@ -209,6 +209,27 @@ pub fn save_panel_scale(percent: isize) {
         .setInteger_forKey(percent, ns_string!("panelScalePercent"));
 }
 
+pub fn font_family() -> Option<String> {
+    let value = NSUserDefaults::standardUserDefaults().stringForKey(ns_string!("fontFamily"))?;
+    let family = value.to_string();
+    let family = family.trim();
+    (!family.is_empty()).then(|| family.to_owned())
+}
+
+pub fn save_font_family(family: Option<&str>) {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = ns_string!("fontFamily");
+    match family.map(str::trim).filter(|family| !family.is_empty()) {
+        Some(family) => {
+            let value = as_object(NSString::from_str(family));
+            unsafe {
+                defaults.setObject_forKey(Some(&value), key);
+            }
+        }
+        None => defaults.removeObjectForKey(key),
+    }
+}
+
 pub fn recording_pause() -> (bool, Option<i64>) {
     let defaults = NSUserDefaults::standardUserDefaults();
     let until = defaults.integerForKey(ns_string!("recordingPauseUntil")) as i64;

@@ -15,8 +15,8 @@ use objc2::rc::{autoreleasepool, Retained, Weak};
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackgroundColorAttributeName, NSColor, NSEvent, NSEventModifierFlags, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSLayoutManager, NSMutableParagraphStyle,
+    NSBackgroundColorAttributeName, NSColor, NSEvent, NSEventModifierFlags, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSLayoutManager, NSMutableParagraphStyle,
     NSParagraphStyleAttributeName, NSScrollView, NSTextAlignment, NSTextContainer, NSTextStorage,
     NSView,
 };
@@ -24,6 +24,8 @@ use objc2_foundation::{
     MainThreadMarker, NSAttributedString, NSAttributedStringKey, NSDictionary, NSPoint, NSRange,
     NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
+
+use crate::ui::font;
 
 pub(super) mod find;
 
@@ -44,9 +46,9 @@ type Attributes = NSDictionary<NSAttributedStringKey, AnyObject>;
 
 fn attributes(_mtm: MainThreadMarker, table: bool, scale: f64) -> Retained<Attributes> {
     let font = if table {
-        NSFont::monospacedSystemFontOfSize_weight(14.0 * scale, 0.0)
+        font::monospaced(14.0 * scale)
     } else {
-        NSFont::systemFontOfSize(16.0 * scale)
+        font::regular(16.0 * scale)
     };
     let style = NSMutableParagraphStyle::new();
     style.setAlignment(NSTextAlignment::Left);

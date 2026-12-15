@@ -16,6 +16,7 @@ use objc2_core_graphics::CGImage;
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
 use crate::app::App;
+use crate::ui::font;
 use crate::ui::strings::Strings;
 
 const ZOOM_STEP: f64 = 1.25;
@@ -311,6 +312,7 @@ fn selection_bar(container: &NSView, mtm: MainThreadMarker, strings: Strings) ->
         let button = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm)
         };
+        button.setFont(Some(&font::regular(NSFont::systemFontSize())));
         button.sizeToFit();
         let size = button.frame().size;
         button.setFrameOrigin(NSPoint::new(
@@ -325,9 +327,7 @@ fn selection_bar(container: &NSView, mtm: MainThreadMarker, strings: Strings) ->
     let ocr = button(strings.t("识别选区文字", "Recognize Text"));
     let cancel = button(strings.t("取消选择", "Deselect"));
     let hint = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-    hint.setFont(Some(&NSFont::systemFontOfSize(
-        NSFont::smallSystemFontSize(),
-    )));
+    hint.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
     hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
     hint.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     hint.setFrame(NSRect::new(

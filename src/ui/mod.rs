@@ -3,6 +3,7 @@
 pub(crate) mod about;
 pub mod actions;
 pub mod compose;
+pub(crate) mod font;
 pub mod menu;
 pub mod ocr;
 pub mod onboarding;

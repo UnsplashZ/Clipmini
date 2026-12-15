@@ -1,0 +1,92 @@
+# Clipmini for Windows
+
+Native Windows clipboard history built with Rust and WinUI 3 (Windows App SDK)
+through `windows-reactor`. The macOS target at the repository root is unchanged.
+
+## Build
+
+```powershell
+cd windows
+cargo build --release
+```
+
+The build is self-contained: `windows-reactor-setup` stages the Windows App
+Runtime next to `target\release\clipmini.exe`. Run that executable, or install
+per-user:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+`install.ps1` copies the runtime to `%LOCALAPPDATA%\Programs\Clipmini`, creates
+a Start Menu shortcut, registers an uninstall entry and launches the app.
+`uninstall.ps1` removes the app and its data; `-KeepData` keeps
+`%LOCALAPPDATA%\Clipmini`.
+
+## Use
+
+- `Win+Alt+V` opens history; `Win+Alt+Shift+V` pauses/resumes recording.
+- Type to search. `#今天`, `#昨天`, `#文本`, `#富文本`, `#图片`, `#表格`,
+  `@应用名` filter history.
+- `Enter` pastes the selected entry, `Shift+Enter` pastes plain text,
+  `Ctrl+1…0` picks an entry directly, `Ctrl+Space` opens Quick Look,
+  `Ctrl+F` toggles filters, `Ctrl+,` opens Settings, `Shift+Delete` deletes.
+- Checkboxes select several entries. “逐项粘贴” pastes the first entry, then
+  each press of the history hotkey opens a native menu to paste/copy the
+  current entry, copy the next, go back, skip or stop; “合并…” opens the
+  merge/transform window.
+- Hover a row for a passive preview. Space opens Quick Look for the hovered
+  row; arrow keys navigate, Ctrl+F/F3/Ctrl+G search, and Quick Look supports
+  text selection copy/paste, table cell/column selection, transpose, find and
+  image rectangle copy/OCR.
+- The panel has no title bar and no taskbar button. Escape or clicking outside
+  closes it; focus returns to the window that was active before the hotkey.
+- Settings → General selects any installed font family for the interface; the
+  default is the system font.
+- Tray menu: pause, timed pause, skip next copy, clear ranges, settings, quit.
+  The executable and tray icon use the macOS Clipmini artwork.
+
+## Data and privacy
+
+History lives in `%LOCALAPPDATA%\Clipmini\history.db`. Clipboard bodies are
+encrypted with AES-256-GCM; the 32-byte key is wrapped with Windows DPAPI
+(current user). No network access except checking the fixed GitHub releases
+endpoint, only when auto-check is enabled. Password-manager and
+`CanIncludeInClipboardHistory=0` opt-out formats are ignored. Excluded
+applications and file types are checked before reading the clipboard body.
+
+The Windows history is independent from the macOS Application Support history.
+The icon is generated from `packaging/Clipmini.png` and copied beside the
+installed executable for the notification area.
+
+## Requirements and verification
+
+- Windows 11 22H2 or later, x64.
+- Installed and smoke-tested locally: hotkey activation, search highlight,
+  hover preview and Space-on-hover, text/image capture, Quick Look (find bar,
+  navigation, zoom), replayed paste into an active application, image OCR
+  (`Windows.Media.Ocr`), merge window, settings, toast, single-instance
+  handoff, and WinUI Runtime self-contained deployment.
+- Unit tests: `cargo test` covers the shared core plus Quick Look grid/text/image
+  mapping, updater download/redirect/helper logic, and sequential paste state
+  (1 ignored: WinRT JSON activation needs the packaged Windows App Runtime
+  context and faults in the bare test harness).
+
+## Known limits
+
+- In-app update downloads the Windows ZIP from the trusted release asset,
+  verifies `SHA256SUMS.txt`, stages it, and swaps the install directory through
+  a copied `clipmini.exe --apply-update` helper. Releases without a checksum
+  manifest or trusted download are rejected; Authenticode signing is not yet
+  enforced.
+- Quick Look covers text/image/table previews, find, selection, zoom, transpose
+  and image rectangle copy/OCR; there is no separate full-screen spreadsheet
+  view.
+- The clipboard monitor polls the sequence number every 50 ms instead of
+  registering a clipboard-format listener.
+- `windows-reactor` only exposes a font family on text controls, so native
+  `TextBox`/`ComboBox`/`InfoBar` content keeps the system family; text labels,
+  buttons, search results, previews, and the Settings font picker follow the
+  selected family.
+- `vendor/windows-reactor` pins 0.101.0 and adds `TextBox.FontSize` through
+  `IControl.SetFontSize` so the search input scales with the panel size.

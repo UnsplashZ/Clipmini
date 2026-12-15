@@ -7,7 +7,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::NSWindowDelegate;
-use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol};
+use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSString};
 
 use crate::app::App;
 
@@ -302,6 +302,18 @@ define_class!(
         fn choose_panel_scale(&self, sender: &objc2_app_kit::NSPopUpButton) {
             if let Some(app) = self.ivars().app.upgrade() {
                 app.change_panel_scale(sender.selectedTag());
+            }
+        }
+
+        #[unsafe(method(chooseFontFamily:))]
+        fn choose_font_family(&self, sender: &objc2_app_kit::NSPopUpButton) {
+            let family = sender
+                .selectedItem()
+                .and_then(|item| item.representedObject())
+                .and_then(|value| value.downcast::<NSString>().ok())
+                .map(|value| value.to_string());
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.change_font_family(family);
             }
         }
 

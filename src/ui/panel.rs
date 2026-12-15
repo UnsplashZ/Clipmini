@@ -31,6 +31,7 @@ use crate::config::{
     ROW_HEIGHT,
 };
 use crate::macos::glass;
+use crate::ui::font;
 use crate::ui::preview::HoverPreview;
 use crate::ui::strings::Strings;
 
@@ -172,12 +173,9 @@ fn line_height(font: &NSFont) -> f64 {
 
 impl PanelFonts {
     fn new(scale: f64) -> Self {
-        let body = NSFont::systemFontOfSize((NSFont::systemFontSize() + 1.0) * scale);
-        let secondary = NSFont::systemFontOfSize((NSFont::smallSystemFontSize() + 0.5) * scale);
-        let shortcut = NSFont::monospacedDigitSystemFontOfSize_weight(
-            (NSFont::systemFontSize() - 1.0) * scale,
-            unsafe { objc2_app_kit::NSFontWeightRegular },
-        );
+        let body = font::regular((NSFont::systemFontSize() + 1.0) * scale);
+        let secondary = font::regular((NSFont::smallSystemFontSize() + 0.5) * scale);
+        let shortcut = font::monospaced_digit((NSFont::systemFontSize() - 1.0) * scale);
         let summary_height = line_height(&body);
         let secondary_height = line_height(&secondary);
         Self {
@@ -1495,12 +1493,21 @@ impl Panel {
         if self.metrics().scale == scale {
             return false;
         }
+        self.replace_fonts(scale);
+        true
+    }
+
+    /// Rebuilds the row and chrome fonts after the family preference changes.
+    pub fn reload_fonts(&self) {
+        self.replace_fonts(self.metrics().scale);
+    }
+
+    fn replace_fonts(&self, scale: f64) {
         self.close_preview();
         *self.controller.ivars().fonts.borrow_mut() = PanelFonts::new(scale);
         self.apply_fonts();
         // The next layout must remeasure highlights even on a width-constrained screen.
         self.controller.ivars().list_width.set(0.0);
-        true
     }
 
     fn metrics(&self) -> PanelLayout {
@@ -1535,8 +1542,8 @@ impl Panel {
             &data.colors,
         );
         data.preview.set_fonts(
-            &NSFont::systemFontOfSize(fonts.body.pointSize()),
-            &NSFont::systemFontOfSize(NSFont::smallSystemFontSize() * fonts.scale),
+            &font::regular(fonts.body.pointSize()),
+            &font::regular(NSFont::smallSystemFontSize() * fonts.scale),
             fonts.scale,
         );
         let metrics = PanelLayout::new(
@@ -1896,7 +1903,7 @@ impl Panel {
         available -= controls.len() as f64 * 2.0 * padding + action_gap;
         let title_width = fitted_width();
         if title_width > available && title_width > 0.0 {
-            font = NSFont::systemFontOfSize((font.pointSize() * available / title_width).max(9.0));
+            font = font::regular((font.pointSize() * available / title_width).max(9.0));
             style_controls(&font);
         }
         let mut actions_start = None;

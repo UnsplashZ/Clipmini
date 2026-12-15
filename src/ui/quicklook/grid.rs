@@ -20,7 +20,8 @@ use objc2_foundation::{
 use super::super::reading::find::{Direction, Pattern};
 use super::super::strings::Strings;
 use super::task::Task;
-use crate::table::Table;
+use crate::ui::font;
+use clipmini::table::Table;
 
 type Position = (usize, usize);
 
@@ -543,7 +544,7 @@ impl GridView {
             source,
             cell,
             gutter,
-            font: NSFont::systemFontOfSize(13.0 * scale),
+            font: font::regular(13.0 * scale),
             selection: RefCell::new(None),
             found: Cell::new(None),
             anchor: Cell::new(None),

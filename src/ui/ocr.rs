@@ -23,6 +23,7 @@ use crate::config::{
 };
 use crate::macos::glass;
 use crate::ui::actions::Actions;
+use crate::ui::font;
 use crate::ui::strings::Strings;
 
 fn as_any<T: objc2::Message>(value: &T) -> &AnyObject {
@@ -152,14 +153,14 @@ impl OcrWindow {
 
         let title_label =
             NSTextField::labelWithString(&NSString::from_str(strings.ocr_title()), mtm);
-        title_label.setFont(Some(&NSFont::boldSystemFontOfSize(15.0)));
+        title_label.setFont(Some(&font::bold(15.0)));
         title_label.setFrame(NSRect::new(
             NSPoint::new(PANEL_HORIZONTAL_INSET, OCR_HEIGHT - 38.0),
             NSSize::new(OCR_WIDTH - PANEL_HORIZONTAL_INSET * 2.0, 22.0),
         ));
 
         let status_label = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
-        status_label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        status_label.setFont(Some(&font::regular(11.0)));
         status_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         status_label.setMaximumNumberOfLines(2);
         status_label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
@@ -191,7 +192,7 @@ impl OcrWindow {
         text_view.setUsesFontPanel(false);
         text_view.setAllowsUndo(true);
         text_view.setDrawsBackground(false);
-        text_view.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+        text_view.setFont(Some(&font::regular(13.0)));
         text_view.setTextColor(Some(&NSColor::labelColor()));
         text_view.setTextContainerInset(NSSize::new(6.0, 6.0));
         text_view.setVerticallyResizable(true);
@@ -228,6 +229,7 @@ impl OcrWindow {
                 mtm,
             )
         };
+        copy_button.setFont(Some(&font::regular(NSFont::systemFontSize())));
         copy_button.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
         copy_button.setAccessibilityHelp(Some(&NSString::from_str(strings.ocr_copy_help())));
 
@@ -239,6 +241,7 @@ impl OcrWindow {
                 mtm,
             )
         };
+        paste_button.setFont(Some(&font::regular(NSFont::systemFontSize())));
         paste_button.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
         paste_button.setAccessibilityHelp(Some(&NSString::from_str(strings.ocr_paste_help())));
 
@@ -250,6 +253,7 @@ impl OcrWindow {
                 mtm,
             )
         };
+        close_button.setFont(Some(&font::regular(NSFont::systemFontSize())));
         close_button.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
 
         for label in [&title_label, &status_label] {

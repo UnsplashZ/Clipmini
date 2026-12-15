@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, MainThreadOnly};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSFont, NSGlassEffectView,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSGlassEffectView,
     NSGlassEffectViewStyle, NSPanel, NSTextAlignment, NSTextField, NSView,
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
 use crate::config::PANEL_CORNER_RADIUS;
+use crate::ui::font;
 
 const WIDTH: f64 = 420.0;
 const HEIGHT: f64 = 42.0;
@@ -100,7 +101,6 @@ impl ToastWindow {
         window.setContentView(Some(&glass));
 
         let label = NSTextField::labelWithString(ns_string!(""), mtm);
-        label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
         label.setTextColor(Some(&NSColor::labelColor()));
         label.setAlignment(NSTextAlignment::Center);
         label.setMaximumNumberOfLines(1);
@@ -119,6 +119,7 @@ impl ToastWindow {
     }
 
     pub fn show(&self, text: &str, visible_frame: NSRect) {
+        self.label.setFont(Some(&font::regular(12.0)));
         self.label.setStringValue(&NSString::from_str(text));
         let x = visible_frame.origin.x + (visible_frame.size.width - WIDTH) / 2.0;
         let y = visible_frame.origin.y + 96.0;

@@ -22,7 +22,7 @@ use objc2_foundation::{
     NSSize, NSString, NSURL,
 };
 
-use super::{actions::Actions, strings::Strings};
+use super::{actions::Actions, font, strings::Strings};
 use installer::{InstallMode, PreparedInstall};
 use updates::{CheckError, DownloadError, DownloadHandle, Release, Releases, Version};
 
@@ -378,6 +378,9 @@ impl AboutTab {
                 mtm,
             )
         };
+        for control in [&auto_check, &action_button, &release_button] {
+            control.setFont(Some(&font::regular(NSFont::systemFontSize())));
+        }
         let this = AboutTab::alloc(mtm).set_ivars(AboutIvars {
             app: actions.app(),
             on_update_checked: RefCell::new(None),
@@ -416,7 +419,7 @@ impl AboutTab {
         view.addSubview(&icon);
 
         let name = NSTextField::labelWithString(ns_string!("Clipmini"), mtm);
-        name.setFont(Some(&NSFont::boldSystemFontOfSize(16.0)));
+        name.setFont(Some(&font::bold(16.0)));
         name.setFrame(row(76.0, 51.0, width - 76.0, 22.0));
         view.addSubview(&name);
         let version = bundle_string(&bundle, ns_string!("CFBundleShortVersionString")).map_or_else(
@@ -431,7 +434,7 @@ impl AboutTab {
                 identity.push_str(&format!(" (Build {build})"));
             }
         }
-        let regular = NSFont::systemFontOfSize(12.0);
+        let regular = font::regular(12.0);
         let version_label = NSTextField::labelWithString(&NSString::from_str(&identity), mtm);
         version_label.setFont(Some(&regular));
         version_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
@@ -462,9 +465,7 @@ impl AboutTab {
             &NSString::from_str(strings.t("软件更新", "Updates")),
             mtm,
         );
-        heading.setFont(Some(
-            &NSFont::boldSystemFontOfSize(NSFont::systemFontSize()),
-        ));
+        heading.setFont(Some(&font::bold(NSFont::systemFontSize())));
         heading.setFrame(row(0.0, 168.0, width, 20.0));
         view.addSubview(&heading);
         ui.auto_check

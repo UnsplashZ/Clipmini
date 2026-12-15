@@ -3067,6 +3067,20 @@ impl App {
         }
     }
 
+    pub fn change_font_family(&self, family: Option<String>) {
+        defaults::save_font_family(family.as_deref());
+        crate::ui::font::set_family(family.as_deref());
+        if let Some(window) = self.ui.settings.borrow().as_ref() {
+            window.update_font_family(family.as_deref(), self.ui.strings);
+        }
+        // Existing rows adopt the family on their next layout; new windows read
+        // it when they are created.
+        self.ui.panel.reload_fonts();
+        if self.ui.panel.window.isVisible() {
+            self.layout_panel();
+        }
+    }
+
     pub fn set_login_item(&self, enabled: bool) {
         let strings = self.ui.strings;
         match login::set_enabled(enabled) {

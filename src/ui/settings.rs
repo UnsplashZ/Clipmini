@@ -7,10 +7,11 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType,
-    NSCellImagePosition, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSEvent, NSEventType, NSFont, NSImage, NSMenuItem, NSPopUpButton,
-    NSSlider, NSTabView, NSTabViewDelegate, NSTabViewItem, NSTextAlignment, NSTextField,
-    NSTextFieldDelegate, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSCellImagePosition, NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn,
+    NSControlTextEditingDelegate, NSEvent, NSEventType, NSFont, NSFontManager, NSFontTraitMask,
+    NSImage, NSMenuItem, NSPopUpButton, NSSlider, NSTabView, NSTabViewDelegate, NSTabViewItem,
+    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
@@ -31,6 +32,7 @@ use crate::macos::login::LoginStatus;
 use crate::macos::system;
 use crate::ui::about::AboutTab;
 use crate::ui::actions::Actions;
+use crate::ui::font;
 use crate::ui::strings::Strings;
 
 fn as_any<T: objc2::Message>(value: &T) -> &AnyObject {
@@ -51,7 +53,7 @@ impl Page {
     const FIRST: f64 = 58.0;
     const SECOND: f64 = 264.0;
 
-    fn new(tabs: &NSTabView, first: &str, second: &str) -> Self {
+    fn new(tabs: &NSTabView, first: &str, second: &str, second_row: f64) -> Self {
         let size = tabs.contentRect().size;
         let view =
             NSView::initWithFrame(NSView::alloc(tabs.mtm()), NSRect::new(NSPoint::ZERO, size));
@@ -60,15 +62,13 @@ impl Page {
             width: size.width - 2.0 * Self::INSET,
             height: size.height,
         };
-        for (text, row) in [(first, Self::FIRST), (second, Self::SECOND)] {
+        for (text, row) in [(first, Self::FIRST), (second, second_row)] {
             let title = page.label(text, page.leading(row - 34.0, page.width, 20.0));
-            title.setFont(Some(
-                &NSFont::boldSystemFontOfSize(NSFont::systemFontSize()),
-            ));
+            title.setFont(Some(&font::bold(NSFont::systemFontSize())));
         }
         let divider = NSBox::initWithFrame(
             NSBox::alloc(tabs.mtm()),
-            page.leading(Self::SECOND - 58.0, page.width, 1.0),
+            page.leading(second_row - 58.0, page.width, 1.0),
         );
         divider.setBoxType(NSBoxType::Separator);
         page.view.addSubview(&divider);
@@ -95,6 +95,7 @@ impl Page {
     fn label(&self, text: &str, frame: NSRect) -> Retained<NSTextField> {
         let field = NSTextField::labelWithString(&NSString::from_str(text), self.view.mtm());
         field.setFrame(frame);
+        field.setFont(Some(&font::regular(NSFont::systemFontSize())));
         self.view.addSubview(&field);
         field
     }
@@ -109,9 +110,7 @@ impl Page {
     fn note(&self, text: &str, y: f64) -> Retained<NSTextField> {
         let field =
             NSTextField::wrappingLabelWithString(&NSString::from_str(text), self.view.mtm());
-        field.setFont(Some(&NSFont::systemFontOfSize(
-            NSFont::smallSystemFontSize(),
-        )));
+        field.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
         field.setTextColor(Some(&NSColor::secondaryLabelColor()));
         field.setFrame(self.leading(y, self.width, 32.0));
         self.view.addSubview(&field);
@@ -124,9 +123,68 @@ impl Page {
             frame,
             false,
         );
+        popup.setFont(Some(&font::regular(NSFont::systemFontSize())));
         popup.setAccessibilityLabel(Some(&NSString::from_str(title)));
         self.view.addSubview(&popup);
         popup
+    }
+}
+
+/// Re-applies the family to text already on screen, keeping each point size
+/// and whether the control was bold.
+fn refresh_fonts(view: &NSView, mtm: MainThreadMarker) {
+    let manager = NSFontManager::sharedFontManager(mtm);
+    for subview in view.subviews().iter() {
+        if let Some(control) = subview.downcast_ref::<NSControl>() {
+            if let Some(font) = control.font() {
+                let bold = manager
+                    .traitsOfFont(&font)
+                    .contains(NSFontTraitMask::BoldFontMask);
+                let size = font.pointSize();
+                let replacement = if bold {
+                    font::bold(size)
+                } else {
+                    font::regular(size)
+                };
+                control.setFont(Some(&replacement));
+            }
+        }
+        refresh_fonts(&subview, mtm);
+    }
+}
+
+/// The first row keeps the system font. A saved family that is no longer
+/// installed stays visible so the stored setting does not silently change.
+fn fill_font_popup(popup: &NSPopUpButton, family: Option<&str>, strings: Strings) {
+    popup.removeAllItems();
+    popup.addItemWithTitle(&NSString::from_str(strings.t("系统默认", "System Default")));
+    let families = font::available_families();
+    let mut selected = None;
+    for name in &families {
+        popup.addItemWithTitle(&NSString::from_str(name));
+        let Some(item) = popup.lastItem() else {
+            continue;
+        };
+        let value = NSString::from_str(name);
+        unsafe { item.setRepresentedObject(Some(as_any(&*value))) };
+        if family == Some(name.as_str()) {
+            selected = Some(item);
+        }
+    }
+    if let Some(missing) = family {
+        if !families.iter().any(|name| name.as_str() == missing) {
+            let title = format!("{missing} ({})", strings.t("不可用", "Unavailable"));
+            popup.addItemWithTitle(&NSString::from_str(&title));
+            if let Some(item) = popup.lastItem() {
+                let value = NSString::from_str(missing);
+                unsafe { item.setRepresentedObject(Some(as_any(&*value))) };
+                selected = Some(item);
+            }
+        }
+    }
+    match selected {
+        Some(item) => popup.selectItem(Some(&item)),
+        None => popup.selectItemAtIndex(0),
     }
 }
 
@@ -145,6 +203,7 @@ fn button(
             mtm,
         )
     };
+    button.setFont(Some(&font::regular(NSFont::systemFontSize())));
     button.setFrame(frame);
     button.setBezelStyle(objc2_app_kit::NSBezelStyle::Push);
     button
@@ -157,9 +216,7 @@ fn value_field(page: &Page, y: f64, title: &str, range: String) -> Retained<NSTe
     hint_frame.size.width -= input_frame.size.width + 12.0;
     let hint = page.label(&range, hint_frame);
     hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    hint.setFont(Some(&NSFont::systemFontOfSize(
-        NSFont::smallSystemFontSize(),
-    )));
+    hint.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
     let field = editable_field(page, input_frame, title);
     field.setAlignment(NSTextAlignment::Right);
     field.setAccessibilityHelp(Some(&NSString::from_str(&range)));
@@ -168,6 +225,7 @@ fn value_field(page: &Page, y: f64, title: &str, range: String) -> Retained<NSTe
 
 fn editable_field(page: &Page, frame: NSRect, title: &str) -> Retained<NSTextField> {
     let field = NSTextField::initWithFrame(NSTextField::alloc(page.view.mtm()), frame);
+    field.setFont(Some(&font::regular(NSFont::systemFontSize())));
     field.setUsesSingleLineMode(true);
     field.setAccessibilityLabel(Some(&NSString::from_str(title)));
     page.view.addSubview(&field);
@@ -361,6 +419,7 @@ pub struct SettingsWindow {
     about: Retained<AboutTab>,
     scale_slider: Retained<NSSlider>,
     scale_popup: Retained<NSPopUpButton>,
+    font_popup: Retained<NSPopUpButton>,
     history: Retained<HistoryEditor>,
     usage_label: Retained<NSTextField>,
     exclusions_popup: Retained<NSPopUpButton>,
@@ -378,13 +437,16 @@ impl SettingsWindow {
             ),
         );
 
+        // Appearance and shortcuts need one more row than the shared second
+        // section offset, so the error note below them keeps its usual place.
+        let second = Page::SECOND - Page::ROW;
         let general = Page::new(
             &tab_view,
             strings.t("启动与权限", "Startup & Permissions"),
-            strings.t("面板与快捷键", "Panel & Shortcuts"),
+            strings.t("外观与快捷键", "Appearance & Shortcuts"),
+            second,
         );
         let first = Page::FIRST;
-        let second = Page::SECOND;
         let row = Page::ROW;
         let login_checkbox = unsafe {
             NSButton::checkboxWithTitle_target_action(
@@ -394,6 +456,7 @@ impl SettingsWindow {
                 mtm,
             )
         };
+        login_checkbox.setFont(Some(&font::regular(NSFont::systemFontSize())));
         login_checkbox.setFrame(general.leading(first, 190.0, 24.0));
         login_checkbox
             .setAccessibilityHelp(Some(&NSString::from_str(strings.login_checkbox_help())));
@@ -440,8 +503,16 @@ impl SettingsWindow {
             general.view.addSubview(view);
         }
 
+        let font_title = strings.t("字体", "Font");
+        general.row(second, font_title);
+        let font_popup = general.popup(font_title, general.control(second));
+        fill_font_popup(&font_popup, font::current_family().as_deref(), strings);
+        unsafe {
+            font_popup.setTarget(Some(as_any(actions)));
+            font_popup.setAction(Some(objc2::sel!(chooseFontFamily:)));
+        }
         let scale_title = strings.t("面板缩放", "Panel scale");
-        general.row(second, scale_title);
+        general.row(second + row, scale_title);
         let scale_slider = unsafe {
             NSSlider::sliderWithValue_minValue_maxValue_target_action(
                 100.0,
@@ -452,7 +523,7 @@ impl SettingsWindow {
                 mtm,
             )
         };
-        let mut track = general.control(second);
+        let mut track = general.control(second + row);
         let menu_width = 80.0;
         track.size.width -= menu_width + 12.0;
         scale_slider.setFrame(track);
@@ -463,7 +534,7 @@ impl SettingsWindow {
         general.view.addSubview(&scale_slider);
         let scale_popup = general.popup(
             strings.t("缩放比例", "Scale percentage"),
-            general.trailing(second, menu_width, 28.0),
+            general.trailing(second + row, menu_width, 28.0),
         );
         for percent in (SCALE_MIN..=SCALE_MAX).step_by(SCALE_STEP as usize) {
             scale_popup.addItemWithTitle(&NSString::from_str(&format!("{percent}%")));
@@ -474,9 +545,11 @@ impl SettingsWindow {
             scale_popup.setAction(Some(objc2::sel!(choosePanelScale:)));
         }
         let rows_title = strings.t("显示条数", "Items per page");
-        general.row(second + row, rows_title);
-        let rows_popup =
-            general.popup(rows_title, general.trailing(second + row, menu_width, 28.0));
+        general.row(second + 2.0 * row, rows_title);
+        let rows_popup = general.popup(
+            rows_title,
+            general.trailing(second + 2.0 * row, menu_width, 28.0),
+        );
         for count in VISIBLE_ROWS {
             rows_popup.addItemWithTitle(&NSString::from_str(&count.to_string()));
             rows_popup.lastItem().unwrap().setTag(count as isize);
@@ -496,13 +569,13 @@ impl SettingsWindow {
             let (title, y, selector, clear_selector) = match action {
                 Shortcut::Panel => (
                     strings.t("打开历史", "Open history"),
-                    second + 2.0 * row,
+                    second + 3.0 * row,
                     objc2::sel!(recordHotkey:),
                     objc2::sel!(clearHotkey:),
                 ),
                 Shortcut::Pause => (
                     strings.t("暂停记录", "Pause recording"),
-                    second + 3.0 * row,
+                    second + 4.0 * row,
                     objc2::sel!(recordPauseHotkey:),
                     objc2::sel!(clearPauseHotkey:),
                 ),
@@ -530,12 +603,16 @@ impl SettingsWindow {
             general.view.addSubview(&clear);
             ShortcutControls { recorder, clear }
         });
-        let shortcut_note = general.note("", second + 3.0 * row + 34.0);
+        let shortcut_note = general.note("", second + 4.0 * row + 34.0);
 
+        // Only the General page's second section moves up for the font row.
+        // History and Privacy keep the shared offset and its row geometry.
+        let second = Page::SECOND;
         let history = Page::new(
             &tab_view,
             strings.t("保留规则", "Retention"),
             strings.t("表格复制", "Spreadsheet Copies"),
+            Page::SECOND,
         );
         let entries_field = value_field(
             &history,
@@ -559,17 +636,13 @@ impl SettingsWindow {
             "",
             history.leading(first + 2.0 * row + 27.0, history.width, 18.0),
         );
-        settings_status.setFont(Some(&NSFont::systemFontOfSize(
-            NSFont::smallSystemFontSize(),
-        )));
+        settings_status.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
         settings_status.setTextColor(Some(&NSColor::systemRedColor()));
         let usage_label = history.label(
             "",
             history.leading(first + 3.0 * row + 12.0, history.width, 18.0),
         );
-        usage_label.setFont(Some(&NSFont::systemFontOfSize(
-            NSFont::smallSystemFontSize(),
-        )));
+        usage_label.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
         usage_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let mode_title = strings.t("记录方式", "Save as");
         history.row(second, mode_title);
@@ -598,6 +671,7 @@ impl SettingsWindow {
             &tab_view,
             strings.t("记录范围", "Recording"),
             strings.t("本地存储", "Local storage"),
+            Page::SECOND,
         );
         let title = strings.t("排除应用", "Excluded apps");
         privacy.row(first, title);
@@ -739,6 +813,7 @@ impl SettingsWindow {
             window,
             scale_slider,
             scale_popup,
+            font_popup,
             access_button,
             accessibility_status,
             accessibility_button,
@@ -757,6 +832,18 @@ impl SettingsWindow {
         };
         settings.update_scale(crate::macos::defaults::panel_scale());
         settings
+    }
+
+    pub fn update_font_family(&self, family: Option<&str>, strings: Strings) {
+        fill_font_popup(&self.font_popup, family, strings);
+        // Only the selected tab is installed in the view hierarchy. Refresh
+        // every tab's page so switching tabs does not resurrect old fonts.
+        for index in 0..self.tab_view.numberOfTabViewItems() {
+            let item = self.tab_view.tabViewItemAtIndex(index);
+            if let Some(view) = item.view(self.window.mtm()) {
+                refresh_fonts(&view, self.window.mtm());
+            }
+        }
     }
 
     pub fn update_scale(&self, percent: isize) {

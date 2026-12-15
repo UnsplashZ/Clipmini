@@ -4,13 +4,15 @@
 pub mod crypto;
 pub mod history;
 pub mod model;
+pub mod table;
+pub mod transform;
 
 pub use history::History;
 pub use model::{
     constants, is_image_uti, is_plain_text_uti, is_rich_text_uti, now_millis, Capture, EntryKind,
     EntrySummary, Representation, Retention, SaveMode, UTI_HTML, UTI_NS_STRING_PBOARD_TYPE,
     UTI_PLAIN_TEXT, UTI_PNG, UTI_RTF, UTI_TIFF, UTI_UTF16_EXTERNAL_PLAIN_TEXT,
-    UTI_UTF16_PLAIN_TEXT, UTI_UTF8_PLAIN_TEXT,
+    UTI_UTF16_PLAIN_TEXT, UTI_UTF8_PLAIN_TEXT, UTI_WINDOWS_CF_HTML,
 };
 
 use std::error::Error as StdError;

@@ -14,8 +14,6 @@ mod clipboard;
 mod config;
 mod macos;
 mod paste;
-mod table;
-mod transform;
 mod ui;
 
 use app::App;

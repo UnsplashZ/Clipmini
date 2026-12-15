@@ -16,7 +16,7 @@ pub(super) struct Sequence {
 
 fn item_snippet(row: &EntrySummary) -> String {
     if row.mode == clipmini::SaveMode::TableText {
-        if let Some(table) = crate::table::Table::parse(&row.summary) {
+        if let Some(table) = clipmini::table::Table::parse(&row.summary) {
             let cells = (0..table.cols().min(3))
                 .map(|col| table.cell(&row.summary, 0, col))
                 .collect::<Vec<_>>();

@@ -1,8 +1,8 @@
 use super::filters::Filter;
 use super::*;
-use crate::transform::Transform;
 use crate::ui::compose::Compose;
 use clipmini::constants::MAX_TEXT_OUTPUT_BYTES;
+use clipmini::transform::Transform;
 use objc2_app_kit::{NSControlStateValueOn, NSMenu, NSMenuItem, NSView};
 use objc2_foundation::{ns_string, NSPoint};
 
@@ -226,7 +226,7 @@ fn details(
             };
             lines.push(format!("{count} {unit}"));
             if row.mode == clipmini::SaveMode::TableText {
-                if let Some(table) = crate::table::Table::parse(&text) {
+                if let Some(table) = clipmini::table::Table::parse(&text) {
                     let rows = table.rows();
                     let cols = table.cols();
                     lines.push(if strings.zh() {
@@ -286,7 +286,7 @@ impl App {
             menu.separator();
             for &transform in Transform::ALL {
                 let item = menu.add(
-                    transform.label(strings),
+                    transform.label(strings.zh()),
                     Command::Transform(id, transform),
                     transform != Transform::Transpose,
                     false,
@@ -327,7 +327,7 @@ impl App {
             .name("clipmini-table-check".into())
             .spawn(move || {
                 let valid = load_entries(&history, &[id])
-                    .is_some_and(|entries| crate::table::Table::parse(&entries[0].1).is_some());
+                    .is_some_and(|entries| clipmini::table::Table::parse(&entries[0].1).is_some());
                 let _ = sender.send(UiEvent::TableChecked { token, valid });
             })
             .is_err()

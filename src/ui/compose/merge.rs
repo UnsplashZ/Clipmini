@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::transform::{output_len, OUTPUT_TOO_LARGE};
+use clipmini::transform::{output_len, OUTPUT_TOO_LARGE};
 
 pub(super) const PREVIEW_BYTES: usize = 16 * 1024;
 
@@ -107,7 +107,7 @@ pub(super) fn prefix<'a>(pieces: impl IntoIterator<Item = &'a str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::MAX_OUTPUT_BYTES;
+    use clipmini::table::MAX_OUTPUT_BYTES;
 
     #[test]
     fn keeps_selection_order_and_sorts_by_copy_time_with_stable_ties() {

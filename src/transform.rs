@@ -5,13 +5,30 @@ mod json;
 use std::collections::HashSet;
 
 use crate::table::{Table, MAX_OUTPUT_BYTES};
-use crate::ui::strings::Strings;
 
-pub(crate) const OUTPUT_TOO_LARGE: &str = "Output exceeds the text size limit.";
-pub(crate) const INVALID_TABLE: &str = "A rectangular CSV or TSV table is required.";
-pub(crate) const INVALID_JSON: &str = "The text is not valid JSON.";
-pub(crate) const INVALID_URL_ESCAPE: &str = "Each percent escape must contain two hex digits.";
-pub(crate) const INVALID_URL_UTF8: &str = "The decoded URL text is not valid UTF-8.";
+struct Strings {
+    zh: bool,
+}
+
+impl Strings {
+    fn new(zh: bool) -> Self {
+        Self { zh }
+    }
+
+    fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
+        if self.zh {
+            zh
+        } else {
+            en
+        }
+    }
+}
+
+pub const OUTPUT_TOO_LARGE: &str = "Output exceeds the text size limit.";
+pub const INVALID_TABLE: &str = "A rectangular CSV or TSV table is required.";
+pub const INVALID_JSON: &str = "The text is not valid JSON.";
+pub const INVALID_URL_ESCAPE: &str = "Each percent escape must contain two hex digits.";
+pub const INVALID_URL_UTF8: &str = "The decoded URL text is not valid UTF-8.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transform {
@@ -43,7 +60,8 @@ impl Transform {
         Self::Transpose,
     ];
 
-    pub fn label(self, strings: Strings) -> &'static str {
+    pub fn label(self, zh: bool) -> &'static str {
+        let strings = Strings::new(zh);
         match self {
             Self::Trim => strings.t("去首尾空白", "Trim Whitespace"),
             Self::RemoveEmptyLines => strings.t("移除空行", "Remove Empty Lines"),
@@ -109,7 +127,7 @@ impl Transform {
     }
 }
 
-pub(crate) fn output_len(sizes: impl IntoIterator<Item = usize>) -> Result<usize, &'static str> {
+pub fn output_len(sizes: impl IntoIterator<Item = usize>) -> Result<usize, &'static str> {
     sizes.into_iter().try_fold(0, |size, added| {
         if added > MAX_OUTPUT_BYTES - size {
             return Err(OUTPUT_TOO_LARGE);

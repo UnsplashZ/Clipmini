@@ -1,0 +1,1081 @@
+//! History panel.
+
+use std::rc::Rc;
+
+use clipmini::transform::Transform;
+use windows_reactor::*;
+
+use crate::config::{FOOTER_HEIGHT, PANEL_CORNER_RADIUS, PANEL_WIDTH, ROW_HEIGHT, RowModel};
+use crate::ui::font::{self, WithUiFont};
+use crate::ui::strings::Strings;
+
+#[derive(Clone)]
+pub enum PanelEvent {
+    Query(String),
+    Select(usize),
+    Paste(usize, bool),
+    Copy(usize),
+    Close,
+    Escape,
+    Settings,
+    Filters,
+    Actions(usize),
+    Action(String),
+    QuickLook(usize),
+    QuickLookHover(usize),
+    Delete(usize),
+    TogglePause,
+    Toggle(usize),
+    ToggleFilters,
+    SetFilter(String),
+    Sequence,
+    Compose,
+    Tray,
+    HoverEnter(usize),
+    HoverLeave(usize),
+    CloseHover,
+    RowContext(usize),
+    OpenActions,
+    CloseDetails,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct PanelInput {
+    pub rows: Rc<Vec<RowModel>>,
+    pub checked: Rc<std::collections::HashSet<i64>>,
+    pub filters_open: bool,
+    pub quicklook_open: bool,
+    pub selected: Option<usize>,
+    pub query: String,
+    pub status: Option<String>,
+    pub height: f64,
+    pub width: f64,
+    pub scale: f64,
+    pub focus_serial: u64,
+    pub actions_serial: u64,
+    pub details: Option<String>,
+    pub position: ScreenPoint,
+    pub strings: Strings,
+    pub on_event: Callback<PanelEvent>,
+    pub hwnd: Rc<std::cell::Cell<isize>>,
+}
+
+impl std::fmt::Debug for PanelInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PanelInput")
+            .field("rows", &self.rows.len())
+            .field("selected", &self.selected)
+            .field("query", &self.query)
+            .field("height", &self.height)
+            .field("scale", &self.scale)
+            .finish()
+    }
+}
+
+pub struct Panel {
+    search_ref: ElementRef<TextBox>,
+    actions_ref: ElementRef<Button>,
+    hwnd: Rc<std::cell::Cell<isize>>,
+    focus_attempts: u8,
+}
+
+#[derive(Clone)]
+pub enum PanelMessage {
+    Query(String),
+    Select(Option<usize>),
+    Close,
+    Settings,
+    Filters,
+    TogglePause,
+    Paste(usize, bool),
+    Copy(usize),
+    QuickLook(usize),
+    Delete(usize),
+    Key(EscapeSentinel),
+    Action(String),
+    HoverEnter(usize),
+    HoverLeave(usize),
+    CloseHover,
+    RowContext(usize),
+    Escape,
+    OpenActions,
+    CloseDetails,
+    Noop,
+    Ready,
+    Focus,
+    Toggle(usize),
+    ToggleFilters,
+    SetFilter(String),
+    Sequence,
+    Compose,
+}
+
+#[derive(Clone, Copy)]
+pub struct EscapeSentinel;
+
+impl Component for Panel {
+    type Input = PanelInput;
+    type Message = PanelMessage;
+
+    fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
+        let hwnd = Rc::clone(&input.hwnd);
+        let window_hwnd = Rc::clone(&hwnd);
+        let _ = context.run_window(move |handle| {
+            let raw = handle.as_raw() as isize;
+            window_hwnd.set(raw);
+            crate::platform::process::make_tool_window(raw, true);
+            PanelMessage::Ready
+        });
+        Self {
+            search_ref: ElementRef::new(),
+            actions_ref: ElementRef::new(),
+            hwnd,
+            focus_attempts: 0,
+        }
+    }
+
+    fn update(&mut self, message: PanelMessage, context: &ComponentContext<Self>) {
+        let input = context.input().clone();
+        match message {
+            PanelMessage::Query(text) => input.on_event.call(PanelEvent::Query(text)),
+            PanelMessage::Select(index) => {
+                if let Some(index) = index {
+                    input.on_event.call(PanelEvent::Select(index));
+                }
+            }
+            PanelMessage::Close => input.on_event.call(PanelEvent::Close),
+            PanelMessage::Escape => input.on_event.call(PanelEvent::Escape),
+            PanelMessage::Settings => input.on_event.call(PanelEvent::Settings),
+            PanelMessage::Filters => input.on_event.call(PanelEvent::Filters),
+            PanelMessage::Action(key) => input.on_event.call(PanelEvent::Action(key)),
+            PanelMessage::HoverEnter(index) => input.on_event.call(PanelEvent::HoverEnter(index)),
+            PanelMessage::HoverLeave(index) => input.on_event.call(PanelEvent::HoverLeave(index)),
+            PanelMessage::CloseHover => input.on_event.call(PanelEvent::CloseHover),
+            PanelMessage::RowContext(index) => input.on_event.call(PanelEvent::RowContext(index)),
+            PanelMessage::OpenActions => input.on_event.call(PanelEvent::OpenActions),
+            PanelMessage::CloseDetails => input.on_event.call(PanelEvent::CloseDetails),
+            PanelMessage::TogglePause => input.on_event.call(PanelEvent::TogglePause),
+            PanelMessage::Paste(index, plain) => {
+                let index = if index == usize::MAX {
+                    input.selected.unwrap_or(0)
+                } else {
+                    index
+                };
+                input.on_event.call(PanelEvent::Paste(index, plain))
+            }
+            PanelMessage::Copy(index) => input.on_event.call(PanelEvent::Copy(index)),
+            PanelMessage::QuickLook(index) => input.on_event.call(PanelEvent::QuickLook(index)),
+            PanelMessage::Delete(index) => input.on_event.call(PanelEvent::Delete(index)),
+            PanelMessage::Key(_) => input.on_event.call(PanelEvent::Close),
+            PanelMessage::Toggle(index) => input.on_event.call(PanelEvent::Toggle(index)),
+            PanelMessage::ToggleFilters => input.on_event.call(PanelEvent::ToggleFilters),
+            PanelMessage::SetFilter(filter) => input.on_event.call(PanelEvent::SetFilter(filter)),
+            PanelMessage::Sequence => input.on_event.call(PanelEvent::Sequence),
+            PanelMessage::Compose => input.on_event.call(PanelEvent::Compose),
+            PanelMessage::Noop => {}
+            PanelMessage::Ready => {
+                crate::platform::process::make_tool_window(self.hwnd.get(), true);
+                crate::platform::panel_keys::attach(self.hwnd.get());
+                let _ = context.activate_window();
+                crate::platform::process::activate_window(self.hwnd.get());
+                crate::platform::process::enforce_tool_window(self.hwnd.get());
+                crate::platform::process::set_client_size(
+                    self.hwnd.get(),
+                    input.width,
+                    input.height,
+                );
+                crate::platform::process::hide_from_taskbar(self.hwnd.get());
+                let _ = self.search_ref.request_focus();
+                self.focus_attempts = 1;
+                let _ =
+                    context.set_timeout(std::time::Duration::from_millis(25), PanelMessage::Focus);
+            }
+            PanelMessage::Focus => {
+                crate::platform::process::make_tool_window(self.hwnd.get(), true);
+                crate::platform::process::hide_from_taskbar(self.hwnd.get());
+                crate::platform::process::activate_window(self.hwnd.get());
+                let _ = self.search_ref.request_focus();
+                self.focus_attempts = self.focus_attempts.saturating_add(1);
+                if self.focus_attempts < 3 {
+                    let _ = context
+                        .set_timeout(std::time::Duration::from_millis(25), PanelMessage::Focus);
+                }
+            }
+        }
+    }
+
+    fn view(&self, input: &Self::Input, context: &mut ViewContext<Self>) -> View {
+        let strings = input.strings;
+        let s = input.scale;
+        let rows = input.rows.clone();
+        let on_event = input.on_event.clone();
+        let focus_ref = self.search_ref.clone();
+        let focus_serial = input.focus_serial;
+        context.use_effect("panel-refocus", focus_serial, move || {
+            if focus_serial > 0 {
+                let _ = focus_ref.request_focus();
+            }
+            None
+        });
+        let actions_ref = self.actions_ref.clone();
+        let actions_serial = input.actions_serial;
+        context.use_effect("panel-show-actions", actions_serial, move || {
+            if actions_serial > 0 {
+                let _ = actions_ref.request_show_menu();
+            }
+            None
+        });
+        let selected = input.selected;
+        let checked = input.checked.clone();
+        let row_count = rows.len();
+        let panel_hwnd = self.hwnd.get();
+        let key_handler = {
+            let on_event = on_event.clone();
+            let selected = selected;
+            let query_empty = input.query.trim().is_empty();
+            let quicklook_open = input.quicklook_open;
+            RoutedCallback::new(move |event: KeyEventInfo| {
+                let ctrl = event.modifiers.contains(InputModifiers::CONTROL);
+                let shift = event.modifiers.contains(InputModifiers::SHIFT);
+                // An active IME owns Enter/Escape/arrows/Delete/Space for its
+                // candidate UI; a commit or cancel must not paste or close.
+                if matches!(
+                    event.key,
+                    VirtualKey::ENTER
+                        | VirtualKey::ESCAPE
+                        | VirtualKey::UP
+                        | VirtualKey::DOWN
+                        | VirtualKey::DELETE
+                        | VirtualKey::SPACE
+                ) && crate::platform::process::ime_composing(panel_hwnd)
+                {
+                    return false;
+                }
+                if event.key == VirtualKey::ESCAPE {
+                    on_event.call(PanelEvent::Escape);
+                    return true;
+                }
+                if event.key == VirtualKey::ENTER {
+                    if ctrl {
+                        on_event.call(PanelEvent::Sequence);
+                    } else if let Some(index) = selected {
+                        on_event.call(PanelEvent::Paste(index, shift));
+                    }
+                    return true;
+                }
+                if event.key == VirtualKey::UP || event.key == VirtualKey::DOWN {
+                    if row_count > 0 {
+                        let current = selected.unwrap_or(0);
+                        let next = if event.key == VirtualKey::UP {
+                            current.saturating_sub(1)
+                        } else {
+                            (current + 1).min(row_count - 1)
+                        };
+                        on_event.call(PanelEvent::Select(next));
+                    }
+                    return true;
+                }
+                if event.key == VirtualKey::DELETE && (shift || (ctrl && query_empty)) {
+                    if let Some(index) = selected {
+                        on_event.call(PanelEvent::Delete(index));
+                    }
+                    return true;
+                }
+                if ctrl {
+                    let index = match event.key.0 {
+                        0x31..=0x39 => Some((event.key.0 - 0x31) as usize),
+                        0x30 => Some(9),
+                        _ => None,
+                    };
+                    if let Some(index) = index {
+                        on_event.call(PanelEvent::Paste(index, shift));
+                        return true;
+                    }
+                    match event.key {
+                        VirtualKey::F => {
+                            on_event.call(PanelEvent::Filters);
+                            return true;
+                        }
+                        VirtualKey::K => {
+                            on_event.call(PanelEvent::OpenActions);
+                            return true;
+                        }
+                        VirtualKey::Y => {
+                            if let Some(index) = selected {
+                                on_event.call(PanelEvent::QuickLook(index));
+                            }
+                            return true;
+                        }
+                        VirtualKey::C => {
+                            if let Some(index) = selected {
+                                on_event.call(PanelEvent::Copy(index));
+                            }
+                            return true;
+                        }
+                        key if key.0 == 0xBC => {
+                            on_event.call(PanelEvent::Settings);
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+                if (ctrl || query_empty || quicklook_open) && event.key == VirtualKey::SPACE {
+                    if let Some(index) = selected {
+                        on_event.call(PanelEvent::QuickLookHover(index));
+                    }
+                    return true;
+                }
+                false
+            })
+        };
+        let search_ref = self.search_ref.clone();
+        let search = TextBox::new()
+            .placeholder_text(strings.search_placeholder())
+            .text(input.query.clone())
+            .font_size(14.0 * s)
+            .padding(Thickness {
+                left: 10.0,
+                top: 8.0 * s,
+                right: 6.0,
+                bottom: 0.0,
+            })
+            .element_ref(&search_ref)
+            .on_text_changed(
+                context.callback(|text: Rc<str>| PanelMessage::Query(text.to_string())),
+            )
+            .height(36.0 * s)
+            .margin(Thickness {
+                left: 0.0,
+                top: 10.0 * s,
+                right: 8.0 * s,
+                bottom: 10.0 * s,
+            });
+        let search_icon = FontIcon::new()
+            .glyph("\u{E721}")
+            .font_size(16.0 * s)
+            .foreground(ThemeBrush::PrimaryText)
+            .opacity(0.65)
+            .margin(Thickness {
+                left: 12.0 * s,
+                top: 3.0 * s,
+                right: 8.0 * s,
+                bottom: 0.0,
+            });
+        let search_box = Grid::new()
+            .columns([GridLength::Auto, GridLength::STAR])
+            .children((
+                search_icon
+                    .grid_column(0)
+                    .vertical_alignment(VerticalAlignment::Center),
+                search.grid_column(1),
+            ));
+        let filter = Button::new()
+            .style(ButtonStyle::Subtle)
+            .min_height(0.0)
+            .height(36.0 * s)
+            .padding(Thickness {
+                left: 12.0 * s,
+                top: 0.0,
+                right: 12.0 * s,
+                bottom: 0.0,
+            })
+            .content(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0 * s)
+                    .children((
+                        FontIcon::new()
+                            .glyph("\u{E71C}")
+                            .font_size(14.0 * s)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        panel_label(strings.filters(), 14.0 * s),
+                    )),
+            )
+            .on_click(context.message(PanelMessage::ToggleFilters));
+        let search_row = Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .children((
+                search_box.grid_column(0),
+                filter.grid_column(1).margin(Thickness {
+                    left: 8.0 * s,
+                    top: 10.0 * s,
+                    right: 12.0 * s,
+                    bottom: 10.0 * s,
+                }),
+            ));
+        let filters_row: View = if input.filters_open {
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0 * s)
+                .height(40.0 * s)
+                .margin(Thickness {
+                    left: 12.0 * s,
+                    top: 0.0,
+                    right: 12.0 * s,
+                    bottom: 0.0,
+                })
+                .children(vec![
+                    filter_button(strings.t("全部", "All"), "", s, context).into(),
+                    filter_button(strings.t("#今天", "#Today"), "#今天", s, context).into(),
+                    filter_button(strings.t("#昨天", "#Yesterday"), "#昨天", s, context).into(),
+                    filter_button(strings.t("#图片", "#Image"), "#图片", s, context).into(),
+                    filter_button(strings.t("#表格", "#Table"), "#表格", s, context).into(),
+                    filter_button(strings.t("#富文本", "#Rich"), "#富文本", s, context).into(),
+                    filter_button(strings.t("#文本", "#Text"), "#文本", s, context).into(),
+                ])
+                .into()
+        } else {
+            Grid::new().into()
+        };
+        let menu_click: Callback<Key> = context.callback(|key: Key| {
+            PanelMessage::Action(key.as_str().unwrap_or_default().to_owned())
+        });
+        let items: Vec<DataItem> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                DataItem::new(index.to_string(), summary_text(row)).content(row_view(
+                    row,
+                    index,
+                    checked.contains(&row.summary.id),
+                    s,
+                    strings,
+                    menu_click.clone(),
+                    context,
+                ))
+            })
+            .collect();
+        let list = ListView::new()
+            .items(items)
+            .selection_mode(ListViewSelectionMode::Single)
+            .selected_index(selected)
+            .on_selection_changed(context.callback(PanelMessage::Select))
+            .margin(Thickness {
+                left: 8.0 * s,
+                top: 0.0,
+                right: 8.0 * s,
+                bottom: 0.0,
+            });
+        let footer_text = input.status.clone().unwrap_or_else(|| {
+            strings
+                .footer(input.query.trim().is_empty(), input.quicklook_open)
+                .to_string()
+        });
+        let footer_text = TextBlock::new()
+            .text(footer_text)
+            .font_size(12.0 * s)
+            .foreground(ThemeBrush::PrimaryText)
+            .opacity(0.65)
+            .text_wrapping(TextWrapping::NoWrap)
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .margin(Thickness {
+                left: 0.0,
+                top: 0.0,
+                right: 8.0 * s,
+                bottom: 0.0,
+            })
+            .vertical_alignment(VerticalAlignment::Center)
+            .ui_font();
+        let checked_count = checked.len();
+        let selected_checked = selected
+            .and_then(|index| rows.get(index))
+            .is_some_and(|row| checked.contains(&row.summary.id));
+        let actions_menu = build_actions_menu(
+            selected.and_then(|index| rows.get(index)),
+            selected,
+            selected_checked,
+            strings,
+            menu_click.clone(),
+        );
+        let actions_button: View = Button::new()
+            .style(ButtonStyle::Subtle)
+            .min_height(0.0)
+            .height(30.0 * s)
+            .padding(Thickness {
+                left: 10.0 * s,
+                top: 0.0,
+                right: 10.0 * s,
+                bottom: 0.0,
+            })
+            .content(panel_label(strings.actions(), 13.0 * s))
+            .element_ref(&self.actions_ref)
+            .on_click(context.message(PanelMessage::CloseHover))
+            .menu(actions_menu)
+            .into();
+        let preview_button: View = Button::new()
+            .style(ButtonStyle::Subtle)
+            .min_height(0.0)
+            .height(30.0 * s)
+            .padding(Thickness {
+                left: 10.0 * s,
+                top: 0.0,
+                right: 10.0 * s,
+                bottom: 0.0,
+            })
+            .content(panel_label(strings.preview(), 13.0 * s))
+            .is_enabled(selected.is_some())
+            .on_click(context.callback(move |_| {
+                PanelMessage::QuickLook(selected.unwrap_or(0))
+            }))
+            .into();
+        let footer_actions: View = if checked_count > 0 {
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0 * s)
+                .children(vec![
+                    Button::new()
+                        .style(ButtonStyle::Accent)
+                        .min_height(0.0)
+                        .height(32.0 * s)
+                        .padding(Thickness {
+                            left: 12.0 * s,
+                            top: 0.0,
+                            right: 12.0 * s,
+                            bottom: 0.0,
+                        })
+                        .content(panel_label(
+                            format!(
+                                "{} ({checked_count})",
+                                strings.t("逐项粘贴", "Sequential Paste")
+                            ),
+                            14.0 * s,
+                        ))
+                        .on_click(context.message(PanelMessage::Sequence))
+                        .into(),
+                    Button::new()
+                        .min_height(0.0)
+                        .height(32.0 * s)
+                        .padding(Thickness {
+                            left: 12.0 * s,
+                            top: 0.0,
+                            right: 12.0 * s,
+                            bottom: 0.0,
+                        })
+                        .content(panel_label(strings.merge_selected(), 14.0 * s))
+                        .on_click(context.message(PanelMessage::Compose))
+                        .into(),
+                    actions_button,
+                ])
+                .into()
+        } else {
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0 * s)
+                .children(vec![preview_button, actions_button])
+                .into()
+        };
+        let footer = Border::new()
+            .height(FOOTER_HEIGHT * s)
+            .border_brush(ThemeBrush::CardStroke)
+            .border_thickness(Thickness {
+                left: 0.0,
+                top: 1.0 * s,
+                right: 0.0,
+                bottom: 0.0,
+            })
+            .padding(Thickness {
+                left: 12.0 * s,
+                top: 3.0 * s,
+                right: 4.0 * s,
+                bottom: 3.0 * s,
+            })
+            .content(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .children((
+                        footer_text.grid_column(0),
+                        Grid::new().children((footer_actions,)).grid_column(1),
+                    )),
+            );
+        let empty_text = if input.query.trim().is_empty() {
+            strings.empty_history()
+        } else {
+            strings.no_search_matches()
+        };
+        let body: View = if rows.is_empty() {
+            StackPanel::new()
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .spacing(6.0 * s)
+                .children((
+                    FontIcon::new()
+                        .glyph("\u{E8C8}")
+                        .font_size(28.0 * s)
+                        .foreground(ThemeBrush::PrimaryText)
+                        .opacity(0.35),
+                    TextBlock::new()
+                        .text(empty_text)
+                        .font_size(13.0 * s)
+                        .foreground(ThemeBrush::PrimaryText)
+                        .opacity(0.65)
+                        .ui_font(),
+                ))
+                .into()
+        } else {
+            list.into()
+        };
+        let drag_hwnd = Rc::clone(&self.hwnd);
+        let drag_handle = Border::new()
+            .height(14.0 * s)
+            .background(Color::transparent())
+            .pointer_cursor(InputSystemCursorShape::SizeAll)
+            .on_pointer_pressed(RoutedCallback::new(move |event: PointerEventInfo| {
+                if event.is_left_button_pressed {
+                    crate::platform::panel_keys::begin_drag(drag_hwnd.get());
+                    true
+                } else {
+                    false
+                }
+            }))
+            .content(
+                Border::new()
+                    .width(36.0 * s)
+                    .height(4.0 * s)
+                    .corner_radius(CornerRadius::uniform(2.0 * s))
+                    .background(ThemeBrush::PrimaryText)
+                    .opacity(0.28)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center),
+            );
+        let header = StackPanel::new()
+            .spacing(0.0)
+            .children((drag_handle, search_row));
+        let content = Grid::new()
+            .rows([
+                GridLength::Auto,
+                GridLength::Auto,
+                GridLength::STAR,
+                GridLength::Auto,
+            ])
+            .children((
+                header.grid_row(0),
+                Grid::new().children((filters_row,)).grid_row(1),
+                Grid::new().children((body,)).grid_row(2),
+                footer.grid_row(3),
+            ));
+        // Desktop Acrylic is the transient-surface material; do not layer a
+        // second Acrylic element inside it (Fluent guidance).
+        context.window_visuals(
+            WindowVisuals::new()
+                .client_size(input.width, input.height)
+                .initial_position(input.position)
+                .backdrop(SystemBackdrop::Acrylic)
+                .always_on_top(true)
+                .theme(crate::ui::theme::window()),
+        );
+        let details_dialog = ContentDialog::new()
+            .title(strings.entry_details())
+            .content(
+                ScrollViewer::new()
+                    .max_height(360.0 * s)
+                    .content(
+                        TextBlock::new()
+                            .text(input.details.clone().unwrap_or_default())
+                            .font_family("Consolas")
+                            .font_size(13.0 * s)
+                            .is_text_selection_enabled(true)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .ui_font(),
+                    ),
+            )
+            .close_button_text(strings.close())
+            .default_button(ContentDialogButton::Close)
+            .is_open(input.details.is_some())
+            .on_closed(context.callback(|_: ContentDialogResult| PanelMessage::CloseDetails));
+        Border::new()
+            .background(Color::transparent())
+            .border_brush(ThemeBrush::CardStroke)
+            .border_thickness(Thickness::uniform(s))
+            .corner_radius(CornerRadius::uniform(PANEL_CORNER_RADIUS * s))
+            .content(content)
+            .on_preview_key_down(key_handler)
+            .content_dialog(details_dialog)
+            .into()
+    }
+}
+
+fn summary_text(row: &RowModel) -> String {
+    row_title(row, crate::ui::strings::Strings::new(false)).0
+}
+
+/// Returns the single-line row title and the byte range of the first search
+/// match. Newlines and tabs are replaced one-for-one with spaces so a
+/// `SearchHit::range` stays valid.
+fn row_title(
+    row: &RowModel,
+    strings: Strings,
+) -> (String, Option<std::ops::Range<usize>>) {
+    if let Some(hit) = row.hit.as_ref().filter(|hit| !hit.snippet.is_empty()) {
+        let text = hit.snippet.replace(['\r', '\n', '\t'], " ");
+        let range = (hit.range.start < hit.range.end
+            && hit.range.end <= text.len()
+            && text.is_char_boundary(hit.range.start)
+            && text.is_char_boundary(hit.range.end))
+        .then(|| hit.range.clone());
+        return (text, range);
+    }
+    let raw = row.summary.summary.trim();
+    let line = raw.split_once(['\r', '\n']).map_or(raw, |(line, _)| line);
+    let text = line.replace('\t', " ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        (
+            strings.mode_label(row.summary.mode, row.summary.kind).to_owned(),
+            None,
+        )
+    } else {
+        (text, None)
+    }
+}
+
+fn row_title_view(
+    text: &str,
+    highlight: Option<std::ops::Range<usize>>,
+    s: f64,
+) -> View {
+    let font = 14.0 * s;
+    let max_width = ((PANEL_WIDTH - 176.0) * s).max(80.0);
+    let budget = (max_width - font * 0.85).max(40.0);
+    let measure = |ch: char| {
+        if ch.is_ascii() {
+            font * 0.64
+        } else {
+            font * 1.08
+        }
+    };
+    let mut cut = text.len();
+    let mut used = 0.0;
+    let mut truncated = false;
+    for (offset, ch) in text.char_indices() {
+        let width = measure(ch);
+        if used + width > budget {
+            cut = offset;
+            truncated = true;
+            break;
+        }
+        used += width;
+    }
+    let (display, highlight) = if truncated {
+        let mut display = String::with_capacity(cut + 3);
+        display.push_str(&text[..cut]);
+        display.push('…');
+        let clamp = |offset: usize| {
+            let offset = offset.min(cut);
+            if display.is_char_boundary(offset) {
+                offset
+            } else {
+                cut
+            }
+        };
+        let range = highlight.and_then(|range| {
+            let start = clamp(range.start);
+            let end = clamp(range.end);
+            (start < end).then_some(start..end)
+        });
+        (display, range)
+    } else {
+        (text.to_owned(), highlight)
+    };
+    let Some(range) = highlight.filter(|range| {
+        range.start < range.end
+            && range.end <= display.len()
+            && display.is_char_boundary(range.start)
+            && display.is_char_boundary(range.end)
+    }) else {
+        return TextBlock::new()
+            .text(display)
+            .font_size(font)
+            .font_weight(FontWeight::SEMI_BOLD)
+            .text_wrapping(TextWrapping::NoWrap)
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .ui_font()
+            .into();
+    };
+    let mut segments: Vec<View> = Vec::with_capacity(3);
+    let mut push = |text: &str, matched: bool| {
+        if text.is_empty() {
+            return;
+        }
+        let mut label = TextBlock::new()
+            .text(text)
+            .font_size(font)
+            .font_weight(FontWeight::SEMI_BOLD)
+            .text_wrapping(TextWrapping::NoWrap)
+            .ui_font();
+        if matched {
+            label = label.foreground(ThemeBrush::AccentText);
+        }
+        segments.push(label.into());
+    };
+    push(&display[..range.start], false);
+    push(&display[range.start..range.end], true);
+    push(&display[range.end..], false);
+    StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(0.0)
+        .children(segments)
+        .into()
+}
+
+fn build_actions_menu(
+    row: Option<&RowModel>,
+    index: Option<usize>,
+    checked: bool,
+    strings: Strings,
+    on_click: Callback<Key>,
+) -> Menu {
+    let Some((row, index)) = row.zip(index) else {
+        return Menu::new(
+            [MenuItem::disabled(
+                "a:none",
+                strings.t("没有可操作的记录", "No entry actions"),
+            )],
+            on_click,
+        );
+    };
+    let mut transforms = Vec::new();
+    for (transform_index, transform) in Transform::ALL.iter().enumerate() {
+        let key = format!("a:{index}:transform:{transform_index}");
+        let label = transform.label(strings.zh());
+        let enabled = row.has_text()
+            && (*transform != Transform::Transpose || row.kind == crate::config::RowKind::Table);
+        transforms.push(if enabled {
+            MenuItem::item(key, label)
+        } else {
+            MenuItem::disabled(key, label)
+        });
+    }
+    let mut items = vec![
+        MenuItem::item(
+            format!("a:{index}:multi"),
+            if checked {
+                strings.cancel_multi()
+            } else {
+                strings.select_multiple()
+            },
+        ),
+        MenuItem::separator("a:sep1"),
+        MenuItem::Submenu {
+            key: format!("a:{index}:transform-root").into(),
+            label: strings.transform_text().into(),
+            items: Rc::new(transforms),
+        },
+        MenuItem::separator("a:sep2"),
+    ];
+    if row.summary.source_app.is_some() {
+        items.push(MenuItem::item(
+            format!("a:{index}:exclude"),
+            strings.exclude_app(),
+        ));
+    }
+    items.push(MenuItem::item(
+        format!("a:{index}:details"),
+        strings.entry_details(),
+    ));
+    Menu::new(items, on_click)
+}
+
+fn build_row_menu(
+    row: &RowModel,
+    index: usize,
+    strings: Strings,
+    on_click: Callback<Key>,
+) -> Menu {
+    let mut items = vec![
+        MenuItem::item(format!("c:{index}:paste"), strings.paste()),
+        if row.has_text() {
+            MenuItem::item(format!("c:{index}:plain"), strings.paste_plain())
+        } else {
+            MenuItem::disabled(format!("c:{index}:plain"), strings.paste_plain())
+        },
+        MenuItem::item(format!("c:{index}:copy"), strings.copy()),
+    ];
+    if row.kind == crate::config::RowKind::Image {
+        items.push(MenuItem::item(
+            format!("c:{index}:ocr"),
+            strings.t("识别文字…", "Recognize Text…"),
+        ));
+    }
+    items.push(MenuItem::separator("c:sep1"));
+    items.push(MenuItem::item(format!("c:{index}:delete"), strings.delete()));
+    items.push(MenuItem::separator("c:sep2"));
+    items.push(MenuItem::item(
+        format!("c:{index}:actions"),
+        strings.t("操作…", "Actions…"),
+    ));
+    Menu::new(items, on_click)
+}
+
+fn row_view(
+    row: &RowModel,
+    index: usize,
+    checked: bool,
+    s: f64,
+    strings: Strings,
+    menu_click: Callback<Key>,
+    context: &mut ViewContext<Panel>,
+) -> View {
+    let icon: View = match row.kind {
+        crate::config::RowKind::Image => FontIcon::new()
+            .glyph("\u{E91B}")
+            .font_size(20.0 * s)
+            .foreground(ThemeBrush::AccentText)
+            .into(),
+        crate::config::RowKind::Table => FontIcon::new()
+            .glyph("\u{E80A}")
+            .font_size(20.0 * s)
+            .foreground(ThemeBrush::SystemSuccess)
+            .into(),
+        crate::config::RowKind::Rich => FontIcon::new()
+            .glyph("\u{E8D2}")
+            .font_size(20.0 * s)
+            .foreground(ThemeBrush::SystemCaution)
+            .into(),
+        crate::config::RowKind::Text => FontIcon::new()
+            .glyph("\u{E8C8}")
+            .font_size(20.0 * s)
+            .foreground(ThemeBrush::PrimaryText)
+            .opacity(0.85)
+            .into(),
+    };
+    let (title, highlight) = row_title(row, strings);
+    let title_view = row_title_view(&title, highlight, s);
+    let meta = format!(
+        "{} · {} · {}",
+        row.source_label,
+        row.time_label,
+        strings.mode_label(row.summary.mode, row.summary.kind)
+    );
+    let shortcut = TextBlock::new()
+        .text(strings.shortcut_number(index))
+        .font_size(12.0 * s)
+        .foreground(ThemeBrush::PrimaryText)
+        .opacity(0.65)
+        .text_wrapping(TextWrapping::NoWrap)
+        .ui_font();
+    let text = StackPanel::new().spacing(2.0 * s).children((
+        title_view,
+        TextBlock::new()
+            .text(meta)
+            .font_size(12.0 * s)
+            .foreground(ThemeBrush::PrimaryText)
+            .opacity(0.65)
+            .text_wrapping(TextWrapping::NoWrap)
+            .text_trimming(TextTrimming::CharacterEllipsis)
+            .ui_font(),
+    ));
+    let leading: View = if let Some(thumbnail) = row.thumbnail.as_ref() {
+        Image::new()
+            .source_data(EncodedImage::new(thumbnail.png.as_slice()))
+            .width(32.0 * s)
+            .height(32.0 * s)
+            .stretch(Stretch::UniformToFill)
+            .into()
+    } else {
+        icon
+    };
+    let checkbox = CheckBox::new()
+        .automation_name(strings.t("选择条目", "Select entry"))
+        .is_checked(checked)
+        .on_click(context.message(PanelMessage::Toggle(index)))
+        .min_width(0.0)
+        .width(28.0 * s)
+        .min_height(0.0)
+        .height(28.0 * s)
+        .vertical_alignment(VerticalAlignment::Center);
+    let row_grid = Grid::new()
+        .columns([
+            GridLength::Auto,
+            GridLength::Auto,
+            GridLength::STAR,
+            GridLength::Auto,
+        ])
+        .children((
+            checkbox.grid_column(0),
+            Border::new()
+                .width(32.0 * s)
+                .height(32.0 * s)
+                .corner_radius(CornerRadius::uniform(8.0 * s))
+                .background(ThemeBrush::CardBackground)
+                .border_brush(ThemeBrush::CardStroke)
+                .border_thickness(Thickness::uniform(1.0))
+                .content(leading)
+                .vertical_alignment(VerticalAlignment::Center)
+                .margin(Thickness {
+                    left: 6.0 * s,
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                })
+                .grid_column(1),
+            text.grid_column(2).margin(Thickness {
+                left: 12.0 * s,
+                top: 0.0,
+                right: 12.0 * s,
+                bottom: 0.0,
+            }),
+            shortcut
+                .grid_column(3)
+                .vertical_alignment(VerticalAlignment::Center)
+                .margin(Thickness {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                }),
+        ));
+    // Let the native ListViewItem own hover, focus and selected visuals; its
+    // built-in Fluent state styling avoids a duplicate accent bar.
+    let row_menu = build_row_menu(row, index, strings, menu_click);
+    Border::new()
+        .height(ROW_HEIGHT * s)
+        .padding(Thickness {
+            left: 8.0 * s,
+            top: 8.0 * s,
+            right: 12.0 * s,
+            bottom: 8.0 * s,
+        })
+        .corner_radius(CornerRadius::uniform(6.0 * s))
+        .background(Color::transparent())
+        .content(row_grid)
+        .on_pointer_pressed(context.callback(move |event: PointerEventInfo| {
+            if event.is_right_button_pressed {
+                PanelMessage::RowContext(index)
+            } else {
+                PanelMessage::Noop
+            }
+        }))
+        .on_double_tapped(context.callback(move |_| PanelMessage::Paste(index, false)))
+        .menu(row_menu)
+        .into()
+}
+
+fn filter_button(
+    label: &str,
+    token: &'static str,
+    s: f64,
+    context: &mut ViewContext<Panel>,
+) -> Button {
+    Button::new()
+        .style(ButtonStyle::Subtle)
+        .min_height(0.0)
+        .height(32.0 * s)
+        .padding(Thickness {
+            left: 12.0 * s,
+            top: 0.0,
+            right: 12.0 * s,
+            bottom: 0.0,
+        })
+        .content(panel_label(label, 14.0 * s))
+        .on_click(context.callback(move |_| {
+            if token.is_empty() {
+                PanelMessage::SetFilter(String::new())
+            } else {
+                PanelMessage::SetFilter(token.to_string())
+            }
+        }))
+}
+
+fn panel_label(text: impl AsRef<str>, size: f64) -> TextBlock {
+    font::label(text).font_size(size)
+}
