@@ -74,7 +74,8 @@ Password-manager and
 applications and file types are checked before reading the clipboard body.
 
 The Windows history is independent from the macOS Application Support history.
-The icon is generated from `packaging/Clipmini.png` and copied beside the
+The icon is generated from `packaging/Clipmini.png` by `make-icon.ps1`, cropped
+to the artwork so it fills the Windows icon grid, and copied beside the
 installed executable for the notification area.
 
 ## Requirements and verification
