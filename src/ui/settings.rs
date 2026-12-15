@@ -6,16 +6,19 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass, MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSBackingStoreType, NSBox, NSBoxType, NSButton, NSButtonType,
-    NSCellImagePosition, NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSEvent, NSEventType, NSFont, NSFontManager, NSFontTraitMask,
-    NSImage, NSMenuItem, NSPopUpButton, NSSlider, NSTabView, NSTabViewDelegate, NSTabViewItem,
-    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAccessibility, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType,
+    NSBox, NSBoxType, NSButton, NSButtonType, NSCellImagePosition, NSColor, NSControl,
+    NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
+    NSEventType, NSFont, NSFontManager, NSFontTraitMask, NSImage, NSImageScaling, NSImageView,
+    NSLineBreakMode, NSPopUpButton, NSScrollView, NSSlider, NSTabView, NSTabViewDelegate,
+    NSTabViewItem, NSTableColumn, NSTableView, NSTableViewColumnAutoresizingStyle,
+    NSTableViewDataSource, NSTableViewDelegate, NSTableViewGridLineStyle, NSTableViewStyle,
+    NSTextAlignment, NSTextField, NSTextFieldDelegate, NSUserInterfaceItemIdentification, NSView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    ns_string, MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
-    NSSize, NSString,
+    ns_string, MainThreadMarker, NSIndexSet, NSNotification, NSObject, NSObjectProtocol, NSPoint,
+    NSRect, NSSize, NSString,
 };
 
 use clipmini::constants::MIB;
@@ -410,6 +413,142 @@ struct ShortcutControls {
     clear: Retained<NSButton>,
 }
 
+const EXCLUSION_ROW_HEIGHT: f64 = 26.0;
+const EXCLUSION_ICON_TAG: isize = 801;
+const EXCLUSION_NAME_TAG: isize = 802;
+
+struct ExclusionEntry {
+    bundle_id: String,
+    name: String,
+    icon: Option<Retained<NSImage>>,
+}
+
+struct ExclusionsListState {
+    items: RefCell<Vec<ExclusionEntry>>,
+    remove_button: Retained<NSButton>,
+    empty_label: Retained<NSTextField>,
+    fallback_icon: Option<Retained<NSImage>>,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ExclusionsListState]
+    struct ExclusionsList;
+
+    unsafe impl NSObjectProtocol for ExclusionsList {}
+    unsafe impl NSControlTextEditingDelegate for ExclusionsList {}
+
+    unsafe impl NSTableViewDataSource for ExclusionsList {
+        #[unsafe(method(numberOfRowsInTableView:))]
+        fn number_of_rows(&self, _table_view: &NSTableView) -> isize {
+            self.ivars().items.borrow().len() as isize
+        }
+    }
+
+    unsafe impl NSTableViewDelegate for ExclusionsList {
+        #[unsafe(method_id(tableView:viewForTableColumn:row:))]
+        fn view_for_row(
+            &self,
+            table_view: &NSTableView,
+            table_column: Option<&NSTableColumn>,
+            row: isize,
+        ) -> Option<Retained<NSView>> {
+            (|| {
+                if row < 0 {
+                    return None;
+                }
+                let items = self.ivars().items.borrow();
+                let entry = items.get(row as usize)?;
+                let mtm = self.mtm();
+                let width = table_column
+                    .map(|column| column.width())
+                    .unwrap_or_else(|| table_view.bounds().size.width)
+                    .max(120.0);
+                let identifier = ns_string!("ExclusionRow");
+                let view = unsafe { table_view.makeViewWithIdentifier_owner(identifier, None) }
+                    .unwrap_or_else(|| {
+                        let row_view = NSView::initWithFrame(
+                            NSView::alloc(mtm),
+                            NSRect::new(NSPoint::ZERO, NSSize::new(width, EXCLUSION_ROW_HEIGHT)),
+                        );
+                        row_view.setIdentifier(Some(identifier));
+                        let icon_view = NSImageView::initWithFrame(
+                            NSImageView::alloc(mtm),
+                            NSRect::new(NSPoint::new(8.0, 5.0), NSSize::new(16.0, 16.0)),
+                        );
+                        icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+                        icon_view.setTag(EXCLUSION_ICON_TAG);
+                        let label = NSTextField::labelWithString(ns_string!(""), mtm);
+                        label.setFrame(NSRect::new(
+                            NSPoint::new(30.0, 4.0),
+                            NSSize::new((width - 38.0).max(40.0), 18.0),
+                        ));
+                        label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+                        label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                        label.setUsesSingleLineMode(true);
+                        label.setTag(EXCLUSION_NAME_TAG);
+                        row_view.addSubview(&icon_view);
+                        row_view.addSubview(&label);
+                        row_view
+                    });
+                for subview in view.subviews().iter() {
+                    if let Some(icon_view) = subview.downcast_ref::<NSImageView>() {
+                        if icon_view.tag() == EXCLUSION_ICON_TAG {
+                            icon_view.setImage(
+                                entry
+                                    .icon
+                                    .as_deref()
+                                    .or(self.ivars().fallback_icon.as_deref()),
+                            );
+                        }
+                    } else if let Some(label) = subview.downcast_ref::<NSTextField>() {
+                        if label.tag() == EXCLUSION_NAME_TAG {
+                            label.setFont(Some(&font::regular(NSFont::systemFontSize())));
+                            label.setStringValue(&NSString::from_str(&entry.name));
+                        }
+                    }
+                }
+                view.setToolTip(Some(&NSString::from_str(&entry.bundle_id)));
+                Some(view)
+            })()
+        }
+
+        #[unsafe(method(tableViewSelectionDidChange:))]
+        fn selection_changed(&self, notification: &NSNotification) {
+            let has_selection = notification
+                .object()
+                .and_then(|object| object.downcast::<NSTableView>().ok())
+                .is_some_and(|table| table.selectedRow() >= 0);
+            self.ivars().remove_button.setEnabled(has_selection);
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super = NSTableView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Retained<Actions>]
+    struct ExclusionsTable;
+
+    impl ExclusionsTable {
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            if matches!(event.keyCode(), 51 | 117) && self.selectedRow() >= 0 {
+                unsafe {
+                    NSApplication::sharedApplication(self.mtm()).sendAction_to_from(
+                        objc2::sel!(removeExclusion:),
+                        Some(&**self.ivars()),
+                        Some(self),
+                    );
+                }
+                return;
+            }
+            unsafe { msg_send![super(self), keyDown: event] }
+        }
+    }
+);
+
 pub struct SettingsWindow {
     pub window: Retained<NSWindow>,
     access_button: Retained<NSButton>,
@@ -427,7 +566,8 @@ pub struct SettingsWindow {
     font_popup: Retained<NSPopUpButton>,
     history: Retained<HistoryEditor>,
     usage_label: Retained<NSTextField>,
-    exclusions_popup: Retained<NSPopUpButton>,
+    exclusions_table: Retained<NSTableView>,
+    exclusions_list: Retained<ExclusionsList>,
     remove_button: Retained<NSButton>,
     exclusions_status: Retained<NSTextField>,
 }
@@ -672,17 +812,94 @@ impl SettingsWindow {
         );
         history.view.addSubview(&clear_button);
 
+        let privacy_second = 322.0;
         let privacy = Page::new(
             &tab_view,
             strings.t("记录范围", "Recording"),
             strings.t("本地存储", "Local storage"),
-            Page::SECOND,
+            privacy_second,
         );
+        let label_width = 130.0;
+        let right_width = privacy.width - label_width - 12.0;
         let title = strings.t("排除应用", "Excluded apps");
-        privacy.row(first, title);
-        let exclusions_popup = privacy.popup(title, privacy.control(first));
-        let mut add_frame = privacy.control(first + row);
-        add_frame.size.width = 108.0;
+        privacy.label(title, privacy.leading(first, label_width, 18.0));
+
+        let list_height = 108.0;
+        let list_frame = privacy.trailing(102.0, right_width, list_height);
+        let list_box = NSBox::initWithFrame(NSBox::alloc(mtm), list_frame);
+        list_box.setBoxType(NSBoxType::Custom);
+        list_box.setCornerRadius(6.0);
+        list_box.setBorderWidth(1.0);
+        list_box.setBorderColor(&NSColor::separatorColor());
+        list_box.setFillColor(&NSColor::controlBackgroundColor());
+        list_box.setContentViewMargins(NSSize::new(0.0, 0.0));
+
+        let inner_frame = NSRect::new(
+            NSPoint::new(1.0, 1.0),
+            NSSize::new((right_width - 2.0).max(80.0), (list_height - 2.0).max(40.0)),
+        );
+        let exclusions_scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), inner_frame);
+        exclusions_scroll.setBorderType(NSBorderType::NoBorder);
+        exclusions_scroll.setDrawsBackground(false);
+        exclusions_scroll.setWantsLayer(true);
+        if let Some(layer) = exclusions_scroll.layer() {
+            layer.setCornerRadius(5.0);
+            layer.setMasksToBounds(true);
+        }
+        exclusions_scroll.setHasVerticalScroller(true);
+        exclusions_scroll.setAutohidesScrollers(true);
+
+        let exclusions_table = ExclusionsTable::alloc(mtm).set_ivars(actions.retain());
+        let exclusions_table: Retained<ExclusionsTable> =
+            unsafe { msg_send![super(exclusions_table), initWithFrame: NSRect::ZERO] };
+        let exclusions_table = exclusions_table.into_super();
+        let column = NSTableColumn::initWithIdentifier(
+            NSTableColumn::alloc(mtm),
+            ns_string!("excluded_app"),
+        );
+        column.setEditable(false);
+        column.setWidth((right_width - 4.0).max(120.0));
+        exclusions_table.addTableColumn(&column);
+        exclusions_table.setHeaderView(None);
+        exclusions_table.setBackgroundColor(&NSColor::clearColor());
+        exclusions_table.setRowHeight(EXCLUSION_ROW_HEIGHT);
+        exclusions_table.setIntercellSpacing(NSSize::new(0.0, 0.0));
+        exclusions_table.setGridStyleMask(NSTableViewGridLineStyle::empty());
+        exclusions_table.setStyle(NSTableViewStyle::Plain);
+        exclusions_table.setUsesAlternatingRowBackgroundColors(true);
+        exclusions_table.setAllowsMultipleSelection(false);
+        exclusions_table.setAllowsEmptySelection(true);
+        exclusions_table.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        exclusions_table.setColumnAutoresizingStyle(
+            NSTableViewColumnAutoresizingStyle::UniformColumnAutoresizingStyle,
+        );
+        exclusions_table.setAccessibilityLabel(Some(&NSString::from_str(title)));
+        exclusions_scroll.setDocumentView(Some(&exclusions_table));
+
+        let empty_label = NSTextField::labelWithString(
+            &NSString::from_str(strings.t("未排除任何应用", "No excluded apps")),
+            mtm,
+        );
+        empty_label.setAlignment(NSTextAlignment::Center);
+        empty_label.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
+        empty_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        empty_label.setFrame(NSRect::new(
+            NSPoint::new(8.0, ((inner_frame.size.height - 18.0) / 2.0).round()),
+            NSSize::new((inner_frame.size.width - 16.0).max(80.0), 18.0),
+        ));
+        empty_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        exclusions_scroll.addSubview(&empty_label);
+        list_box.addSubview(&exclusions_scroll);
+        privacy.view.addSubview(&list_box);
+
+        let buttons_y = 176.0;
+        let add_frame = NSRect::new(
+            NSPoint::new(
+                list_frame.origin.x,
+                (privacy.height - buttons_y - 14.0).round(),
+            ),
+            NSSize::new(108.0, 28.0),
+        );
         let add_button = button(
             mtm,
             strings.t("添加应用…", "Add App…"),
@@ -695,37 +912,62 @@ impl SettingsWindow {
             strings.t("移除所选", "Remove"),
             objc2::sel!(removeExclusion:),
             actions,
-            privacy.trailing(first + row, 108.0, 28.0),
+            privacy.trailing(buttons_y, 108.0, 28.0),
         );
+        remove_button.setEnabled(false);
         privacy.view.addSubview(&add_button);
         privacy.view.addSubview(&remove_button);
+
+        let fallback_icon =
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(ns_string!("app"), None);
+        let exclusions_list = ExclusionsList::alloc(mtm).set_ivars(ExclusionsListState {
+            items: RefCell::new(Vec::new()),
+            remove_button: remove_button.clone(),
+            empty_label,
+            fallback_icon,
+        });
+        let exclusions_list: Retained<ExclusionsList> =
+            unsafe { msg_send![super(exclusions_list), init] };
+        let data_source: &ProtocolObject<dyn NSTableViewDataSource> =
+            ProtocolObject::from_ref(&*exclusions_list);
+        let delegate: &ProtocolObject<dyn NSTableViewDelegate> =
+            ProtocolObject::from_ref(&*exclusions_list);
+        unsafe {
+            exclusions_table.setDataSource(Some(data_source));
+            exclusions_table.setDelegate(Some(delegate));
+        }
+
         let file_types_title = strings.t("排除文件类型", "Excluded file types");
-        let file_types_y = first + 2.0 * row;
-        let label_width = 150.0;
+        let file_types_y = 214.0;
         privacy.label(
             file_types_title,
             privacy.leading(file_types_y, label_width, 18.0),
         );
         let file_types = editable_field(
             &privacy,
-            privacy.trailing(file_types_y, privacy.width - label_width - 12.0, 24.0),
+            privacy.trailing(file_types_y, right_width, 24.0),
             file_types_title,
         );
         file_types.setPlaceholderString(Some(&NSString::from_str(strings.t(
             "逗号分隔，如 png, html, pdf",
             "Comma-separated, e.g. png, html, pdf",
         ))));
-        let exclusions_status = privacy.note("", first + 3.0 * row);
-        privacy.row(second, strings.t("历史记录", "History"));
+        let exclusions_status = NSTextField::wrappingLabelWithString(ns_string!(""), mtm);
+        exclusions_status.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
+        exclusions_status.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        exclusions_status.setFrame(privacy.leading(244.0, privacy.width, 22.0));
+        privacy.view.addSubview(&exclusions_status);
+
+        privacy.row(privacy_second, strings.t("历史记录", "History"));
         let storage = privacy.label(
             strings.t("仅在本机加密保存", "Encrypted locally on this Mac"),
-            privacy.trailing(second, Page::CONTROL, 18.0),
+            privacy.trailing(privacy_second, Page::CONTROL, 18.0),
         );
         storage.setAlignment(NSTextAlignment::Right);
         storage.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let data_path = privacy.note(
             "~/Library/Application Support/Clipmini/history.db",
-            second + row,
+            privacy_second + 34.0,
         );
         data_path.setSelectable(true);
         data_path.setAccessibilityLabel(Some(&NSString::from_str(
@@ -736,7 +978,7 @@ impl SettingsWindow {
             "",
             objc2::sel!(enableRecording:),
             actions,
-            privacy.trailing(second + 2.0 * row, Page::CONTROL, 28.0),
+            privacy.trailing(privacy_second + 72.0, Page::CONTROL, 28.0),
         );
         privacy.view.addSubview(&access_button);
 
@@ -831,7 +1073,8 @@ impl SettingsWindow {
             about,
             history: editor,
             usage_label,
-            exclusions_popup,
+            exclusions_table,
+            exclusions_list,
             remove_button,
             exclusions_status,
         };
@@ -849,6 +1092,7 @@ impl SettingsWindow {
                 refresh_fonts(&view, self.window.mtm());
             }
         }
+        self.exclusions_table.reloadData();
     }
 
     pub fn update_scale(&self, percent: isize) {
@@ -999,36 +1243,36 @@ impl SettingsWindow {
                 "从排除应用复制的内容不会被记录",
                 "Clipmini skips copies from excluded apps",
             )));
-        self.exclusions_popup.removeAllItems();
-        if bundle_ids.is_empty() {
-            self.exclusions_popup.addItemWithTitle(&NSString::from_str(
-                strings.t("未排除任何应用", "No excluded apps"),
-            ));
-            self.exclusions_popup.setEnabled(false);
+        let previous = self.exclusions_table.selectedRow();
+        let entries: Vec<ExclusionEntry> = bundle_ids
+            .iter()
+            .map(|bundle| ExclusionEntry {
+                bundle_id: bundle.clone(),
+                name: system::app_name_for_bundle(bundle).unwrap_or_else(|| bundle.clone()),
+                icon: system::app_icon_for_bundle(bundle),
+            })
+            .collect();
+        let empty = entries.is_empty();
+        let state = self.exclusions_list.ivars();
+        state.items.replace(entries);
+        state.empty_label.setStringValue(&NSString::from_str(
+            strings.t("未排除任何应用", "No excluded apps"),
+        ));
+        state.empty_label.setHidden(!empty);
+        self.exclusions_table.reloadData();
+        if empty {
+            unsafe { self.exclusions_table.deselectAll(None) };
             self.remove_button.setEnabled(false);
         } else {
-            self.exclusions_popup.setEnabled(true);
+            let next = if previous >= 0 {
+                (previous as usize).min(bundle_ids.len() - 1)
+            } else {
+                0
+            };
+            let selection = NSIndexSet::indexSetWithIndex(next);
+            self.exclusions_table
+                .selectRowIndexes_byExtendingSelection(&selection, false);
             self.remove_button.setEnabled(true);
-            let menu = self
-                .exclusions_popup
-                .menu()
-                .expect("exclusions popup has a menu");
-            let mtm = MainThreadMarker::new().expect("exclusions update runs on the main thread");
-            for bundle in bundle_ids {
-                let name = system::app_name_for_bundle(bundle).unwrap_or_else(|| bundle.clone());
-                let item = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        &NSString::from_str(&name),
-                        None,
-                        ns_string!(""),
-                    )
-                };
-                item.setToolTip(Some(&NSString::from_str(bundle)));
-                menu.addItem(&item);
-            }
-            // Keep one item per excluded bundle ID, even when display names repeat.
-            self.exclusions_popup.selectItemAtIndex(0);
         }
     }
 
@@ -1062,11 +1306,9 @@ impl SettingsWindow {
     }
 
     pub fn selected_exclusion(&self) -> Option<usize> {
-        if !self.exclusions_popup.isEnabled() {
-            return None;
-        }
-        let index = self.exclusions_popup.indexOfSelectedItem();
-        (index >= 0).then_some(index as usize)
+        let count = self.exclusions_list.ivars().items.borrow().len();
+        let index = self.exclusions_table.selectedRow();
+        (index >= 0 && (index as usize) < count).then_some(index as usize)
     }
 
     pub fn set_history_error(&self, text: &str) {
@@ -1317,6 +1559,34 @@ pub(crate) mod tests {
         );
         settings.update_login(LoginStatus::RequiresApproval, strings);
         settings.update_exclusions(&[], strings);
+        assert_eq!(settings.exclusions_table.numberOfRows(), 0);
+        assert_eq!(settings.selected_exclusion(), None);
+        assert!(!settings.remove_button.isEnabled());
+        assert!(!settings.exclusions_list.ivars().empty_label.isHidden());
+
+        let sample_exclusions = vec![
+            "com.example.first".to_string(),
+            "com.example.second".to_string(),
+        ];
+        settings.update_exclusions(&sample_exclusions, strings);
+        assert_eq!(settings.exclusions_table.numberOfRows(), 2);
+        assert_eq!(settings.selected_exclusion(), Some(0));
+        assert!(settings.remove_button.isEnabled());
+        assert!(settings.exclusions_list.ivars().empty_label.isHidden());
+
+        let second_row = NSIndexSet::indexSetWithIndex(1);
+        settings
+            .exclusions_table
+            .selectRowIndexes_byExtendingSelection(&second_row, false);
+        assert_eq!(settings.selected_exclusion(), Some(1));
+
+        unsafe { settings.exclusions_table.deselectAll(None) };
+        assert_eq!(settings.selected_exclusion(), None);
+        assert!(!settings.remove_button.isEnabled());
+
+        settings.update_exclusions(&[], strings);
+        assert_eq!(settings.selected_exclusion(), None);
+        assert!(!settings.remove_button.isEnabled());
         settings.update_usage(None, strings);
         assert_eq!(
             settings.usage_label.stringValue().to_string(),

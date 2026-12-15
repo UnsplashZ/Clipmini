@@ -583,7 +583,7 @@ search_generation 每次查询递增；旧结果不得覆盖新结果
   ```toml
   [package]
   name = "clipmini-windows"
-  version = "0.5.5"
+  version = "0.5.6"
   edition = "2024"
 
   [dependencies]
@@ -735,7 +735,7 @@ macOS 侧在提升 `table`/`transform` 后至少运行一次 `cargo check --all-
 - 图片解码、DIB/TIFF 转换、缩略图生成与框选裁剪由 Rust `image` crate 完成，未使用 WIC；GitHub Releases JSON 由 `serde_json` 解析，未使用 WinRT `Windows.Data.Json`。
 - 面板内 `Ctrl+1…0`、`Ctrl+K`、`Ctrl+F`、`Ctrl+,`、`Ctrl+Y` 快捷键由仅在历史面板为前台窗口时生效的 `WH_KEYBOARD_LL` 钩子处理（`platform/panel_keys.rs`），不拦截其他应用输入。 `Ctrl+Space` 由 XAML 路由按键处理，输入法组词时交给输入法。
 - 设置文件 `%LOCALAPPDATA%\Clipmini\settings.json` 字段使用 `snake_case` 命名。
-- 安装与卸载通过 `windows/install.ps1` / `windows/uninstall.ps1` 实现（尚无 Inno Setup 安装包）；应用内更新下载 Windows ZIP、校验 `SHA256SUMS.txt`（拒绝重复条目与不可信下载地址），校验 ZIP 路径安全后通过复制的 `clipmini.exe --apply-update` 助手目录替换并重启（尚无独立 `clipmini-updater.exe`，尚未强制校验 Authenticode 签名）。
+- 提供 Inno Setup 单文件用户级安装包（`windows/installer/clipmini.iss` + `windows/build-installer.ps1`，默认安装到 `%LOCALAPPDATA%\Programs\Clipmini` 并写入 `.clipmini-install-v1` 清单），源码安装仍保留 `windows/install.ps1` / `windows/uninstall.ps1`；应用内更新下载 Windows ZIP、校验 `SHA256SUMS.txt`（拒绝重复条目与不可信下载地址），校验 ZIP 路径安全后通过复制的 `clipmini.exe --apply-update` 助手目录替换并重启（保留安装版卸载器文件，尚无独立 `clipmini-updater.exe`，尚未强制校验 Authenticode 签名）。
 - 悬停预览已移植；Quick Look 使用无边框 Acrylic 窗口，覆盖文本/图片/表格网格与选区，无独立全屏表格视图。
 - 搜索/缩略图线程、OCR、回贴、采集均通过 `mpsc` 事件回到 WinUI UI 线程。UI 线程同步读取历史摘要、用量及合并与转换所需条目，执行删除和过期清理。
 - 面板、悬停预览与 Quick Look 为无标题栏窗口；设置、合并和 OCR 使用原生 WinUI 标题栏。状态提示改为面板底栏 1.5 秒轻提示与托盘 Tooltip 静默反馈，不再弹出独立 Toast 窗口。

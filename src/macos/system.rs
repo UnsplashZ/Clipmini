@@ -165,6 +165,14 @@ pub fn app_name_for_bundle(bundle_id: &str) -> Option<String> {
     })
 }
 
+pub fn app_icon_for_bundle(bundle_id: &str) -> Option<Retained<objc2_app_kit::NSImage>> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    let id = NSString::from_str(bundle_id);
+    let url = workspace.URLForApplicationWithBundleIdentifier(&id)?;
+    let path = url.path()?;
+    Some(workspace.iconForFile(&path))
+}
+
 const SYSTEM_SETTINGS_ID: &str = "com.apple.systempreferences";
 
 pub fn open_settings_url(url: &str) {

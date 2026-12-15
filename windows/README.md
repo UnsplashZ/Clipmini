@@ -26,6 +26,16 @@ modified files block replacement. Cargo builds require manual updates.
 `uninstall.ps1` removes the app and its data; `-KeepData` keeps
 `%LOCALAPPDATA%\Clipmini`.
 
+### Installer
+
+To package a single-file per-user Windows installer (`Clipmini-<version>-windows-x64-setup.exe`) with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build-installer.ps1
+```
+
+The installer installs to `%LOCALAPPDATA%\Programs\Clipmini` without administrator privileges, supports Simplified Chinese and English automatically, offers optional desktop shortcut and sign-in launch tasks, registers a native Windows uninstaller, and writes `.clipmini-install-v1` so in-app updates work immediately after installation.
+
 ## Use
 
 - `Win+Alt+V` opens history; `Win+Alt+Shift+V` pauses/resumes recording.

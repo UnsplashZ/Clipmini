@@ -833,6 +833,9 @@ impl SettingsWindow {
         let settings = &input.settings;
 
         let mut app_children: Vec<View> = Vec::new();
+        if settings.excluded_apps.is_empty() {
+            app_children.push(hint(strings.t("未排除任何应用", "No excluded apps")));
+        }
         for app in &settings.excluded_apps {
             app_children.push(
                 StackPanel::new()

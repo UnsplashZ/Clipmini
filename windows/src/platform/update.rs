@@ -1007,12 +1007,22 @@ fn apply_update(helper: &HelperArgs) -> Result<(), String> {
         return Err("The staged update is incomplete.".into());
     }
     verify_install(&install_dir)?;
-    // Portable ZIPs may omit the assets referenced by the Start menu and
-    // uninstall registration. Retain them from the verified installation.
-    for name in ["uninstall.ps1", "Clipmini.ico"] {
+    // Portable ZIPs may omit installer/uninstaller assets referenced by the
+    // Start menu and Windows Installed Apps registration. Retain whichever of
+    // them exist in the verified installation.
+    for name in [
+        "uninstall.ps1",
+        "Clipmini.ico",
+        "unins000.exe",
+        "unins000.dat",
+        "unins000.msg",
+    ] {
+        let source = install_dir.join(name);
         let destination = staged_app_dir.join(name);
-        if !destination.try_exists().map_err(|_| MANUAL_UPDATE)? {
-            fs::copy(install_dir.join(name), destination).map_err(|_| MANUAL_UPDATE)?;
+        if source.try_exists().map_err(|_| MANUAL_UPDATE)?
+            && !destination.try_exists().map_err(|_| MANUAL_UPDATE)?
+        {
+            fs::copy(source, destination).map_err(|_| MANUAL_UPDATE)?;
         }
     }
     let entries = installation_inventory(&staged_app_dir).map_err(|_| MANUAL_UPDATE)?;
