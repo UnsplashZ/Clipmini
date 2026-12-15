@@ -27,6 +27,8 @@ pub(super) struct NativeWindowState {
     title_bar: Cell<Option<(ObjectId, WindowTitleBarHeight)>>,
     shown: Cell<bool>,
     non_activating: Cell<bool>,
+    backdrop: Cell<SystemBackdrop>,
+    backdrop_loaded: RefCell<Option<windows_core::EventRevoker>>,
     closed: Cell<bool>,
     maximize_on_first_show: Cell<bool>,
     placement_callback: RefCell<Option<Rc<dyn Fn(WindowPlacement)>>>,
@@ -360,6 +362,7 @@ impl NativeWindow {
 
         self.visuals = visuals.clone();
         self.state.non_activating.set(visuals.non_activating);
+        self.state.backdrop.set(visuals.backdrop);
         Ok(())
     }
 
@@ -559,6 +562,8 @@ impl WinUiAdapter {
             title_bar: Cell::new(None),
             shown: Cell::new(false),
             non_activating: Cell::new(false),
+            backdrop: Cell::new(SystemBackdrop::None),
+            backdrop_loaded: RefCell::new(None),
             closed: Cell::new(false),
             maximize_on_first_show: Cell::new(false),
             placement_callback: RefCell::new(None),
@@ -573,6 +578,46 @@ impl WinUiAdapter {
                 .Loading(local::handler(move |_, _| {
                     if let Some(state) = weak.upgrade() {
                         state.initialize_focus().unwrap();
+                    }
+                }))?,
+        );
+        let loaded_state = Rc::downgrade(&state);
+        *state.backdrop_loaded.borrow_mut() = Some(
+            state
+                .surface
+                .cast::<native::IFrameworkElement>()?
+                .Loaded(local::handler(move |_, _| {
+                    let Some(state) = loaded_state.upgrade() else {
+                        return;
+                    };
+                    if state.backdrop.get() == SystemBackdrop::None {
+                        return;
+                    }
+                    // WinUI can miss the initial activation when the backdrop
+                    // was attached while the window was hidden, leaving the
+                    // material in its inactive fallback until the next
+                    // activation cycle. Notify the loaded, foreground window
+                    // so the active material is applied.
+                    let hwnd = unsafe {
+                        state
+                            .window
+                            .cast::<native::IWindowNative>()
+                            .ok()
+                            .and_then(|window| window.WindowHandle().ok())
+                    };
+                    if let Some(hwnd) = hwnd
+                        && unsafe {
+                            hwnd.cast() == native::GetForegroundWindow()
+                        }
+                    {
+                        unsafe {
+                            let _ = native::PostMessageW(
+                                hwnd.cast(),
+                                0x0006, // WM_ACTIVATE
+                                1,      // WA_ACTIVE
+                                0,
+                            );
+                        }
                     }
                 }))?,
         );
