@@ -75,56 +75,115 @@ Type: dirifempty; Name: "{app}"
 Filename: "{app}\clipmini.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,Clipmini}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-function StopRunningClipmini(const TargetExe: string): Boolean;
+function GetWindowThreadProcessId(hWnd: HWND; var ProcessId: DWORD): DWORD;
+external 'GetWindowThreadProcessId@user32.dll stdcall';
+function OpenProcess(DesiredAccess: DWORD; InheritHandle: BOOL; ProcessId: DWORD): THandle;
+external 'OpenProcess@kernel32.dll stdcall';
+function TerminateProcess(Process: THandle; ExitCode: DWORD): BOOL;
+external 'TerminateProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: DWORD): DWORD;
+external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): BOOL;
+external 'CloseHandle@kernel32.dll stdcall';
+
+const
+  PROCESS_TERMINATE = $0001;
+  SYNCHRONIZE = $00100000;
+
+procedure StopRunningClipmini;
 var
-  EscapedExe: string;
-  Params: string;
-  ResultCode: Integer;
+  Wnd: HWND;
+  ProcessId: DWORD;
+  Process: THandle;
 begin
-  EscapedExe := TargetExe;
-  StringChangeEx(EscapedExe, '''', '''''', True);
-  Params := '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' +
-    '$target = ''' + EscapedExe + '''; ' +
-    'Get-Process -Name clipmini -ErrorAction SilentlyContinue | ' +
-    'Where-Object { $_.Path -eq $target } | ' +
-    'ForEach-Object { if (-not $_.HasExited) { $_.Kill(); [void]$_.WaitForExit(5000) } }"';
-  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  // Clipmini owns a hidden top-level single-instance window for its lifetime.
+  Wnd := FindWindowByClassName('Clipmini.SingleInstance');
+  if Wnd = 0 then
+    Exit;
+  ProcessId := 0;
+  if GetWindowThreadProcessId(Wnd, ProcessId) = 0 then
+    Exit;
+  if ProcessId = 0 then
+    Exit;
+  Process := OpenProcess(PROCESS_TERMINATE or SYNCHRONIZE, False, ProcessId);
+  if Process = 0 then
+    Exit;
+  TerminateProcess(Process, 0);
+  WaitForSingleObject(Process, 5000);
+  CloseHandle(Process);
 end;
 
-procedure WriteInstallManifest(const AppDir: string);
+procedure CollectInventory(const Root, RelDir: String; Lines: TStringList);
 var
-  EscapedDir: string;
-  Params: string;
-  ResultCode: Integer;
+  Pattern, FullPath, Name, Rel, SlashRel: String;
+  FindRec: TFindRec;
 begin
-  EscapedDir := AppDir;
-  StringChangeEx(EscapedDir, '''', '''''', True);
-  Params := '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' +
-    '$root = ''' + EscapedDir + '''; ' +
-    '$lines = @(Get-ChildItem -LiteralPath $root -Recurse -Force | ForEach-Object { ' +
-    '  if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }; ' +
-    '  $name = $_.FullName.Substring($root.Length + 1).Replace(''\'', ''/''); ' +
-    '  if ($_.PSIsContainer) { ''dir '' + $name } ' +
-    '  elseif ($name -ne ''.clipmini-install-v1'') { ' +
-    '    $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant(); ' +
-    '    $h + '' '' + $name ' +
-    '  } ' +
-    '} | Sort-Object); ' +
-    '[IO.File]::WriteAllText((Join-Path $root ''.clipmini-install-v1''), ($lines -join [char]10), [Text.UTF8Encoding]::new($false))"';
-  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Pattern := AddBackslash(Root);
+  if RelDir <> '' then
+    Pattern := Pattern + RelDir + '\';
+  Pattern := Pattern + '*';
+  if not FindFirst(Pattern, FindRec) then
+    Exit;
+  try
+    repeat
+      Name := FindRec.Name;
+      if (Name <> '.') and (Name <> '..') and
+         ((FindRec.Attributes and $400) = 0) then
+      begin
+        if RelDir = '' then
+          Rel := Name
+        else
+          Rel := RelDir + '\' + Name;
+        SlashRel := Rel;
+        StringChangeEx(SlashRel, '\', '/', True);
+        if (FindRec.Attributes and $10) <> 0 then
+        begin
+          Lines.Add('dir ' + SlashRel);
+          CollectInventory(Root, Rel, Lines);
+        end
+        else if SlashRel <> '.clipmini-install-v1' then
+        begin
+          FullPath := AddBackslash(Root) + Rel;
+          Lines.Add(LowerCase(GetSHA256OfFile(FullPath)) + ' ' + SlashRel);
+        end;
+      end;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
+procedure WriteInstallManifest(const AppDir: String);
+var
+  Lines: TStringList;
+  Output: TArrayOfString;
+  I: Integer;
+  Marker: String;
+begin
+  Lines := TStringList.Create;
+  try
+    CollectInventory(AppDir, '', Lines);
+    Lines.Sort;
+    SetArrayLength(Output, Lines.Count);
+    for I := 0 to Lines.Count - 1 do
+      Output[I] := Lines[I];
+    Marker := AddBackslash(AppDir) + '.clipmini-install-v1';
+    if not SaveStringsToUTF8FileWithoutBOM(Marker, Output, False) then
+      Log('Cannot write ' + Marker);
+  finally
+    Lines.Free;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  StopRunningClipmini(ExpandConstant('{app}\clipmini.exe'));
+  StopRunningClipmini;
   Result := '';
 end;
 
 function InitializeUninstall(): Boolean;
 begin
-  StopRunningClipmini(ExpandConstant('{app}\clipmini.exe'));
+  StopRunningClipmini;
   Result := True;
 end;
 
