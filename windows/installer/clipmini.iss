@@ -125,9 +125,19 @@ external 'GetFileAttributesW@kernel32.dll stdcall';
 const
   Marker = '.clipmini-install-v2';
   LegacyMarker = '.clipmini-install-v1';
+  LegacyScript = 'uninstall.ps1';
 
 var
   PackageLines: TArrayOfString;
+  RetireLegacyScript: Boolean;
+  InstalledDirs: TArrayOfString;
+
+// The source installer shipped this file with either LF or CRLF line endings.
+function IsLegacyScript(const Digest: String): Boolean;
+begin
+  Result := (Digest = '1ef2d7f6b0dd8a3f4bd502549c9bcaf4028a8e749921ee7079d289c1e1bd06f3') or
+            (Digest = '75c1103fea1e5bef34d697af541231f23cec132d2baa68bb7111563a0fa830e4');
+end;
 
 function PackagePath(const Line: String): String;
 begin
@@ -139,7 +149,7 @@ function CheckTree(const Root, Prefix, SelectedMarker: String;
   Previous, Allowed: TStringList; var Found: Integer): Boolean;
 var
   Entry: TFindRec;
-  Rel, FullPath, Line: String;
+  Rel, FullPath, Line, Digest: String;
 begin
   Result := False;
   if not FindFirst(Root + Prefix + '*', Entry) then
@@ -159,11 +169,37 @@ begin
             Exit;
           if (Entry.Attributes and $10) <> 0 then
           begin
+            if Rel = LegacyScript then
+              Exit;
             Line := 'dir ' + Rel;
             if not CheckTree(Root, Prefix + Entry.Name + '\', SelectedMarker, Previous, Allowed, Found) then
               Exit;
-          end else
-            Line := LowerCase(GetSHA256OfFile(FullPath)) + ' ' + Rel;
+            // Inno only removes directories it created. Remember reused
+            // package directories in child-first order for empty-only removal.
+            if IsUninstaller then
+            begin
+              SetArrayLength(InstalledDirs, GetArrayLength(InstalledDirs) + 1);
+              InstalledDirs[GetArrayLength(InstalledDirs) - 1] := FullPath;
+            end;
+          end else begin
+            // Inno holds its own uninstall log open exclusively. Its path was
+            // checked against the inventory above. Upgrades still hash it.
+            if IsUninstaller and (Rel = 'unins000.dat') then
+            begin
+              Found := Found + 1;
+              Continue;
+            end;
+            Digest := LowerCase(GetSHA256OfFile(FullPath));
+            Line := Digest + ' ' + Rel;
+            if Rel = LegacyScript then
+            begin
+              if not IsLegacyScript(Digest) then
+                Exit;
+              RetireLegacyScript := True;
+              if SelectedMarker = '' then
+                Continue;
+            end;
+          end;
           if Previous.IndexOf(Line) < 0 then
             Exit;
           Found := Found + 1;
@@ -184,6 +220,7 @@ var
   I, Found: Integer;
 begin
   Result := False;
+  RetireLegacyScript := False;
   if not DirExists(Root) then
   begin
     Result := Upgrading and not FileExists(RemoveBackslashUnlessRoot(Root));
@@ -213,18 +250,28 @@ begin
         if not Upgrading then
           Allowed.Add(PackagePath(Lines[I]));
       end;
-      if Upgrading then
+    end else if not Upgrading then
+      Exit;
+    if Upgrading then
+    begin
+      for I := 0 to GetArrayLength(PackageLines) - 1 do
       begin
-        for I := 0 to GetArrayLength(PackageLines) - 1 do
-          Allowed.Add(PackagePath(PackageLines[I]));
+        Allowed.Add(PackagePath(PackageLines[I]));
+        // After uninstall, only a subset of the package may remain.
+        if SelectedMarker = '' then
+          Previous.Add(PackageLines[I]);
+      end;
+      if SelectedMarker <> Marker then
+        Allowed.Add(LegacyScript);
+      if SelectedMarker <> '' then
+      begin
         Allowed.Add('unins000.exe');
         Allowed.Add('unins000.dat');
       end;
-    end else if not Upgrading then
-      Exit;
+    end;
     Found := 0;
     if CheckTree(Root, '', SelectedMarker, Previous, Allowed, Found) then
-      Result := Found = Previous.Count;
+      Result := (SelectedMarker = '') or (Found = Previous.Count);
   finally
     Previous.Free;
     Allowed.Free;
@@ -269,6 +316,13 @@ begin
   PackageLines[Count + 1] := LowerCase(GetSHA256OfFile(Root + 'unins000.dat')) + ' unins000.dat';
   if not SaveStringsToUTF8FileWithoutBOM(Root + Marker, PackageLines, False) then
     RaiseException(CustomMessage('UnsafeFolder'));
+  if RetireLegacyScript and FileExists(Root + LegacyScript) then
+  begin
+    if ((FileAttributes(Root + LegacyScript) and $400) <> 0) or
+       not IsLegacyScript(LowerCase(GetSHA256OfFile(Root + LegacyScript))) or
+       not DeleteFile(Root + LegacyScript) then
+      RaiseException(CustomMessage('UnsafeFolder'));
+  end;
   if FileExists(Root + LegacyMarker) and not DeleteFile(Root + LegacyMarker) then
     RaiseException(CustomMessage('UnsafeFolder'));
 end;
@@ -276,9 +330,13 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: string;
+  I: Integer;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
+    for I := 0 to GetArrayLength(InstalledDirs) - 1 do
+      RemoveDir(InstalledDirs[I]);
+    RemoveDir(ExpandConstant('{app}'));
     DataDir := ExpandConstant('{localappdata}\Clipmini');
     if DirExists(DataDir) and (not UninstallSilent) then
     begin
