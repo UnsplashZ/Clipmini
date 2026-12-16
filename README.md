@@ -2,6 +2,15 @@
   <img src="packaging/Clipmini.png" alt="Clipmini" width="112" height="112">
   <h1>Clipmini</h1>
   <p>macOS 和 Windows 的本地剪贴板历史工具</p>
+  <p>
+    <a href="#安装"><img src="https://img.shields.io/badge/macOS-27%2B-30363D?style=flat-square&amp;logo=apple&amp;logoColor=white" alt="macOS 27+ · Apple Silicon"></a>
+    <a href="#安装"><img src="https://img.shields.io/badge/Windows-11%2022H2%2B-0078D4?style=flat-square" alt="Windows 11 22H2+ · x64"></a>
+    <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/Core-Rust-B45332?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Rust 核心"></a>
+    <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/UI-AppKit%20%2F%20WinUI-5865AE?style=flat-square" alt="AppKit / WinUI"></a>
+    <a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/Storage-SQLite-167785?style=flat-square&amp;logo=sqlite&amp;logoColor=white" alt="SQLite 本地存储"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-278652?style=flat-square" alt="MIT 许可"></a>
+    <a href="https://linux.do/"><img src="https://img.shields.io/badge/Community-LinuxDO-F6BD4B?style=flat-square" alt="LinuxDO 社区"></a>
+  </p>
 </div>
 
 <p align="center">简体中文 · <a href="README.en.md">English</a></p>
