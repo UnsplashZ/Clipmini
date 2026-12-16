@@ -47,7 +47,10 @@ def macos(dest, version, revision):
     with tempfile.TemporaryDirectory() as work:
         env = dict(os.environ, CLIPMINI_SIGN_IDENTITY='-', CLIPMINI_PROFILE='release',
                    CARGO_TARGET_DIR=str(Path(work) / 'target'))
-        env['CARGO_ENCODED_RUSTFLAGS'] = f'--remap-path-prefix={Path.home()}=~'
+        # Cargo merges target arrays from --config with the repository's ARM flags.
+        env.pop('CARGO_ENCODED_RUSTFLAGS', None)
+        env.pop('RUSTFLAGS', None)
+        env['CLIPMINI_REMAP_FLAGS'] = json.dumps([f'--remap-path-prefix={Path.home()}=~'], ensure_ascii=False)
         subprocess.run([ROOT / 'packaging/build-app.sh', '--output-dir', work], env=env, check=True)
         archive = dest / f'Clipmini-{version}-arm64.zip'
         subprocess.run(['/usr/bin/ditto', '-c', '-k', '--keepParent', Path(work) / 'Clipmini.app', archive], check=True)

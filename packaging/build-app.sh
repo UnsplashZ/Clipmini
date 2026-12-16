@@ -150,7 +150,10 @@ if CLIPMINI_COMMIT="$(git -C "$CLIPMINI_ROOT" rev-parse --short=12 HEAD 2>/dev/n
 fi
 
 cd "$CLIPMINI_ROOT"
-MACOSX_DEPLOYMENT_TARGET="$CLIPMINI_MINIMUM_OS" cargo build --locked \
+if [ -n "${CLIPMINI_REMAP_FLAGS:-}" ]; then
+    CLIPMINI_CARGO_CONFIG=(--config "target.$CLIPMINI_TARGET.rustflags=$CLIPMINI_REMAP_FLAGS")
+fi
+MACOSX_DEPLOYMENT_TARGET="$CLIPMINI_MINIMUM_OS" cargo build --locked ${CLIPMINI_CARGO_CONFIG[@]+"${CLIPMINI_CARGO_CONFIG[@]}"} \
     --manifest-path "$CLIPMINI_ROOT/Cargo.toml" \
     --target "$CLIPMINI_TARGET" --target-dir "$CLIPMINI_TARGET_DIR" \
     --profile "$CLIPMINI_CARGO_PROFILE"
