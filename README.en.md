@@ -57,3 +57,4 @@
 - [User guide](DESIGN.md) · [Product scope](PRODUCT.md) · [Issues and feedback](https://github.com/UnsplashZ/Clipmini/issues)
 - [macOS builds and signing](packaging/README.md) · [Windows builds and installation](windows/README.md) · [Architecture](docs/ARCHITECTURE.md)
 - [Verification records](docs/DELIVERY.md) · [Development and acceptance criteria](docs/ITERATION.md) · [MIT license](LICENSE)
+- Friends · [linux.do](https://linux.do/)

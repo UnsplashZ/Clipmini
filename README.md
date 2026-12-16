@@ -57,3 +57,4 @@
 - [操作指南](DESIGN.md) · [产品范围](PRODUCT.md) · [问题与建议](https://github.com/UnsplashZ/Clipmini/issues)
 - [macOS 构建与签名](packaging/README.md) · [Windows 构建与安装](windows/README.md) · [架构](docs/ARCHITECTURE.md)
 - [验收记录](docs/DELIVERY.md) · [迭代与验收](docs/ITERATION.md) · [MIT 许可](LICENSE)
+- 友情链接 · [linux.do](https://linux.do/)
