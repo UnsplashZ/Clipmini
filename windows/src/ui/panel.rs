@@ -35,7 +35,7 @@ pub enum PanelEvent {
     ClearSelection,
     CloseHover,
     RowContext(usize),
-    RowHover(usize),
+    RowHover(usize, f64),
     RowLeave(usize),
     OpenActions,
     CloseDetails,
@@ -133,7 +133,7 @@ pub enum PanelMessage {
     Action(String),
     CloseHover,
     RowContext(usize),
-    RowHover(usize),
+    RowHover(usize, f64),
     RowLeave(usize),
     CloseDetails,
     Noop,
@@ -196,9 +196,9 @@ impl Component for Panel {
             PanelMessage::Action(key) => input.on_event.call(PanelEvent::Action(key)),
             PanelMessage::CloseHover => input.on_event.call(PanelEvent::CloseHover),
             PanelMessage::RowContext(index) => input.on_event.call(PanelEvent::RowContext(index)),
-            PanelMessage::RowHover(index) => {
+            PanelMessage::RowHover(index, row_top) => {
                 if !input.hide_previews && !self.help_open {
-                    input.on_event.call(PanelEvent::RowHover(index));
+                    input.on_event.call(PanelEvent::RowHover(index, row_top));
                 }
             }
             PanelMessage::RowLeave(index) => input.on_event.call(PanelEvent::RowLeave(index)),
@@ -1368,9 +1368,9 @@ fn row_view(
         .corner_radius(CornerRadius::uniform(6.0 * s))
         .background(Color::transparent())
         .content(row_grid)
-        .on_pointer_entered(
-            context.callback(move |_: PointerEventInfo| PanelMessage::RowHover(index)),
-        )
+        .on_pointer_entered(context.callback(move |event: PointerEventInfo| {
+            PanelMessage::RowHover(index, event.window_y - event.y)
+        }))
         .on_pointer_exited(
             context.callback(move |_: PointerEventInfo| PanelMessage::RowLeave(index)),
         )

@@ -1,6 +1,7 @@
 use super::bindings as native;
 use super::*;
 
+mod acrylic;
 mod adapter;
 mod attachments;
 mod automation;

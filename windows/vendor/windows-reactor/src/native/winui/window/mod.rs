@@ -1,3 +1,4 @@
+use super::acrylic::{self, InactiveAcrylic};
 use super::*;
 
 pub(super) mod placement;
@@ -27,6 +28,7 @@ pub(super) struct NativeWindowState {
     title_bar: Cell<Option<(ObjectId, WindowTitleBarHeight)>>,
     shown: Cell<bool>,
     non_activating: Cell<bool>,
+    inactive_acrylic: RefCell<Option<Rc<InactiveAcrylic>>>,
     backdrop: Cell<SystemBackdrop>,
     backdrop_loaded: RefCell<Option<windows_core::EventRevoker>>,
     cloaked: Cell<bool>,
@@ -259,8 +261,30 @@ impl NativeWindow {
             Ok(value)
         };
 
-        if changes.backdrop {
-            window_2.SetSystemBackdrop(system_backdrop(visuals.backdrop)?.as_ref())?;
+        if changes.backdrop || changes.non_activating {
+            // WinUI's backdrop falls back to an opaque solid while the window
+            // is inactive, which is permanent for a non-activating preview.
+            // Drive Desktop Acrylic directly so it stays active without focus.
+            let non_activating_acrylic =
+                visuals.backdrop == SystemBackdrop::Acrylic && visuals.non_activating;
+            if non_activating_acrylic {
+                window_2.SetSystemBackdrop(None::<&native::SystemBackdrop>)?;
+                self.state.inactive_acrylic.replace(None);
+                let created = InactiveAcrylic::new(&self.state.window, acrylic_theme(visuals.theme))
+                    .map(|acrylic| Rc::new(acrylic));
+                match created {
+                    Ok(acrylic) => {
+                        self.state.inactive_acrylic.replace(Some(acrylic));
+                    }
+                    Err(_) => {
+                        // Keep the previous opaque fallback rather than no backdrop.
+                        window_2.SetSystemBackdrop(system_backdrop(visuals.backdrop)?.as_ref())?;
+                    }
+                }
+            } else {
+                self.state.inactive_acrylic.replace(None);
+                window_2.SetSystemBackdrop(system_backdrop(visuals.backdrop)?.as_ref())?;
+            }
             self.state
                 .surface
                 .cast::<native::FrameworkElement>()?
@@ -287,6 +311,9 @@ impl NativeWindow {
                     WindowTheme::Light => native::ElementTheme::Light,
                     WindowTheme::Dark => native::ElementTheme::Dark,
                 })?;
+            if let Some(acrylic) = self.state.inactive_acrylic.borrow().as_ref() {
+                acrylic.set_theme(acrylic_theme(visuals.theme));
+            }
         }
 
         if changes.icon {
@@ -473,6 +500,7 @@ fn resize_window_client(
 #[derive(Clone, Copy)]
 pub(super) struct WindowVisualChanges {
     pub(super) backdrop: bool,
+    pub(super) non_activating: bool,
     pub(super) client_size: bool,
     pub(super) constraints: bool,
     pub(super) icon: bool,
@@ -485,6 +513,7 @@ pub(super) struct WindowVisualChanges {
 impl WindowVisualChanges {
     pub(super) fn any(self) -> bool {
         self.backdrop
+            || self.non_activating
             || self.client_size
             || self.constraints
             || self.icon
@@ -501,6 +530,7 @@ pub(super) fn window_visual_changes(
 ) -> WindowVisualChanges {
     WindowVisualChanges {
         backdrop: previous.backdrop != next.backdrop,
+        non_activating: previous.non_activating != next.non_activating,
         client_size: previous.client_size != next.client_size,
         constraints: previous.constraints != next.constraints,
         icon: previous.icon != next.icon,
@@ -508,6 +538,14 @@ pub(super) fn window_visual_changes(
         always_on_top: previous.always_on_top != next.always_on_top,
         minimizable: previous.minimizable.unwrap_or(true) != next.minimizable.unwrap_or(true),
         maximizable: previous.maximizable.unwrap_or(true) != next.maximizable.unwrap_or(true),
+    }
+}
+
+fn acrylic_theme(theme: WindowTheme) -> i32 {
+    match theme {
+        WindowTheme::System => acrylic::theme::DEFAULT,
+        WindowTheme::Light => acrylic::theme::LIGHT,
+        WindowTheme::Dark => acrylic::theme::DARK,
     }
 }
 
@@ -622,6 +660,7 @@ impl WinUiAdapter {
             title_bar: Cell::new(None),
             shown: Cell::new(false),
             non_activating: Cell::new(false),
+            inactive_acrylic: RefCell::new(None),
             backdrop: Cell::new(SystemBackdrop::None),
             backdrop_loaded: RefCell::new(None),
             cloaked: Cell::new(cloaked),
@@ -655,6 +694,7 @@ impl WinUiAdapter {
                     };
                     if let Some(hwnd) = window_hwnd(&state.window)
                         && state.backdrop.get() != SystemBackdrop::None
+                        && state.inactive_acrylic.borrow().is_none()
                     {
                         // The backdrop was connected while the window was hidden,
                         // so SystemBackdropConfiguration observed IsInputActive ==

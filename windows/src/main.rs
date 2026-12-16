@@ -134,6 +134,7 @@ struct HoverState {
     height: f64,
     position: ScreenPoint,
     indicator_side: i8,
+    row_top: f64,
 }
 
 struct RootApp {
@@ -153,7 +154,7 @@ struct RootApp {
     details: Option<String>,
     details_token: Arc<AtomicU64>,
     hover: Option<HoverState>,
-    hover_target: Option<(i64, usize)>,
+    hover_target: Option<(i64, usize, f64)>,
     hover_due: Option<i64>,
     hover_leave_at: Option<i64>,
     hover_hwnd: Rc<Cell<isize>>,
@@ -544,7 +545,7 @@ impl RootApp {
         self.hover_token.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn hover_enter(&mut self, index: usize) {
+    fn hover_enter(&mut self, index: usize, row_top: f64) {
         if self.settings().hide_previews {
             return;
         }
@@ -555,7 +556,9 @@ impl RootApp {
             .hover
             .as_ref()
             .is_some_and(|hover| hover.index == index)
-            || self.hover_target.is_some_and(|(_, target)| target == index)
+            || self
+                .hover_target
+                .is_some_and(|(_, target, _)| target == index)
         {
             self.hover_leave_at = None;
             return;
@@ -570,15 +573,15 @@ impl RootApp {
             return;
         }
         if self.hover.is_some() {
-            self.show_hover(index);
+            self.show_hover(index, row_top);
             return;
         }
-        self.hover_target = Some((id, index));
+        self.hover_target = Some((id, index, row_top));
         self.hover_due = Some(now_millis() + HOVER_SHOW_DELAY_MS);
     }
 
     fn hover_leave(&mut self, index: usize) {
-        if self.hover_target.is_some_and(|(_, target)| target == index) {
+        if self.hover_target.is_some_and(|(_, target, _)| target == index) {
             self.hover_target = None;
             self.hover_due = None;
         }
@@ -595,7 +598,7 @@ impl RootApp {
     fn hover_moved_out(&mut self) {
         if let Some(index) = self.hover.as_ref().map(|hover| hover.index) {
             self.hover_leave(index);
-        } else if let Some((_, index)) = self.hover_target {
+        } else if let Some((_, index, _)) = self.hover_target {
             self.hover_leave(index);
         }
     }
@@ -620,13 +623,12 @@ impl RootApp {
         }
     }
 
-    fn hover_geometry(&self, index: usize, width: f64, height: f64) -> ScreenPoint {
+    fn hover_geometry(&self, row_top: f64, width: f64, height: f64) -> ScreenPoint {
         let panel = self.panel_hwnd.get();
         let (work, dpi) = platform::process::window_work_area(panel)
             .unwrap_or_else(|| platform::process::work_area(self.panel_target.as_ref()));
         let scale = dpi as f64 / 96.0;
         let panel_scale = self.settings().panel_scale as f64 / 100.0;
-        let row_factor = scale * panel_scale;
         let physical_width = (width * scale).round() as i32;
         let physical_height = (height * scale).round() as i32;
         let gap = (10.0 * scale).round() as i32;
@@ -643,12 +645,11 @@ impl RootApp {
             } else {
                 work[0] + (work[2] - physical_width) / 2
             };
-            let header = (SEARCH_HEIGHT + if self.filters_open { 40.0 } else { 0.0 }) * row_factor;
-            let row_top = top
-                + header.round() as i32
-                + (index as f64 * ROW_HEIGHT * row_factor).round() as i32
+            let row_factor = scale * panel_scale;
+            let y = top
+                + (row_top * scale).round() as i32
                 + (8.0 * row_factor).round() as i32;
-            ScreenPoint::new(x.clamp(min_x, max_x), row_top.clamp(min_y, max_y))
+            ScreenPoint::new(x.clamp(min_x, max_x), y.clamp(min_y, max_y))
         } else {
             ScreenPoint::new(
                 (work[0] + (work[2] - physical_width) / 2).clamp(min_x, max_x),
@@ -675,7 +676,7 @@ impl RootApp {
         }
     }
 
-    fn show_hover(&mut self, index: usize) {
+    fn show_hover(&mut self, index: usize, row_top: f64) {
         let Some(row) = self.rows.get(index).cloned() else {
             return;
         };
@@ -692,7 +693,7 @@ impl RootApp {
         } else {
             hover_text_metrics(&summary, excerpt, scale)
         };
-        let position = self.hover_geometry(index, width, height);
+        let position = self.hover_geometry(row_top, width, height);
         let indicator_side = self.hover_indicator_side(position, width);
         let id = row.summary.id;
         let token = self.hover_token.fetch_add(1, Ordering::SeqCst) + 1;
@@ -711,6 +712,7 @@ impl RootApp {
             height,
             position,
             indicator_side,
+            row_top,
         });
         self.hover_target = None;
         self.hover_due = None;
@@ -2578,10 +2580,10 @@ impl RootApp {
                             (HOVER_PADDING * 2.0 + HOVER_HEADER_HEIGHT + HOVER_HEADER_GAP + 36.0)
                                 * s;
                     }
-                    resize = Some((hover.index, width, height, display));
+                    resize = Some((hover.row_top, width, height, display));
                 }
-                if let Some((index, width, height, display)) = resize {
-                    let position = self.hover_geometry(index, width, height);
+                if let Some((row_top, width, height, display)) = resize {
+                    let position = self.hover_geometry(row_top, width, height);
                     let indicator_side = self.hover_indicator_side(position, width);
                     if let Some(hover) = self.hover.as_mut() {
                         hover.width = width;
@@ -3011,11 +3013,12 @@ impl Application for RootApp {
                         platform::process::activate_window(self.panel_hwnd.get());
                     }
                     if self.hover.is_none() {
-                        if let (Some((id, index)), Some(due)) = (self.hover_target, self.hover_due)
+                        if let (Some((id, index, row_top)), Some(due)) =
+                            (self.hover_target, self.hover_due)
                             && now_millis() >= due
                             && self.rows.get(index).is_some_and(|row| row.summary.id == id)
                         {
-                            self.show_hover(index);
+                            self.show_hover(index, row_top);
                             if self.hover.is_some() {
                                 context.show_window("hover");
                             }
@@ -3097,9 +3100,9 @@ impl Application for RootApp {
                     self.selected = Some(index);
                     self.close_hover();
                 }
-                PanelEvent::RowHover(index) => {
+                PanelEvent::RowHover(index, row_top) => {
                     if self.details.is_none() && !platform::process::menu_active() {
-                        self.hover_enter(index);
+                        self.hover_enter(index, row_top);
                     }
                 }
                 PanelEvent::RowLeave(index) => self.hover_leave(index),
