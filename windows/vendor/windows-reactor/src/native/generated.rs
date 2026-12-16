@@ -6060,27 +6060,57 @@ impl GeneratedListView {
         let items = self.value.cast::<native::IItemsControl>()?;
         let event = Rc::clone(&self.viewport);
         let queue = Rc::clone(context.event_queue);
-        let previous = Cell::new(None);
+        let notify = Rc::new(move |index| {
+            WinUiAdapter::dispatch(
+                &event,
+                &queue,
+                object,
+                EventId::ViewportChanged,
+                None,
+                index,
+            );
+        });
+        let root = self.value.cast::<native::DependencyObject>()?;
+        let offset = native::ScrollViewer::VerticalOffsetProperty()?;
+        let previous = Rc::new(Cell::new(None));
+        let observed_panel = RefCell::new(None);
+        let scroll_subscription = RefCell::new(None);
         let report = move || {
-            // WinUI updates the visible indices during arrange. The template can
-            // replace its panel, and an empty viewport reports -1.
-            let first = items
-                .ItemsPanelRoot()
-                .and_then(|panel| panel.cast::<native::IItemsStackPanel>())
-                .and_then(|panel| panel.FirstVisibleIndex())
-                .ok()
+            // A template change replaces both the panel and its scroll viewer.
+            let panel = items.ItemsPanelRoot().ok();
+            if *observed_panel.borrow() != panel {
+                scroll_subscription.take();
+                if panel.is_some()
+                    && let Some(viewer) = find_scroll_viewer(&root)
+                {
+                    let first = Rc::clone(&previous);
+                    let notify = Rc::clone(&notify);
+                    let callback = native::DependencyPropertyChangedCallback::new(local::handler(
+                        move |_, _| {
+                            // Fractional scrolling can move every row without changing the first index.
+                            if let Some(index) = first.get() {
+                                notify(index);
+                            }
+                        },
+                    ));
+                    if let Ok(token) = viewer.RegisterPropertyChangedCallback(&offset, &callback) {
+                        scroll_subscription.replace(Some(PropertyChangedRevoker {
+                            object: viewer,
+                            property: offset.clone(),
+                            token,
+                        }));
+                    }
+                }
+                observed_panel.replace(panel.clone());
+            }
+            let first = panel
+                .and_then(|panel| panel.cast::<native::IItemsStackPanel>().ok())
+                .and_then(|panel| panel.FirstVisibleIndex().ok())
                 .and_then(|index| usize::try_from(index).ok());
             if previous.replace(first) != first
                 && let Some(index) = first
             {
-                WinUiAdapter::dispatch(
-                    &event,
-                    &queue,
-                    object,
-                    EventId::ViewportChanged,
-                    None,
-                    index,
-                );
+                notify(index);
             }
         };
         if element.IsLoaded()? {

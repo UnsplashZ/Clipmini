@@ -15903,7 +15903,10 @@ pub struct IScrollViewerStatics_Vtbl {
     ScrollableWidthProperty: usize,
     ComputedHorizontalScrollBarVisibilityProperty: usize,
     ExtentWidthProperty: usize,
-    VerticalOffsetProperty: usize,
+    pub VerticalOffsetProperty: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+    ) -> windows_core::HRESULT,
     ViewportHeightProperty: usize,
     ScrollableHeightProperty: usize,
     ComputedVerticalScrollBarVisibilityProperty: usize,
@@ -26844,6 +26847,16 @@ impl ScrollViewer {
         Self::IScrollViewerStatics(|this| unsafe {
             let mut result__ = core::mem::zeroed();
             (windows_core::Interface::vtable(this).VerticalScrollBarVisibilityProperty)(
+                windows_core::Interface::as_raw(this),
+                &mut result__,
+            )
+            .and_then(|| windows_core::imp::from_abi(result__))
+        })
+    }
+    pub(crate) fn VerticalOffsetProperty() -> windows_core::Result<DependencyProperty> {
+        Self::IScrollViewerStatics(|this| unsafe {
+            let mut result__ = core::mem::zeroed();
+            (windows_core::Interface::vtable(this).VerticalOffsetProperty)(
                 windows_core::Interface::as_raw(this),
                 &mut result__,
             )

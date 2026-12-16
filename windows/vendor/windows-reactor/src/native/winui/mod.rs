@@ -1,6 +1,7 @@
 use super::bindings as native;
 use super::*;
 
+mod acrylic;
 mod adapter;
 mod attachments;
 mod automation;
@@ -771,6 +772,18 @@ impl EditText for native::AutoSuggestBox {
     fn edit_box(&self) -> Option<native::TextBox> {
         find_text_box(&self.cast().ok()?)
     }
+}
+
+fn find_scroll_viewer(object: &native::DependencyObject) -> Option<native::DependencyObject> {
+    let count = native::VisualTreeHelper::GetChildrenCount(object).ok()?;
+    (0..count).find_map(|index| {
+        let child = native::VisualTreeHelper::GetChild(object, index).ok()?;
+        if child.cast::<native::IScrollViewer>().is_ok() {
+            Some(child)
+        } else {
+            find_scroll_viewer(&child)
+        }
+    })
 }
 
 /// Finds the template part named `TextBox`. Matching on the part name rather than the first

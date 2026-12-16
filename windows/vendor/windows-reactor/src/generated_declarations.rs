@@ -3354,7 +3354,8 @@ impl ListView {
         let declaration = Declaration::new(ObjectType::ListView);
         Self(declaration)
     }
-    /// Reports the zero-based first visible item after layout and whenever it changes.
+    /// Reports the zero-based first visible item after layout and on vertical scroll.
+    /// The index may repeat when the scroll offset changes within a row.
     /// Partially visible rows count. An empty viewport produces no index.
     pub fn on_viewport(mut self, callback: Callback<usize>) -> Self {
         self.0 = self
