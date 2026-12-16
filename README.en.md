@@ -1,0 +1,59 @@
+<div align="center">
+  <img src="packaging/Clipmini.png" alt="Clipmini" width="112" height="112">
+  <h1>Clipmini</h1>
+  <p>Local clipboard history for macOS and Windows</p>
+</div>
+
+<p align="center"><a href="README.md">简体中文</a> · English</p>
+
+## Features
+
+- **Search your history** by keyword and filter by app, content type, or date.
+- **Copy just what you need** from Quick Look. Select a passage, a range of cells, or part of an image.
+- **Extract text from images** on your device. Select the whole image or a region, then edit the result before copying or pasting it.
+- **Paste multiple items** into separate fields one at a time, or combine text entries in your preferred order with a separator of your choice.
+
+## Installation
+
+| System requirements | Download 0.5.7 |
+| --- | --- |
+| macOS 27+ · Apple silicon | [App ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.7/Clipmini-0.5.7-arm64.zip) |
+| Windows 11 22H2+ · x64 | [Installer](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.7/Clipmini-0.5.7-windows-x64-setup.exe) · [Portable ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.7/Clipmini-0.5.7-windows-x64.zip) |
+
+[Release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.7) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.7/SHA256SUMS.txt) · [Changelog](CHANGELOG.md)
+
+## Usage
+
+### Keyboard shortcuts
+
+| Action | macOS | Windows |
+| --- | --- | --- |
+| Show or hide history | `⌘⇧V` | `Win+Alt+V` |
+| Pause or resume recording | `⌃⌥⌘V` | `Win+Alt+Shift+V` |
+| Select and paste | `↑` / `↓`, then `Return` | `↑` / `↓`, then `Enter` |
+| Paste items 1–10 | `⌘1` through `⌘9`, then `⌘0` for item 10 | `Ctrl+1` through `Ctrl+9`, then `Ctrl+0` for item 10 |
+| Paste the selected item as plain text | `⌘⇧Return` | `Ctrl+Shift+Enter` |
+| Quick Look | `⌘Y` | `Ctrl+Y` |
+| Filter history | `⌘F` | `Ctrl+F` |
+| Open the actions menu | `⌘K` | `Ctrl+K` |
+| Open settings | `⌘,` | `Ctrl+,` |
+
+### Settings
+
+- **General** lets you configure launch at login, font, panel scale, visible rows, and global shortcuts. Assign a shortcut to **Paste plain text** to paste directly from the current clipboard. After a successful write, only plain text remains on the system clipboard.
+- **History** lets you set retention time, item count, maximum item size, and total storage limits. You can also choose how to record tables or clear your history.
+- **Privacy** lets you exclude apps or formats and see where Clipmini stores your data.
+- **About** shows your version and update options. Clipmini checks GitHub for stable releases by default. You can turn off automatic checks and choose when to download and install updates.
+
+## History and privacy
+
+- **Retention.** By default, Clipmini keeps the latest 500 items from the past 7 days, with a 64 MiB limit per item and no total size limit. Before you lower the storage limit, Clipmini estimates how many items it will remove. You can undo the most recent single-item deletion within 5 seconds.
+- **Local storage.** Clipmini encrypts content, summaries, and images on your device. Metadata such as source, time, type, and size stays in plain text.
+- **Privacy controls.** Use the menu bar or system tray to pause recording, skip the next copy, or hide previews. With previews hidden, you can still search and open Quick Look manually.
+- **System clipboard.** Clearing history removes only Clipmini’s own records. When writing to the clipboard on Windows, Clipmini asks the system to exclude the content from clipboard history and cross-device sync. See [Privacy and permissions](docs/PRIVACY.md).
+
+## More
+
+- [User guide](DESIGN.md) · [Product scope](PRODUCT.md) · [Issues and feedback](https://github.com/UnsplashZ/Clipmini/issues)
+- [macOS builds and signing](packaging/README.md) · [Windows builds and installation](windows/README.md) · [Architecture](docs/ARCHITECTURE.md)
+- [Verification records](docs/DELIVERY.md) · [Development and acceptance criteria](docs/ITERATION.md) · [MIT license](LICENSE)
