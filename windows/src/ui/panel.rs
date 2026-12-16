@@ -29,6 +29,8 @@ pub enum PanelEvent {
     ClearSelection,
     CloseHover,
     RowContext(usize),
+    RowHover(usize),
+    RowLeave(usize),
     OpenActions,
     CloseDetails,
 }
@@ -84,6 +86,8 @@ pub enum PanelMessage {
     Action(String),
     CloseHover,
     RowContext(usize),
+    RowHover(usize),
+    RowLeave(usize),
     CloseDetails,
     Noop,
     Ready(u64, isize),
@@ -137,6 +141,8 @@ impl Component for Panel {
             PanelMessage::Action(key) => input.on_event.call(PanelEvent::Action(key)),
             PanelMessage::CloseHover => input.on_event.call(PanelEvent::CloseHover),
             PanelMessage::RowContext(index) => input.on_event.call(PanelEvent::RowContext(index)),
+            PanelMessage::RowHover(index) => input.on_event.call(PanelEvent::RowHover(index)),
+            PanelMessage::RowLeave(index) => input.on_event.call(PanelEvent::RowLeave(index)),
             PanelMessage::CloseDetails => input.on_event.call(PanelEvent::CloseDetails),
             PanelMessage::Paste(index, plain) => {
                 input.on_event.call(PanelEvent::Paste(index, plain))
@@ -1133,6 +1139,12 @@ fn row_view(
         .corner_radius(CornerRadius::uniform(6.0 * s))
         .background(Color::transparent())
         .content(row_grid)
+        .on_pointer_entered(
+            context.callback(move |_: PointerEventInfo| PanelMessage::RowHover(index)),
+        )
+        .on_pointer_exited(
+            context.callback(move |_: PointerEventInfo| PanelMessage::RowLeave(index)),
+        )
         .on_pointer_pressed(context.callback(move |event: PointerEventInfo| {
             if event.is_right_button_pressed {
                 PanelMessage::RowContext(index)

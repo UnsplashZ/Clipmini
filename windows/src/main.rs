@@ -512,23 +512,6 @@ impl RootApp {
         };
         if x < left || x >= right || y < top || y >= bottom {
             self.hover_moved_out();
-            return;
-        }
-        let dpi = platform::process::window_work_area(panel)
-            .map(|(_, dpi)| dpi)
-            .unwrap_or(96) as f64;
-        let s = self.settings().panel_scale as f64 / 100.0;
-        let factor = dpi / 96.0 * s;
-        let border = factor;
-        let filters = if self.filters_open { 40.0 } else { 0.0 };
-        let row_top = top as f64 + border + (crate::config::SEARCH_HEIGHT + filters) * factor;
-        let footer_top = bottom as f64 - border - crate::config::FOOTER_HEIGHT * factor;
-        let row_height = crate::config::ROW_HEIGHT * factor;
-        let index = ((y as f64 - row_top) / row_height).floor();
-        if (y as f64) < footer_top && index >= 0.0 && (index as usize) < self.rows.len() {
-            self.hover_enter(index as usize);
-        } else {
-            self.hover_moved_out();
         }
     }
 
@@ -2675,6 +2658,12 @@ impl Application for RootApp {
                     self.selected = Some(index);
                     self.close_hover();
                 }
+                PanelEvent::RowHover(index) => {
+                    if self.details.is_none() && !platform::process::menu_active() {
+                        self.hover_enter(index);
+                    }
+                }
+                PanelEvent::RowLeave(index) => self.hover_leave(index),
                 PanelEvent::CloseDetails => {
                     platform::panel_keys::set_details(false);
                     self.details = None;
