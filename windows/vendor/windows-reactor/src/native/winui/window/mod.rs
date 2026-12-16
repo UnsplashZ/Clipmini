@@ -465,6 +465,9 @@ impl NativeWindow {
     }
 
     pub fn close(&self) -> Result<(), WinUiError> {
+        // WinUI's backdrop controller crashes when it detaches targets after the
+        // window has closed. Release it while the window is still alive.
+        self.state.inactive_acrylic.replace(None);
         self.state.window.Close().map_err(Into::into)
     }
 
