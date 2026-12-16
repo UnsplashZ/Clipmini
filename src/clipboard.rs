@@ -484,6 +484,23 @@ fn wps_table_source(types: &[String]) -> Option<&'static str> {
     .then_some("com.kingsoft.wpsoffice.mac")
 }
 
+// prepareForNewContents advances changeCount before the producer publishes
+// its first item. Retry only that empty interval, on the capture worker.
+fn capture_metadata(
+    expected_count: i64,
+    mut read_current: impl FnMut() -> Option<pasteboard::BoardMeta>,
+) -> Option<pasteboard::BoardMeta> {
+    let mut meta = read_current()?;
+    for delay in [5, 10, 20, 40] {
+        if meta.item_count != 0 || meta.change_count != expected_count {
+            break;
+        }
+        thread::sleep(Duration::from_millis(delay));
+        meta = read_current()?;
+    }
+    (meta.change_count == expected_count && meta.item_count == 1).then_some(meta)
+}
+
 /// Reads one complete stage-one capture from `board` under the same policy as
 /// the automatic worker.
 ///
@@ -532,8 +549,13 @@ pub fn capture_from_board(
         }
     }
 
-    let meta = pasteboard::read_meta(board)?;
-    if !reader.still_current() || meta.change_count != job.count || meta.item_count != 1 {
+    let meta = capture_metadata(job.count, || {
+        if !reader.still_current() {
+            return None;
+        }
+        pasteboard::read_meta(board)
+    })?;
+    if !reader.still_current() {
         return None;
     }
     if skip_item(&settings, &meta.types, || {
@@ -741,6 +763,26 @@ mod tests {
     fn explicit_resume_baseline_survives_monitor_gate_reopen() {
         assert!(baseline_on_gate_transition(false));
         assert!(!baseline_on_gate_transition(true));
+    }
+
+    #[test]
+    fn empty_board_can_fill_without_advancing_the_change_count() {
+        let meta = |change_count, item_count| pasteboard::BoardMeta {
+            change_count,
+            item_count,
+            types: Vec::new(),
+        };
+        for (next, accepted) in [
+            (Some(meta(8, 1)), true),
+            (Some(meta(9, 1)), false),
+            (Some(meta(8, 2)), false),
+            (None, false),
+        ] {
+            let mut reads = [Some(meta(8, 0)), next].into_iter();
+            let result = capture_metadata(8, || reads.next().unwrap());
+            assert_eq!(result.is_some(), accepted);
+            assert_eq!(reads.len(), 0);
+        }
     }
 
     #[test]

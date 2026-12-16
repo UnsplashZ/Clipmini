@@ -1,6 +1,6 @@
 [package]
 name = "clipmini-windows"
-version = "0.5.7"
+version = "0.5.8"
 authors = ["UnsplashZ"]
 edition = "2024"
 license = "MIT"

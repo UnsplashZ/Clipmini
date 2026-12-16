@@ -352,6 +352,9 @@ impl App {
         let Some(sequence) = self.sequence.take() else {
             return;
         };
+        if !self.panel_visible() {
+            self.fixed_history.take();
+        }
         self.refresh_pause_menu();
         if sequence.sending == Some(self.runtime.paste_serial.load(Ordering::SeqCst)) {
             self.runtime.cancel_paste_tasks();

@@ -70,7 +70,7 @@ impl<'a> Menu<'a> {
     }
 
     pub(super) fn present(self, anchor: &NSView) {
-        self.app.ui.panel.close_preview();
+        self.app.panel().close_preview();
         let bounds = anchor.bounds();
         let point = NSPoint::new(
             0.,
@@ -312,7 +312,7 @@ impl App {
         }
         let strings = self.ui.strings;
         let mut menu = Menu::new(self);
-        if let Some(row) = self.ui.panel.selected().filter(|_| self.rows_current()) {
+        if let Some(row) = self.panel().selected().filter(|_| self.rows_current()) {
             self.add_row_actions(&mut menu, row);
             menu.separator();
         }
@@ -400,16 +400,19 @@ impl App {
     }
 
     pub(super) fn update_mode(&self) {
+        let Some(panel) = self.ui.panel.borrow().clone() else {
+            return;
+        };
         let count = self.commands.selection.borrow().as_ref().map(Vec::len);
-        self.ui.panel.set_mode(
+        panel.set_mode(
             !self.filters.borrow().is_empty(),
-            self.ui.panel.search.stringValue().length() > 0,
+            panel.search.stringValue().length() > 0,
             count,
         );
     }
 
     pub fn toggle_multi(&self, id: i64, extend: bool) {
-        self.ui.panel.close_preview();
+        self.panel().close_preview();
         {
             let mut selection = self.commands.selection.borrow_mut();
             let ids = selection.get_or_insert_with(Vec::new);
@@ -419,8 +422,7 @@ impl App {
                 .get()
                 .filter(|last| extend && ids.contains(last));
             let rows = if anchor.is_some() {
-                self.ui
-                    .panel
+                self.panel()
                     .rows()
                     .into_iter()
                     .map(|row| row.summary.id)
@@ -432,14 +434,14 @@ impl App {
             self.commands.anchor.set(Some(id));
         }
         self.update_mode();
-        self.ui.panel.update_rows(self.row_models());
+        self.panel().update_rows(self.row_models());
     }
 
     pub fn cancel_multi(&self) {
         self.commands.selection.take();
         self.update_mode();
-        self.ui.panel.update_rows(self.row_models());
-        self.ui.panel.focus_search();
+        self.panel().update_rows(self.row_models());
+        self.panel().focus_search();
     }
 
     pub fn merge_selected(&self) {
@@ -452,7 +454,7 @@ impl App {
         else {
             return;
         };
-        let rows = self.ui.panel.rows();
+        let rows = self.panel().rows();
         let unsupported = rows
             .iter()
             .enumerate()
@@ -595,6 +597,24 @@ impl App {
         }
     }
 
+    pub(super) fn reconcile_composition(&self) {
+        let missing = self
+            .commands
+            .composition
+            .borrow()
+            .as_ref()
+            .is_some_and(|request| {
+                let snapshot = self.snapshot.borrow();
+                request
+                    .ids
+                    .iter()
+                    .any(|id| !snapshot.iter().any(|row| row.id == *id))
+            });
+        if missing {
+            self.cancel_composition();
+        }
+    }
+
     pub(super) fn forget_ids(&self, deleted: &HashSet<i64>) {
         let disappearing = self
             .commands
@@ -653,7 +673,7 @@ impl App {
     }
 
     pub(super) fn details_ready(&self, token: u64, details: Option<String>) {
-        if token != self.commands.token.get() || !self.ui.panel.window.isVisible() {
+        if token != self.commands.token.get() || !self.panel_visible() {
             return;
         }
         self.commands.details.set(None);
@@ -674,13 +694,13 @@ impl App {
     }
 
     pub fn use_preview_text(&self, text: String, copy_only: bool) {
-        if let Some(id) = self.ui.panel.expanded_id() {
+        if let Some(id) = self.panel().expanded_id() {
             self.begin_paste_source(PasteSource::Selection(vec![id], text), true, copy_only);
         }
     }
 
     pub fn use_preview_image(&self, image: PreviewImage, ocr: bool) {
-        let Some(id) = self.ui.panel.expanded_id() else {
+        let Some(id) = self.panel().expanded_id() else {
             return;
         };
         if ocr {

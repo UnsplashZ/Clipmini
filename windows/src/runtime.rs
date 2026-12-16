@@ -78,6 +78,8 @@ pub struct Runtime {
     pub slow_reported: AtomicBool,
     pub own_pid: u32,
     pub capture_queue: Arc<CaptureQueue>,
+    pub clipboard_listener: AtomicBool,
+    monitor: OnceLock<thread::Thread>,
 }
 
 #[derive(Clone)]
@@ -170,6 +172,8 @@ impl Runtime {
             slow_reported: AtomicBool::new(false),
             own_pid: process::own_pid(),
             capture_queue: Arc::new(CaptureQueue::new()),
+            clipboard_listener: AtomicBool::new(false),
+            monitor: OnceLock::new(),
         })
     }
 
@@ -280,7 +284,7 @@ impl Runtime {
     ) -> Result<u32, PasteOutcome> {
         let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         let generation = self.begin_self_write();
-        match write() {
+        let result = match write() {
             Ok(receipt) => {
                 self.note_self_write(receipt.sequence, generation);
                 if receipt.published {
@@ -293,7 +297,11 @@ impl Runtime {
                 self.cancel_self_write();
                 Err(error)
             }
-        }
+        };
+        // An external copy can arrive between CloseClipboard and the receipt.
+        // The monitor ignores notifications while self_write_active is set.
+        self.wake_monitor();
+        result
     }
 
     fn begin_self_write(&self) -> u64 {
@@ -322,6 +330,13 @@ impl Runtime {
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.capture_queue.wake();
+        self.wake_monitor();
+    }
+
+    pub fn wake_monitor(&self) {
+        if let Some(thread) = self.monitor.get() {
+            thread.unpark();
+        }
     }
 
     pub fn start_capture(self: &Arc<Self>) {
@@ -339,8 +354,8 @@ impl Runtime {
 }
 
 fn monitor(runtime: Arc<Runtime>) {
+    let _ = runtime.monitor.set(thread::current());
     while !runtime.stopped.load(Ordering::SeqCst) {
-        thread::sleep(POLL_INTERVAL);
         if runtime.capture_busy.load(Ordering::SeqCst) {
             let started = runtime.capture_started_ms.load(Ordering::SeqCst);
             let elapsed = (now_millis().max(0) as u64).saturating_sub(started);
@@ -353,6 +368,16 @@ fn monitor(runtime: Arc<Runtime>) {
         runtime.observe_clipboard(|sequence, epoch| {
             CaptureJob::new(sequence, epoch, process::foreground_target().as_ref())
         });
+        // Keep a watchdog for missed notifications and delayed clipboard rendering.
+        // unpark also retains a notification received during observe_clipboard.
+        let timeout = if runtime.clipboard_listener.load(Ordering::Acquire)
+            && !runtime.capture_busy.load(Ordering::SeqCst)
+        {
+            SLOW_READ_THRESHOLD
+        } else {
+            POLL_INTERVAL
+        };
+        thread::park_timeout(timeout);
     }
 }
 
@@ -364,11 +389,12 @@ fn worker(runtime: Arc<Runtime>) {
         if !job.current(&runtime) {
             continue;
         }
-        runtime.capture_busy.store(true, Ordering::SeqCst);
         runtime
             .capture_started_ms
             .store(now_millis().max(0) as u64, Ordering::SeqCst);
         runtime.slow_reported.store(false, Ordering::SeqCst);
+        runtime.capture_busy.store(true, Ordering::SeqCst);
+        runtime.wake_monitor();
         let settings = runtime.settings();
         if job
             .source
@@ -418,8 +444,9 @@ fn worker(runtime: Arc<Runtime>) {
                     Ok(Some(_)) => {
                         runtime.history_version.fetch_add(1, Ordering::SeqCst);
                         let _ = runtime.ui.send(UiEvent::Captured);
+                        history.checkpoint_if_needed();
                     }
-                    Ok(None) => {}
+                    Ok(None) => history.checkpoint_if_needed(),
                     Err(_) => {
                         let _ = runtime
                             .ui
@@ -586,6 +613,34 @@ mod tests {
         let mut coord = runtime.coord.lock().unwrap();
         assert_eq!(coord.observe(52, || false), Observation::Ignore);
         assert_eq!(coord.observe(53, || false), Observation::Capture);
+    }
+
+    #[test]
+    fn copy_during_write_receipt_is_observed_after_replay() {
+        let runtime = test_runtime();
+        runtime.coord.lock().unwrap().baseline(Some(40));
+        let observer = Arc::clone(&runtime);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let monitor = thread::spawn(move || {
+            thread::park();
+            let mut coord = observer.coord.lock().unwrap();
+            tx.send(coord.observe(42, || false)).unwrap();
+        });
+        runtime.monitor.set(monitor.thread().clone()).unwrap();
+        let result = runtime.self_write(|| {
+            let mut coord = runtime.coord.lock().unwrap();
+            assert_eq!(coord.observe(42, || false), Observation::Ignore);
+            Ok(clipboard::WriteReceipt {
+                sequence: 41,
+                published: true,
+            })
+        });
+        assert_eq!(result, Ok(41));
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Ok(Observation::Capture)
+        );
+        monitor.join().unwrap();
     }
 
     #[test]

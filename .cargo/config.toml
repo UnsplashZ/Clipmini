@@ -3,6 +3,6 @@
 [profile.release.build-override]
 strip = "none"
 
-# RustCrypto 0.8 requires this flag to use runtime-detected ARM AES intrinsics.
+# Enable runtime detection for both AES and the GHASH multiplication in GCM.
 [target.aarch64-apple-darwin]
-rustflags = ["--cfg", "aes_armv8"]
+rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]

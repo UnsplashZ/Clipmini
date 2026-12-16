@@ -17,11 +17,10 @@ pub mod time;
 mod zoom;
 
 use std::cell::RefCell;
-use std::rc::Weak;
+use std::rc::Rc;
 
 use objc2::MainThreadMarker;
 
-use crate::app::App;
 use crate::ui::actions::Actions;
 use crate::ui::menu::StatusMenu;
 use crate::ui::ocr::OcrWindow;
@@ -33,7 +32,7 @@ use crate::ui::time::TimeFormatter;
 
 pub struct Ui {
     pub strings: Strings,
-    pub panel: Panel,
+    pub panel: RefCell<Option<Rc<Panel>>>,
     pub menu: StatusMenu,
     pub time: TimeFormatter,
     pub settings: RefCell<Option<SettingsWindow>>,
@@ -42,12 +41,11 @@ pub struct Ui {
 }
 
 impl Ui {
-    pub fn new(mtm: MainThreadMarker, actions: &Actions, app: Weak<App>, strings: Strings) -> Self {
-        let panel = Panel::new(mtm, actions, app, strings);
+    pub fn new(mtm: MainThreadMarker, actions: &Actions, strings: Strings) -> Self {
         let menu = StatusMenu::new(mtm, actions, strings);
         Self {
             strings,
-            panel,
+            panel: RefCell::default(),
             menu,
             time: TimeFormatter::new(),
             settings: RefCell::new(None),

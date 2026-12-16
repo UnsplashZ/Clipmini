@@ -54,6 +54,7 @@ use crate::ui::about::updates;
 use crate::ui::actions::Actions;
 use crate::ui::ocr::OcrWindow;
 use crate::ui::onboarding::OnboardingWindow;
+use crate::ui::panel::Panel;
 use crate::ui::settings::SettingsWindow;
 use crate::ui::strings::Strings;
 use crate::ui::Ui;
@@ -706,6 +707,7 @@ fn spawn_search_worker(
                     query: job.query,
                     rows,
                 });
+                on_main(&runtime, App::tick);
             }
         })
         .is_ok()
@@ -996,6 +998,7 @@ pub struct App {
     usage_token: Cell<u64>,
     open_token: Cell<u64>,
     panel_open_since: Cell<Option<Instant>>,
+    release_panel_at: Cell<Option<Instant>>,
     panel_return_window: Cell<Option<Retained<NSWindow>>>,
     system_settings_origin: Cell<Option<Retained<NSWindow>>>,
     transient: RefCell<Option<(String, Instant)>>,
@@ -1064,7 +1067,7 @@ impl App {
 
         Rc::new_cyclic(|weak| {
             let actions = Actions::new(mtm, weak.clone());
-            let ui = Ui::new(mtm, &actions, weak.clone(), strings);
+            let ui = Ui::new(mtm, &actions, strings);
             Self {
                 mtm,
                 weak: weak.clone(),
@@ -1128,6 +1131,7 @@ impl App {
                 usage_token: Cell::new(0),
                 open_token: Cell::new(0),
                 panel_open_since: Cell::new(None),
+                release_panel_at: Cell::new(None),
                 panel_return_window: Cell::new(None),
                 system_settings_origin: Cell::new(None),
                 transient: RefCell::new(None),
@@ -1157,7 +1161,6 @@ impl App {
         self.runtime.paused.store(paused, Ordering::SeqCst);
         self.pause_until.set(until);
         self.refresh_pause_menu();
-        self.ui.panel.set_scale(defaults::panel_scale());
         let runtime = Arc::downgrade(&self.runtime);
         GlobalHotKeyEvent::set_event_handler(Some(move |event| {
             if let Some(runtime) = runtime.upgrade() {
@@ -1332,7 +1335,7 @@ impl App {
         if !tracking {
             self.check_sequence();
         }
-        if self.ui.panel.window.isVisible() {
+        if self.panel_visible() {
             self.command_held
                 .set(NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Command));
         }
@@ -1359,12 +1362,12 @@ impl App {
             self.drain_hotkeys();
         }
 
-        if !tracking && !self.command_held.get() && self.ui.panel.window.isVisible() {
+        if !tracking && !self.command_held.get() && self.panel_visible() {
             self.publish_pending_search_view();
         }
 
-        if !tracking && self.ui.panel.window.isVisible() {
-            self.ui.panel.expire_hover();
+        if !tracking && self.panel_visible() {
+            self.panel().expire_hover();
             if let Some(since) = self.panel_open_since.get() {
                 if since.elapsed() > STARTUP_ACTIVATION_GRACE
                     && !NSApplication::sharedApplication(self.mtm).isActive()
@@ -1375,7 +1378,7 @@ impl App {
         }
 
         if (self.snapshot_dirty.get() || !self.snapshot_ready.get())
-            && !self.ui.panel.window.isVisible()
+            && !self.panel_visible()
             && self.summary_request.get().is_none()
             && !self.summary_failed.get()
             && self.runtime.history().is_some()
@@ -1417,7 +1420,20 @@ impl App {
             self.ui.menu.clear_feedback();
             self.feedback_until.set(None);
         }
-        let visible = self.ui.panel.window.isVisible();
+        let visible = self.panel_visible();
+        if !visible
+            && !tracking
+            && self
+                .release_panel_at
+                .get()
+                .is_some_and(|due| Instant::now() >= due)
+        {
+            self.release_panel_at.set(None);
+            if let Some(panel) = self.ui.panel.take() {
+                panel.window.close();
+            }
+            self.invalidate_thumbnails();
+        }
         if visible {
             self.refresh_status();
         }
@@ -1485,7 +1501,7 @@ impl App {
                 self.snapshot_dirty.set(true);
                 self.summary_failed.set(false);
                 self.ensure_workers();
-                self.request_summaries(self.ui.panel.window.isVisible());
+                self.request_summaries(self.panel_visible());
                 self.request_usage();
                 self.resubmit_search();
                 self.update_empty_label();
@@ -1509,8 +1525,7 @@ impl App {
                         if self.snapshot_dirty.get() && !self.summary_failed.get() {
                             // Preserve an initial visible fill when no snapshot
                             // exists; otherwise refresh only the next-open cache.
-                            let apply_on_open =
-                                self.ui.panel.window.isVisible() && !self.snapshot_ready.get();
+                            let apply_on_open = self.panel_visible() && !self.snapshot_ready.get();
                             self.request_summaries(apply_on_open);
                         }
                         return;
@@ -1528,7 +1543,7 @@ impl App {
                         self.snapshot_ready.set(true);
                         self.snapshot_dirty.set(false);
                         self.reconcile_restored_ids();
-                        if self.ui.panel.window.isVisible()
+                        if self.panel_visible()
                             && request.apply_on_open
                             && request.open_token == self.open_token.get()
                             && self.fixed_history.borrow().is_empty()
@@ -1576,8 +1591,10 @@ impl App {
                 request,
                 body,
             } => {
-                if generation == self.runtime.thumbnail_generation.load(Ordering::SeqCst) {
-                    self.ui.panel.set_preview(id, request, body);
+                if self.panel_visible()
+                    && generation == self.runtime.thumbnail_generation.load(Ordering::SeqCst)
+                {
+                    self.panel().set_preview(id, request, body);
                 }
             }
             UiEvent::ThumbnailFailed { id, generation } => {
@@ -1648,10 +1665,7 @@ impl App {
             }
             UiEvent::SystemSettingsTerminated => {
                 if let Some(origin) = self.system_settings_origin.take() {
-                    if origin.isVisible()
-                        && origin.isOnActiveSpace()
-                        && !self.ui.panel.window.isVisible()
-                    {
+                    if origin.isVisible() && origin.isOnActiveSpace() && !self.panel_visible() {
                         // Accessory apps can order a window without gaining key
                         // focus after another app quits. Ask Launch Services to
                         // activate the existing bundle in that case.
@@ -1675,11 +1689,11 @@ impl App {
                     self.cancel_composition();
                     self.stop_sequence();
                     self.cancel_ocr_window(false);
-                    if self.ui.panel.window.isVisible() {
+                    if self.panel_visible() {
                         self.hide_panel_only();
                     }
                 }
-                if self.ui.panel.window.isVisible() {
+                if self.panel_visible() {
                     self.position_panel(false);
                 }
                 if NSApplication::sharedApplication(self.mtm).isActive() {
@@ -1847,6 +1861,7 @@ impl App {
     }
 
     fn reconcile_history(&self) {
+        self.reconcile_composition();
         if self.fixed_history.borrow().is_empty() {
             return;
         }
@@ -1877,8 +1892,12 @@ impl App {
         if !self.fixed_history.borrow().iter().any(&removed) {
             return;
         }
-        let selected = self.ui.panel.selected_index();
-        let selected_id = self.ui.panel.selected().map(|row| row.summary.id);
+        let panel = self.ui.panel.borrow().clone();
+        let selected = panel.as_ref().and_then(|panel| panel.selected_index());
+        let selected_id = panel
+            .as_ref()
+            .and_then(|panel| panel.selected())
+            .map(|row| row.summary.id);
         self.fixed_history.borrow_mut().retain(|row| !removed(row));
         self.refresh_candidates_from_fixed_history();
         if let Some(results) = self.search_results.borrow_mut().as_mut() {
@@ -1886,9 +1905,10 @@ impl App {
         }
         self.invalidate_thumbnails();
         self.runtime.search_version.fetch_add(1, Ordering::SeqCst);
-        if !self.ui.panel.window.isVisible() {
-            self.ui.panel.set_rows(Vec::new());
-        } else if self.search_active.get() {
+        if !self.panel_visible() {
+            return;
+        }
+        if self.search_active.get() {
             self.resubmit_search();
         } else if self.command_held.get() {
             self.queue_search_view(PendingSearchView::History);
@@ -1899,7 +1919,7 @@ impl App {
                 .position(|row| Some(row.summary.id) == selected_id)
                 .or(selected);
             let index = next.unwrap_or(0).min(rows.len().saturating_sub(1));
-            self.ui.panel.set_rows_selecting(rows, index);
+            self.panel().set_rows_selecting(rows, index);
             self.update_empty_label();
             self.layout_panel();
         }
@@ -1914,7 +1934,9 @@ impl App {
         }
         self.thumbnail_pending.borrow_mut().clear();
         self.thumbnail_cache.borrow_mut().clear();
-        self.ui.panel.clear_row_thumbnails();
+        if let Some(panel) = self.ui.panel.borrow().clone() {
+            panel.clear_row_thumbnails();
+        }
     }
 
     fn cancel_search_requests(&self) {
@@ -1990,7 +2012,7 @@ impl App {
     }
 
     fn resubmit_search(&self) {
-        if !self.search_active.get() || !self.ui.panel.window.isVisible() {
+        if !self.search_active.get() || !self.panel_visible() {
             return;
         }
         self.cancel_search_requests();
@@ -2006,18 +2028,15 @@ impl App {
     fn clear_stale_rows(&self) {
         if !self.command_held.get()
             && !self.modal_or_menu_active.get()
-            && self.ui.panel.row_count() > 0
+            && self.panel().row_count() > 0
         {
             self.search_results.replace(Some(Vec::new()));
-            self.ui.panel.set_rows(Vec::new());
+            self.panel().set_rows(Vec::new());
         }
     }
 
     fn publish_pending_search_view(&self) {
-        if self.command_held.get()
-            || self.modal_or_menu_active.get()
-            || !self.ui.panel.window.isVisible()
-        {
+        if self.command_held.get() || self.modal_or_menu_active.get() || !self.panel_visible() {
             return;
         }
         if self.search_pending.get() || self.search_failed.get() {
@@ -2058,13 +2077,13 @@ impl App {
     }
 
     fn replace_panel_rows(&self) {
-        let selected = self.ui.panel.selected().map(|row| row.summary.id);
+        let selected = self.panel().selected().map(|row| row.summary.id);
         let models = self.row_models();
         let index = models
             .iter()
             .position(|row| Some(row.summary.id) == selected)
             .unwrap_or(0);
-        self.ui.panel.set_rows_selecting(models, index);
+        self.panel().set_rows_selecting(models, index);
         self.update_empty_label();
         self.layout_panel();
         self.refresh_status();
@@ -2076,23 +2095,23 @@ impl App {
             && !self.search_failed.get()
             && self.pending_search_view.borrow().is_none()
             && !text_input::responder_has_marked_text(
-                self.ui.panel.window.firstResponder().as_deref(),
+                self.panel().window.firstResponder().as_deref(),
             )
-            && self.ui.panel.search.stringValue().to_string() == *self.search_query.borrow()
+            && self.panel().search.stringValue().to_string() == *self.search_query.borrow()
     }
 
     pub fn search_typed(&self) {
-        if text_input::responder_has_marked_text(self.ui.panel.window.firstResponder().as_deref()) {
+        if text_input::responder_has_marked_text(self.panel().window.firstResponder().as_deref()) {
             self.cancel_search_requests();
             return;
         }
-        self.update_search(self.ui.panel.search.stringValue().to_string());
+        self.update_search(self.panel().search.stringValue().to_string());
     }
 
     fn update_search(&self, query: String) {
-        self.ui.panel.close_preview();
+        self.panel().close_preview();
         if self.commands.selection.take().is_some() {
-            self.ui.panel.update_rows(self.row_models());
+            self.panel().update_rows(self.row_models());
         }
         self.suggest_filter(&query);
         self.update_mode();
@@ -2179,10 +2198,10 @@ impl App {
             .borrow_mut()
             .insert(id, thumbnail.clone(), decoded);
         for evicted_id in evicted {
-            self.ui.panel.clear_row_thumbnail(evicted_id);
+            self.panel().clear_row_thumbnail(evicted_id);
         }
-        if self.ui.panel.window.isVisible() {
-            self.ui.panel.set_row_thumbnail(id, thumbnail);
+        if self.panel_visible() {
+            self.panel().set_row_thumbnail(id, thumbnail);
         }
     }
 
@@ -2223,7 +2242,7 @@ impl App {
                 PreviewRequest { request, kind },
             );
         } else {
-            self.ui.panel.set_preview(id, request, None);
+            self.panel().set_preview(id, request, None);
         }
     }
 
@@ -2277,8 +2296,33 @@ impl App {
 
     // --- Panel lifecycle -------------------------------------------------
 
+    fn panel_visible(&self) -> bool {
+        self.ui
+            .panel
+            .borrow()
+            .as_ref()
+            .is_some_and(|panel| panel.window.isVisible())
+    }
+
+    pub(crate) fn panel(&self) -> Rc<Panel> {
+        if let Some(panel) = self.ui.panel.borrow().as_ref() {
+            return Rc::clone(panel);
+        }
+        let panel = Rc::new(Panel::new(
+            self.mtm,
+            &self.actions,
+            self.weak.clone(),
+            self.ui.strings,
+        ));
+        panel.set_scale(defaults::panel_scale());
+        panel.set_undo_available(self.undo.get().is_some());
+        self.last_status.take();
+        self.ui.panel.replace(Some(Rc::clone(&panel)));
+        panel
+    }
+
     pub fn toggle_panel(&self) {
-        if self.ui.panel.window.isVisible() {
+        if self.panel_visible() {
             self.close_panel();
         } else {
             self.open_panel();
@@ -2290,8 +2334,8 @@ impl App {
             return;
         }
         self.cancel_composition();
-        if self.ui.panel.window.isVisible() {
-            self.ui.panel.focus_search();
+        if self.panel_visible() {
+            self.panel().focus_search();
             self.refresh_status();
             return;
         }
@@ -2317,6 +2361,7 @@ impl App {
         self.command_held
             .set(NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Command));
         self.open_token.set(self.open_token.get().saturating_add(1));
+        self.release_panel_at.set(None);
         self.panel_open_since.set(Some(Instant::now()));
         self.set_timer_interval(MODIFIER_POLL_INTERVAL);
         self.commands.selection.take();
@@ -2325,16 +2370,17 @@ impl App {
         self.freeze_open_history();
 
         let rows = self.row_models();
-        self.ui.panel.reset_search();
+        let panel = self.panel();
+        panel.reset_search();
         self.update_mode();
-        self.ui.panel.set_rows(rows);
+        panel.set_rows(rows);
         self.update_empty_label();
         self.layout_panel();
         self.refresh_status();
 
-        self.ui.panel.window.makeKeyAndOrderFront(None);
+        panel.window.makeKeyAndOrderFront(None);
         application.activate();
-        self.ui.panel.focus_search();
+        panel.focus_search();
 
         let needs_refresh = self.snapshot_dirty.get() || !self.snapshot_ready.get();
         if needs_refresh && self.runtime.history().is_some() {
@@ -2352,7 +2398,7 @@ impl App {
     }
 
     fn close_panel(&self) {
-        let target = if self.ui.panel.window.isKeyWindow() {
+        let target = if self.panel_visible() && self.panel().window.isKeyWindow() {
             self.current_target()
         } else {
             None
@@ -2385,11 +2431,27 @@ impl App {
     fn hide_panel_only(&self) {
         self.commands.selection.borrow_mut().take();
         self.filters.replace(Filters::default());
-        let was_key = self.ui.panel.window.isKeyWindow();
+        let panel = self.ui.panel.borrow().clone();
+        let was_key = panel
+            .as_ref()
+            .is_some_and(|panel| panel.window.isKeyWindow());
         let return_window = self.panel_return_window.take();
-        self.ui.panel.close_preview();
-        self.ui.panel.clear_row_thumbnails();
-        self.ui.panel.window.orderOut(None);
+        if let Some(panel) = panel {
+            panel.window.orderOut(None);
+            panel.reset_search();
+            panel.set_rows(Vec::new());
+            // Keep the native controls warm across a short series of pastes.
+            self.release_panel_at
+                .set(Some(Instant::now() + Duration::from_secs(10)));
+        }
+        self.search_candidates.take();
+        if let Some(sequence) = self.sequence.borrow().as_ref() {
+            self.fixed_history
+                .borrow_mut()
+                .retain(|row| sequence.ids.contains(&row.id));
+        } else {
+            self.fixed_history.take();
+        }
         if let Some(window) = return_window {
             if was_key
                 && window.isVisible()
@@ -2400,7 +2462,6 @@ impl App {
             }
         }
         self.clear_search_state();
-        self.ui.panel.reset_search();
         self.panel_open_since.set(None);
         self.open_token.set(self.open_token.get().saturating_add(1));
         self.runtime.cancel_paste_tasks();
@@ -2410,8 +2471,8 @@ impl App {
     }
 
     pub fn panel_selection_changed(&self) {
-        if self.ui.panel.window.isVisible() && !self.ui.panel.search_has_focus() {
-            self.ui.panel.focus_search();
+        if self.panel_visible() && !self.panel().search_has_focus() {
+            self.panel().focus_search();
         }
     }
 
@@ -2439,12 +2500,9 @@ impl App {
         if self.hide_previews.replace(hidden) == hidden {
             return;
         }
-        self.ui.panel.close_preview();
         self.invalidate_thumbnails();
-        if self.ui.panel.window.isVisible() {
+        if self.panel_visible() {
             self.replace_panel_rows();
-        } else {
-            self.ui.panel.set_rows(Vec::new());
         }
     }
 
@@ -2497,6 +2555,9 @@ impl App {
     }
 
     fn update_empty_label(&self) {
+        let Some(panel) = self.ui.panel.borrow().clone() else {
+            return;
+        };
         let text = if self.runtime.storage_failed.load(Ordering::SeqCst) {
             self.ui.strings.storage_unavailable()
         } else if !self.runtime.storage_ready.load(Ordering::SeqCst) {
@@ -2512,7 +2573,7 @@ impl App {
         } else {
             self.ui.strings.empty_history()
         };
-        self.ui.panel.set_empty_message(text);
+        panel.set_empty_message(text);
     }
 
     fn layout_panel(&self) {
@@ -2534,7 +2595,8 @@ impl App {
         let available_width = (visible.size.width - PANEL_SIDE_MARGIN * 2.0).max(240.0);
         let available_height =
             (visible.size.height - PANEL_TOP_MARGIN - PANEL_BOTTOM_MARGIN).max(120.0);
-        let preferred = self.ui.panel.preferred_size(available_height);
+        let panel = self.panel();
+        let preferred = panel.preferred_size(available_height);
         let width = preferred.width.min(available_width);
         let height = preferred.height;
         let x = visible.origin.x + (visible.size.width - width) / 2.0;
@@ -2544,12 +2606,14 @@ impl App {
             objc2_foundation::NSPoint::new(x, y),
             objc2_foundation::NSSize::new(width, height),
         );
-        let previous = self.ui.panel.window.frame();
+        let previous = panel.window.frame();
         if previous != frame {
-            self.ui.panel.window.setFrame_display(frame, true);
+            panel
+                .window
+                .setFrame_display(frame, panel.window.isVisible());
         }
         if content_changed || previous.size != frame.size {
-            self.ui.panel.layout();
+            panel.layout();
         }
     }
 
@@ -2558,7 +2622,7 @@ impl App {
             self.handle_paste_outcome(PasteOutcome::Failed);
             return;
         };
-        let target = if self.ui.panel.window.isKeyWindow() {
+        let target = if self.panel_visible() && self.panel().window.isKeyWindow() {
             self.current_target()
         } else {
             system::frontmost_app()
@@ -2584,7 +2648,7 @@ impl App {
             self.merge_selected();
             return;
         }
-        let Some(row) = self.ui.panel.selected() else {
+        let Some(row) = self.panel().selected() else {
             return;
         };
         if text_only && !row.has_text() {
@@ -2598,7 +2662,7 @@ impl App {
         if !self.rows_current() {
             return;
         }
-        let Some(row) = self.ui.panel.selected() else {
+        let Some(row) = self.panel().selected() else {
             return;
         };
         self.begin_paste_source(PasteSource::History(row.summary.id), false, true);
@@ -2706,7 +2770,7 @@ impl App {
         if !self.rows_current() {
             return;
         }
-        let Some(row) = self.ui.panel.selected() else {
+        let Some(row) = self.panel().selected() else {
             return;
         };
         if row.summary.kind != EntryKind::Image {
@@ -2898,7 +2962,9 @@ impl App {
         if self.clear_pending.get() {
             return;
         }
-        self.ui.panel.close_preview();
+        if let Some(panel) = self.ui.panel.borrow().clone() {
+            panel.close_preview();
+        }
         if !self.runtime.storage_ready.load(Ordering::SeqCst) || self.runtime.history().is_none() {
             self.show_error(Recovery::Storage, self.ui.strings.storage_unavailable());
             return;
@@ -2928,8 +2994,6 @@ impl App {
         self.restored_ids.borrow_mut().clear();
         self.filters.take();
         self.clear_search_state();
-        self.ui.panel.reset_search();
-        self.update_mode();
         self.clear_pending.set(true);
         self.runtime.cancel_paste_tasks();
         self.cancel_ocr_window(false);
@@ -2943,8 +3007,10 @@ impl App {
         self.snapshot_dirty.set(false);
         self.summary_failed.set(false);
         self.next_expiration.set(None);
-        self.ui.panel.set_rows(Vec::new());
-        if self.ui.panel.window.isVisible() {
+        if self.panel_visible() {
+            self.panel().reset_search();
+            self.update_mode();
+            self.panel().set_rows(Vec::new());
             self.update_empty_label();
             self.layout_panel();
         }
@@ -2963,7 +3029,7 @@ impl App {
                 end: i64::MAX,
             },
             None => {
-                let Some(row) = self.ui.panel.selected() else {
+                let Some(row) = self.panel().selected() else {
                     return;
                 };
                 self.discard_undo();
@@ -2973,7 +3039,7 @@ impl App {
                 }
             }
         };
-        self.ui.panel.close_preview();
+        self.panel().close_preview();
         if self.submit_history(action) {
             self.runtime.cancel_paste_tasks();
         }
@@ -3066,7 +3132,7 @@ impl App {
         let Some(window) = NSApplication::sharedApplication(self.mtm).keyWindow() else {
             return;
         };
-        let panel_window: &NSWindow = &self.ui.panel.window;
+        let panel = self.ui.panel.borrow().clone();
         let ocr_is_key = self
             .ui
             .ocr
@@ -3074,9 +3140,12 @@ impl App {
             .as_ref()
             .is_some_and(|ocr| std::ptr::eq(&*window, &***ocr.window));
         // These two panels have no standard close button.
-        if std::ptr::eq(&*window, panel_window) || self.ui.panel.owns_find_window(&window) {
-            if self.ui.panel.expanded() {
-                self.ui.panel.close_preview();
+        if panel.as_ref().is_some_and(|panel| {
+            let panel_window: &NSWindow = &panel.window;
+            std::ptr::eq(&*window, panel_window) || panel.owns_find_window(&window)
+        }) {
+            if self.panel().expanded() {
+                self.panel().close_preview();
             } else {
                 self.close_panel();
             }
@@ -3110,7 +3179,7 @@ impl App {
     // --- Settings ---------------------------------------------------------
 
     pub fn show_settings(&self) {
-        if self.ui.panel.window.isVisible() {
+        if self.panel_visible() {
             self.hide_panel_only();
         }
         if let Some(onboarding) = self.ui.onboarding.borrow().as_ref() {
@@ -3337,22 +3406,30 @@ impl App {
     }
 
     pub fn change_visible_rows(&self, rows: usize) {
-        self.ui.panel.set_visible_rows(rows);
+        if let Some(panel) = self.ui.panel.borrow().as_ref() {
+            panel.set_visible_rows(rows);
+        }
         defaults::save_visible_rows(rows);
-        if self.ui.panel.window.isVisible() {
+        if self.panel_visible() {
             self.layout_panel();
         }
     }
 
     pub fn change_panel_scale(&self, percent: isize) {
-        if !self.ui.panel.set_scale(percent) {
+        if self
+            .ui
+            .panel
+            .borrow()
+            .clone()
+            .is_some_and(|panel| !panel.set_scale(percent))
+        {
             return;
         }
         if let Some(window) = self.ui.settings.borrow().as_ref() {
             window.update_scale(percent);
         }
         defaults::save_panel_scale(percent);
-        if self.ui.panel.window.isVisible() {
+        if self.panel_visible() {
             self.layout_panel();
         }
     }
@@ -3369,8 +3446,11 @@ impl App {
         if let Some(ocr) = self.ui.ocr.borrow().as_ref() {
             ocr.refresh_fonts();
         }
-        self.ui.panel.reload_fonts();
-        if self.ui.panel.window.isVisible() {
+        let panel = self.ui.panel.borrow().clone();
+        if let Some(panel) = panel {
+            panel.reload_fonts();
+        }
+        if self.panel_visible() {
             self.layout_panel();
         }
     }
@@ -3727,7 +3807,7 @@ impl App {
         }
         if kind == FeedbackKind::Warning {
             self.show_error(Recovery::History, status);
-        } else if self.ui.panel.window.isVisible() {
+        } else if self.panel_visible() {
             self.set_transient(status);
         } else if !self
             .ui
@@ -3810,10 +3890,13 @@ impl App {
     }
 
     fn refresh_status(&self) {
+        let Some(panel) = self.ui.panel.borrow().clone() else {
+            return;
+        };
         let text = self.status_text();
         let mut last = self.last_status.borrow_mut();
         if last.as_deref() != text.as_deref() {
-            self.ui.panel.set_status(text.as_deref());
+            panel.set_status(text.as_deref());
             *last = text;
         }
     }
@@ -3874,7 +3957,7 @@ impl App {
 
     fn show_feedback(&self, kind: FeedbackKind, text: &str) {
         self.set_transient(text);
-        if !self.ui.panel.window.isVisible() {
+        if !self.panel_visible() {
             self.ui.menu.flash_feedback(text, kind);
             self.feedback_until
                 .set(Some(Instant::now() + MENU_FEEDBACK_DURATION));
@@ -3904,7 +3987,7 @@ impl App {
         {
             return;
         }
-        self.request_summaries(self.ui.panel.window.isVisible() && !self.snapshot_ready.get());
+        self.request_summaries(self.panel_visible() && !self.snapshot_ready.get());
     }
 
     fn request_summaries(&self, apply_on_open: bool) {
@@ -3932,6 +4015,7 @@ impl App {
             .map(|settings| settings.retention.max_entries.min(SNAPSHOT_LIMIT))
             .unwrap_or(SNAPSHOT_LIMIT);
         let sender = self.ui_tx.clone();
+        let runtime = Arc::clone(&self.runtime);
         let watched = self
             .ocr_source
             .get()
@@ -3943,6 +4027,7 @@ impl App {
                     .summaries(limit, 0)
                     .map_err(|error| error.to_string());
                 let _ = sender.send(UiEvent::SummariesLoaded { token, rows });
+                on_main(&runtime, App::tick);
                 if let Some((id, generation)) = watched {
                     if matches!(history.exists(id), Ok(false)) {
                         let _ = sender.send(UiEvent::OcrFinished {
@@ -4005,13 +4090,15 @@ impl App {
     fn handle_local_event(&self, event: &NSEvent) -> bool {
         let event_type = event.r#type();
         if event_type == NSEventType::LeftMouseDown {
-            let panel_window: &NSWindow = &self.ui.panel.window;
-            if self.ui.panel.expanded()
-                && event
-                    .window(self.mtm)
-                    .is_some_and(|w| std::ptr::eq(&*w, panel_window))
-            {
-                self.ui.panel.close_preview();
+            let panel = self.ui.panel.borrow().clone();
+            if panel.is_some_and(|panel| {
+                let panel_window: &NSWindow = &panel.window;
+                panel.expanded()
+                    && event
+                        .window(self.mtm)
+                        .is_some_and(|w| std::ptr::eq(&*w, panel_window))
+            }) {
+                self.panel().close_preview();
                 return true;
             }
             if let Some(action) = self.hotkey_recording.get() {
@@ -4071,7 +4158,10 @@ impl App {
                 return false;
             }
         }
-        let panel_window: &NSWindow = &self.ui.panel.window;
+        let Some(panel) = self.ui.panel.borrow().clone() else {
+            return false;
+        };
+        let panel_window: &NSWindow = &panel.window;
         if !std::ptr::eq(&*event_window, panel_window) {
             return false;
         }
@@ -4104,13 +4194,13 @@ impl App {
         }
 
         let has_marked_text =
-            text_input::responder_has_marked_text(self.ui.panel.window.firstResponder().as_deref());
+            text_input::responder_has_marked_text(self.panel().window.firstResponder().as_deref());
         let key_code = event.keyCode();
         if has_marked_text {
             return false;
         }
 
-        let panel = &self.ui.panel;
+        let panel = &self.panel();
         let expanded = panel.expanded();
         if expanded && panel.preview_key(event) {
             return true;
@@ -4178,12 +4268,12 @@ impl App {
         if command && !shift && !option && !control {
             if let Some(chars) = event.charactersIgnoringModifiers() {
                 if let Some(index) =
-                    paste_shortcut_index(&chars.to_string(), self.ui.panel.row_count())
+                    paste_shortcut_index(&chars.to_string(), self.panel().row_count())
                 {
                     if multi || !self.rows_current() {
                         return true;
                     }
-                    self.ui.panel.select_index(index);
+                    self.panel().select_index(index);
                     self.paste_selected(false);
                     return true;
                 }
@@ -4209,11 +4299,11 @@ impl App {
         if plain {
             match key_code {
                 126 => {
-                    self.ui.panel.select_relative(-1);
+                    self.panel().select_relative(-1);
                     true
                 }
                 125 => {
-                    self.ui.panel.select_relative(1);
+                    self.panel().select_relative(1);
                     true
                 }
                 53 => {
@@ -4242,31 +4332,29 @@ impl App {
 
     fn handle_context_menu(&self, event: &NSEvent) -> bool {
         let point = self
-            .ui
-            .panel
+            .panel()
             .table
             .convertPoint_fromView(event.locationInWindow(), None);
-        let row = self.ui.panel.table.rowAtPoint(point);
+        let row = self.panel().table.rowAtPoint(point);
         if row < 0 {
             return false;
         }
-        self.ui.panel.close_preview();
-        self.ui.panel.select_index(row as usize);
+        self.panel().close_preview();
+        self.panel().select_index(row as usize);
         let (has_text, is_image) = self
-            .ui
-            .panel
+            .panel()
             .row_at(row as usize)
             .map(|row| (row.has_text(), row.summary.kind == EntryKind::Image))
             .unwrap_or((false, false));
-        self.ui.panel.prepare_context_menu(has_text, is_image);
+        self.panel().prepare_context_menu(has_text, is_image);
         let _menu = self.modal_guard();
         objc2_app_kit::NSMenu::popUpContextMenu_withEvent_forView(
-            &self.ui.panel.context_menu,
+            &self.panel().context_menu,
             event,
-            &self.ui.panel.table,
+            &self.panel().table,
         );
-        if self.ui.panel.window.isVisible() {
-            self.ui.panel.focus_search();
+        if self.panel_visible() {
+            self.panel().focus_search();
         }
         true
     }
@@ -4355,7 +4443,7 @@ fn install_history(runtime: &Arc<Runtime>, history: Arc<History>) -> clipmini::R
     Ok(())
 }
 
-fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Runtime, history: &History) {
+fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Arc<Runtime>, history: &History) {
     while let Ok(message) = receiver.recv() {
         let event = match message {
             WriterMsg::Save {
@@ -4417,7 +4505,12 @@ fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Runtime, history: &Histor
                 break;
             }
         };
+        let captured = matches!(event, UiEvent::CaptureSaved(Ok(())));
         let _ = runtime.ui.send(event);
+        if captured {
+            on_main(runtime, App::tick);
+            history.checkpoint_if_needed();
+        }
     }
 }
 
@@ -4905,7 +4998,10 @@ mod settings_tests {
         );
         let (writer, requests) = mpsc::channel();
         assert!(app.runtime.writer.set(writer).is_ok());
-        let panel = &app.ui.panel;
+        app.update_mode();
+        app.refresh_status();
+        assert!(app.ui.panel.borrow().is_none());
+        let panel = app.panel();
         app.fixed_history
             .replace(vec![tests::summary(11), tests::summary(12)]);
         panel.set_rows(app.row_models());
@@ -4995,6 +5091,13 @@ mod settings_tests {
         assert_eq!(app.status_text().as_deref(), Some("download"));
         app.update_prepared();
         assert!(app.has_error(Recovery::Save));
+        app.hide_panel_only();
+        assert!(app.fixed_history.borrow().is_empty());
+        assert!(Rc::ptr_eq(&app.panel(), &panel));
+        app.release_panel_at.set(Some(Instant::now()));
+        app.tick();
+        assert!(app.ui.panel.borrow().is_none());
+        assert!(!Rc::ptr_eq(&app.panel(), &panel));
     }
 
     fn check_ocr_transfer(mtm: MainThreadMarker) {

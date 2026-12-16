@@ -4,16 +4,16 @@ Native Windows clipboard history built with Rust and WinUI 3 (Windows App SDK)
 through `windows-reactor`. Requires Windows 11 22H2 or later on x64. The
 [shared Rust core](../src/lib.rs) handles history, encryption, tables and transforms.
 
-## Download 0.5.7
+## Download 0.5.8
 
-[Per-user installer](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.7/Clipmini-0.5.7-windows-x64-setup.exe) · [Portable ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.7/Clipmini-0.5.7-windows-x64.zip) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.7/SHA256SUMS.txt) · [Release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.7)
+[Per-user installer](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.8/Clipmini-0.5.8-windows-x64-setup.exe) · [Portable ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.8/Clipmini-0.5.8-windows-x64.zip) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.8/SHA256SUMS.txt) · [Release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.8)
 
 Use a dedicated installation folder. For portable use, extract the entire ZIP
 into a new folder and run `clipmini.exe`. Windows may show an unknown publisher
 for these unsigned files. Recording starts after you enable it on first use.
 
 **Upgrading from 0.5.6** On Chinese Windows the old updater can reject the ZIP.
-Quit Clipmini and run the 0.5.7 installer manually. If the installer cannot
+Quit Clipmini and run the 0.5.8 installer manually. If the installer cannot
 verify the old folder, keep it and select an empty folder. Portable users can
 extract the new ZIP separately. Both editions reuse `%LOCALAPPDATA%\Clipmini`.
 
@@ -64,6 +64,7 @@ The script writes the unsigned installer, portable ZIP and `windows.json` under 
 - Settings → General offers an optional global **Paste plain text** shortcut.
   It reads the current clipboard, leaves it alone when no eligible text is
   available and replaces its contents with plain text on success.
+- Scrolling dismisses the hover preview. Hover over an entry to preview it at its current position.
 - Type to search. `#今天`/`#today`, `#昨天`/`#yesterday`, `#文本`/`#text`,
   `#富文本`/`#rich`, `#图片`/`#image`, `#表格`/`#table`, and `@app` filter
   history.

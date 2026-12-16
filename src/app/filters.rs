@@ -272,14 +272,14 @@ impl App {
     fn filters_changed(&self) {
         self.cancel_search_requests();
         let query = if text_input::responder_has_marked_text(
-            self.ui.panel.window.firstResponder().as_deref(),
+            self.panel().window.firstResponder().as_deref(),
         ) {
             self.search_query.borrow().clone()
         } else {
-            self.ui.panel.search.stringValue().to_string()
+            self.panel().search.stringValue().to_string()
         };
         self.update_search(query);
-        self.ui.panel.focus_search();
+        self.panel().focus_search();
     }
 
     fn shortcut_filter(&self, token: &str) -> Option<Filter> {
@@ -294,13 +294,12 @@ impl App {
         let Some(filter) = self.filters.borrow_mut().suggestion.take() else {
             return false;
         };
-        let query = self.ui.panel.search.stringValue().to_string();
+        let query = self.panel().search.stringValue().to_string();
         let keyword = query
             .trim_start()
             .split_once(char::is_whitespace)
             .map_or("", |(_, rest)| rest.trim_start());
-        self.ui
-            .panel
+        self.panel()
             .search
             .setStringValue(&NSString::from_str(keyword));
         if self.filters.borrow().contains(&filter) {

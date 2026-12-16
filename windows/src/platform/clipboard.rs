@@ -90,10 +90,16 @@ impl Formats {
     fn read_text(&self, format: u32, budget: u64) -> Result<Option<Representation>, ReadError> {
         let data = read_handle(format, budget)?;
         let text = if format == self.unicode {
-            text_from_utf16(&data)
+            text_from_utf16(data)
         } else {
             text_from_ansi(&data)
         };
+        if text
+            .as_ref()
+            .is_some_and(|bytes| bytes.len() as u64 > budget)
+        {
+            return Err(ReadError::OverBudget);
+        }
         Ok(text.map(|data| Representation {
             uti: UTI_UTF16_PLAIN_TEXT.to_string(),
             data,
@@ -163,9 +169,15 @@ fn read_handle(format: u32, limit: u64) -> Result<Vec<u8>, ReadError> {
     if size == 0 {
         return Err(ReadError::Missing);
     }
-    if size as u64 > limit {
+    // GlobalSize may include arbitrary padding. Read through at most the
+    // first code unit beyond the budget so read_text can detect overflow.
+    let size = if format == CF_UNICODETEXT.0 as u32 {
+        size.min((limit as usize & !1) + 2)
+    } else if size as u64 > limit {
         return Err(ReadError::OverBudget);
-    }
+    } else {
+        size
+    };
     let pointer = unsafe { GlobalLock(global) };
     if pointer.is_null() {
         return Err(ReadError::Missing);
@@ -242,7 +254,7 @@ fn hdrop_excluded(format: u32, settings: &Settings) -> bool {
     false
 }
 
-fn text_from_utf16(data: &[u8]) -> Option<Vec<u8>> {
+fn text_from_utf16(mut data: Vec<u8>) -> Option<Vec<u8>> {
     // CF_UNICODETEXT is NUL-terminated inside a GlobalAlloc block whose
     // GlobalSize may include uninitialized trailing padding. Stop at the
     // first UTF-16 NUL code unit rather than only trimming from the end.
@@ -255,7 +267,8 @@ fn text_from_utf16(data: &[u8]) -> Option<Vec<u8>> {
     if end == 0 {
         return None;
     }
-    Some(data[..end].to_vec())
+    data.truncate(end);
+    Some(data)
 }
 
 /// CF_TEXT is ANSI; convert the current ANSI code page to our UTF-16 storage
@@ -926,8 +939,8 @@ mod tests {
         raw.extend_from_slice(&0u16.to_le_bytes());
         // Trailing uninitialized heap bytes after the NUL terminator.
         raw.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
-        let trimmed = text_from_utf16(&raw).expect("non-empty text");
+        let trimmed = text_from_utf16(raw).expect("non-empty text");
         assert_eq!(trimmed, b"H\0i\0");
-        assert_eq!(text_from_utf16(&[0, 0, 0x41, 0x00]), None);
+        assert_eq!(text_from_utf16(vec![0, 0, 0x41, 0x00]), None);
     }
 }

@@ -713,7 +713,7 @@ define_class!(
             let app = self.ivars().app.clone();
             let show = RcBlock::new(move || {
                 let Some(app) = app.upgrade() else { return };
-                let panel = &app.ui.panel;
+                let Some(panel) = app.ui.panel.borrow().clone() else { return };
                 if !panel.window.isVisible() || panel.selected().is_none_or(|row| row.summary.id != id) {
                     return;
                 }
@@ -728,7 +728,7 @@ define_class!(
         #[unsafe(method(panelPreview:))]
         fn show_preview(&self, _sender: &NSButton) {
             if let Some(app) = self.ivars().app.upgrade() {
-                app.ui.panel.toggle_preview();
+                app.panel().toggle_preview();
             }
         }
 
@@ -1122,7 +1122,7 @@ impl ClipPanel {
                 initWithContentRect: rect,
                 styleMask: style,
                 backing: NSBackingStoreType::Buffered,
-                defer: false
+                defer: true
             ]
         };
         unsafe {

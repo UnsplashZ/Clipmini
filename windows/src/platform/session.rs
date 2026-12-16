@@ -12,6 +12,9 @@ use std::sync::atomic::Ordering;
 use std::thread;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::RegisterSuspendResumeNotification;
 use windows::Win32::System::RemoteDesktop::{
@@ -21,10 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW,
     GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PBT_APMRESUMEAUTOMATIC,
     PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RegisterClassW, SetWindowLongPtrW, TranslateMessage,
-    WINDOW_EX_STYLE, WM_NCCREATE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_POPUP,
-    WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT,
-    WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON, WTS_SESSION_TERMINATE,
-    WTS_SESSION_UNLOCK,
+    WINDOW_EX_STYLE, WM_CLIPBOARDUPDATE, WM_NCCREATE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
+    WNDCLASSW, WS_POPUP, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT,
+    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
+    WTS_SESSION_TERMINATE, WTS_SESSION_UNLOCK,
 };
 use windows::core::PCWSTR;
 
@@ -82,10 +85,19 @@ fn run(runtime: Arc<Runtime>) {
         // where a plain WM_POWERBROADCAST broadcast would not reach us.
         let _ = RegisterSuspendResumeNotification(window.into(), DEVICE_NOTIFY_WINDOW_HANDLE);
 
+        let listening = AddClipboardFormatListener(window).is_ok();
+        runtime
+            .clipboard_listener
+            .store(listening, Ordering::Release);
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+        if listening {
+            runtime.clipboard_listener.store(false, Ordering::Release);
+            let _ = RemoveClipboardFormatListener(window);
+            runtime.wake_monitor();
         }
     }
 }
@@ -104,7 +116,10 @@ unsafe extern "system" fn window_proc(
             let context = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
             if context != 0 {
                 let runtime = &*(context as *const Runtime);
-                if message == WM_WTSSESSION_CHANGE {
+                if message == WM_CLIPBOARDUPDATE {
+                    runtime.wake_monitor();
+                    return LRESULT(0);
+                } else if message == WM_WTSSESSION_CHANGE {
                     session_changed(runtime, wparam.0 as u32);
                 } else if message == WM_POWERBROADCAST {
                     match wparam.0 as u32 {

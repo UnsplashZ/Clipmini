@@ -85,6 +85,7 @@ pub struct History {
     cipher: Cipher,
     readers: Mutex<Vec<Connection>>,
     writer: Mutex<Connection>,
+    pending_checkpoint_bytes: AtomicU32,
     undo: Mutex<undo::UndoState>,
     max_age_days: AtomicU32,
 }
@@ -116,6 +117,8 @@ impl History {
         let version: i64 = writer.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version == 0 {
             ensure_empty_database(&writer)?;
+            // Fewer WAL frames per large image or table. Existing files keep their page size.
+            writer.execute_batch("PRAGMA page_size = 16384;")?;
             init_schema(&mut writer)?;
         } else if version == 1 || version == SCHEMA_VERSION {
             validate_schema(&writer, version)?;
@@ -134,6 +137,7 @@ impl History {
             cipher,
             readers: Mutex::new(Vec::new()),
             writer: Mutex::new(writer),
+            pending_checkpoint_bytes: AtomicU32::new(0),
             undo: Mutex::default(),
             max_age_days: AtomicU32::new(Retention::default().max_age_days),
         })
@@ -189,7 +193,7 @@ impl History {
             age_cutoff(now, retention.max_age_days),
             source_app.as_deref(),
             mode,
-            meta.kind,
+            &meta,
             &representations,
         )? {
             tx.execute(
@@ -203,6 +207,7 @@ impl History {
                 return Ok(None);
             }
             tx.commit()?;
+            self.account_write(0);
             self.max_age_days
                 .store(retention.max_age_days, Ordering::Relaxed);
             return Ok(None);
@@ -260,7 +265,36 @@ impl History {
         self.max_age_days
             .store(retention.max_age_days, Ordering::Relaxed);
 
+        self.account_write(meta.charged_bytes);
         Ok(if retained { Some(id) } else { None })
+    }
+
+    // Called under the writer lock. Include a minimum charge for B-tree pages
+    // so small clips and timestamp updates also checkpoint within 64 commits.
+    fn account_write(&self, bytes: u64) {
+        let charge = bytes.clamp(64 * constants::KIB, 4 * constants::MIB) as u32;
+        let pending = self.pending_checkpoint_bytes.load(Ordering::Relaxed);
+        self.pending_checkpoint_bytes
+            .store(pending.saturating_add(charge), Ordering::Relaxed);
+    }
+
+    /// Run on the capture worker after notifying the UI of the committed entry.
+    pub fn checkpoint_if_needed(&self) {
+        if self.pending_checkpoint_bytes.load(Ordering::Relaxed) < 4 * constants::MIB as u32 {
+            return;
+        }
+        let result = self.lock_writer().and_then(|writer| {
+            let complete = writer.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok(row.get::<_, i64>(0)? == 0 && row.get::<_, i64>(1)? == row.get::<_, i64>(2)?)
+            })?;
+            if complete {
+                self.pending_checkpoint_bytes.store(0, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            eprintln!("Clipmini WAL checkpoint failed: {error}");
+        }
     }
 
     fn cutoff(&self) -> i64 {
@@ -498,7 +532,7 @@ impl History {
             Some(conn) => conn,
             None => {
                 let conn = open_read_only(&self.path)?;
-                conn.execute_batch("PRAGMA query_only = ON;")?;
+                conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -512;")?;
                 conn
             }
         };
@@ -746,7 +780,14 @@ fn enable_wal(conn: &Connection) -> Result<()> {
     if !mode.eq_ignore_ascii_case("wal") {
         return Err(Error::Corrupt("could not enable WAL journal mode"));
     }
-    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;")?;
+    // Keep automatic checkpointing as a backstop for non-capture writes. A
+    // normal large capture can publish its committed WAL before copying pages.
+    let page_size: u32 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    let pages = 96 * constants::MIB / u64::from(page_size);
+    conn.execute_batch(&format!(
+        "PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON;
+         PRAGMA cache_size = -512; PRAGMA wal_autocheckpoint = {pages};"
+    ))?;
     // Attach the WAL on the writer before the first read-only connection.
     conn.query_row("PRAGMA user_version", [], |_| Ok(()))?;
     Ok(())
@@ -818,7 +859,7 @@ fn latest_duplicate(
     cutoff: i64,
     source_app: Option<&str>,
     mode: SaveMode,
-    kind: EntryKind,
+    meta: &model::CaptureMeta,
     representations: &[Representation],
 ) -> Result<Option<i64>> {
     let id = {
@@ -830,14 +871,19 @@ fn latest_duplicate(
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
-        if row.get::<_, i64>(1)? != kind.code()
+        if row.get::<_, i64>(1)? != meta.kind.code()
             || row.get::<_, i64>(3)? != mode.code()
             || row.get::<_, Option<String>>(2)?.as_deref() != source_app
         {
             return Ok(None);
         }
         let header: Vec<u8> = row.get(4)?;
-        if readable(decrypt_summary(cipher, &header, row.get(5)?))?.is_none() {
+        let Some(previous) = readable(decrypt_summary(cipher, &header, row.get(5)?))? else {
+            return Ok(None);
+        };
+        // A different prefix rules out equality before reading a large blob.
+        // Older summaries may stop at the first malformed character.
+        if !meta.summary.starts_with(&previous) {
             return Ok(None);
         }
         row.get::<_, i64>(0)?
@@ -1909,6 +1955,7 @@ mod tests {
             cipher: Cipher::new(&[0x5A; 32]),
             readers: Mutex::new(Vec::new()),
             writer: Mutex::new(legacy),
+            pending_checkpoint_bytes: AtomicU32::new(0),
             undo: Mutex::default(),
             max_age_days: AtomicU32::new(policy.max_age_days),
         };
@@ -2151,6 +2198,50 @@ mod tests {
         assert_eq!(results[0].summary.id, id);
         history.delete(id).unwrap();
         assert!(!history.exists(id).unwrap());
+    }
+
+    #[test]
+    fn uncheckpointed_copies_with_identical_summaries_survive_reopen() {
+        let db = TempDb::new();
+        let history = db.open();
+        let prefix = "x".repeat(constants::SUMMARY_MAX_CHARS);
+        let first = format!("{prefix}a");
+        let second = format!("{prefix}b");
+        let first_id = save_search_text(&history, None, &first);
+        let second_id = save_search_text(&history, None, &second);
+
+        // Preserve the on-disk state before SQLite checkpoints on last close.
+        let copy = TempDb::new();
+        fs::copy(&db.path, &copy.path).unwrap();
+        fs::copy(
+            db.dir.join("history.db-wal"),
+            copy.dir.join("history.db-wal"),
+        )
+        .unwrap();
+        let recovered = copy.open();
+        for (id, text) in [(first_id, first), (second_id, second)] {
+            let entry = recovered.load(id).unwrap().unwrap();
+            assert_eq!(entry.representations[0].data, text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn checkpoint_retries_after_a_reader_releases_its_snapshot() {
+        let db = TempDb::new();
+        let history = db.open();
+        let first = save_search_text(&history, None, "first");
+        let mut reader = history.reader().unwrap();
+        let tx = reader.transaction().unwrap();
+        assert!(entry_exists(&tx, first).unwrap());
+        for n in 1..64 {
+            save_search_text(&history, None, &n.to_string());
+        }
+        history.checkpoint_if_needed();
+        assert_ne!(history.pending_checkpoint_bytes.load(Ordering::Relaxed), 0);
+        tx.commit().unwrap();
+        history.checkpoint_if_needed();
+        assert_eq!(history.pending_checkpoint_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(history.usage().unwrap().0, 64);
     }
 
     #[test]

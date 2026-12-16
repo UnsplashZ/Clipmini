@@ -19,7 +19,9 @@ impl App {
     pub(super) fn set_undo(&self, entry: Option<(i64, u64)>) {
         if self.undo.replace(entry) != entry {
             self.ui.menu.set_undo_available(entry.is_some());
-            self.ui.panel.set_undo_available(entry.is_some());
+            if let Some(panel) = self.ui.panel.borrow().clone() {
+                panel.set_undo_available(entry.is_some());
+            }
         }
     }
 
@@ -76,7 +78,7 @@ impl App {
         match result {
             Ok(true) => {
                 self.resolve_error(Recovery::Undo);
-                if self.ui.panel.window.isVisible() && !self.clear_pending.get() {
+                if self.panel_visible() && !self.clear_pending.get() {
                     self.restored_ids.borrow_mut().insert(id);
                 }
                 self.refresh_history();
@@ -106,7 +108,7 @@ impl App {
     // open must not shift the numbered shortcuts until the next open.
     pub(super) fn reconcile_restored_ids(&self) {
         let ids = self.restored_ids.take();
-        if ids.is_empty() || !self.ui.panel.window.isVisible() {
+        if ids.is_empty() || !self.panel_visible() {
             return;
         }
         let mut fixed = self.fixed_history.borrow_mut();
@@ -171,7 +173,7 @@ pub(super) mod tests {
         app.snapshot_ready.set(true);
         app.snapshot_dirty.set(false);
         app.freeze_open_history();
-        let panel = &app.ui.panel;
+        let panel = app.panel();
         panel.set_rows(app.row_models());
         panel.window.orderFront(None);
         let wait_for = |done: &dyn Fn() -> bool| {

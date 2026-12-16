@@ -31,7 +31,7 @@ pub mod constants {
     pub const DEFAULT_MAX_ENTRIES: usize = 500;
     pub const DEFAULT_MAX_AGE_DAYS: u32 = 7;
 
-    pub const CLIPBOARD_POLL_INTERVAL_MS: u64 = 250;
+    pub const CLIPBOARD_POLL_INTERVAL_MS: u64 = 50;
     pub const SLOW_READ_THRESHOLD_MS: u64 = 2_000;
     pub const MODIFIER_RELEASE_TIMEOUT_MS: u64 = 1_000;
 

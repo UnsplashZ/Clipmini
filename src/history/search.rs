@@ -306,8 +306,69 @@ impl SearchMatcher {
                 is_current,
             )
         } else {
+            let body = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+            if body.len() >= SEARCH_CANCEL_CHECK_CHARS {
+                for chunk in body.chunks(256 * 1024) {
+                    if !is_current() {
+                        return None;
+                    }
+                    if !chunk.is_ascii() {
+                        return self.find(model::utf8_chars(data, false), false, is_current);
+                    }
+                }
+                return self.find_ascii(body, is_current);
+            }
             self.find(model::utf8_chars(data, false), false, is_current)
         }
+    }
+
+    // In ASCII the folded offsets are the original byte offsets. Copy context
+    // only when we have a match, even for very long lines without delimiters.
+    fn find_ascii(
+        &self,
+        body: &[u8],
+        is_current: &mut impl FnMut() -> bool,
+    ) -> Option<Option<SearchHit>> {
+        let first = self.needle[0];
+        if !first.is_ascii() {
+            return Some(None);
+        }
+        let mut matched = 0;
+        for (block, bytes) in body.chunks(SEARCH_CANCEL_CHECK_CHARS).enumerate() {
+            if !is_current() {
+                return None;
+            }
+            if matched == 0
+                && !bytes.contains(&(first as u8))
+                && !bytes.contains(&(first.to_ascii_uppercase() as u8))
+            {
+                continue;
+            }
+            for (index, byte) in bytes.iter().enumerate() {
+                if self.advance(&mut matched, byte.to_ascii_lowercase() as char) {
+                    let end = block * SEARCH_CANCEL_CHECK_CHARS + index + 1;
+                    let start = end - self.needle.len();
+                    let left = start.saturating_sub(SNIPPET_CONTEXT_CHARS);
+                    let right = body.len().min(end + SNIPPET_CONTEXT_CHARS);
+                    return Some(Some(SearchHit {
+                        snippet: String::from_utf8(body[left..right].to_vec()).expect("ASCII"),
+                        range: start - left..end - left,
+                        source: false,
+                    }));
+                }
+            }
+        }
+        Some(None)
+    }
+
+    fn advance(&self, matched: &mut usize, lowercase: char) -> bool {
+        while *matched > 0 && self.needle[*matched] != lowercase {
+            *matched = self.failure[*matched - 1];
+        }
+        if self.needle[*matched] == lowercase {
+            *matched += 1;
+        }
+        *matched == self.needle.len()
     }
 
     fn find(
@@ -326,14 +387,14 @@ impl SearchMatcher {
                 self.recent.pop_front();
             }
             self.recent.push_back(original);
+            if original.is_ascii() {
+                if self.advance(&mut matched, original.to_ascii_lowercase()) {
+                    return Some(Some(self.snippet(1, chars, source)));
+                }
+                continue;
+            }
             for (index, lowercase) in original.to_lowercase().enumerate() {
-                while matched > 0 && self.needle[matched] != lowercase {
-                    matched = self.failure[matched - 1];
-                }
-                if self.needle[matched] == lowercase {
-                    matched += 1;
-                }
-                if matched == self.needle.len() {
+                if self.advance(&mut matched, lowercase) {
                     return Some(Some(self.snippet(index + 1, chars, source)));
                 }
             }
@@ -403,5 +464,29 @@ mod tests {
             );
             assert!(!format!("{hit:?}").contains(&text));
         }
+    }
+
+    #[test]
+    fn ascii_search_preserves_context_and_case_across_blocks() {
+        let text = format!(
+            "{}aAaAb{}",
+            "x".repeat(SEARCH_CANCEL_CHECK_CHARS - 2),
+            "y".repeat(50)
+        );
+        let mut matcher = SearchMatcher::new("AAAb");
+        let expected = matcher.find(text.chars(), false, &mut || true);
+        let bytes = [b"\xef\xbb\xbf".as_slice(), text.as_bytes()].concat();
+        assert_eq!(
+            matcher.find_in_representation(&bytes, UTI_UTF8_PLAIN_TEXT, &mut || true),
+            expected
+        );
+        let mut checks = 0;
+        assert_eq!(
+            matcher.find_in_representation(&bytes, UTI_UTF8_PLAIN_TEXT, &mut || {
+                checks += 1;
+                checks < 3
+            }),
+            None
+        );
     }
 }

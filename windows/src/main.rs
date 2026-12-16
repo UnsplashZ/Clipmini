@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use clipmini::constants::SUMMARY_MAX_CHARS;
@@ -137,6 +137,42 @@ struct HoverState {
     row_top: f64,
 }
 
+type SearchTask = Box<dyn FnOnce() + Send>;
+
+struct SearchWorker {
+    pending: Arc<Mutex<Option<SearchTask>>>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl SearchWorker {
+    fn start() -> Option<Self> {
+        let (wake, rx) = mpsc::sync_channel(1);
+        let pending = Arc::new(Mutex::new(None::<SearchTask>));
+        let slot = Arc::clone(&pending);
+        std::thread::Builder::new()
+            .name("clipmini-search".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    let task = slot.lock().unwrap_or_else(|err| err.into_inner()).take();
+                    if let Some(task) = task {
+                        task();
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { pending, wake })
+    }
+
+    fn submit(&self, task: SearchTask) -> bool {
+        // Replace obsolete input even when the worker is decrypting a large clip.
+        *self.pending.lock().unwrap_or_else(|err| err.into_inner()) = Some(task);
+        !matches!(
+            self.wake.try_send(()),
+            Err(mpsc::TrySendError::Disconnected(()))
+        )
+    }
+}
+
 struct RootApp {
     runtime: Arc<Runtime>,
     tx: UiSender,
@@ -161,7 +197,7 @@ struct RootApp {
     hover_token: Arc<AtomicU64>,
     ocr_hwnd: Rc<Cell<isize>>,
     ocr_target: Option<config::TargetSnapshot>,
-    rows: Vec<RowModel>,
+    rows: Rc<Vec<RowModel>>,
     // Captures must not move shortcuts while the panel is open.
     panel_max_id: i64,
     numbered_ids: Vec<i64>,
@@ -183,6 +219,7 @@ struct RootApp {
     quicklook: Option<QuickLookState>,
     compose_task: Option<u64>,
     search_token: Arc<AtomicU64>,
+    searches: Option<SearchWorker>,
     searching: bool,
     update_status: String,
     update_release: Option<platform::update::ReleaseInfo>,
@@ -241,61 +278,66 @@ impl RootApp {
         let text = text.trim().to_string();
         let now = now_millis();
         self.searching = true;
+        self.rows = Rc::default();
         self.request_thumbnails();
-        self.rows.clear();
         self.selected = None;
         let tx = self.tx.clone();
         let tokens = Arc::clone(&self.search_token);
         let version = self.runtime.history_version.load(Ordering::SeqCst);
-        let spawned = std::thread::Builder::new()
-            .name("clipmini-search".into())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(120));
-                if tokens.load(Ordering::SeqCst) != token {
-                    return;
+        let task: SearchTask = Box::new(move || {
+            if tokens.load(Ordering::SeqCst) != token {
+                return;
+            }
+            let is_current = || tokens.load(Ordering::SeqCst) == token;
+            let outcome = if text.is_empty() {
+                history.search_hits(
+                    "",
+                    SNAPSHOT_LIMIT,
+                    |summary| summary.id <= max_id && filters.matches(summary, now),
+                    is_current,
+                )
+            } else {
+                history.search_hits_matching(
+                    &text,
+                    SNAPSHOT_LIMIT,
+                    |summary| summary.id <= max_id && filters.matches(summary, now),
+                    Some(&mut |source: &str| {
+                        Some(
+                            platform::process::app_name(std::path::Path::new(source))
+                                .unwrap_or_else(|| source.to_string()),
+                        )
+                    }),
+                    is_current,
+                )
+            };
+            match outcome {
+                Ok(Some(rows)) => {
+                    let _ = tx.send(UiEvent::SearchReady {
+                        token,
+                        version,
+                        query,
+                        rows,
+                    });
                 }
-                let is_current = || tokens.load(Ordering::SeqCst) == token;
-                let outcome = if text.is_empty() {
-                    history.search_hits(
-                        "",
-                        SNAPSHOT_LIMIT,
-                        |summary| summary.id <= max_id && filters.matches(summary, now),
-                        is_current,
-                    )
-                } else {
-                    history.search_hits_matching(
-                        &text,
-                        SNAPSHOT_LIMIT,
-                        |summary| summary.id <= max_id && filters.matches(summary, now),
-                        Some(&mut |source: &str| {
-                            Some(
-                                platform::process::app_name(std::path::Path::new(source))
-                                    .unwrap_or_else(|| source.to_string()),
-                            )
-                        }),
-                        is_current,
-                    )
-                };
-                match outcome {
-                    Ok(Some(rows)) => {
-                        let _ = tx.send(UiEvent::SearchReady {
-                            token,
-                            version,
-                            query,
-                            rows,
-                        });
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        let _ = tx.send(UiEvent::SearchFailed {
-                            token,
-                            version,
-                            query,
-                        });
-                    }
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = tx.send(UiEvent::SearchFailed {
+                        token,
+                        version,
+                        query,
+                    });
                 }
-            });
-        if spawned.is_err() {
+            }
+        });
+        if self.searches.is_none() {
+            self.searches = SearchWorker::start();
+        }
+        if self
+            .searches
+            .as_ref()
+            .is_none_or(|worker| !worker.submit(task))
+        {
+            self.searches = None;
             self.searching = false;
             self.action_error = Some(self.strings.history_error().to_owned());
         }
@@ -319,7 +361,7 @@ impl RootApp {
     // the user is selecting a result in the open panel.
     fn reconcile_history(&mut self) {
         if !self.panel_open && !self.ocr_open && !self.compose_open && self.sequence.is_none() {
-            self.rows.clear();
+            self.rows = Rc::default();
             return;
         }
         let Some(history) = self.runtime.history() else {
@@ -344,7 +386,7 @@ impl RootApp {
                 .selected
                 .and_then(|index| self.rows.get(index))
                 .map(|row| row.summary.id);
-            self.rows.retain(|r| current.contains(&r.summary.id));
+            Rc::make_mut(&mut self.rows).retain(|r| current.contains(&r.summary.id));
             self.selected =
                 selected_id.and_then(|id| self.rows.iter().position(|row| row.summary.id == id));
             self.close_hover();
@@ -371,7 +413,7 @@ impl RootApp {
         };
         let Ok(summaries) = history.summaries(SNAPSHOT_LIMIT, 0) else {
             self.action_error = Some(self.strings.history_error().to_owned());
-            self.rows.clear();
+            self.rows = Rc::default();
             self.selected = None;
             return;
         };
@@ -393,7 +435,8 @@ impl RootApp {
                 hit: None,
                 summary,
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         if self.rows.is_empty() {
             self.selected = None;
         } else {
@@ -425,13 +468,13 @@ impl RootApp {
         let settings = self.settings();
         if !self.panel_open || settings.hide_previews || self.searching {
             queue.clear();
-            for row in &mut self.rows {
+            for row in Rc::make_mut(&mut self.rows) {
                 row.thumbnail = None;
             }
             return;
         }
         queue.request(
-            &mut self.rows,
+            Rc::make_mut(&mut self.rows).as_mut_slice(),
             self.thumbnail_anchor,
             settings.visible_rows,
             token,
@@ -509,6 +552,10 @@ impl RootApp {
         self.numbered_ids.clear();
         self.search_token.fetch_add(1, Ordering::SeqCst);
         self.searching = false;
+        // Sequential paste still needs the selected summaries for its menu.
+        if self.sequence.is_none() {
+            self.rows = Rc::default();
+        }
         self.request_thumbnails();
         self.close_quicklook();
         self.close_hover();
@@ -2246,7 +2293,7 @@ impl RootApp {
             self.search_token.fetch_add(1, Ordering::SeqCst);
             self.refresh_usage();
             self.searching = false;
-            self.rows.clear();
+            self.rows = Rc::default();
             self.checked.clear();
             self.selected = None;
             self.set_transient_status(self.strings.history_cleared());
@@ -2489,7 +2536,8 @@ impl RootApp {
                         row.thumbnail = thumbnails.get(&id).cloned();
                         row
                     })
-                    .collect();
+                    .collect::<Vec<_>>()
+                    .into();
                 self.selected = (!self.rows.is_empty()).then_some(0);
                 self.checked.clear();
                 if self.status_until.is_none() {
@@ -2510,7 +2558,7 @@ impl RootApp {
                     return;
                 }
                 self.searching = false;
-                self.rows.clear();
+                self.rows = Rc::default();
                 self.selected = None;
                 self.action_error = Some(self.strings.history_error().to_owned());
             }
@@ -2616,7 +2664,9 @@ impl RootApp {
             UiEvent::ThumbnailReady { id, image, token } => {
                 if self.panel_open
                     && token == self.thumbnail_token.load(Ordering::SeqCst)
-                    && let Some(row) = self.rows.iter_mut().find(|row| row.summary.id == id)
+                    && let Some(row) = Rc::make_mut(&mut self.rows)
+                        .iter_mut()
+                        .find(|row| row.summary.id == id)
                 {
                     row.thumbnail = image.map(Rc::new);
                 }
@@ -2707,11 +2757,12 @@ impl RootApp {
     }
 
     fn panel_input(&self, context: &ApplicationViewContext<Self>) -> PanelInput {
-        let rows = self.rows.clone();
+        let rows = Rc::clone(&self.rows);
         let strings = self.strings;
         let target = self.panel_target.clone();
         let (target_work, target_dpi) = platform::process::work_area(target.as_ref());
-        let scale = self.settings().panel_scale as f64 / 100.0;
+        let settings = self.settings();
+        let scale = settings.panel_scale as f64 / 100.0;
         let width = PANEL_WIDTH;
         let filter_height = if self.filters_open { 40.0 } else { 0.0 };
         let height = if rows.is_empty() {
@@ -2719,11 +2770,11 @@ impl RootApp {
         } else {
             let visible = rows
                 .len()
-                .min(self.settings().visible_rows)
+                .min(settings.visible_rows)
                 .min(*config::VISIBLE_ROWS.end());
             SEARCH_HEIGHT + filter_height + visible as f64 * ROW_HEIGHT + FOOTER_HEIGHT
         } + 2.0; // Outer 1 px stroke on both sides.
-        let saved = self.settings().panel_position;
+        let saved = settings.panel_position;
         let (work, dpi) = saved
             .and_then(|position| {
                 // Probe the monitor with the approximate size at the target
@@ -2755,9 +2806,9 @@ impl RootApp {
             }
         };
         PanelInput {
-            rows: Rc::new(rows),
+            rows,
             numbered_ids: self.numbered_ids.clone(),
-            hide_previews: self.settings().hide_previews,
+            hide_previews: settings.hide_previews,
             can_undo: self.can_undo(),
             shortcuts: self.hotkeys.bindings(),
             checked: Rc::new(self.checked.iter().copied().collect()),
@@ -2771,11 +2822,11 @@ impl RootApp {
                 Some(error)
             } else if self.status.is_some() {
                 self.status.clone()
-            } else if self.settings().paused {
+            } else if settings.paused {
                 Some(self.strings.paused().to_string())
             } else if self.skip_armed() {
                 Some(self.strings.skip_armed().to_string())
-            } else if !self.settings().capture_enabled {
+            } else if !settings.capture_enabled {
                 Some(
                     self.strings
                         .t("已关闭记录", "Recording disabled")
@@ -2862,7 +2913,7 @@ impl Application for RootApp {
             hover_token: Arc::new(AtomicU64::new(0)),
             ocr_hwnd: Rc::new(Cell::new(0)),
             ocr_target: None,
-            rows: Vec::new(),
+            rows: Rc::default(),
             panel_max_id: i64::MAX,
             numbered_ids: Vec::new(),
             checked: Vec::new(),
@@ -2883,6 +2934,7 @@ impl Application for RootApp {
             quicklook: None,
             compose_task: None,
             search_token: Arc::new(AtomicU64::new(0)),
+            searches: None,
             searching: false,
             update_status: String::new(),
             update_release: None,
@@ -3330,6 +3382,9 @@ impl Application for RootApp {
                 self.save_settings(settings);
             }
         }
+        if !self.panel_open && self.sequence.is_none() && !self.rows.is_empty() {
+            self.rows = Rc::default();
+        }
         let interval = if self.panel_open || self.sequence.is_some() {
             UI_TICK_INTERVAL
         } else {
@@ -3364,7 +3419,8 @@ impl Application for RootApp {
     fn view(&self, _input: &(), context: &ApplicationViewContext<Self>) -> ApplicationView {
         let icon = icon_path();
         let strings = self.strings;
-        let paused = self.settings().paused;
+        let settings = self.settings();
+        let paused = settings.paused;
         let pause_label = if paused {
             strings.resume()
         } else {
@@ -3381,7 +3437,7 @@ impl Application for RootApp {
             MenuItem::item("open", strings.open_history()),
             MenuItem::item(
                 "previews",
-                if self.settings().hide_previews {
+                if settings.hide_previews {
                     strings.t("显示预览", "Show Previews")
                 } else {
                     strings.t("隐藏预览", "Hide Previews")
@@ -3452,7 +3508,7 @@ impl Application for RootApp {
                     retryable: self.settings_unsaved || self.cleanup_failed,
                     on_retry: context.callback(|_| RootMsg::RetrySettings),
                     on_recover: context.callback(|_| RootMsg::SaveRecoveredSettings),
-                    settings: self.settings(),
+                    settings,
                     strings,
                     on_event: context.callback(RootMsg::SettingsChanged),
                     on_close: context.callback(|_| RootMsg::CloseSettings),
@@ -3891,6 +3947,28 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn search_worker_keeps_only_the_latest_pending_query() {
+        use std::sync::mpsc;
+        let worker = super::SearchWorker::start().unwrap();
+        let (results, received) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let started = results.clone();
+        assert!(worker.submit(Box::new(move || {
+            started.send(1).unwrap();
+            wait.recv().unwrap();
+        })));
+        assert_eq!(received.recv().unwrap(), 1);
+        for query in 2..=8 {
+            let result = results.clone();
+            assert!(worker.submit(Box::new(move || result.send(query).unwrap())));
+        }
+        release.send(()).unwrap();
+        drop(worker);
+        drop(results);
+        assert_eq!(received.into_iter().collect::<Vec<_>>(), [8]);
+    }
+
     #[test]
     fn fitting_panel_preserves_complete_rows_at_high_dpi() {
         for dpi in [120, 144, 192] {
