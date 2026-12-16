@@ -4,18 +4,18 @@ Native Windows clipboard history built with Rust and WinUI 3 (Windows App SDK)
 through `windows-reactor`. Requires Windows 11 22H2 or later on x64. The
 [shared Rust core](../src/lib.rs) handles history, encryption, tables and transforms.
 
-## Download 0.5.8
+## Download 0.5.9
 
-[Per-user installer](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.8/Clipmini-0.5.8-windows-x64-setup.exe) · [Portable ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.8/Clipmini-0.5.8-windows-x64.zip) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.8/SHA256SUMS.txt) · [Release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.8)
+[Per-user installer](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/Clipmini-0.5.9-windows-x64-setup.exe) · [Portable ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/Clipmini-0.5.9-windows-x64.zip) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/SHA256SUMS.txt) · [Release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.9)
 
 Use a dedicated installation folder. For portable use, extract the entire ZIP
 into a new folder and run `clipmini.exe`. Windows may show an unknown publisher
 for these unsigned files. Recording starts after you enable it on first use.
 
-**Upgrading from 0.5.6** On Chinese Windows the old updater can reject the ZIP.
-Quit Clipmini and run the 0.5.8 installer manually. If the installer cannot
-verify the old folder, keep it and select an empty folder. Portable users can
-extract the new ZIP separately. Both editions reuse `%LOCALAPPDATA%\Clipmini`.
+**Upgrading from 0.5.8** Quit Clipmini and run the 0.5.9 installer manually to
+fix the hover preview crash when scrolling. If the installer cannot verify the
+old folder, keep it and select an empty folder. Portable users can extract the
+new ZIP separately. Both editions reuse `%LOCALAPPDATA%\Clipmini`.
 
 ## Build
 

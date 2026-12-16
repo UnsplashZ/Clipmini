@@ -2,15 +2,15 @@
 
 Windows 11 22H2+ x64 客户端使用 Rust、WinUI 3 和自包含 Windows App Runtime。共享数据层见[架构](ARCHITECTURE.md)，构建与安装见 [Windows README](../windows/README.md)。
 
-## 下载 0.5.8
+## 下载 0.5.9
 
-[安装程序](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.8/Clipmini-0.5.8-windows-x64-setup.exe) · [便携 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.8/Clipmini-0.5.8-windows-x64.zip) · [SHA-256 校验清单](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.8/SHA256SUMS.txt) · [发行说明](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.8)
+[安装程序](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/Clipmini-0.5.9-windows-x64-setup.exe) · [便携 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/Clipmini-0.5.9-windows-x64.zip) · [SHA-256 校验清单](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/SHA256SUMS.txt) · [发行说明](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.9)
 
 **旧版 `v0.5.6`（`8095f3f`）升级提示**　 该版默认开启记录，引导期间也可能保存新复制的内容。回写内容可能进入 Windows 剪贴板历史或参与跨设备同步。安装程序使用 `.clipmini-install-v1`，可能把安装目录已有文件计入清单，请使用独立目录。中文 Windows 上，旧更新器可能因解析 `tar.exe` 的本地化输出而拒绝合法 ZIP。
 
 ## 运行方式
 
-0.5.8 改用系统剪贴板通知，并取消搜索前固定的 120 ms 等待。滚动列表会关闭旧预览，重新悬停时按当前行在窗口中的位置显示预览。
+0.5.9 修复滚动列表关闭悬停预览时可能闪退的问题，改为在关闭窗口前释放非激活 Acrylic 控制器。0.5.8 改用系统剪贴板通知，并取消搜索前固定的 120 ms 等待。滚动列表会关闭旧预览，重新悬停时按当前行在窗口中的位置显示预览。
 
 | 模块 | 实现 |
 | --- | --- |
@@ -27,7 +27,7 @@ Windows 11 22H2+ x64 客户端使用 Rust、WinUI 3 和自包含 Windows App Run
 
 [打包脚本](../windows/build-installer.ps1) 从同一份暂存文件生成用户级安装程序和便携 ZIP。发行模式要求干净的源码修订并重新构建。包内 `Clipmini-build.json` 记录版本、修订和文件清单，`windows.json` 记录两份制品的名称、大小和 SHA-256，供[双端汇总](../packaging/artifacts.py)核对。
 
-从 0.5.6 迁移时，先退出 Clipmini。安装版手动运行 0.5.8 安装程序。新版依据打包清单和安装程序生成的文件建立 `.clipmini-install-v2`。旧目录通过文件归属和摘要检查后才能迁移。无法核对时保留原目录，另选空目录。便携版完整解压到新目录，继续使用原用户数据目录。
+从 0.5.6 迁移时，先退出 Clipmini。安装版手动运行 0.5.9 安装程序。新版依据打包清单和安装程序生成的文件建立 `.clipmini-install-v2`。旧目录通过文件归属和摘要检查后才能迁移。无法核对时保留原目录，另选空目录。便携版完整解压到新目录，继续使用原用户数据目录。
 
 开启自动检查后，程序按上次检查时间每 24 小时查询 GitHub 正式版，也可在「设置 → 关于」手动检查并启动下载。[更新器](../windows/src/platform/update.rs) 要求默认安装目录 `%LOCALAPPDATA%\Programs\Clipmini` 和匹配的 v2 清单。它核对版本、下载来源和 `SHA256SUMS.txt` 中唯一的同名摘要，读取 ZIP 结构并核对包内文件。便携版、自定义安装目录和直接运行的 Cargo 构建需手动更新。
 

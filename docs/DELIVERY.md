@@ -1,5 +1,9 @@
 # 验收方法与记录
 
+## 2026-12-17 版本 0.5.9 Windows 修复
+
+修复 0.5.8 滚动历史列表关闭悬停预览时的原生崩溃。崩溃转储中 `InactiveAcrylic::drop` 在 `Window.Close()` 之后调用 `RemoveAllSystemBackdropTargets`，在 `Microsoft.ui.xaml.dll` 内触发 `0xC0000005`。改为在 `NativeWindow::close()` 关闭窗口前释放非激活 Acrylic 控制器。最小 WinUI 复现程序修复前以 `0xC0000005` 退出，修复后正常退出；`cargo test --locked --bin clipmini` 102 项通过，1 项发行 ZIP 专测忽略。macOS 0.5.9 尚未重新打包，macOS 下载仍为 0.5.8。
+
 ## 2026-12-16 版本 0.5.8 性能测试
 
 基线为 `dfb7044`。0.5.7 日常进程在 60 秒内的单核平均 CPU 占用为 macOS 0.117%、Windows 0.026%。macOS 有 399 条历史，物理内存占用为 83.9 MiB。Windows 有 110 条历史，私有驻留为 74.0 MiB，总工作集为 260.4 MiB。以下候选数据来自临时库和合成数据，测试进程与日常进程的运行条件有差异。

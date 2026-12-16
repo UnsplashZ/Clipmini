@@ -54,7 +54,7 @@ packaging/build-app.sh --output-dir "$clipmini_out"
 
 ### 版本与构建身份
 
-当前默认值为 **0.5.8（构建 16）**。应用版本和默认构建号来自 `packaging/Info.plist`。
+当前默认值为 **0.5.9（构建 17）**。应用版本和默认构建号来自 `packaging/Info.plist`。
 脚本要求 `CFBundleShortVersionString` 与 `Cargo.toml` 中的版本一致。
 `CLIPMINI_BUILD_NUMBER` 可为当次包覆盖 `CFBundleVersion`。源码修订取本地 Git 提交的
 12 位短哈希，工作区有改动时追加 `-dirty`。无法读取提交时省略修订显示。
@@ -94,7 +94,7 @@ Apple Development 签名包用于本机开发，不作为面向普通用户的�
 
 ## 未公证下载包
 
-0.5.8 的 macOS 下载包使用 ad hoc 签名，未经 Apple 公证。设置中的关于页显示“开发构建”。
+macOS 下载包使用 ad hoc 签名，未经 Apple 公证。设置中的关于页显示“开发构建”。
 
 发布时在下载页注明签名和公证状态，并提供 ZIP 的 SHA-256 校验文件。用户解压后将应用移入“应用程序”。
 如被系统拦截，确认下载来源和校验值后，到“系统设置 → 隐私与安全性”点击“仍要打开”。
