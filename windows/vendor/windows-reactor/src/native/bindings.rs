@@ -1,6 +1,7 @@
 windows_core::link!("api-ms-win-appmodel-runtime-l1-1-5.dll" "system" fn AddPackageDependency(packagedependencyid : windows_core::PCWSTR, rank : INT32, options : AddPackageDependencyOptions, packagedependencycontext : *mut PACKAGEDEPENDENCY_CONTEXT, packagefullname : *mut windows_core::PWSTR) -> windows_core::HRESULT);
 windows_core::link!("ole32.dll" "system" fn CoInitializeEx(pvreserved : LPVOID, dwcoinit : DWORD) -> windows_core::HRESULT);
 windows_core::link!("api-ms-win-shcore-stream-winrt-l1-1-0.dll" "system" fn CreateRandomAccessStreamOverStream(stream : *mut core::ffi::c_void, options : BSOS_OPTIONS, riid : *const IID, ppv : *mut *mut core::ffi::c_void) -> windows_core::HRESULT);
+windows_core::link!("dwmapi.dll" "system" fn DwmSetWindowAttribute(hwnd : HWND, dwattribute : u32, pvattribute : *const core::ffi::c_void, cbattribute : u32) -> windows_core::HRESULT);
 windows_core::link!("kernel32.dll" "system" fn GetCurrentPackageFullName(packagefullnamelength : *mut UINT32, packagefullname : windows_core::PWSTR) -> LONG);
 windows_core::link!("user32.dll" "system" fn GetDpiForWindow(hwnd : HWND) -> UINT);
 windows_core::link!("user32.dll" "system" fn GetForegroundWindow() -> HWND);
@@ -11,10 +12,10 @@ windows_core::link!("user32.dll" "system" fn GetWindowLongW(hwnd : HWND, nindex 
 windows_core::link!("user32.dll" "system" fn GetWindowPlacement(hwnd : HWND, lpwndpl : *mut WINDOWPLACEMENT) -> windows_core::BOOL);
 windows_core::link!("kernel32.dll" "system" fn HeapFree(hheap : HANDLE, dwflags : DWORD, lpmem : LPVOID) -> windows_core::BOOL);
 windows_core::link!("user32.dll" "system" fn IsIconic(hwnd : HWND) -> windows_core::BOOL);
+windows_core::link!("user32.dll" "system" fn IsWindowVisible(hwnd : HWND) -> windows_core::BOOL);
 windows_core::link!("user32.dll" "system" fn MessageBoxW(hwnd : HWND, lptext : windows_core::PCWSTR, lpcaption : windows_core::PCWSTR, utype : UINT) -> i32);
 windows_core::link!("user32.dll" "system" fn MonitorFromRect(lprc : LPCRECT, dwflags : DWORD) -> HMONITOR);
 windows_core::link!("user32.dll" "system" fn MonitorFromWindow(hwnd : HWND, dwflags : DWORD) -> HMONITOR);
-windows_core::link!("user32.dll" "system" fn PostMessageW(hwnd : HWND, msg : UINT, wparam : WPARAM, lparam : LPARAM) -> windows_core::BOOL);
 windows_core::link!("user32.dll" "system" fn PostQuitMessage(nexitcode : i32));
 windows_core::link!("advapi32.dll" "system" fn RegGetValueW(hkey : HKEY, lpsubkey : windows_core::PCWSTR, lpvalue : windows_core::PCWSTR, dwflags : DWORD, pdwtype : LPDWORD, pvdata : PVOID, pcbdata : LPDWORD) -> LSTATUS);
 windows_core::link!("shlwapi.dll" "system" fn SHCreateMemStream(pinit : *const BYTE, cbinit : UINT) -> Option < IStream >);
@@ -2464,6 +2465,38 @@ impl CompositionTarget {
             ))
         })
     }
+    pub(crate) fn Rendered<F>(handler: F) -> windows_core::Result<windows_core::EventRevoker>
+    where
+        F: Fn(
+                windows_core::Ref<windows_core::IInspectable>,
+                windows_core::Ref<RenderedEventArgs>,
+            ) + Send
+            + Sync
+            + 'static,
+    {
+        let handler: EventHandler<RenderedEventArgs> = {
+            let com =
+                windows_core::imp::DelegateBox::<EventHandler<RenderedEventArgs>, F>::new(
+                    &EventHandlerBox::<RenderedEventArgs, F>::VTABLE,
+                    handler,
+                );
+            unsafe { core::mem::transmute(windows_core::imp::box_new(com)) }
+        };
+        Self::ICompositionTargetStatics(|this| unsafe {
+            let mut result__ = core::mem::zeroed();
+            let token__ = (windows_core::Interface::vtable(this).Rendered)(
+                windows_core::Interface::as_raw(this),
+                windows_core::Interface::as_raw(&handler),
+                &mut result__,
+            )
+            .map(|| result__)?;
+            Ok(windows_core::EventRevoker::new(
+                this.clone(),
+                token__,
+                windows_core::Interface::vtable(this).RemoveRendered,
+            ))
+        })
+    }
     fn ICompositionTargetStatics<
         R,
         F: FnOnce(&ICompositionTargetStatics) -> windows_core::Result<R>,
@@ -2499,6 +2532,34 @@ unsafe impl Send for CompositionTarget {}
 unsafe impl Sync for CompositionTarget {}
 #[repr(transparent)]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RenderedEventArgs(windows_core::IUnknown);
+windows_core::imp::interface_hierarchy!(
+    RenderedEventArgs,
+    windows_core::IUnknown,
+    windows_core::IInspectable
+);
+impl windows_core::RuntimeType for RenderedEventArgs {
+    const SIGNATURE: windows_core::imp::ConstBuffer =
+        windows_core::imp::ConstBuffer::for_class::<Self, IRenderedEventArgs>();
+}
+unsafe impl windows_core::Interface for RenderedEventArgs {
+    type Vtable = <IRenderedEventArgs as windows_core::Interface>::Vtable;
+    const IID: windows_core::GUID = <IRenderedEventArgs as windows_core::Interface>::IID;
+    const INSPECTABLE: bool = true;
+}
+impl core::ops::Deref for RenderedEventArgs {
+    type Target = IRenderedEventArgs;
+    fn deref(&self) -> &Self::Target {
+        unsafe { core::mem::transmute(self) }
+    }
+}
+impl windows_core::RuntimeName for RenderedEventArgs {
+    const NAME: &'static str = "Microsoft.UI.Xaml.Media.RenderedEventArgs";
+}
+unsafe impl Send for RenderedEventArgs {}
+unsafe impl Sync for RenderedEventArgs {}
+#[repr(transparent)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Compositor(windows_core::IUnknown);
 windows_core::imp::interface_hierarchy!(
     Compositor,
@@ -2522,6 +2583,19 @@ impl core::ops::Deref for Compositor {
 }
 impl windows_core::RuntimeName for Compositor {
     const NAME: &'static str = "Microsoft.UI.Composition.Compositor";
+}
+impl Compositor {
+    pub(crate) fn RequestCommitAsync(&self) -> windows_core::Result<windows_future::IAsyncAction> {
+        let compositor = windows_core::Interface::cast::<ICompositor5>(self)?;
+        unsafe {
+            let mut result__ = core::mem::zeroed();
+            (windows_core::Interface::vtable(&compositor).RequestCommitAsync)(
+                windows_core::Interface::as_raw(&compositor),
+                &mut result__,
+            )
+            .and_then(|| windows_core::imp::from_abi(result__))
+        }
+    }
 }
 unsafe impl Send for Compositor {}
 unsafe impl Sync for Compositor {}
@@ -8353,6 +8427,23 @@ pub struct ICompositionTargetStatics_Vtbl {
     ) -> windows_core::HRESULT,
     pub RemoveRendering:
         unsafe extern "system" fn(*mut core::ffi::c_void, i64) -> windows_core::HRESULT,
+    pub Rendered: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        *mut i64,
+    ) -> windows_core::HRESULT,
+    pub RemoveRendered:
+        unsafe extern "system" fn(*mut core::ffi::c_void, i64) -> windows_core::HRESULT,
+}
+windows_core::imp::define_winrt_interface!(
+    IRenderedEventArgs,
+    IRenderedEventArgs_Vtbl,
+    0xb268b885_118d_5b66_8099_3b6bb8644726
+);
+#[repr(C)]
+pub struct IRenderedEventArgs_Vtbl {
+    pub base__: windows_core::IInspectable_Vtbl,
+    FrameDuration: usize,
 }
 windows_core::imp::define_winrt_interface!(
     ICompositor,
@@ -8362,6 +8453,38 @@ windows_core::imp::define_winrt_interface!(
 #[repr(C)]
 pub struct ICompositor_Vtbl {
     pub base__: windows_core::IInspectable_Vtbl,
+}
+windows_core::imp::define_winrt_interface!(
+    ICompositor5,
+    ICompositor5_Vtbl,
+    0xbb52d644_a030_5c19_b883_577ded739ae7
+);
+#[repr(C)]
+pub struct ICompositor5_Vtbl {
+    pub base__: windows_core::IInspectable_Vtbl,
+    Comment: usize,
+    SetComment: usize,
+    GlobalPlaybackRate: usize,
+    SetGlobalPlaybackRate: usize,
+    CreateBounceScalarAnimation: usize,
+    CreateBounceVector2Animation: usize,
+    CreateBounceVector3Animation: usize,
+    CreateContainerShape: usize,
+    CreateEllipseGeometry: usize,
+    CreateLineGeometry: usize,
+    CreatePathGeometry: usize,
+    CreatePathGeometryWithPath: usize,
+    CreatePathKeyFrameAnimation: usize,
+    CreateRectangleGeometry: usize,
+    CreateRoundedRectangleGeometry: usize,
+    CreateShapeVisual: usize,
+    CreateSpriteShape: usize,
+    CreateSpriteShapeWithGeometry: usize,
+    CreateViewBox: usize,
+    pub RequestCommitAsync: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+    ) -> windows_core::HRESULT,
 }
 windows_core::imp::define_winrt_interface!(
     IContentControl,
@@ -20824,6 +20947,16 @@ windows_core::imp::define_winrt_interface!(
     0x61f0ec79_5d52_56b5_86fb_40fa4af288b0
 );
 impl IWindow {
+    pub(crate) fn Compositor(&self) -> windows_core::Result<Compositor> {
+        unsafe {
+            let mut result__ = core::mem::zeroed();
+            (windows_core::Interface::vtable(self).Compositor)(
+                windows_core::Interface::as_raw(self),
+                &mut result__,
+            )
+            .and_then(|| windows_core::imp::from_abi(result__))
+        }
+    }
     pub(crate) fn SetContent<P0>(&self, value: P0) -> windows_core::Result<()>
     where
         P0: windows_core::Param<UIElement>,
@@ -20922,7 +21055,10 @@ pub struct IWindow_Vtbl {
         *mut core::ffi::c_void,
     ) -> windows_core::HRESULT,
     CoreWindow: usize,
-    Compositor: usize,
+    pub Compositor: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+    ) -> windows_core::HRESULT,
     Dispatcher: usize,
     DispatcherQueue: usize,
     Title: usize,

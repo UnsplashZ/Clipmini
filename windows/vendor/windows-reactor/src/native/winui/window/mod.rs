@@ -29,6 +29,9 @@ pub(super) struct NativeWindowState {
     non_activating: Cell<bool>,
     backdrop: Cell<SystemBackdrop>,
     backdrop_loaded: RefCell<Option<windows_core::EventRevoker>>,
+    cloaked: Cell<bool>,
+    rendered: RefCell<Option<windows_core::EventRevoker>>,
+    cloak_commit: RefCell<Option<windows_future::IAsyncAction>>,
     closed: Cell<bool>,
     maximize_on_first_show: Cell<bool>,
     placement_callback: RefCell<Option<Rc<dyn Fn(WindowPlacement)>>>,
@@ -508,6 +511,62 @@ pub(super) fn window_visual_changes(
     }
 }
 
+const DWMWA_CLOAK: u32 = 13;
+
+/// Hides the window from DWM (but not from Win32/XAML) through its first
+/// presented frame. WinUI otherwise shows an empty swapchain surface until the
+/// XAML tree renders, which appears as a white (light) or black (dark) flash.
+fn set_cloaked(hwnd: *mut core::ffi::c_void, cloaked: bool) -> bool {
+    let value: i32 = i32::from(cloaked);
+    unsafe {
+        native::DwmSetWindowAttribute(
+            hwnd.cast(),
+            DWMWA_CLOAK,
+            (&value as *const i32).cast(),
+            size_of_val(&value) as u32,
+        )
+    }
+    .is_ok()
+}
+
+fn window_hwnd(window: &native::Window) -> Option<*mut core::ffi::c_void> {
+    unsafe {
+        window
+            .cast::<native::IWindowNative>()
+            .ok()
+            .and_then(|window| window.WindowHandle().ok())
+            .map(|hwnd| hwnd.cast())
+    }
+}
+
+fn uncloak_on_first_frame(state: &Rc<NativeWindowState>) {
+    if !state.cloaked.get() {
+        return;
+    }
+    let Some(hwnd) = window_hwnd(&state.window) else {
+        return;
+    };
+    if !unsafe { native::IsWindowVisible(hwnd.cast()) }.as_bool() {
+        return;
+    }
+    state.cloaked.set(false);
+    let rendered = state.rendered.borrow_mut().take();
+    let result = (|| -> windows_core::Result<()> {
+        let compositor = state.window.cast::<native::IWindow>()?.Compositor()?;
+        let action = compositor.RequestCommitAsync()?;
+        let raw = hwnd as usize;
+        action.when(move |_| {
+            set_cloaked(raw as *mut core::ffi::c_void, false);
+        })?;
+        *state.cloak_commit.borrow_mut() = Some(action);
+        Ok(())
+    })();
+    if result.is_err() {
+        set_cloaked(hwnd, false);
+    }
+    drop(rendered);
+}
+
 fn clear_window_icon(hwnd: *mut core::ffi::c_void) {
     unsafe {
         _ = native::SendMessageW(
@@ -553,6 +612,7 @@ impl WinUiAdapter {
             .SetStyle(&background_style)?;
         surface.SetChild(&root)?;
         window.SetContent(&surface)?;
+        let cloaked = window_hwnd(&window).is_some_and(|hwnd| set_cloaked(hwnd, true));
         let state = Rc::new(NativeWindowState {
             window,
             root: root_object,
@@ -564,6 +624,9 @@ impl WinUiAdapter {
             non_activating: Cell::new(false),
             backdrop: Cell::new(SystemBackdrop::None),
             backdrop_loaded: RefCell::new(None),
+            cloaked: Cell::new(cloaked),
+            rendered: RefCell::new(None),
+            cloak_commit: RefCell::new(None),
             closed: Cell::new(false),
             maximize_on_first_show: Cell::new(false),
             placement_callback: RefCell::new(None),
@@ -590,33 +653,44 @@ impl WinUiAdapter {
                     let Some(state) = loaded_state.upgrade() else {
                         return;
                     };
-                    if state.backdrop.get() == SystemBackdrop::None {
-                        return;
-                    }
-                    // WinUI can miss the initial activation when the backdrop
-                    // was attached while the window was hidden, leaving the
-                    // material in its inactive fallback until the next
-                    // activation cycle. Notify the loaded, foreground window
-                    // so the active material is applied.
-                    let hwnd = unsafe {
-                        state
-                            .window
-                            .cast::<native::IWindowNative>()
-                            .ok()
-                            .and_then(|window| window.WindowHandle().ok())
-                    };
-                    if let Some(hwnd) = hwnd
-                        && unsafe {
-                            hwnd.cast() == native::GetForegroundWindow()
-                        }
+                    if let Some(hwnd) = window_hwnd(&state.window)
+                        && state.backdrop.get() != SystemBackdrop::None
                     {
-                        unsafe {
-                            let _ = native::PostMessageW(
-                                hwnd.cast(),
-                                0x0006, // WM_ACTIVATE
-                                1,      // WA_ACTIVE
-                                0,
-                            );
+                        // The backdrop was connected while the window was hidden,
+                        // so SystemBackdropConfiguration observed IsInputActive ==
+                        // false and stays in its opaque inactive fallback until an
+                        // input-activation change arrives. WinUI misses the initial
+                        // activation for a backdrop attached while hidden, so notify
+                        // the active window synchronously, then reconnect the
+                        // backdrop to pick up the active input state before the
+                        // first frame is rendered and the cloak is lifted.
+                        if unsafe { hwnd.cast() == native::GetForegroundWindow() } {
+                            unsafe {
+                                let _ = native::SendMessageW(hwnd.cast(), 0x0006, 1, 0);
+                            }
+                        }
+                        if let Ok(window_2) = state.window.cast::<native::IWindow2>()
+                            && let Ok(backdrop) = system_backdrop(state.backdrop.get())
+                        {
+                            let _ = window_2.SetSystemBackdrop(None::<&native::SystemBackdrop>);
+                            let _ = window_2.SetSystemBackdrop(backdrop.as_ref());
+                        }
+                    }
+                    if state.cloaked.get() && state.rendered.borrow().is_none() {
+                        let rendered_state = Rc::downgrade(&state);
+                        if let Ok(rendered) = native::CompositionTarget::Rendered(local::handler(
+                            move |_, _| {
+                                if let Some(state) = rendered_state.upgrade() {
+                                    uncloak_on_first_frame(&state);
+                                }
+                            },
+                        )) {
+                            *state.rendered.borrow_mut() = Some(rendered);
+                        } else {
+                            state.cloaked.set(false);
+                            if let Some(hwnd) = window_hwnd(&state.window) {
+                                set_cloaked(hwnd, false);
+                            }
                         }
                     }
                 }))?,
