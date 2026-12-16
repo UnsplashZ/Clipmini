@@ -9,6 +9,7 @@ use objc2_foundation::{ns_string, NSPoint};
 pub(super) enum Command {
     Filter(Filter),
     ClearFilters,
+    ShortcutHelp,
     Select(i64),
     Ocr(i64),
     Transform(i64, Transform),
@@ -254,6 +255,7 @@ impl App {
         match command {
             Command::Filter(filter) => self.toggle_filter(filter),
             Command::ClearFilters => self.clear_filters(),
+            Command::ShortcutHelp => self.show_shortcut_help(),
             Command::Select(id) => self.toggle_multi(id, false),
             Command::Ocr(id) => self.start_ocr(id, None),
             Command::Transform(id, transform) => self.begin_compose(vec![id], Some(transform)),
@@ -267,17 +269,66 @@ impl App {
         }
     }
 
+    pub(super) fn shortcut_help(&self) -> String {
+        let strings = self.ui.strings;
+        let mut lines = Vec::new();
+        for action in Shortcut::ALL {
+            let title = match action {
+                Shortcut::Panel => strings.t("打开历史", "Open history"),
+                Shortcut::Pause => strings.t("暂停或恢复记录", "Pause or resume recording"),
+                Shortcut::PlainPaste => {
+                    strings.t("粘贴当前剪贴板纯文本", "Paste clipboard as plain text")
+                }
+            };
+            let binding = &self.bindings[action as usize];
+            let shortcut = match binding.key.get() {
+                None => strings.hotkey_not_set().to_owned(),
+                Some(key) if binding.registered.get() => hotkey::display(&key),
+                Some(key) => strings.hotkey_unavailable(&hotkey::display(&key)),
+            };
+            lines.push(format!("{title}    {shortcut}"));
+        }
+        lines.push(String::new());
+        lines.push(strings.t(
+            "↑ / ↓    选择记录\n↩    粘贴或合并所选记录\n⇧⌘↩    粘贴所选记录的纯文本\n⌘1–9 / ⌘0    粘贴第 1–10 条\n⌘Y    快速查看\n⌘F    筛选\n⌘K    操作\n多选时按空格    勾选或取消\n⌘⌫    删除所选记录\nEsc    返回或关闭",
+            "↑ / ↓    Select entry\n↩    Paste or merge selection\n⇧⌘↩    Paste selected entry as plain text\n⌘1–9 / ⌘0    Paste entries 1–10\n⌘Y    Quick Look\n⌘F    Filters\n⌘K    Actions\nSpace in multiple selection    Toggle entry\n⌘⌫    Delete selection\nEsc    Back or close",
+        ).to_owned());
+        lines.join("\n")
+    }
+
+    fn show_shortcut_help(&self) {
+        let alert = NSAlert::new(self.mtm);
+        alert.setMessageText(&NSString::from_str(
+            self.ui.strings.t("快捷键", "Keyboard Shortcuts"),
+        ));
+        alert.setInformativeText(&NSString::from_str(&self.shortcut_help()));
+        self.run_alert(&alert);
+    }
+
     pub fn show_actions(&self, anchor: &NSView) {
         if self.commands.selection.borrow().is_some() {
             self.merge_selected();
             return;
         }
-        let Some(row) = self.ui.panel.selected() else {
-            return;
-        };
+        let strings = self.ui.strings;
+        let mut menu = Menu::new(self);
+        if let Some(row) = self.ui.panel.selected().filter(|_| self.rows_current()) {
+            self.add_row_actions(&mut menu, row);
+            menu.separator();
+        }
+        menu.add(
+            strings.t("快捷键…", "Keyboard Shortcuts…"),
+            Command::ShortcutHelp,
+            true,
+            false,
+        );
+        menu.present(anchor);
+        self.commands.transpose.take();
+    }
+
+    fn add_row_actions(&self, menu: &mut Menu<'_>, row: RowModel) {
         let strings = self.ui.strings;
         let id = row.summary.id;
-        let mut menu = Menu::new(self);
         menu.add(
             strings.t("多选…", "Select Multiple…"),
             Command::Select(id),
@@ -317,8 +368,6 @@ impl App {
             true,
             false,
         );
-        menu.present(anchor);
-        self.commands.transpose.take();
     }
 
     fn check_table(&self, id: i64, item: Retained<NSMenuItem>) {

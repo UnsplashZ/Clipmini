@@ -1,50 +1,106 @@
 //! Image decoding, bounded thumbnails and DIB/PNG conversion.
 
 use std::io::Cursor;
+use std::sync::Mutex;
 
-use clipmini::constants::{MAX_IMAGE_PIXELS, THUMBNAIL_MAX_EDGE_PX};
-use image::{DynamicImage, ImageFormat, RgbaImage};
+use clipmini::constants::{MAX_IMAGE_PIXELS, MIB, OCR_INPUT_MAX_EDGE_PX, THUMBNAIL_MAX_EDGE_PX};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 
 use crate::config::Thumbnail;
 
+// An 8K RGBA screenshot fits. Charge at least four bytes per pixel even for
+// grayscale inputs, and the actual decoder output for wider samples.
+const MAX_DECODE_BYTES: u64 = 128 * MIB;
+const PREVIEW_EDGE: u32 = 2048;
+static LARGE_DECODE: Mutex<()> = Mutex::new(());
+
+fn limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    limits.max_image_width = Some(65_536);
+    limits.max_image_height = Some(65_536);
+    limits
+}
+
 pub fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    let reader = image::ImageReader::new(Cursor::new(data))
+    let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .ok()?;
+    reader.limits(limits());
     reader.into_dimensions().ok()
 }
 
-pub fn thumbnail_png(data: &[u8], max_edge: u32) -> Option<Thumbnail> {
-    let (width, height) = dimensions(data)?;
-    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+fn fits_budget(width: u32, height: u32, decoded: u64) -> bool {
+    let pixels = u64::from(width) * u64::from(height);
+    pixels > 0
+        && pixels <= MAX_IMAGE_PIXELS
+        && pixels <= MAX_DECODE_BYTES / 4
+        && decoded <= MAX_DECODE_BYTES
+}
+
+fn with_decoded<T>(
+    data: &[u8],
+    format: ImageFormat,
+    consume: impl FnOnce(DynamicImage) -> Option<T>,
+) -> Option<T> {
+    let mut reader = ImageReader::with_format(Cursor::new(data), format);
+    reader.limits(limits());
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    let decoded = decoder.total_bytes();
+    if !fits_budget(width, height, decoded) {
         return None;
     }
-    let image = image::load_from_memory(data).ok()?;
-    let (width, height) = (image.width(), image.height());
-    let edge = max_edge.max(1);
-    let thumb = if width.max(height) > edge {
-        image.thumbnail(edge, edge)
+    let mut budget = limits();
+    budget.reserve(decoded).ok()?;
+    decoder.set_limits(budget).ok()?;
+    // Hover, thumbnails, Quick Look and OCR can race on one large capture.
+    let _guard = (u64::from(width) * u64::from(height) * 4 >= 16 * MIB || decoded >= 16 * MIB)
+        .then(|| {
+            LARGE_DECODE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        });
+    consume(DynamicImage::from_decoder(decoder).ok()?)
+}
+
+fn fitted_size(width: u32, height: u32, edge: u32) -> (u32, u32) {
+    let longest = u64::from(width.max(height));
+    let scale =
+        |value: u32| ((u64::from(value) * u64::from(edge) + longest / 2) / longest).max(1) as u32;
+    if longest <= u64::from(edge) {
+        (width, height)
     } else {
+        (scale(width), scale(height))
+    }
+}
+
+fn resized(image: DynamicImage, edge: u32) -> DynamicImage {
+    let (width, height) = fitted_size(image.width(), image.height(), edge);
+    if (width, height) == (image.width(), image.height()) {
         image
-    };
-    let png = encode_png(&thumb)?;
-    Some(Thumbnail { png, width, height })
+    } else {
+        image.thumbnail_exact(width, height)
+    }
+}
+
+pub fn thumbnail_png(data: &[u8], max_edge: u32) -> Option<Thumbnail> {
+    with_decoded(data, image::guess_format(data).ok()?, |image| {
+        let (width, height) = (image.width(), image.height());
+        let thumb = resized(image, max_edge.clamp(1, PREVIEW_EDGE));
+        let png = encode_png(&thumb)?;
+        Some(Thumbnail { png, width, height })
+    })
+}
+
+pub fn preview_png(data: &[u8]) -> Option<Vec<u8>> {
+    thumbnail_png(data, PREVIEW_EDGE).map(|thumbnail| thumbnail.png)
 }
 
 pub fn thumbnail_for_ocr(data: &[u8], max_edge: u32) -> Option<RgbaImage> {
-    let (width, height) = dimensions(data)?;
-    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-        return None;
-    }
-    let image = image::load_from_memory(data).ok()?;
-    let (width, height) = (image.width(), image.height());
-    let edge = max_edge.max(1);
-    let resized = if width.max(height) > edge {
-        image.resize(edge, edge, image::imageops::FilterType::Lanczos3)
-    } else {
-        image
-    };
-    Some(resized.to_rgba8())
+    with_decoded(data, image::guess_format(data).ok()?, |image| {
+        Some(resized(image, max_edge.clamp(1, OCR_INPUT_MAX_EDGE_PX)).into_rgba8())
+    })
 }
 
 pub fn encode_png(image: &DynamicImage) -> Option<Vec<u8>> {
@@ -53,33 +109,48 @@ pub fn encode_png(image: &DynamicImage) -> Option<Vec<u8>> {
     Some(output.into_inner())
 }
 
-pub fn within_pixel_limit(data: &[u8]) -> bool {
-    dimensions(data)
-        .is_some_and(|(width, height)| u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS)
+/// Cover the entire preview selection, including partially covered source pixels.
+pub fn preview_rect(data: &[u8], [x, y, width, height]: [u32; 4]) -> Option<[u32; 4]> {
+    let (original_width, original_height) = dimensions(data)?;
+    let (preview_width, preview_height) =
+        fitted_size(original_width, original_height, PREVIEW_EDGE);
+    let map_axis = |start: u32, len: u32, preview: u32, original: u32| {
+        if start >= preview || len == 0 {
+            return None;
+        }
+        let end = start.saturating_add(len).min(preview);
+        let start = u64::from(start) * u64::from(original) / u64::from(preview);
+        let end = (u64::from(end) * u64::from(original)).div_ceil(u64::from(preview));
+        Some((start as u32, (end - start) as u32))
+    };
+    let (x, width) = map_axis(x, width, preview_width, original_width)?;
+    let (y, height) = map_axis(y, height, preview_height, original_height)?;
+    Some([x, y, width, height])
+}
+
+pub fn crop_preview_png(data: &[u8], x: u32, y: u32, width: u32, height: u32) -> Option<Vec<u8>> {
+    let [x, y, width, height] = preview_rect(data, [x, y, width, height])?;
+    crop_png(data, x, y, width, height)
 }
 
 pub fn crop_png(data: &[u8], x: u32, y: u32, width: u32, height: u32) -> Option<Vec<u8>> {
-    if !within_pixel_limit(data) {
-        return None;
-    }
-    let image = image::load_from_memory(data).ok()?.to_rgba8();
-    let width = width.min(image.width().saturating_sub(x));
-    let height = height.min(image.height().saturating_sub(y));
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let cropped = image::imageops::crop_imm(&image, x, y, width, height).to_image();
-    encode_png(&DynamicImage::ImageRgba8(cropped))
+    with_decoded(data, ImageFormat::Png, |image| {
+        let width = width.min(image.width().saturating_sub(x));
+        let height = height.min(image.height().saturating_sub(y));
+        if width == 0 || height == 0 {
+            return None;
+        }
+        if (width, height) == (image.width(), image.height()) {
+            return encode_png(&image);
+        }
+        let cropped = image.crop_imm(x, y, width, height);
+        drop(image);
+        encode_png(&cropped)
+    })
 }
 
 pub fn tiff_to_png(data: &[u8]) -> Option<Vec<u8>> {
-    let reader = image::ImageReader::with_format(Cursor::new(data), ImageFormat::Tiff);
-    let (width, height) = reader.into_dimensions().ok()?;
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-        return None;
-    }
-    let image = image::load_from_memory_with_format(data, ImageFormat::Tiff).ok()?;
-    encode_png(&image)
+    with_decoded(data, ImageFormat::Tiff, |image| encode_png(&image))
 }
 
 pub fn dib_to_png(data: &[u8]) -> Option<Vec<u8>> {
@@ -92,11 +163,14 @@ pub fn dib_to_png(data: &[u8]) -> Option<Vec<u8>> {
     }
     let width = i32::from_le_bytes(data[4..8].try_into().ok()?).unsigned_abs();
     let height = i32::from_le_bytes(data[8..12].try_into().ok()?).unsigned_abs();
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+    if !fits_budget(width, height, data.len() as u64) {
         return None;
     }
     let bit_count = u16::from_le_bytes(data[14..16].try_into().ok()?) as u32;
     let compression = u32::from_le_bytes(data[16..20].try_into().ok()?);
+    if compression != 0 && compression != 3 {
+        return None;
+    }
     let colors = u32::from_le_bytes(data[32..36].try_into().ok()?);
     let palette_entries = if bit_count <= 8 {
         if colors == 0 {
@@ -125,44 +199,37 @@ pub fn dib_to_png(data: &[u8]) -> Option<Vec<u8>> {
     bmp.extend_from_slice(&0u32.to_le_bytes());
     bmp.extend_from_slice(&(pixel_offset as u32).to_le_bytes());
     bmp.extend_from_slice(data);
-    // Reject unusual headers through the decoder rather than trusting offsets.
-    if compression != 0 && compression != 3 {
-        return None;
-    }
-    let image = image::load_from_memory_with_format(&bmp, ImageFormat::Bmp).ok()?;
-    encode_png(&image)
+    with_decoded(&bmp, ImageFormat::Bmp, |image| encode_png(&image))
 }
 
 pub fn png_to_dib(data: &[u8]) -> Option<Vec<u8>> {
-    let (width, height) = dimensions(data)?;
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-        return None;
-    }
-    let image = image::load_from_memory(data).ok()?.to_rgba8();
-    let width = image.width();
-    let height = image.height();
-    let pixel_bytes = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)?;
-    let mut output = Vec::with_capacity(40 + pixel_bytes);
-    output.extend_from_slice(&40u32.to_le_bytes());
-    output.extend_from_slice(&(width as i32).to_le_bytes());
-    output.extend_from_slice(&(height as i32).to_le_bytes());
-    output.extend_from_slice(&1u16.to_le_bytes());
-    output.extend_from_slice(&32u16.to_le_bytes());
-    output.extend_from_slice(&0u32.to_le_bytes());
-    output.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
-    output.extend_from_slice(&0i32.to_le_bytes());
-    output.extend_from_slice(&0i32.to_le_bytes());
-    output.extend_from_slice(&0u32.to_le_bytes());
-    output.extend_from_slice(&0u32.to_le_bytes());
-    for y in (0..height).rev() {
-        for x in 0..width {
-            let pixel = image.get_pixel(x, y).0;
-            output.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+    with_decoded(data, ImageFormat::Png, |image| {
+        let image = image.into_rgba8();
+        let width = image.width();
+        let height = image.height();
+        let pixel_bytes = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        let mut output = Vec::with_capacity(40 + pixel_bytes);
+        output.extend_from_slice(&40u32.to_le_bytes());
+        output.extend_from_slice(&(width as i32).to_le_bytes());
+        output.extend_from_slice(&(height as i32).to_le_bytes());
+        output.extend_from_slice(&1u16.to_le_bytes());
+        output.extend_from_slice(&32u16.to_le_bytes());
+        output.extend_from_slice(&0u32.to_le_bytes());
+        output.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+        output.extend_from_slice(&0i32.to_le_bytes());
+        output.extend_from_slice(&0i32.to_le_bytes());
+        output.extend_from_slice(&0u32.to_le_bytes());
+        output.extend_from_slice(&0u32.to_le_bytes());
+        for y in (0..height).rev() {
+            for x in 0..width {
+                let pixel = image.get_pixel(x, y).0;
+                output.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+            }
         }
-    }
-    Some(output)
+        Some(output)
+    })
 }
 
 pub fn default_thumbnail_edge() -> u32 {
@@ -195,5 +262,56 @@ mod tests {
         let image = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!(image.dimensions(), (1, 1));
         assert_eq!(image.get_pixel(0, 0).0[0], 255);
+    }
+
+    #[test]
+    fn rejects_empty_over_pixel_and_high_bit_depth_buffers_before_decode() {
+        assert!(!fits_budget(0, 1, 0));
+        assert!(!fits_budget(u32::MAX, u32::MAX, 0));
+        assert!(!fits_budget(10001, 10000, 0));
+        assert!(!fits_budget(8192, 4097, 0));
+        assert!(!fits_budget(7680, 4320, 7680 * 4320 * 8));
+        assert!(fits_budget(7680, 4320, 7680 * 4320 * 4));
+        assert!(fits_budget(8192, 4096, MAX_DECODE_BYTES));
+        assert!(!fits_budget(8192, 4096, MAX_DECODE_BYTES + 1));
+        assert!(preview_png(b"invalid PNG").is_none());
+        let mut dib = [0u8; 40];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&8192i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&4097i32.to_le_bytes());
+        assert!(dib_to_png(&dib).is_none());
+    }
+
+    #[test]
+    fn preview_and_ocr_are_bounded_and_crops_use_original_pixels() {
+        let mut original = RgbaImage::new(4096, 256);
+        original.put_pixel(4095, 255, image::Rgba([7, 15, 255, 255]));
+        let png = encode_png(&DynamicImage::ImageRgba8(original)).unwrap();
+        let preview = preview_png(&png).unwrap();
+        assert_eq!(dimensions(&preview), Some((2048, 128)));
+        let thumb = thumbnail_png(&png, 160).unwrap();
+        assert_eq!(dimensions(&thumb.png), Some((160, 10)));
+        assert_eq!((thumb.width, thumb.height), (4096, 256));
+        assert_eq!(
+            thumbnail_for_ocr(&png, 512).unwrap().dimensions(),
+            (512, 32)
+        );
+        assert_eq!(
+            preview_rect(&png, [2047, 127, u32::MAX, 1]),
+            Some([4094, 254, 2, 2])
+        );
+        assert!(preview_rect(&png, [2048, 0, 1, 1]).is_none());
+        assert!(preview_rect(&png, [0, 0, 0, 1]).is_none());
+        let cropped = crop_preview_png(&png, 2047, 127, 1, 1).unwrap();
+        let pixels = image::load_from_memory(&cropped).unwrap().into_rgba8();
+        assert_eq!(pixels.dimensions(), (2, 2));
+        assert_eq!(pixels.get_pixel(1, 1).0, [7, 15, 255, 255]);
+        let dib = png_to_dib(&png).unwrap();
+        let last_in_bottom_row = 40 + 4095 * 4;
+        assert_eq!(
+            &dib[last_in_bottom_row..last_in_bottom_row + 4],
+            &[255, 15, 7, 255]
+        );
+        assert_eq!(dimensions(&dib_to_png(&dib).unwrap()), Some((4096, 256)));
     }
 }

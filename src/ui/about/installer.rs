@@ -42,15 +42,23 @@ pub(super) enum PreparedInstall {
 }
 
 fn manifest_hash<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    let mut matches = text.lines().filter_map(|line| {
+    let mut matched = None;
+    for line in text
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+    {
         let (hash, suffix) = line.split_at_checked(64)?;
         let file = suffix
             .strip_prefix("  ")
             .or_else(|| suffix.strip_prefix(" *"))?;
-        (file == name).then_some(hash)
-    });
-    let hash = matches.next()?;
-    (matches.next().is_none() && hash.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(hash)
+        if !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        if file == name && matched.replace(hash).is_some() {
+            return None;
+        }
+    }
+    matched
 }
 
 fn checksum_matches(zip: &Path, name: &str, checksums: &str) -> bool {
@@ -148,11 +156,12 @@ fn find_bundle(root: &Path) -> Option<PathBuf> {
     found
 }
 
-fn valid_bundle(app: &Path, installed: &Version) -> bool {
+fn valid_bundle(app: &Path, expected: &Version) -> bool {
     if plist(app, "CFBundleIdentifier").as_deref() != Some(BUNDLE_ID)
         || plist(app, "CFBundleShortVersionString")
             .and_then(|v| Version::parse(&v))
-            .is_none_or(|version| version < *installed)
+            .as_ref()
+            != Some(expected)
     {
         return false;
     }
@@ -242,7 +251,6 @@ fn resign(app: &Path, authority: &str) -> bool {
 fn install_mode(
     current: Signature<'_>,
     incoming: Signature<'_>,
-    verified_checksum: bool,
     matches_requirement: impl Fn() -> bool,
     sign: impl FnOnce(&str) -> bool,
     strings: Strings,
@@ -254,12 +262,6 @@ fn install_mode(
         return Ok(InstallMode::DirectNoReauth);
     }
     if let (Signature::Development(authority), Signature::AdHoc) = (current, incoming) {
-        if !verified_checksum {
-            return Err(strings.t(
-                "缺少校验文件，无法使用本机证书重签",
-                "Missing checksum file for local re-signing",
-            ));
-        }
         if sign(authority) && matches_requirement() {
             return Ok(InstallMode::ResignedLocalDevNoReauth);
         }
@@ -277,7 +279,6 @@ fn install_mode(
 fn prepare_replacement(
     app: &Path,
     target: &Path,
-    verified_checksum: bool,
     cancelled: &AtomicBool,
     strings: Strings,
 ) -> Result<Install, &'static str> {
@@ -328,7 +329,6 @@ fn prepare_replacement(
     let mode = install_mode(
         current,
         signature(&incoming).ok_or(invalid_update)?,
-        verified_checksum,
         || {
             requirement.is_some_and(|dr| {
                 codesign(&["--verify", "--strict", "-R", &format!("={dr}")], &staged).is_some()
@@ -363,13 +363,15 @@ pub(super) fn prepare(
         }
     };
     stop()?;
-    if let Some(text) = &download.checksums {
-        if !checksum_matches(&download.zip_path, &download.zip_name, text) {
-            return Err(strings.t(
-                "下载文件校验失败，请重试",
-                "Checksum verification failed. Try again.",
-            ));
-        }
+    if !download
+        .checksums
+        .as_deref()
+        .is_some_and(|text| checksum_matches(&download.zip_path, &download.zip_name, text))
+    {
+        return Err(strings.t(
+            "下载文件校验失败，请重试",
+            "Checksum verification failed. Try again.",
+        ));
     }
     stop()?;
     let invalid = strings.t("更新包无效，请重试", "Invalid update package. Try again.");
@@ -385,18 +387,14 @@ pub(super) fn prepare(
     .ok_or(invalid)?;
     stop()?;
     let app = find_bundle(extracted.path()).ok_or(invalid)?;
-    if !valid_bundle(&app, &installed_version().ok_or(invalid)?) {
+    if download.version <= installed_version().ok_or(invalid)?
+        || !valid_bundle(&app, &download.version)
+    {
         return Err(invalid);
     }
     stop()?;
     let target = PathBuf::from(NSBundle::mainBundle().bundlePath().to_string());
-    let result = prepare_replacement(
-        &app,
-        &target,
-        download.checksums.is_some(),
-        cancelled,
-        strings,
-    );
+    let result = prepare_replacement(&app, &target, cancelled, strings);
     stop()?;
     Ok(match result {
         Ok(install) => PreparedInstall::Ready(install),
@@ -485,6 +483,7 @@ mod tests {
             format!("{HASH}  {name}.bak"),
             format!("z{}  {name}", &HASH[1..]),
             format!("{}  {name}", &HASH[1..]),
+            format!("{manifest}bad  {name}"),
             manifest.repeat(2),
         ] {
             assert_eq!(manifest_hash(&bad, name), None);
@@ -502,10 +501,49 @@ mod tests {
     }
 
     #[test]
+    fn preparation_requires_checksums_before_extraction_and_honors_cancellation() {
+        for (checksums, cancelled, expected) in [
+            (None, false, "Checksum verification failed. Try again."),
+            (
+                Some(format!("{HASH}  other.zip")),
+                false,
+                "Checksum verification failed. Try again.",
+            ),
+            (
+                Some(format!("{HASH}  app.zip\n{HASH} *app.zip")),
+                false,
+                "Checksum verification failed. Try again.",
+            ),
+            (
+                Some(format!("{}  app.zip", "0".repeat(64))),
+                false,
+                "Checksum verification failed. Try again.",
+            ),
+            (Some(format!("{HASH}  app.zip")), true, "Canceled"),
+        ] {
+            let temp_dir = TempDir::new(&std::env::temp_dir()).unwrap();
+            let zip_path = temp_dir.path().join("app.zip");
+            fs::write(&zip_path, b"abc").unwrap();
+            let download = DownloadedRelease {
+                temp_dir,
+                zip_path: zip_path.clone(),
+                zip_name: "app.zip".into(),
+                version: Version::parse("999.0.0").unwrap(),
+                checksums,
+            };
+            let result = prepare(download, &AtomicBool::new(cancelled), Strings::new(false));
+            assert_eq!(result.err(), Some(expected));
+            assert!(!zip_path.exists());
+        }
+    }
+
+    #[test]
     fn identity_matches_only_the_first_valid_exact_authority() {
         let first = "1234567890ABCDEF1234567890ABCDEF12345678";
         let second = "A".repeat(40);
-        let list = format!(" 1) {second} \"{DEV} other\"\n 2) not-a-hash \"{DEV}\"\n 3) {first} \"{DEV}\"\n 4) {second} \"{DEV}\"\n");
+        let list = format!(
+            " 1) {second} \"{DEV} other\"\n 2) not-a-hash \"{DEV}\"\n 3) {first} \"{DEV}\"\n 4) {second} \"{DEV}\"\n"
+        );
         assert_eq!(matching_identity(&list, DEV), Some(first));
         assert_eq!(
             matching_identity(&list, "Apple Development: Example Name"),
@@ -529,27 +567,25 @@ mod tests {
         let never_sign = |_: &str| panic!("unexpected re-sign");
         for current in [Certificate, Development(DEV)] {
             assert_eq!(
-                install_mode(current, Certificate, false, || true, never_sign, strings),
+                install_mode(current, Certificate, || true, never_sign, strings),
                 Ok(InstallMode::DirectNoReauth)
             );
         }
         assert_eq!(
-            install_mode(AdHoc, AdHoc, false, || false, never_sign, strings),
+            install_mode(AdHoc, AdHoc, || false, never_sign, strings),
             Ok(InstallMode::AdHocReplace)
         );
-        for (old, new, checked) in [
-            (Certificate, Certificate, true),
-            (AdHoc, Certificate, true),
-            (Certificate, AdHoc, true),
-            (Development(DEV), AdHoc, false),
+        for (old, new) in [
+            (Certificate, Certificate),
+            (AdHoc, Certificate),
+            (Certificate, AdHoc),
         ] {
-            assert!(install_mode(old, new, checked, || false, never_sign, strings).is_err());
+            assert!(install_mode(old, new, || false, never_sign, strings).is_err());
         }
         for (signed, matches) in [(false, true), (true, false), (true, true)] {
             let result = install_mode(
                 Development(DEV),
                 AdHoc,
-                true,
                 || matches,
                 |identity| signed && identity == DEV,
                 strings,
@@ -564,7 +600,14 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     fn signed_fixture(app: &Path) {
         fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
-        fs::copy("packaging/Info.plist", app.join("Contents/Info.plist")).unwrap();
+        let info = app.join("Contents/Info.plist");
+        fs::copy("packaging/Info.plist", &info).unwrap();
+        output(
+            "/usr/libexec/PlistBuddy",
+            &["-c", "Set :CFBundleShortVersionString 999.0.0"],
+            &info,
+        )
+        .unwrap();
         fs::copy(
             std::env::current_exe().unwrap(),
             app.join("Contents/MacOS/clipmini"),
@@ -579,8 +622,9 @@ mod tests {
         let dir = TempDir::new(&std::env::temp_dir()).unwrap();
         let app = dir.path().join("Clipmini.app");
         signed_fixture(&app);
-        assert!(valid_bundle(&app, &installed_version().unwrap()));
-        assert!(!valid_bundle(&app, &Version::parse("999.0.0").unwrap()));
+        let version = Version::parse("999.0.0").unwrap();
+        assert!(valid_bundle(&app, &version));
+        assert!(!valid_bundle(&app, &installed_version().unwrap()));
         let temp_dir = TempDir::new(dir.path()).unwrap();
         let zip_name = "Clipmini-arm64.zip".to_owned();
         let zip_path = temp_dir.path().join(&zip_name);
@@ -595,11 +639,13 @@ mod tests {
             "{:?}",
             output("/usr/bin/zipinfo", &["-l"], &zip_path)
         );
+        let hash = output("/usr/bin/shasum", &["-a", "256"], &zip_path).unwrap();
         let download = DownloadedRelease {
             temp_dir,
             zip_path,
+            checksums: Some(format!("{}  {zip_name}", &hash[..64])),
             zip_name,
-            checksums: None,
+            version,
         };
         let result = prepare(download, &AtomicBool::new(false), Strings::new(false)).unwrap();
         assert!(
@@ -618,14 +664,9 @@ mod tests {
         signed_fixture(&app);
         for corrupt in [true, false] {
             let original = target.metadata().unwrap().ino();
-            let install = prepare_replacement(
-                &app,
-                &target,
-                false,
-                &AtomicBool::new(false),
-                Strings::new(false),
-            )
-            .unwrap();
+            let install =
+                prepare_replacement(&app, &target, &AtomicBool::new(false), Strings::new(false))
+                    .unwrap();
             assert_eq!(install.mode, InstallMode::AdHocReplace);
             let root = install.staging.path().to_owned();
             let staged = install.staged.metadata().unwrap().ino();

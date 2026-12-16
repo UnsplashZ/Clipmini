@@ -1531,6 +1531,7 @@ pub(crate) enum EventValue {
     KeyEventInfo(RoutedCallback<KeyEventInfo>),
     Key(Callback<Key>),
     Keys(Callback<Vec<Key>>),
+    Index(Callback<usize>),
     Selection(Callback<Option<Rc<str>>>),
     SelectionIndex(Callback<Option<usize>>),
     Unit(Callback<()>),
@@ -1565,6 +1566,7 @@ pub(crate) enum EventCall {
     Items(Callback<Vec<Key>>, Vec<ObjectId>),
     /// The keys of reordered children, resolved from `Items`.
     Keys(Callback<Vec<Key>>, Vec<Key>),
+    Index(Callback<usize>, usize),
     Selection(Callback<Option<Rc<str>>>, SelectionChange),
     SelectionIndex(Callback<Option<usize>>, Option<usize>),
     Unit(Callback<()>),
@@ -1612,6 +1614,7 @@ event_args! {
     Option<usize> => SelectionIndex(Option<usize>),
     PointerEventInfo => PointerEventInfo(PointerEventInfo),
     Rc<str> => String(Rc<str>),
+    usize => Index(usize),
     Vec<Key> => Items(Vec<ObjectId>),
 }
 

@@ -4,12 +4,13 @@ use crate::config::Shortcut;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags};
 
-pub fn default_hotkey(action: Shortcut) -> HotKey {
+pub fn default_hotkey(action: Shortcut) -> Option<HotKey> {
     let modifiers = match action {
         Shortcut::Panel => Modifiers::META | Modifiers::SHIFT,
         Shortcut::Pause => Modifiers::CONTROL | Modifiers::ALT | Modifiers::META,
+        Shortcut::PlainPaste => return None,
     };
-    HotKey::new(Some(modifiers), Code::KeyV)
+    Some(HotKey::new(Some(modifiers), Code::KeyV))
 }
 
 /// A recorded chord that cannot become a global shortcut.

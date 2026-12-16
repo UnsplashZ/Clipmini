@@ -2,8 +2,10 @@
 
 use std::cmp::Reverse;
 
+use crate::config::{RowKind, RowModel};
+use clipmini::History;
 use clipmini::constants::MAX_TEXT_OUTPUT_BYTES;
-use clipmini::transform::Transform;
+use clipmini::transform::{OUTPUT_TOO_LARGE, Transform, output_len};
 
 /// Longest merged text rendered in the compose preview pane.
 pub const PREVIEW_BYTES: usize = 16 * 1024;
@@ -105,8 +107,56 @@ impl Separator {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComposeEntry {
     pub id: i64,
+    /// List summary only. The worker loads the body by ID.
     pub text: String,
     pub copied_at: i64,
+}
+
+impl From<&RowModel> for ComposeEntry {
+    fn from(row: &RowModel) -> Self {
+        Self {
+            id: row.summary.id,
+            text: row.summary.summary.clone(),
+            copied_at: row.summary.created_at,
+        }
+    }
+}
+
+pub fn selection(
+    rows: &[RowModel],
+    checked: &[i64],
+    zh: bool,
+) -> Result<(Vec<ComposeEntry>, usize), String> {
+    let mut entries = Vec::new();
+    let mut skipped_images = 0;
+    for id in checked {
+        let Some(row) = rows.iter().find(|row| row.summary.id == *id) else {
+            return Err(ComposeError::Missing.message(zh).to_owned());
+        };
+        if row.kind == RowKind::Image {
+            skipped_images += 1;
+        } else {
+            entries.push(ComposeEntry::from(row));
+        }
+    }
+    if entries.len() < 2 {
+        let counts = selection_counts(entries.len(), skipped_images, zh);
+        return Err(if zh {
+            format!("{counts}，至少需要两条文本")
+        } else {
+            format!("{counts}. Select at least two text items.")
+        });
+    }
+    Ok((entries, skipped_images))
+}
+
+pub fn selection_counts(texts: usize, images: usize, zh: bool) -> String {
+    let selected = texts + images;
+    if zh {
+        format!("已选 {selected} 项 · 合并 {texts} 条文本 · 跳过 {images} 张图片")
+    } else {
+        format!("{selected} selected · {texts} text items · {images} images skipped")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +168,9 @@ pub struct ComposePreview {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComposeError {
+    Missing,
+    Unreadable,
+    Cancelled,
     TooLarge,
     Transform(&'static str),
 }
@@ -125,6 +178,12 @@ pub enum ComposeError {
 impl ComposeError {
     pub fn message(self, zh: bool) -> &'static str {
         match self {
+            Self::Missing if zh => "所选记录已删除或过期，请重新选择",
+            Self::Missing => "A selected item was deleted or expired. Select the items again.",
+            Self::Unreadable if zh => "无法读取所选记录的文本，请重新选择",
+            Self::Unreadable => "Could not read the selected text. Select the items again.",
+            Self::Cancelled if zh => "已取消合并",
+            Self::Cancelled => "Merge cancelled",
             Self::TooLarge if zh => "结果超过 64 MiB 上限",
             Self::TooLarge => "The result exceeds the 64 MiB limit",
             Self::Transform(_) if zh => "无法应用所选转换，请检查内容格式",
@@ -148,113 +207,147 @@ pub fn ordered_indices(entries: &[ComposeEntry], order: MergeOrder) -> Vec<usize
     indices
 }
 
-/// Bytes of the merged text, including every separator, before an optional transform.
-pub fn merged_bytes(entries: &[ComposeEntry], separator: &str) -> Result<usize, ComposeError> {
-    let mut total = 0usize;
-    for entry in entries {
-        total = total
-            .checked_add(entry.text.len())
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposeRequest {
+    pub ids: Vec<i64>,
+    pub separator: String,
+    pub transform: Option<Transform>,
+}
+
+impl ComposeRequest {
+    pub fn new(
+        entries: &[ComposeEntry],
+        order: MergeOrder,
+        separator: &str,
+        transform: Option<Transform>,
+    ) -> Self {
+        let ids = ordered_indices(entries, order)
+            .into_iter()
+            .map(|index| entries[index].id)
+            .collect();
+        Self {
+            ids,
+            separator: separator.to_owned(),
+            transform,
+        }
+    }
+
+    pub fn load(
+        &self,
+        history: &History,
+        preview: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<ComposePreview, ComposeError> {
+        self.merge(
+            preview,
+            |id| {
+                let mut capture = history
+                    .load(id)
+                    .map_err(|_| ComposeError::Unreadable)?
+                    .ok_or(ComposeError::Missing)?;
+                if cancelled() {
+                    return Err(ComposeError::Cancelled);
+                }
+                // Consume the preferred plain representation without cloning its body.
+                let reps = &mut capture.representations;
+                let plain = reps
+                    .iter()
+                    .position(|rep| rep.uti == clipmini::UTI_UTF16_PLAIN_TEXT)
+                    .or_else(|| {
+                        reps.iter()
+                            .position(|rep| clipmini::is_plain_text_uti(&rep.uti))
+                    });
+                if let Some(index) = plain {
+                    let rep = reps.swap_remove(index);
+                    drop(capture);
+                    Ok(clipmini::model::decode_plain_text(rep))
+                } else {
+                    crate::capture_text(&capture).ok_or(ComposeError::Unreadable)
+                }
+            },
+            || {
+                history
+                    .contains_all(&self.ids)
+                    .map_err(|_| ComposeError::Unreadable)
+            },
+            &cancelled,
+        )
+    }
+
+    fn merge(
+        &self,
+        preview: bool,
+        mut load: impl FnMut(i64) -> Result<String, ComposeError>,
+        still_present: impl FnOnce() -> Result<bool, ComposeError>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<ComposePreview, ComposeError> {
+        let check = || {
+            if cancelled() {
+                Err(ComposeError::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        if self.ids.is_empty() {
+            return Err(ComposeError::Missing);
+        }
+        let separators = self
+            .separator
+            .len()
+            .checked_mul(self.ids.len() - 1)
             .ok_or(ComposeError::TooLarge)?;
-        if total > MAX_OUTPUT_BYTES {
-            return Err(ComposeError::TooLarge);
+        let mut bytes = output_len([separators]).map_err(|_| ComposeError::TooLarge)?;
+        let needs_full_text = !preview || self.transform.is_some();
+        let mut text = String::new();
+        let mut prefix_complete = false;
+        for (position, &id) in self.ids.iter().enumerate() {
+            check()?;
+            let body = load(id)?;
+            check()?;
+            bytes = output_len([bytes, body.len()]).map_err(|_| ComposeError::TooLarge)?;
+            let separator = if position == 0 {
+                ""
+            } else {
+                self.separator.as_str()
+            };
+            if needs_full_text {
+                let needed = text.len() + separator.len() + body.len();
+                if needed > text.capacity() {
+                    let capacity = (2 * text.capacity()).clamp(needed, MAX_OUTPUT_BYTES);
+                    text.reserve_exact(capacity - text.len());
+                }
+                text.push_str(separator);
+                text.push_str(&body);
+            } else if !prefix_complete {
+                prefix_complete =
+                    !append_limited(&mut text, separator) || !append_limited(&mut text, &body);
+            }
         }
-    }
-    let separators = separator
-        .len()
-        .checked_mul(entries.len().saturating_sub(1))
-        .ok_or(ComposeError::TooLarge)?;
-    let total = total
-        .checked_add(separators)
-        .ok_or(ComposeError::TooLarge)?;
-    if total > MAX_OUTPUT_BYTES {
-        return Err(ComposeError::TooLarge);
-    }
-    Ok(total)
-}
-
-/// A bounded preview of the final output. A transform runs on the complete text so the
-/// displayed prefix is the beginning of what Copy and Paste will produce.
-pub fn preview(
-    entries: &[ComposeEntry],
-    order: MergeOrder,
-    separator: &str,
-    transform: Option<Transform>,
-) -> Result<ComposePreview, ComposeError> {
-    let bytes = merged_bytes(entries, separator)?;
-    let text = match transform {
-        Some(transform) => {
-            let output = build_output(entries, order, separator, bytes)?;
-            let output = transform.apply(&output).map_err(ComposeError::Transform)?;
-            let bytes = output.len();
-            let text = prefix(&output);
-            return Ok(ComposePreview {
-                truncated: bytes > text.len(),
-                text,
-                bytes,
-            });
+        check()?;
+        if let Some(transform) = self.transform {
+            text = transform.apply(&text).map_err(|error| match error {
+                OUTPUT_TOO_LARGE => ComposeError::TooLarge,
+                _ => ComposeError::Transform(error),
+            })?;
+            bytes = output_len([text.len()]).map_err(|_| ComposeError::TooLarge)?;
+            if preview && bytes > PREVIEW_BYTES {
+                let mut prefix = String::with_capacity(PREVIEW_BYTES);
+                append_limited(&mut prefix, &text);
+                text = prefix;
+            }
         }
-        None => build_prefix(entries, order, separator, bytes),
-    };
-    Ok(ComposePreview {
-        truncated: bytes > text.len(),
-        text,
-        bytes,
-    })
-}
-
-/// The complete output for Copy or Paste, bounded by [`MAX_TEXT_OUTPUT_BYTES`].
-pub fn output(
-    entries: &[ComposeEntry],
-    order: MergeOrder,
-    separator: &str,
-    transform: Option<Transform>,
-) -> Result<String, ComposeError> {
-    let bytes = merged_bytes(entries, separator)?;
-    let output = build_output(entries, order, separator, bytes)?;
-    match transform {
-        Some(transform) => transform.apply(&output).map_err(ComposeError::Transform),
-        None => Ok(output),
-    }
-}
-
-fn build_output(
-    entries: &[ComposeEntry],
-    order: MergeOrder,
-    separator: &str,
-    bytes: usize,
-) -> Result<String, ComposeError> {
-    let mut output = String::with_capacity(bytes);
-    for (position, index) in ordered_indices(entries, order).into_iter().enumerate() {
-        if position > 0 {
-            output.push_str(separator);
+        check()?;
+        if !still_present()? {
+            return Err(ComposeError::Missing);
         }
-        output.push_str(&entries[index].text);
+        check()?;
+        Ok(ComposePreview {
+            truncated: bytes > text.len(),
+            text,
+            bytes,
+        })
     }
-    Ok(output)
-}
-
-fn build_prefix(
-    entries: &[ComposeEntry],
-    order: MergeOrder,
-    separator: &str,
-    bytes: usize,
-) -> String {
-    let mut text = String::with_capacity(bytes.min(PREVIEW_BYTES));
-    for (position, index) in ordered_indices(entries, order).into_iter().enumerate() {
-        if position > 0 && !append_limited(&mut text, separator) {
-            return text;
-        }
-        if !append_limited(&mut text, &entries[index].text) {
-            return text;
-        }
-    }
-    text
-}
-
-fn prefix(text: &str) -> String {
-    let mut preview = String::with_capacity(text.len().min(PREVIEW_BYTES));
-    append_limited(&mut preview, text);
-    preview
 }
 
 fn append_limited(output: &mut String, piece: &str) -> bool {
@@ -283,8 +376,31 @@ mod tests {
         }
     }
 
+    fn render(
+        entries: &[ComposeEntry],
+        order: MergeOrder,
+        separator: &str,
+        preview: bool,
+    ) -> ComposePreview {
+        ComposeRequest::new(entries, order, separator, None)
+            .merge(
+                preview,
+                |id| {
+                    Ok(entries
+                        .iter()
+                        .find(|entry| entry.id == id)
+                        .unwrap()
+                        .text
+                        .clone())
+                },
+                || Ok(true),
+                || false,
+            )
+            .unwrap()
+    }
+
     fn joined(entries: &[ComposeEntry], order: MergeOrder, separator: &str) -> String {
-        output(entries, order, separator, None).unwrap()
+        render(entries, order, separator, false).text
     }
 
     #[test]
@@ -303,21 +419,211 @@ mod tests {
         assert_eq!(joined(&entries, MergeOrder::Selection, ","), "a,b");
         assert_eq!(joined(&entries, MergeOrder::Selection, " "), "a b");
         assert_eq!(joined(&entries, MergeOrder::Selection, "😺"), "a😺b");
-        assert_eq!(merged_bytes(&entries, "😺"), Ok(1 + 4 + 1));
+        assert_eq!(render(&entries, MergeOrder::Selection, "😺", true).bytes, 6);
     }
 
     #[test]
     fn preview_stops_at_a_utf8_boundary_and_reports_the_full_size() {
         let entries = [entry(1, "x".repeat(PREVIEW_BYTES), 0), entry(2, "b", 0)];
-        let rendered = preview(&entries, MergeOrder::Selection, "😺", None).unwrap();
+        let rendered = render(&entries, MergeOrder::Selection, "😺", true);
         assert_eq!(rendered.text.len(), PREVIEW_BYTES);
         assert_eq!(rendered.bytes, PREVIEW_BYTES + 4 + 1);
         assert!(rendered.truncated);
+        assert_eq!(rendered.text, "x".repeat(PREVIEW_BYTES));
+        let entries = [entry(1, "x".repeat(PREVIEW_BYTES - 1), 0), entry(2, "b", 0)];
         assert_eq!(
-            preview(&entries, MergeOrder::Selection, "😺", None)
+            render(&entries, MergeOrder::Selection, "😺", true).text,
+            "x".repeat(PREVIEW_BYTES - 1)
+        );
+    }
+
+    #[test]
+    fn includes_utf8_separator_in_exact_output_limit_and_stops_at_overflow() {
+        let request = ComposeRequest {
+            ids: vec![4, 9],
+            separator: "😺".into(),
+            transform: None,
+        };
+        let run = |extra: usize| {
+            request.merge(
+                true,
+                |id| {
+                    Ok(if id == 4 {
+                        "x".repeat(MAX_OUTPUT_BYTES - 5)
+                    } else {
+                        "b".repeat(1 + extra)
+                    })
+                },
+                || Ok(true),
+                || false,
+            )
+        };
+        assert_eq!(run(0).unwrap().bytes, MAX_OUTPUT_BYTES);
+        assert_eq!(run(1), Err(ComposeError::TooLarge));
+        assert!(ComposeError::TooLarge.message(true).contains("64 MiB"));
+    }
+
+    #[test]
+    fn transform_uses_entire_body_and_reports_expanded_size() {
+        let mut request = ComposeRequest {
+            ids: vec![2],
+            separator: String::new(),
+            transform: Some(Transform::Trim),
+        };
+        let preview = request
+            .merge(
+                true,
+                |_| Ok(" ".repeat(PREVIEW_BYTES) + "结果"),
+                || Ok(true),
+                || false,
+            )
+            .unwrap();
+        assert_eq!(preview.text, "结果");
+        assert_eq!(preview.bytes, 6);
+        request.transform = Some(Transform::UrlEncode);
+        let result = request.merge(
+            true,
+            |_| Ok(" ".repeat(MAX_OUTPUT_BYTES / 3 + 1)),
+            || Ok(true),
+            || false,
+        );
+        assert_eq!(result, Err(ComposeError::TooLarge));
+    }
+
+    #[test]
+    fn stops_between_reads_and_rechecks_deleted_sources_after_loading() {
+        let request = ComposeRequest {
+            ids: vec![8, 4, 9],
+            separator: "|".into(),
+            transform: None,
+        };
+        let cancelled = std::cell::Cell::new(false);
+        let mut read = Vec::new();
+        let result = request.merge(
+            false,
+            |id| {
+                read.push(id);
+                cancelled.set(true);
+                Ok("ab".into())
+            },
+            || Ok(true),
+            || cancelled.get(),
+        );
+        assert_eq!(result, Err(ComposeError::Cancelled));
+        assert_eq!(read, [8]);
+        let result = request.merge(
+            false,
+            |id| {
+                if id == 4 {
+                    Err(ComposeError::Missing)
+                } else {
+                    Ok(id.to_string())
+                }
+            },
+            || Ok(true),
+            || false,
+        );
+        assert_eq!(result, Err(ComposeError::Missing));
+        let result = request.merge(true, |id| Ok(id.to_string()), || Ok(false), || false);
+        assert_eq!(result, Err(ComposeError::Missing));
+    }
+
+    #[test]
+    fn loads_full_encrypted_bodies_by_id_and_refuses_deleted_source_on_submit() {
+        let dir =
+            std::env::temp_dir().join(format!("clipmini-compose-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let history = History::open(&dir.join("history.db"), [0x19; 32]).unwrap();
+        let save = |text: &str| {
+            let capture = clipmini::Capture {
+                created_at: clipmini::now_millis(),
+                source_app: None,
+                mode: clipmini::SaveMode::TextOnly,
+                representations: vec![clipmini::Representation {
+                    uti: clipmini::UTI_UTF16_PLAIN_TEXT.to_owned(),
+                    data: text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                }],
+            };
+            history
+                .save(
+                    capture,
+                    &clipmini::Retention::default(),
+                    0,
+                    &Default::default(),
+                )
                 .unwrap()
-                .text,
-            "x".repeat(PREVIEW_BYTES)
+                .unwrap()
+        };
+        let body = "甲".repeat(PREVIEW_BYTES);
+        let first = save(&body);
+        let second = save("乙");
+        let request = ComposeRequest {
+            ids: vec![second, first],
+            separator: "|".into(),
+            transform: None,
+        };
+        let preview = request.load(&history, true, || false).unwrap();
+        assert!(preview.truncated);
+        assert_eq!(preview.bytes, body.len() + "乙|".len());
+        assert_eq!(
+            request.load(&history, false, || false).unwrap().text,
+            format!("乙|{body}")
+        );
+        history.delete(first).unwrap();
+        assert_eq!(
+            request.load(&history, false, || false),
+            Err(ComposeError::Missing)
+        );
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn skips_images_in_selection_order_and_explains_insufficient_text() {
+        let rows: Vec<_> = (1..=3)
+            .map(|id| {
+                let summary = clipmini::EntrySummary {
+                    id,
+                    created_at: id,
+                    source_app: None,
+                    kind: if id == 2 {
+                        clipmini::EntryKind::Image
+                    } else {
+                        clipmini::EntryKind::Text
+                    },
+                    mode: clipmini::SaveMode::Standard,
+                    summary: id.to_string(),
+                    size_bytes: 1,
+                    has_text: id != 2,
+                };
+                RowModel {
+                    kind: RowKind::from_entry(&summary),
+                    summary,
+                    hit: None,
+                    source_label: String::new(),
+                    time_label: String::new(),
+                    thumbnail: None,
+                }
+            })
+            .collect();
+        let (entries, skipped) = selection(&rows, &[3, 2, 1], true).unwrap();
+        assert_eq!(skipped, 1);
+        assert_eq!(
+            entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            [3, 1]
+        );
+        assert_eq!(
+            selection(&rows, &[2, 1], true).unwrap_err(),
+            "已选 2 项 · 合并 1 条文本 · 跳过 1 张图片，至少需要两条文本"
+        );
+        assert!(
+            selection(&rows, &[2], false)
+                .unwrap_err()
+                .contains("at least two")
+        );
+        assert_eq!(
+            selection(&rows, &[3, 1, 7], false).unwrap_err(),
+            ComposeError::Missing.message(false)
         );
     }
 }

@@ -260,6 +260,7 @@ struct HistoryFields {
     max_entry: Retained<NSTextField>,
     file_types: Retained<NSTextField>,
     saved_file_types: RefCell<String>,
+    capacity: Retained<NSPopUpButton>,
     mode: Retained<NSPopUpButton>,
     actions: Retained<Actions>,
     status: Retained<NSTextField>,
@@ -304,6 +305,10 @@ fn field_value(field: &NSTextField) -> String {
 }
 
 impl HistoryEditor {
+    fn capacity(&self) -> Option<u64> {
+        crate::config::history_byte_limit(self.ivars().capacity.selectedTag())
+    }
+
     fn mode(&self) -> TableMode {
         if self.ivars().mode.indexOfSelectedItem() == 1 {
             TableMode::RichText
@@ -332,6 +337,7 @@ impl HistoryEditor {
         field_value(&fields.entries).trim().parse() != Ok(retention.max_entries)
             || field_value(&fields.days).trim().parse() != Ok(retention.max_age_days)
             || field_value(&fields.max_entry).trim().parse() != Ok(max_entry_mib)
+            || self.capacity() != retention.max_bytes
             || self.mode() != mode
     }
 
@@ -381,6 +387,9 @@ impl HistoryEditor {
         fields
             .max_entry
             .setStringValue(&NSString::from_str(&max_entry_mib.to_string()));
+        fields
+            .capacity
+            .selectItemWithTag((retention.max_bytes.unwrap_or(0) / MIB) as isize);
         fields.mode.selectItemAtIndex(mode as isize);
     }
 }
@@ -554,7 +563,7 @@ pub struct SettingsWindow {
     access_button: Retained<NSButton>,
     accessibility_status: Retained<NSTextField>,
     accessibility_button: Retained<NSButton>,
-    shortcut_fields: [ShortcutControls; 2],
+    shortcut_fields: [ShortcutControls; Shortcut::ALL.len()],
     shortcut_note: Retained<NSTextField>,
     login_checkbox: Retained<NSButton>,
     login_button: Retained<NSButton>,
@@ -648,6 +657,7 @@ impl SettingsWindow {
             general.view.addSubview(view);
         }
 
+        let row = 33.0;
         let font_title = strings.t("字体", "Font");
         general.row(second, font_title);
         let font_popup = general.popup(font_title, general.control(second));
@@ -724,6 +734,12 @@ impl SettingsWindow {
                     objc2::sel!(recordPauseHotkey:),
                     objc2::sel!(clearPauseHotkey:),
                 ),
+                Shortcut::PlainPaste => (
+                    strings.t("粘贴当前剪贴板纯文本", "Paste clipboard as plain text"),
+                    second + 5.0 * row,
+                    objc2::sel!(recordPlainPasteHotkey:),
+                    objc2::sel!(clearPlainPasteHotkey:),
+                ),
             };
             general.row(y, title);
             let clear_frame = general.trailing(y, 24.0, 24.0);
@@ -748,16 +764,15 @@ impl SettingsWindow {
             general.view.addSubview(&clear);
             ShortcutControls { recorder, clear }
         });
-        let shortcut_note = general.note("", second + 4.0 * row + 34.0);
+        let shortcut_note = general.note(strings.plain_paste_note(), second + 5.0 * row + 32.0);
 
-        // Only the General page's second section moves up for the font row.
-        // History and Privacy keep the shared offset and its row geometry.
-        let second = Page::SECOND;
+        let row = Page::ROW;
+        let second = 300.0;
         let history = Page::new(
             &tab_view,
             strings.t("保留规则", "Retention"),
             strings.t("表格复制", "Spreadsheet Copies"),
-            Page::SECOND,
+            second,
         );
         let entries_field = value_field(
             &history,
@@ -777,16 +792,25 @@ impl SettingsWindow {
             strings.t("单条上限 (MiB)", "Max item size (MiB)"),
             format!("{MAX_ENTRY_MIN_MIB}–{MAX_ENTRY_MAX_MIB}"),
         );
-        let settings_status = history.label(
-            "",
-            history.leading(first + 2.0 * row + 27.0, history.width, 18.0),
-        );
+        let capacity_title = strings.t("历史总容量上限", "Total history limit");
+        let capacity_y = first + 3.0 * row;
+        history.row(capacity_y, capacity_title);
+        let capacity = history.popup(capacity_title, history.control(capacity_y));
+        for mib in crate::config::HISTORY_LIMITS_MIB {
+            let title = match mib {
+                0 => strings.t("不限", "Unlimited").to_owned(),
+                1024 => "1 GiB".to_owned(),
+                _ => format!("{mib} MiB"),
+            };
+            capacity.addItemWithTitle(&NSString::from_str(&title));
+            capacity.lastItem().unwrap().setTag(mib as isize);
+        }
+        let settings_status =
+            history.label("", history.leading(capacity_y + 27.0, history.width, 18.0));
         settings_status.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
         settings_status.setTextColor(Some(&NSColor::systemRedColor()));
-        let usage_label = history.label(
-            "",
-            history.leading(first + 3.0 * row + 12.0, history.width, 18.0),
-        );
+        let usage_label =
+            history.label("", history.leading(capacity_y + 48.0, history.width, 18.0));
         usage_label.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
         usage_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let mode_title = strings.t("记录方式", "Save as");
@@ -988,6 +1012,7 @@ impl SettingsWindow {
             max_entry: max_entry_field,
             file_types,
             saved_file_types: RefCell::new(String::new()),
+            capacity,
             mode: mode_popup,
             actions: actions.retain(),
             status: settings_status,
@@ -1002,6 +1027,10 @@ impl SettingsWindow {
             fields.days.setDelegate(Some(delegate));
             fields.max_entry.setDelegate(Some(delegate));
             fields.file_types.setDelegate(Some(delegate));
+            fields.capacity.setTarget(Some(actions));
+            fields
+                .capacity
+                .setAction(Some(objc2::sel!(applyHistorySettings:)));
             fields.mode.setTarget(Some(actions));
             fields
                 .mode
@@ -1210,7 +1239,7 @@ impl SettingsWindow {
         retention: Retention,
         max_entry_mib: u32,
         mode: TableMode,
-        usage: Option<(usize, u64)>,
+        usage: Option<(usize, u64, Option<u64>)>,
         strings: Strings,
     ) {
         self.history
@@ -1221,15 +1250,21 @@ impl SettingsWindow {
         self.update_usage(usage, strings);
     }
 
-    pub fn update_usage(&self, usage: Option<(usize, u64)>, strings: Strings) {
+    pub fn update_usage(&self, usage: Option<(usize, u64, Option<u64>)>, strings: Strings) {
         let usage = match usage {
-            Some((entries, bytes)) => {
+            Some((entries, bytes, database_bytes)) => {
+                let database = database_bytes.map_or_else(
+                    || strings.t("未知", "unknown").to_owned(),
+                    |bytes| format!("{:.1} MiB", bytes as f64 / MIB as f64),
+                );
                 let mib = bytes as f64 / MIB as f64;
                 if strings.zh() {
-                    format!("共 {entries} 条，占用 {mib:.1} MiB")
+                    format!("共 {entries} 条 · 正文和摘要 {mib:.1} MiB · 数据库文件 {database}")
                 } else {
                     let unit = if entries == 1 { "entry" } else { "entries" };
-                    format!("{entries} {unit} · {mib:.1} MiB")
+                    format!(
+                        "{entries} {unit} · Content and summaries {mib:.1} MiB · Database {database}"
+                    )
                 }
             }
             None => strings.t("正在读取用量…", "Reading usage…").to_owned(),
@@ -1301,6 +1336,21 @@ impl SettingsWindow {
         fields.saved_file_types.replace(value);
     }
 
+    pub fn set_capacity(&self, bytes: Option<u64>) {
+        self.history
+            .ivars()
+            .capacity
+            .selectItemWithTag((bytes.unwrap_or(0) / MIB) as isize);
+    }
+
+    pub fn selected_capacity(&self) -> Option<u64> {
+        self.history.capacity()
+    }
+
+    pub fn select_history_tab(&self) {
+        self.tab_view.selectTabViewItemAtIndex(1);
+    }
+
     pub fn selected_table_mode(&self) -> TableMode {
         self.history.mode()
     }
@@ -1359,7 +1409,7 @@ pub(crate) mod tests {
                 Page::CONTROL
             );
             assert!(!NSIntersectsRect(recorder.frame(), clear));
-            for key in [Some(key), None] {
+            for key in [key.or_else(|| "Control+KeyB".parse().ok()), None] {
                 settings.update_shortcut(action, key, true, strings);
                 assert!(controls.clear.isHidden());
                 assert_eq!(recorder.state(), NSControlStateValueOn);
@@ -1407,6 +1457,15 @@ pub(crate) mod tests {
         let editor = &settings.history;
         let fields = editor.ivars();
         let status = || fields.status.stringValue().to_string();
+        assert_eq!(settings.selected_capacity(), None);
+        fields.capacity.selectItemWithTag(256);
+        app.apply_history_settings();
+        assert_eq!(settings.selected_capacity(), None);
+        assert_eq!(
+            app.runtime.settings.read().unwrap().retention.max_bytes,
+            None
+        );
+        assert!(!status().is_empty());
         for invalid in ["abc", "0", "366"] {
             fields.days.setStringValue(&NSString::from_str(invalid));
             editor.apply_if_changed(&fields.actions);
@@ -1537,6 +1596,11 @@ pub(crate) mod tests {
         };
         assert_eq!(tabs.numberOfTabViewItems(), 4);
         let fields = settings.history.ivars();
+        assert_eq!(fields.capacity.numberOfItems(), 4);
+        for limit in [None, Some(256 * MIB), Some(512 * MIB), Some(1024 * MIB)] {
+            settings.set_capacity(limit);
+            assert_eq!(settings.selected_capacity(), limit);
+        }
         assert_eq!(
             fields.max_entry.accessibilityLabel().unwrap().to_string(),
             strings.t("单条上限 (MiB)", "Max item size (MiB)")
@@ -1597,22 +1661,28 @@ pub(crate) mod tests {
             retention,
             64,
             TableMode::TextFirst,
-            Some((1, MIB / 2)),
+            Some((1, MIB / 2, Some(2 * MIB))),
             strings,
         );
         assert_eq!(
             settings.usage_label.stringValue().to_string(),
-            strings.t("共 1 条，占用 0.5 MiB", "1 entry · 0.5 MiB")
+            strings.t(
+                "共 1 条 · 正文和摘要 0.5 MiB · 数据库文件 2.0 MiB",
+                "1 entry · Content and summaries 0.5 MiB · Database 2.0 MiB"
+            )
         );
-        settings.update_usage(Some((2, MIB)), strings);
+        settings.update_usage(Some((2, MIB, None)), strings);
         assert_eq!(
             settings.usage_label.stringValue().to_string(),
-            strings.t("共 2 条，占用 1.0 MiB", "2 entries · 1.0 MiB")
+            strings.t(
+                "共 2 条 · 正文和摘要 1.0 MiB · 数据库文件 未知",
+                "2 entries · Content and summaries 1.0 MiB · Database unknown"
+            )
         );
         settings.update_auto_check_updates(true);
         for action in Shortcut::ALL {
             let key = crate::macos::hotkey::default_hotkey(action);
-            settings.update_shortcut(action, Some(key), false, strings);
+            settings.update_shortcut(action, key, false, strings);
         }
         for (index, title) in titles.into_iter().enumerate() {
             tabs.selectTabViewItemAtIndex(index as isize);

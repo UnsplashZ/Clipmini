@@ -375,7 +375,7 @@ impl ClipRowView {
             return;
         };
         let data = controller.ivars();
-        if data.preview.tracks(id) {
+        if data.app.upgrade().is_none_or(|app| app.previews_hidden()) || data.preview.tracks(id) {
             return;
         }
         let visible = self.visibleRect();
@@ -1031,6 +1031,7 @@ pub struct Panel {
     preview_button: Retained<NSButton>,
     paste_button: Retained<NSButton>,
     actions_button: Retained<NSButton>,
+    undo_button: Retained<NSButton>,
     multi_label: Retained<NSTextField>,
     cancel_button: Retained<NSButton>,
     sequence_button: Retained<NSButton>,
@@ -1297,6 +1298,16 @@ impl Panel {
             .setAccessibilityLabel(Some(&NSString::from_str(strings.t("操作", "Actions"))));
         actions_button.setAccessibilityHelp(Some(ns_string!("⌘K")));
         set_identifier(&actions_button, "ClipActions");
+        let undo_button = button(
+            mtm,
+            &controller,
+            strings.t("撤销删除", "Undo Delete"),
+            sel!(undoDelete:),
+        );
+        unsafe { undo_button.setTarget(Some(actions)) };
+        undo_button.setEnabled(false);
+        undo_button.setHidden(true);
+        set_identifier(&undo_button, "ClipUndoDelete");
         let cancel_button = button(mtm, &controller, strings.cancel(), sel!(panelCancelMulti:));
         let sequence_button = button(
             mtm,
@@ -1325,13 +1336,14 @@ impl Panel {
             &preview_button,
             &paste_button,
             &actions_button,
+            &undo_button,
             &cancel_button,
             &sequence_button,
             &merge_button,
         ] {
             content.addSubview(control);
         }
-        let key_views: [&NSView; 10] = [
+        let key_views: [&NSView; 11] = [
             &search,
             &filter,
             &table,
@@ -1339,6 +1351,7 @@ impl Panel {
             &preview_button,
             &paste_button,
             &actions_button,
+            &undo_button,
             &cancel_button,
             &sequence_button,
             &merge_button,
@@ -1405,6 +1418,7 @@ impl Panel {
             preview_button,
             paste_button,
             actions_button,
+            undo_button,
             multi_label,
             cancel_button,
             sequence_button,
@@ -1731,13 +1745,28 @@ impl Panel {
             .is_some()
     }
 
-    fn panel_buttons(&self) -> [&NSButton; 8] {
+    #[cfg(test)]
+    pub fn click_undo(&self) {
+        assert!(!self.undo_button.isHidden());
+        assert!(self.undo_button.frame().size.width > 0.0);
+        unsafe { self.undo_button.performClick(None) };
+        assert!(self.undo_button.isHidden());
+    }
+
+    pub fn set_undo_available(&self, available: bool) {
+        self.undo_button.setEnabled(available);
+        self.layout_footer();
+        self.ensure_control_focus();
+    }
+
+    fn panel_buttons(&self) -> [&NSButton; 9] {
         [
             &self.filter,
             &self.clear_filters,
             &self.preview_button,
             &self.paste_button,
             &self.actions_button,
+            &self.undo_button,
             &self.cancel_button,
             &self.sequence_button,
             &self.merge_button,
@@ -1785,11 +1814,8 @@ impl Panel {
             .setAccessibilityLabel(Some(&NSString::from_str(strings.t("预览", "Preview"))));
         self.preview_button
             .setAccessibilityHelp(Some(&NSString::from_str(help)));
-        for button in [
-            &self.preview_button,
-            &self.paste_button,
-            &self.actions_button,
-        ] {
+        self.actions_button.setHidden(mode.multi.is_some());
+        for button in [&self.preview_button, &self.paste_button] {
             button.setHidden(mode.multi.is_some());
             button.setEnabled(self.row_count() > 0);
         }
@@ -1862,6 +1888,9 @@ impl Panel {
             }
         });
         let mut available = (right - left - gap * 2.0).max(0.0);
+        if self.undo_button.isEnabled() && selected.is_none() {
+            available -= self.undo_button.fittingSize().width.ceil() + gap;
+        }
         if let Some(selected) = &selected {
             self.multi_label
                 .setStringValue(&NSString::from_str(selected));
@@ -1924,6 +1953,20 @@ impl Panel {
         let label_height = self.status_label.intrinsicContentSize().height.ceil();
         let y = (metrics.footer - label_height) / 2.0;
         let status_width = label_width(&self.status_label);
+        let show_undo = self.undo_button.isEnabled() && selected.is_none();
+        self.undo_button.setHidden(!show_undo);
+        let mut left = left;
+        if show_undo {
+            let size = self.undo_button.fittingSize();
+            let width = size.width.ceil().min((right - left).max(0.0));
+            self.undo_button.setFrame(frame(
+                left,
+                (metrics.footer - size.height) / 2.0,
+                width,
+                size.height,
+            ));
+            left += width + gap;
+        }
         let space = (right - left).max(0.0);
         if let Some(selected) = selected {
             let order = strings.t("选择顺序", "Selection order");
@@ -1959,7 +2002,7 @@ impl Panel {
         let (copy, delete, actions) = if multi.is_some() {
             (
                 strings.t("复制这条记录", "Copy This Entry"),
-                strings.t("删除这条记录", "Delete This Entry"),
+                strings.t("删除勾选的记录", "Delete Checked Entries"),
                 strings.t("合并…", "Merge…"),
             )
         } else {
@@ -1970,6 +2013,7 @@ impl Panel {
             )
         };
         self.context_copy.setTitle(&NSString::from_str(copy));
+        self.context_delete.setEnabled(multi != Some(0));
         self.context_delete.setTitle(&NSString::from_str(delete));
         self.context_actions.setTitle(&NSString::from_str(actions));
         self.context_actions

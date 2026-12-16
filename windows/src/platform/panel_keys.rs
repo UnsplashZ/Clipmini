@@ -21,8 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HHOOK, IsWindow,
     KBDLLHOOKSTRUCT, MSG, PostMessageW, STYLESTRUCT, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE,
     SWP_NOZORDER, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WM_ACTIVATE, WM_APP, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_NCDESTROY, WM_STYLECHANGING,
-    WM_SYSKEYDOWN,
+    WM_ACTIVATE, WM_APP, WM_EXITSIZEMOVE, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_NCDESTROY, WM_STYLECHANGING, WM_SYSKEYDOWN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
@@ -35,6 +35,8 @@ static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static DEACTIVATED: AtomicBool = AtomicBool::new(false);
 static DETAILS_OPEN: AtomicBool = AtomicBool::new(false);
+static ROWS_READY: AtomicBool = AtomicBool::new(true);
+static COMPOSING: AtomicBool = AtomicBool::new(false);
 const SUBCLASS_ID: usize = 0x50414E4C;
 static HOOK: AtomicIsize = AtomicIsize::new(0);
 
@@ -49,7 +51,20 @@ thread_local! {
 pub fn mark_panel_opened(generation: u64) {
     DEACTIVATED.store(false, Ordering::SeqCst);
     set_details(false);
+    COMPOSING.store(false, Ordering::SeqCst);
     GENERATION.store(generation, Ordering::SeqCst);
+}
+
+pub fn rows_ready(value: bool) {
+    ROWS_READY.store(value, Ordering::SeqCst);
+}
+
+pub fn can_use_rows() -> bool {
+    ROWS_READY.load(Ordering::SeqCst)
+}
+
+pub fn composing(hwnd: isize) -> bool {
+    COMPOSING.load(Ordering::SeqCst) || crate::platform::process::ime_composing(hwnd)
 }
 
 pub fn set_details(open: bool) {
@@ -145,6 +160,25 @@ pub fn begin_drag(hwnd: isize) {
         });
 }
 
+/// Reactor applies initial_position only when creating the window. The owner
+/// recomputes the clamped origin after a drag or a change of panel height.
+pub fn apply_position(hwnd: isize, position: windows_reactor::ScreenPoint) {
+    if hwnd == 0 || hwnd != PANEL_HWND.load(Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            HWND(hwnd as *mut _),
+            None,
+            position.x,
+            position.y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 fn notify_panel_moved(hwnd: HWND) {
     let mut rect = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
@@ -218,6 +252,9 @@ extern "system" fn panel_proc(
     let raw = hwnd.0 as isize;
     if !current(generation) || PANEL_HWND.load(Ordering::SeqCst) != raw {
         return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+    }
+    if matches!(message, WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION) {
+        COMPOSING.store(message == WM_IME_STARTCOMPOSITION, Ordering::SeqCst);
     }
     if message == WM_NCDESTROY {
         detach(generation);
@@ -317,8 +354,12 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     if let Some(event) = event
                         && current(generation)
                         && !DETAILS_OPEN.load(Ordering::SeqCst)
+                        && !composing(panel)
                         && !crate::platform::process::menu_active()
                     {
+                        if matches!(event, PanelKey::Digit(..)) && !can_use_rows() {
+                            return LRESULT(1);
+                        }
                         if let Some(sender) = SENDER
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())

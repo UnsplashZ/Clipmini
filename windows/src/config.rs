@@ -100,20 +100,11 @@ impl<'de> Deserialize<'de> for AppTheme {
 pub enum Shortcut {
     Panel = 0,
     Pause = 1,
+    PastePlain = 2,
 }
 
 impl Shortcut {
-    pub const ALL: [Self; 2] = [Self::Panel, Self::Pause];
-}
-
-pub fn default_hotkey(action: Shortcut) -> HotKey {
-    match action {
-        Shortcut::Panel => HotKey::new(Some(Modifiers::META | Modifiers::ALT), Code::KeyV),
-        Shortcut::Pause => HotKey::new(
-            Some(Modifiers::META | Modifiers::ALT | Modifiers::SHIFT),
-            Code::KeyV,
-        ),
-    }
+    pub const ALL: [Self; 3] = [Self::Panel, Self::Pause, Self::PastePlain];
 }
 
 pub fn storage_hotkey(hotkey: HotKey) -> String {
@@ -190,6 +181,8 @@ pub struct RetentionSettings {
     pub max_entries: usize,
     #[serde(default = "default_max_age_days")]
     pub max_age_days: u32,
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
 }
 
 fn default_max_entries() -> usize {
@@ -205,6 +198,7 @@ impl Default for RetentionSettings {
         Self {
             max_entries: default_max_entries(),
             max_age_days: default_max_age_days(),
+            max_bytes: None,
         }
     }
 }
@@ -214,7 +208,7 @@ impl RetentionSettings {
         Retention {
             max_entries: self.max_entries,
             max_age_days: self.max_age_days,
-            max_bytes: None,
+            max_bytes: self.max_bytes,
         }
     }
 }
@@ -225,14 +219,42 @@ pub struct ShortcutSettings {
     pub panel: Option<String>,
     #[serde(default = "default_pause_shortcut")]
     pub pause: Option<String>,
+    #[serde(default)]
+    pub paste_plain: Option<String>,
 }
 
 fn default_panel_shortcut() -> Option<String> {
-    Some(storage_hotkey(default_hotkey(Shortcut::Panel)))
+    Some(storage_hotkey(HotKey::new(
+        Some(Modifiers::META | Modifiers::ALT),
+        Code::KeyV,
+    )))
 }
 
 fn default_pause_shortcut() -> Option<String> {
-    Some(storage_hotkey(default_hotkey(Shortcut::Pause)))
+    Some(storage_hotkey(HotKey::new(
+        Some(Modifiers::META | Modifiers::ALT | Modifiers::SHIFT),
+        Code::KeyV,
+    )))
+}
+
+impl ShortcutSettings {
+    pub fn get(&self, action: Shortcut) -> Option<HotKey> {
+        let value = match action {
+            Shortcut::Panel => &self.panel,
+            Shortcut::Pause => &self.pause,
+            Shortcut::PastePlain => &self.paste_plain,
+        };
+        value.as_deref().and_then(parse_hotkey)
+    }
+
+    pub fn set(&mut self, action: Shortcut, hotkey: Option<HotKey>) {
+        let value = hotkey.map(storage_hotkey);
+        match action {
+            Shortcut::Panel => self.panel = value,
+            Shortcut::Pause => self.pause = value,
+            Shortcut::PastePlain => self.paste_plain = value,
+        }
+    }
 }
 
 impl Default for ShortcutSettings {
@@ -240,6 +262,7 @@ impl Default for ShortcutSettings {
         Self {
             panel: default_panel_shortcut(),
             pause: default_pause_shortcut(),
+            paste_plain: None,
         }
     }
 }
@@ -263,6 +286,7 @@ pub struct Settings {
     pub table_mode: TableMode,
     pub has_seen_onboarding: bool,
     pub shortcuts: ShortcutSettings,
+    pub hide_previews: bool,
     pub visible_rows: usize,
     pub panel_scale: isize,
     pub panel_position: Option<PanelPosition>,
@@ -286,6 +310,7 @@ impl Default for Settings {
             table_mode: TableMode::TextFirst,
             has_seen_onboarding: false,
             shortcuts: ShortcutSettings::default(),
+            hide_previews: false,
             visible_rows: DEFAULT_VISIBLE_ROWS,
             panel_scale: 100,
             panel_position: None,
@@ -305,18 +330,11 @@ impl Settings {
     }
 
     pub fn shortcut(&self, action: Shortcut) -> Option<HotKey> {
-        match action {
-            Shortcut::Panel => self.shortcuts.panel.as_deref().and_then(parse_hotkey),
-            Shortcut::Pause => self.shortcuts.pause.as_deref().and_then(parse_hotkey),
-        }
+        self.shortcuts.get(action)
     }
 
     pub fn set_shortcut(&mut self, action: Shortcut, hotkey: Option<HotKey>) {
-        let value = hotkey.map(storage_hotkey);
-        match action {
-            Shortcut::Panel => self.shortcuts.panel = value,
-            Shortcut::Pause => self.shortcuts.pause = value,
-        }
+        self.shortcuts.set(action, hotkey);
     }
 
     pub fn excludes_file_extension(&self, ext: &str) -> bool {
@@ -327,37 +345,34 @@ impl Settings {
     }
 
     pub fn excludes_format(&self, format: &str) -> bool {
-        if self.excluded_file_types.is_empty() {
-            return false;
-        }
-        let value = format.to_ascii_lowercase();
-        let suffix = value.rsplit_once('.').map(|(_, suffix)| suffix);
-        let aliases: &[&str] = match value.as_str() {
-            "public.png" | "png" => &["png"],
-            "public.tiff" | "tiff" | "tif" => &["tiff", "tif"],
-            "public.rtf" | "rich text format" | "rich_text" | "rtf" => &["rtf"],
-            "windows.cf-html" | "html format" | "html" | "htm" => &["html", "htm"],
-            "cf_dib" | "cf_dibv5" | "bmp" | "dib" => &["bmp", "dib"],
-            _ => &[],
-        };
-        let plain = matches!(
-            value.as_str(),
-            "text"
-                | "txt"
+        fn canonical(value: &str) -> &str {
+            match value {
+                "public.png" => "png",
+                "public.tiff" | "cf_tiff" | "tif" => "tiff",
+                "public.rtf" | "rich text format" | "rich_text" => "rtf",
+                "public.html" | "windows.cf-html" | "html format" | "htm" => "html",
+                "cf_bitmap" | "cf_dib" | "cf_dibv5" | "bmp" | "dibv5" => "dib",
+                "txt"
                 | "public.text"
+                | "public.plain-text"
                 | "public.utf8-plain-text"
                 | "public.utf16-plain-text"
                 | "public.utf16-external-plain-text"
                 | "cf_unicodetext"
-                | "cf_text"
-        );
+                | "cf_text" => "text",
+                _ => value,
+            }
+        }
+
+        if self.excluded_file_types.is_empty() {
+            return false;
+        }
+        let value = file_extension(format).to_ascii_lowercase();
+        let suffix = value.rsplit_once('.').map(|(_, suffix)| suffix);
+        let format = canonical(&value);
         self.excluded_file_types.iter().any(|excluded| {
-            value.eq_ignore_ascii_case(excluded)
-                || suffix.is_some_and(|s| s.eq_ignore_ascii_case(excluded))
-                || aliases.iter().any(|a| a.eq_ignore_ascii_case(excluded))
-                || (plain
-                    && (excluded.eq_ignore_ascii_case("txt")
-                        || excluded.eq_ignore_ascii_case("text")))
+            let excluded = file_extension(excluded).to_ascii_lowercase();
+            format == canonical(&excluded) || suffix == Some(excluded.as_str())
         })
     }
 
@@ -481,6 +496,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn format_aliases_match_saved_names_and_settings_input_in_both_directions() {
+        for (name, short) in [
+            ("HTML Format", "htm"),
+            ("windows.cf-html", "html"),
+            ("Rich Text Format", "rtf"),
+            ("CF_UNICODETEXT", "txt"),
+            ("CF_TEXT", "text"),
+            ("public.utf16-plain-text", "text"),
+            ("public.png", "png"),
+            ("CF_DIBV5", "bmp"),
+            ("CF_TIFF", "tif"),
+        ] {
+            let mut settings = Settings {
+                excluded_file_types: vec![name.to_ascii_uppercase()],
+                ..Settings::default()
+            };
+            assert!(settings.excludes_format(short), "{name}");
+            settings.excluded_file_types = parse_excluded_file_types(name);
+            assert!(settings.excludes_format(short), "{name}");
+            settings.excluded_file_types = parse_excluded_file_types(short);
+            assert!(settings.excludes_format(name), "{name}");
+        }
+    }
+
+    #[test]
     fn text_format_filter_accepts_txt() {
         let mut settings = Settings::default();
         settings.excluded_file_types.push("txt".into());
@@ -503,6 +543,34 @@ mod tests {
         assert!(!settings.excludes_app(Some(r"C:\Program Files\Mozilla\firefox.exe")));
         settings.excluded_apps = vec!["notepad".into()];
         assert!(settings.excludes_app(Some(r"C:\Windows\notepad.exe")));
+    }
+
+    #[test]
+    fn legacy_settings_preserve_recording_and_cleared_shortcuts() {
+        let mut settings: Settings = serde_json::from_str(
+            r#"{"capture_enabled":false,"paused":true,"shortcuts":{"panel":null},"retention":{"max_entries":400}}"#,
+        )
+        .unwrap();
+        assert!(!settings.capture_enabled && settings.paused);
+        assert!(!settings.hide_previews);
+        assert_eq!(settings.retention.retention().max_bytes, None);
+        assert_eq!(settings.shortcut(Shortcut::Panel), None);
+        assert_eq!(settings.shortcut(Shortcut::PastePlain), None);
+        let pause = settings.shortcut(Shortcut::Pause).unwrap();
+        settings.retention.max_bytes = Some(256 * MIB);
+        settings.hide_previews = true;
+        let key = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyT);
+        settings.set_shortcut(Shortcut::PastePlain, Some(key));
+        let mut restored: Settings =
+            serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+        assert_eq!(restored.retention.retention().max_bytes, Some(256 * MIB));
+        assert!(restored.hide_previews);
+        assert_eq!(restored.shortcut(Shortcut::PastePlain), Some(key));
+        restored.set_shortcut(Shortcut::PastePlain, None);
+        let cleared: Settings =
+            serde_json::from_value(serde_json::to_value(restored).unwrap()).unwrap();
+        assert_eq!(cleared.shortcut(Shortcut::PastePlain), None);
+        assert_eq!(cleared.shortcut(Shortcut::Pause), Some(pause));
     }
 
     #[test]

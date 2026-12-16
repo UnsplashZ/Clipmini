@@ -6,7 +6,9 @@ use clipmini::{
     Capture, Representation, SaveMode, UTI_PNG, UTI_RTF, UTI_UTF16_PLAIN_TEXT, UTI_WINDOWS_CF_HTML,
     now_millis,
 };
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{
+    ERROR_SUCCESS, GetLastError, HANDLE, HGLOBAL, HWND, SetLastError,
+};
 use windows::Win32::Globalization::{
     CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar, WideCharToMultiByte,
 };
@@ -27,14 +29,17 @@ use windows::core::PCSTR;
 use windows::core::PCWSTR;
 
 use crate::config::{CaptureProblem, FrontmostApp, PasteOutcome, Settings, TableMode};
+use crate::platform::process;
 
 const LARGE_TEXT_THRESHOLD: usize = clipmini::constants::LARGE_TEXT_THRESHOLD_BYTES as usize;
 const OPEN_ATTEMPTS: usize = 12;
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
 
+const EXCLUDE_MONITOR: &str = "ExcludeClipboardContentFromMonitorProcessing";
+
 /// Formats whose mere presence opts the clipboard payload out of history.
 pub const PRESENCE_OPT_OUT_FORMATS: &[&str] = &[
-    "ExcludeClipboardContentFromMonitorProcessing",
+    EXCLUDE_MONITOR,
     "Clipboard Viewer Ignore",
     "1Password",
     "com.agilebits.onepassword",
@@ -44,8 +49,8 @@ pub const PRESENCE_OPT_OUT_FORMATS: &[&str] = &[
 
 /// Windows history/cloud opt-out formats that carry a DWORD `0` to exclude
 /// and non-zero (`1`) to allow.
-pub const DWORD_ZERO_OPT_OUT_FORMATS: &[&str] =
-    &["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"];
+pub const DWORD_ZERO_OPT_OUT_FORMATS: [&str; 2] =
+    ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"];
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Formats {
@@ -71,6 +76,28 @@ impl Formats {
             dibv5: CF_DIBV5.0 as u32,
             hdrop: CF_HDROP.0 as u32,
         }
+    }
+
+    fn text_format(&self, available: &[u32], settings: &Settings) -> Option<u32> {
+        if settings.excludes_format("text") {
+            return None;
+        }
+        [self.unicode, self.ole_text]
+            .into_iter()
+            .find(|format| available.contains(format))
+    }
+
+    fn read_text(&self, format: u32, budget: u64) -> Result<Option<Representation>, ReadError> {
+        let data = read_handle(format, budget)?;
+        let text = if format == self.unicode {
+            text_from_utf16(&data)
+        } else {
+            text_from_ansi(&data)
+        };
+        Ok(text.map(|data| Representation {
+            uti: UTI_UTF16_PLAIN_TEXT.to_string(),
+            data,
+        }))
     }
 }
 
@@ -112,17 +139,18 @@ fn format_name(format: u32) -> Option<String> {
     (len > 0).then(|| String::from_utf16_lossy(&buffer[..len as usize]))
 }
 
-fn list_formats() -> Vec<u32> {
+fn list_formats() -> Option<Vec<u32>> {
     let mut formats = Vec::new();
     let mut format = 0;
     loop {
+        unsafe { SetLastError(ERROR_SUCCESS) };
         format = unsafe { EnumClipboardFormats(format) };
         if format == 0 {
-            break;
+            // A partially enumerated board can be missing a privacy marker.
+            return (unsafe { GetLastError() } == ERROR_SUCCESS).then_some(formats);
         }
         formats.push(format);
     }
-    formats
 }
 
 fn read_handle(format: u32, limit: u64) -> Result<Vec<u8>, ReadError> {
@@ -153,36 +181,35 @@ enum ReadError {
     OverBudget,
 }
 
-fn opt_out(formats: &[u32]) -> bool {
-    for &format in formats {
-        let Some(name) = format_name(format) else {
-            continue;
-        };
-        if PRESENCE_OPT_OUT_FORMATS
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(&name))
-        {
-            return true;
-        }
-        if !DWORD_ZERO_OPT_OUT_FORMATS
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(&name))
-        {
-            continue;
-        }
-        let Ok(data) = read_handle(format, 16) else {
-            return true;
-        };
-        if data.len() >= 4 {
-            let value = u32::from_le_bytes(data[..4].try_into().unwrap());
-            if value == 0 {
-                return true;
-            }
-        } else {
-            return true;
-        }
+fn marker_excludes(name: &str, read: impl FnOnce() -> Result<Vec<u8>, ReadError>) -> bool {
+    if PRESENCE_OPT_OUT_FORMATS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(name))
+    {
+        return true;
     }
-    false
+    if !DWORD_ZERO_OPT_OUT_FORMATS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    let Ok(data) = read() else {
+        return true;
+    };
+    data.get(..4).is_none_or(|bytes| bytes == [0; 4])
+}
+
+fn opt_out(formats: &[u32]) -> bool {
+    // Windows assigns registered (named) clipboard formats IDs in 0xC000..=0xFFFF.
+    formats
+        .iter()
+        .copied()
+        .filter(|format| *format >= 0xc000)
+        .any(|format| {
+            format_name(format)
+                .is_none_or(|name| marker_excludes(&name, || read_handle(format, 16)))
+        })
 }
 
 fn hdrop_excluded(format: u32, settings: &Settings) -> bool {
@@ -288,23 +315,19 @@ fn is_image_copy_text(data: &[u8]) -> bool {
         && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-fn wps_table_source(names: &[String]) -> bool {
-    names.iter().any(|name| {
-        name.eq_ignore_ascii_case("WPS Spreadsheets 6.0 Format")
-            || name.eq_ignore_ascii_case("XML Spreadsheet")
-    })
-}
-
-fn table_source(source: Option<&FrontmostApp>, wps: bool) -> bool {
-    wps || source
+fn table_source(source: Option<&FrontmostApp>, names: &[String]) -> bool {
+    // XML Spreadsheet can also be advertised by non-spreadsheet applications.
+    if names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("WPS Spreadsheets 6.0 Format"))
+    {
+        return true;
+    }
+    let executable = source
         .and_then(|app| app.exe.as_deref())
-        .map(|exe| {
-            std::path::Path::new(exe)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| Settings::is_table_source(Some(name)))
-        })
-        .unwrap_or(false)
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .and_then(|name| name.to_str());
+    Settings::is_table_source(executable)
 }
 
 fn office_source(source: Option<&FrontmostApp>) -> bool {
@@ -336,10 +359,13 @@ fn owner_window() -> Option<HWND> {
     (!hwnd.0.is_null()).then_some(hwnd)
 }
 
-fn clipboard_owner() -> Option<FrontmostApp> {
-    use crate::platform::process;
+pub fn owner_pid() -> Option<u32> {
     let hwnd = owner_window()?;
-    let pid = process::window_pid(hwnd.0 as isize);
+    Some(process::window_pid(hwnd.0 as isize))
+}
+
+fn clipboard_owner() -> Option<FrontmostApp> {
+    let pid = owner_pid()?;
     let exe = process::process_path(pid);
     Some(FrontmostApp {
         pid,
@@ -349,6 +375,60 @@ fn clipboard_owner() -> Option<FrontmostApp> {
             .and_then(|path| process::app_name(std::path::Path::new(path))),
         exe,
     })
+}
+
+fn capture_source(
+    owner: Option<FrontmostApp>,
+    foreground: Option<FrontmostApp>,
+) -> Option<FrontmostApp> {
+    match owner {
+        Some(owner) if owner.exe.is_none() => foreground.filter(|app| app.pid == owner.pid),
+        Some(owner) => Some(owner),
+        None => foreground,
+    }
+}
+
+fn allowed_formats(
+    settings: &Settings,
+    owner: Option<&FrontmostApp>,
+    formats: &Formats,
+) -> Option<Vec<u32>> {
+    if owner.is_some_and(|app| app.pid == process::own_pid() || excluded_source(settings, app)) {
+        return None;
+    }
+    let available = list_formats()?;
+    if available.is_empty()
+        || opt_out(&available)
+        || (available.contains(&formats.hdrop) && hdrop_excluded(formats.hdrop, settings))
+    {
+        return None;
+    }
+    Some(available)
+}
+
+/// Read only the current plain text, without decoding rich formats or consulting history.
+pub fn read_current_plain_text(
+    settings: &Settings,
+    expected_sequence: u32,
+) -> Result<Option<Representation>, PasteOutcome> {
+    let _board = Board::open(None).ok_or(PasteOutcome::Failed)?;
+    if sequence() != Some(expected_sequence) {
+        return Err(PasteOutcome::CancelClipboardChanged);
+    }
+    let formats = Formats::register();
+    let Some(available) = allowed_formats(settings, clipboard_owner().as_ref(), &formats) else {
+        return Ok(None);
+    };
+    let Some(format) = formats.text_format(&available, settings) else {
+        return Ok(None);
+    };
+    let text = formats
+        .read_text(format, settings.max_entry_bytes())
+        .map_err(|_| PasteOutcome::Failed)?;
+    if sequence() != Some(expected_sequence) {
+        return Err(PasteOutcome::CancelClipboardChanged);
+    }
+    Ok(text)
 }
 
 pub fn capture(
@@ -363,39 +443,22 @@ pub fn capture(
         return Ok(None);
     }
     let owner = clipboard_owner();
-    if owner.as_ref().is_some_and(|app| {
-        app.pid == crate::platform::process::own_pid() || excluded_source(settings, app)
-    }) {
-        return Ok(None);
-    }
-    let source = owner.filter(|app| app.exe.is_some()).or(source);
     let formats = Formats::register();
-    let available = list_formats();
-    if available.is_empty() {
+    let Some(available) = allowed_formats(settings, owner.as_ref(), &formats) else {
         return Ok(None);
-    }
-    if opt_out(&available) {
-        return Ok(None);
-    }
+    };
+    let source = capture_source(owner, source);
     let names: Vec<String> = available
         .iter()
         .filter_map(|format| format_name(*format))
         .collect();
-    if hdrop_excluded(formats.hdrop, settings) {
-        return Ok(None);
-    }
-    let wps = wps_table_source(&names);
-    let table = table_source(source.as_ref(), wps);
+    let table = table_source(source.as_ref(), &names);
     let has = |format: u32| available.contains(&format);
-    let text_format = [formats.unicode, formats.ole_text]
-        .into_iter()
-        .find(|format| has(*format) && !settings.excludes_format("text"));
+    let text_format = formats.text_format(&available, settings);
     let rtf = has(formats.rtf) && !settings.excludes_format("rtf");
     let html = has(formats.html) && !settings.excludes_format("html");
     let png = has(formats.png) && !settings.excludes_format("png");
-    let dib = (has(formats.dib) || has(formats.dibv5))
-        && !settings.excludes_format("bmp")
-        && !settings.excludes_format("dib");
+    let dib = (has(formats.dib) || has(formats.dibv5)) && !settings.excludes_format("dib");
     let tiff = has(CF_TIFF.0 as u32) && !settings.excludes_format("tiff");
     if text_format.is_none() && !rtf && !html && !png && !dib && !tiff {
         return Ok(None);
@@ -404,18 +467,8 @@ pub fn capture(
     let budget = settings.max_entry_bytes();
     let mut representations = Vec::new();
     let text = if let Some(format) = text_format {
-        match read_handle(format, budget) {
-            Ok(data) => {
-                let text = if format == formats.unicode {
-                    text_from_utf16(&data)
-                } else {
-                    text_from_ansi(&data)
-                };
-                text.map(|data| Representation {
-                    uti: UTI_UTF16_PLAIN_TEXT.to_string(),
-                    data,
-                })
-            }
+        match formats.read_text(format, budget) {
+            Ok(text) => text,
             Err(ReadError::OverBudget) => return Err(CaptureProblem::TooLarge),
             Err(ReadError::Missing) => None,
         }
@@ -542,7 +595,7 @@ pub fn capture(
     }
     Ok(Some(Capture {
         created_at: now_millis(),
-        source_app: source.and_then(|app| app.identity.or(app.name)),
+        source_app: source.and_then(|app| app.exe),
         mode,
         representations,
     }))
@@ -578,11 +631,33 @@ impl Drop for WriteOwner {
     }
 }
 
+fn privacy_markers(register_format: impl Fn(&str) -> u32) -> Result<[u32; 3], PasteOutcome> {
+    let [history, cloud] = DWORD_ZERO_OPT_OUT_FORMATS.map(&register_format);
+    let markers = [register_format(EXCLUDE_MONITOR), history, cloud];
+    if markers.contains(&0) {
+        return Err(PasteOutcome::Failed);
+    }
+    Ok(markers)
+}
+
+fn write_privacy_markers(markers: [u32; 3], mut publish: impl FnMut(u32, &[u8]) -> bool) -> bool {
+    markers
+        .into_iter()
+        .all(|format| publish(format, &0u32.to_le_bytes()))
+}
+
+/// EmptyClipboard changes the sequence even if publishing the payload then fails.
+pub struct WriteReceipt {
+    pub sequence: u32,
+    pub published: bool,
+}
+
 pub fn write(
     representations: &[Representation],
     validate: impl FnOnce() -> Result<(), PasteOutcome>,
-) -> Result<u32, PasteOutcome> {
+) -> Result<WriteReceipt, PasteOutcome> {
     let formats = Formats::register();
+    let markers = privacy_markers(register)?;
     // The built-in STATIC class needs no registration. Drop the board before
     // destroying its message-only owner on this same thread.
     let owner = WriteOwner(
@@ -607,6 +682,21 @@ pub fn write(
     let board = Board::open(Some(owner.0)).ok_or(PasteOutcome::Failed)?;
     validate()?;
     unsafe { EmptyClipboard() }.map_err(|_| PasteOutcome::Failed)?;
+    let published =
+        write_privacy_markers(markers, set_bytes) && write_content(&formats, representations);
+    drop(board);
+    // Reject an intervening external writer before accepting the final sequence.
+    let sequence = sequence().ok_or(PasteOutcome::Failed)?;
+    if owner_window() != Some(owner.0) {
+        return Err(PasteOutcome::CancelClipboardChanged);
+    }
+    Ok(WriteReceipt {
+        sequence,
+        published,
+    })
+}
+
+fn write_content(formats: &Formats, representations: &[Representation]) -> bool {
     // Publish rich/image formats before plain text so receivers pick the
     // highest-fidelity representation first, matching macOS replay ordering.
     let ordered = representations
@@ -673,21 +763,137 @@ pub fn write(
             _ => {}
         }
     }
-    if !wrote {
-        return Err(PasteOutcome::Failed);
-    }
-    drop(board);
-    // Reject an intervening external writer before accepting the final sequence.
-    let written = sequence().ok_or(PasteOutcome::Failed)?;
-    if owner_window() != Some(owner.0) {
-        return Err(PasteOutcome::CancelClipboardChanged);
-    }
-    Ok(written)
+    wrote
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spreadsheet_detection_combines_format_declarations_and_executable_names() {
+        let xml = ["XML Spreadsheet".to_owned()];
+        let wps = ["WPS Spreadsheets 6.0 Format".to_owned()];
+        let both = [
+            "XML Spreadsheet".to_owned(),
+            "wps spreadsheets 6.0 format".to_owned(),
+        ];
+        for (exe, known_spreadsheet) in [
+            (Some(r"C:\Office\EXCEL.EXE"), true),
+            (Some(r"C:\Kingsoft\Et.exe"), true),
+            (Some("wps.exe"), false),
+            (Some("wpp.exe"), false),
+            (Some("winword.exe"), false),
+            (Some("excel.exe.bak"), false),
+            (None, false),
+        ] {
+            let source = exe.map(|path| FrontmostApp {
+                pid: 1,
+                identity: Some(path.into()),
+                exe: Some(path.into()),
+                name: None,
+            });
+            let source = source.as_ref();
+            assert_eq!(table_source(source, &[]), known_spreadsheet, "{exe:?}");
+            assert_eq!(table_source(source, &xml), known_spreadsheet, "{exe:?}");
+            assert!(table_source(source, &wps), "{exe:?}");
+            assert!(table_source(source, &both), "{exe:?}");
+        }
+    }
+
+    #[test]
+    fn replay_requires_all_three_windows_privacy_markers_before_content() {
+        let markers = privacy_markers(|name| match name {
+            "ExcludeClipboardContentFromMonitorProcessing" => 11,
+            "CanIncludeInClipboardHistory" => 12,
+            "CanUploadToCloudClipboard" => 13,
+            _ => panic!("unexpected marker: {name}"),
+        })
+        .unwrap();
+        let mut published = Vec::new();
+        assert!(write_privacy_markers(markers, |format, bytes| {
+            assert_eq!(bytes, [0; 4]);
+            published.push(format);
+            true
+        }));
+        assert_eq!(published, [11, 12, 13]);
+        assert_eq!(privacy_markers(|_| 0), Err(PasteOutcome::Failed));
+        let mut attempted = Vec::new();
+        let result = write_privacy_markers(markers, |format, _| {
+            attempted.push(format);
+            format != 12
+        });
+        assert!(!result);
+        assert_eq!(attempted, [11, 12]);
+    }
+
+    #[test]
+    fn sensitive_markers_never_require_reading_the_plain_text_payload() {
+        for name in PRESENCE_OPT_OUT_FORMATS {
+            assert!(marker_excludes(name, || panic!("presence alone excludes")));
+        }
+        for name in DWORD_ZERO_OPT_OUT_FORMATS {
+            assert!(marker_excludes(name, || Ok(vec![0; 4])));
+            assert!(marker_excludes(name, || Ok(vec![1; 3])));
+            assert!(marker_excludes(name, || Err(ReadError::Missing)));
+            assert!(!marker_excludes(name, || Ok(1u32.to_le_bytes().to_vec())));
+        }
+        assert!(!marker_excludes("HTML Format", || panic!(
+            "unrelated format"
+        )));
+    }
+
+    #[test]
+    fn current_text_requires_an_allowed_plain_format_even_on_mixed_boards() {
+        let formats = Formats {
+            unicode: 13,
+            ole_text: 1,
+            html: 100,
+            rtf: 101,
+            ..Formats::default()
+        };
+        let mut settings = Settings {
+            excluded_file_types: vec!["HTML Format".into(), "Rich Text Format".into()],
+            ..Settings::default()
+        };
+        assert_eq!(formats.text_format(&[100, 101], &settings), None);
+        assert_eq!(formats.text_format(&[100, 101, 1, 13], &settings), Some(13));
+        assert_eq!(formats.text_format(&[100, 1], &settings), Some(1));
+        settings.excluded_file_types = vec!["CF_UNICODETEXT".into()];
+        assert_eq!(formats.text_format(&[1, 13, 100], &settings), None);
+        assert!(!settings.excludes_format("html"));
+        assert!(!settings.excludes_format("rtf"));
+    }
+
+    #[test]
+    fn inaccessible_owner_cannot_inherit_another_program_or_a_window_title() {
+        let owner = FrontmostApp {
+            pid: 1,
+            identity: None,
+            exe: None,
+            name: Some("Private document title".into()),
+        };
+        let other = FrontmostApp {
+            pid: 2,
+            identity: Some("other.exe".into()),
+            exe: Some("other.exe".into()),
+            name: None,
+        };
+        assert!(capture_source(Some(owner.clone()), Some(other.clone())).is_none());
+        let same_pid = FrontmostApp {
+            pid: owner.pid,
+            ..other
+        };
+        assert_eq!(
+            capture_source(Some(owner.clone()), Some(same_pid.clone())),
+            Some(same_pid)
+        );
+        assert!(
+            capture_source(None, Some(owner))
+                .and_then(|app| app.exe)
+                .is_none()
+        );
+    }
 
     #[test]
     fn exclusions_match_the_owner_even_after_a_focus_change() {

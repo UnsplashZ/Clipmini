@@ -3,16 +3,24 @@
 use std::rc::Rc;
 use std::str::FromStr;
 
+use clipmini::constants::MIB;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::UI::Shell::{
+    FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog, IFileOpenDialog,
+    SIGDN_FILESYSPATH,
+};
+use windows::core::{PCWSTR, w};
 use windows_reactor::*;
 
 use crate::config::{
     AppTheme, MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES,
     RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SCALE_MAX, SCALE_MIN, SCALE_STEP, SETTINGS_HEIGHT,
-    SETTINGS_WIDTH, Settings, Shortcut, TableMode, VISIBLE_ROWS, display_hotkey,
-    format_excluded_file_types, parse_excluded_file_types,
+    SETTINGS_WIDTH, Settings, Shortcut, TableMode, VISIBLE_ROWS, format_excluded_file_types,
+    parse_excluded_file_types,
 };
-use crate::platform::autostart;
+use crate::platform::{autostart, hotkey};
 use crate::ui::font::{self, WithUiFont};
 use crate::ui::strings::Strings;
 
@@ -70,6 +78,9 @@ fn hint(text: impl Into<String>) -> View {
 #[derive(Clone, PartialEq)]
 pub struct SettingsInput {
     pub load_error: Option<String>,
+    pub action_error: Option<String>,
+    pub retryable: bool,
+    pub on_retry: Callback<()>,
     pub on_recover: Callback<()>,
     pub settings: Settings,
     pub strings: Strings,
@@ -81,6 +92,7 @@ pub struct SettingsInput {
     pub on_install_update: Callback<()>,
     pub update_available: bool,
     pub update_busy: bool,
+    pub can_cancel_install: bool,
     pub update_status: String,
     pub usage: String,
 }
@@ -100,6 +112,7 @@ pub struct SettingsWindow {
     autostart: bool,
     autostart_error: Option<String>,
     app_input: String,
+    picker_error: Option<String>,
     file_types_input: String,
     clear_dialog_open: bool,
 }
@@ -110,6 +123,10 @@ pub enum SettingsMessage {
     ToggleAutostart(bool),
     Record(Shortcut),
     Key(Shortcut, KeyEventInfo),
+    Registered(Shortcut, u32),
+    ClearShortcut(Shortcut),
+    PickApp,
+    PickedApp(Result<Option<String>, String>),
     ClearClosed(ContentDialogResult),
     AskClear,
     AppInput(Rc<str>),
@@ -130,6 +147,7 @@ impl Component for SettingsWindow {
             autostart: autostart::enabled(),
             autostart_error: None,
             app_input: String::new(),
+            picker_error: None,
             file_types_input: format_excluded_file_types(&input.settings.excluded_file_types),
             clear_dialog_open: false,
         }
@@ -177,6 +195,60 @@ impl Component for SettingsWindow {
             SettingsMessage::Key(action, event) => {
                 self.handle_key(action, event, &input);
             }
+            SettingsMessage::Registered(action, id) => {
+                if self.recording == Some(action) {
+                    self.recording = None;
+                    if input
+                        .settings
+                        .shortcut(action)
+                        .is_none_or(|key| key.id() != id)
+                    {
+                        self.shortcut_conflict(input.strings);
+                    }
+                }
+            }
+            SettingsMessage::ClearShortcut(action) => self.clear_shortcut(action, &input),
+            SettingsMessage::PickApp => {
+                self.picker_error = None;
+                let title = input
+                    .strings
+                    .t("选择要排除的程序", "Select an app to exclude");
+                if !context.run_window(move |handle| {
+                    let owner = HWND(handle.as_raw() as *mut _);
+                    SettingsMessage::PickedApp(
+                        pick_executable(owner, title).map_err(|error| error.to_string()),
+                    )
+                }) {
+                    self.picker_error = Some(
+                        input
+                            .strings
+                            .t("无法打开程序选择器", "Cannot open the app picker")
+                            .into(),
+                    );
+                }
+            }
+            SettingsMessage::PickedApp(result) => match result {
+                Ok(Some(path)) => {
+                    if std::path::Path::new(&path)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                    {
+                        self.add_app(&path, &input);
+                    } else {
+                        self.picker_error = Some(
+                            input
+                                .strings
+                                .t("请选择 .exe 程序文件", "Choose an .exe file")
+                                .into(),
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let label = input.strings.t("选择程序失败", "Could not select the app");
+                    self.picker_error = Some(format!("{label} · {error}"));
+                }
+            },
             SettingsMessage::AskClear => self.clear_dialog_open = true,
             SettingsMessage::ClearClosed(result) => {
                 self.clear_dialog_open = false;
@@ -195,21 +267,8 @@ impl Component for SettingsWindow {
                 }
             }
             SettingsMessage::AddApp => {
-                let value = self.app_input.trim();
-                if value.is_empty() {
-                    return;
-                }
-                if !input
-                    .settings
-                    .excluded_apps
-                    .iter()
-                    .any(|app| app.eq_ignore_ascii_case(value))
-                {
-                    let mut next = input.settings.clone();
-                    next.excluded_apps.push(value.to_string());
-                    input.on_event.call(Box::new(next));
-                }
-                self.app_input.clear();
+                let app = std::mem::take(&mut self.app_input);
+                self.add_app(app.trim(), &input);
             }
             SettingsMessage::RemoveApp(app) => {
                 let mut next = input.settings.clone();
@@ -240,21 +299,20 @@ impl Component for SettingsWindow {
             SettingsPage::About => self.about_page(input),
         };
 
-        let panel_key =
-            context.callback(|event: KeyEventInfo| SettingsMessage::Key(Shortcut::Panel, event));
-        let pause_key =
-            context.callback(|event: KeyEventInfo| SettingsMessage::Key(Shortcut::Pause, event));
         let recording = self.recording;
-        let key_handler = RoutedCallback::new(move |event: KeyEventInfo| match recording {
-            Some(Shortcut::Panel) => {
-                panel_key.call(event);
-                true
+        let registered = recording
+            .map(|action| context.callback(move |id| SettingsMessage::Registered(action, id)));
+        context.use_effect("registered-shortcut", recording, move || {
+            registered
+                .map(|callback| Box::new(hotkey::record_registered(callback)) as Box<dyn FnOnce()>)
+        });
+        let key_event = context.forward();
+        let key_handler = RoutedCallback::new(move |event: KeyEventInfo| {
+            if let Some(action) = recording {
+                key_event.call(SettingsMessage::Key(action, event));
+                return true;
             }
-            Some(Shortcut::Pause) => {
-                pause_key.call(event);
-                true
-            }
-            None => false,
+            false
         });
 
         let nav = NavigationView::new()
@@ -328,6 +386,32 @@ impl Component for SettingsWindow {
                     .into(),
             );
         }
+        if let Some(error) = &input.action_error {
+            let action_label = if input.retryable {
+                strings.t("重试", "Retry")
+            } else {
+                strings.t("知道了", "Dismiss")
+            };
+            banner_items.push(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .margin(Thickness::new(16.0, 12.0, 16.0, 4.0))
+                    .children((
+                        TextBlock::new()
+                            .text(error.clone())
+                            .foreground(ThemeBrush::SystemCritical)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .ui_font()
+                            .grid_column(0),
+                        Button::new()
+                            .content(font::label(action_label))
+                            .on_click(input.on_retry.clone())
+                            .grid_column(1),
+                    ))
+                    .into(),
+            );
+        }
         let banner = StackPanel::new().children(banner_items);
         let root = Grid::new()
             .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
@@ -341,8 +425,50 @@ impl Component for SettingsWindow {
 }
 
 impl SettingsWindow {
+    fn add_app(&mut self, value: &str, input: &SettingsInput) {
+        self.picker_error = None;
+        if value.is_empty()
+            || input
+                .settings
+                .excluded_apps
+                .iter()
+                .any(|app| app.eq_ignore_ascii_case(value))
+        {
+            return;
+        }
+        let mut next = input.settings.clone();
+        next.excluded_apps.push(value.to_owned());
+        input.on_event.call(Box::new(next));
+    }
+
+    fn clear_shortcut(&mut self, action: Shortcut, input: &SettingsInput) {
+        self.recording = None;
+        self.record_hint = None;
+        if input.settings.shortcut(action).is_some() {
+            let mut next = input.settings.clone();
+            next.set_shortcut(action, None);
+            input.on_event.call(Box::new(next));
+        }
+    }
+
+    fn shortcut_conflict(&mut self, strings: Strings) {
+        self.recording = None;
+        self.record_hint = Some(
+            strings
+                .t(
+                    "快捷键与另一项冲突，已保留原快捷键。",
+                    "Another action uses this shortcut. Your previous shortcut was kept.",
+                )
+                .to_owned(),
+        );
+    }
+
     fn handle_key(&mut self, action: Shortcut, event: KeyEventInfo, input: &SettingsInput) {
-        if self.recording != Some(action) || event.status.is_released {
+        if self.recording != Some(action)
+            || event.status.is_released
+            || event.status.was_down
+            || event.status.repeat_count > 1
+        {
             return;
         }
         let strings = input.strings;
@@ -352,14 +478,10 @@ impl SettingsWindow {
             return;
         }
         if event.key == VirtualKey::BACK || event.key == VirtualKey::DELETE {
-            let mut next = input.settings.clone();
-            next.set_shortcut(action, None);
-            input.on_event.call(Box::new(next));
-            self.recording = None;
-            self.record_hint = None;
+            self.clear_shortcut(action, input);
             return;
         }
-        if is_modifier_key(event.key) || event.status.repeat_count > 1 {
+        if is_modifier_key(event.key) {
             return;
         }
         let mut modifiers = Modifiers::empty();
@@ -392,19 +514,11 @@ impl SettingsWindow {
             return;
         };
         let hotkey = HotKey::new(Some(modifiers), code);
-        let other = match action {
-            Shortcut::Panel => Shortcut::Pause,
-            Shortcut::Pause => Shortcut::Panel,
-        };
-        if input.settings.shortcut(other) == Some(hotkey) {
-            self.record_hint = Some(
-                strings
-                    .t(
-                        "快捷键与另一项冲突",
-                        "Shortcut is already used by another action",
-                    )
-                    .to_owned(),
-            );
+        if Shortcut::ALL
+            .into_iter()
+            .any(|other| other != action && input.settings.shortcut(other) == Some(hotkey))
+        {
+            self.shortcut_conflict(strings);
             return;
         }
         let mut next = input.settings.clone();
@@ -498,10 +612,20 @@ impl SettingsWindow {
                     .into(),
             );
         }
-        let mut shortcuts = vec![
-            self.shortcut_row(Shortcut::Panel, input, context),
-            self.shortcut_row(Shortcut::Pause, input, context),
-        ];
+        let mut shortcuts: Vec<View> = Shortcut::ALL
+            .into_iter()
+            .map(|action| self.shortcut_row(action, input, context))
+            .collect();
+        shortcuts.push(hint(strings.t(
+            "全局纯文本粘贴只读取当前剪贴板。成功后，系统剪贴板会变成纯文本。",
+            "Global plain text paste uses the current clipboard. After pasting, the clipboard contains only plain text.",
+        )));
+        if self.recording.is_some() {
+            shortcuts.push(hint(strings.t(
+                "按下快捷键，按 Esc 取消，按退格键或 Delete 清除。",
+                "Press a shortcut, Esc to cancel, or Backspace or Delete to clear.",
+            )));
+        }
         if let Some(record_hint) = &self.record_hint {
             shortcuts.push(
                 TextBlock::new()
@@ -626,51 +750,38 @@ impl SettingsWindow {
         context: &mut ViewContext<Self>,
     ) -> View {
         let strings = input.strings;
-        let label = match action {
-            Shortcut::Panel => strings.t("打开历史", "Open history"),
-            Shortcut::Pause => strings.t("暂停记录", "Pause recording"),
-        };
+        let label = strings.shortcut_label(action);
         let current = input.settings.shortcut(action);
-        let value = current
-            .map(display_hotkey)
-            .unwrap_or_else(|| strings.t("未设置", "Not set").to_owned());
+        let value = strings.shortcut_value(&input.settings.shortcuts, action);
         let recording = self.recording == Some(action);
         let record_label = if recording {
-            strings.t("按下快捷键…", "Press shortcut…")
+            strings.t("取消录制", "Cancel recording")
         } else {
             strings.t("录制", "Record")
         };
-        let settings = input.settings.clone();
-        let on_event = input.on_event.clone();
         let clear = Button::new()
             .content(font::label(strings.t("清除", "Clear")))
-            .is_enabled(current.is_some())
-            .on_click(Callback::new(move |_| {
-                if settings.shortcut(action).is_none() {
-                    return;
-                }
-                let mut next = settings.clone();
-                next.set_shortcut(action, None);
-                on_event.call(Box::new(next));
-            }));
-        StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(8.0)
+            .is_enabled(current.is_some() || recording)
+            .on_click(context.message(SettingsMessage::ClearShortcut(action)));
+        Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
             .children((
-                TextBlock::new()
-                    .text(label)
-                    .width(122.0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .ui_font(),
-                TextBlock::new()
-                    .text(value)
-                    .width(138.0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .ui_font(),
+                StackPanel::new()
+                    .children((
+                        font::label(label),
+                        TextBlock::new()
+                            .text(value)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .opacity(0.7)
+                            .ui_font(),
+                    ))
+                    .grid_column(0),
                 Button::new()
                     .content(font::label(record_label))
-                    .on_click(context.message(SettingsMessage::Record(action))),
-                clear,
+                    .on_click(context.message(SettingsMessage::Record(action)))
+                    .margin(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                    .grid_column(1),
+                clear.grid_column(2),
             ))
             .into()
     }
@@ -772,6 +883,7 @@ impl SettingsWindow {
                 size_event.call(Box::new(next));
             }));
 
+        let capacity = capacity_picker(input);
         let table_setting = settings.clone();
         let table_event = input.on_event.clone();
         let table_index = match settings.table_mode {
@@ -809,7 +921,13 @@ impl SettingsWindow {
             page_title(strings.t("历史", "History")),
             section(
                 strings.t("保留规则", "Retention"),
-                vec![entries.into(), days.into(), max_size.into()],
+                vec![
+                    entries.into(), days.into(), max_size.into(), capacity,
+                    hint(strings.t(
+                        "总容量按正文和摘要计算，优先保留较新的记录。超过总上限的单条内容会跳过。",
+                        "The total includes content and summaries. Newer entries are kept first. A single entry over the limit is skipped.",
+                    )),
+                ],
             ),
             section(
                 strings.t("表格复制", "Spreadsheet copies"),
@@ -906,6 +1024,15 @@ impl SettingsWindow {
                 ))
                 .into(),
         ];
+        excluded_apps.push(
+            Button::new()
+                .content(font::label(strings.t("选择程序…", "Choose an app…")))
+                .on_click(context.message(SettingsMessage::PickApp))
+                .into(),
+        );
+        if let Some(error) = &self.picker_error {
+            excluded_apps.push(hint(error.clone()));
+        }
         excluded_apps.extend(app_children);
         let mut data_children: Vec<View> = vec![capture_toggle.into()];
         if let Some(dir) = crate::platform::storage::data_dir() {
@@ -1020,12 +1147,14 @@ impl SettingsWindow {
                                 row.push(
                                     Button::new()
                                         .style(ButtonStyle::Accent)
-                                        .content(font::label(if input.update_busy {
+                                        .content(font::label(if input.can_cancel_install {
+                                            strings.t("取消更新", "Cancel update")
+                                        } else if input.update_busy {
                                             strings.t("正在更新…", "Updating…")
                                         } else {
                                             strings.t("下载并安装", "Download and install")
                                         }))
-                                        .is_enabled(!input.update_busy)
+                                        .is_enabled(!input.update_busy || input.can_cancel_install)
                                         .on_click(input.on_install_update.clone())
                                         .into(),
                                 );
@@ -1047,6 +1176,76 @@ impl SettingsWindow {
                 ],
             ),
         ])
+    }
+}
+
+fn capacity_picker(input: &SettingsInput) -> View {
+    let strings = input.strings;
+    let settings = input.settings.clone();
+    let on_event = input.on_event.clone();
+    let choices = [
+        (None, strings.t("不限", "Unlimited")),
+        (Some(256 * MIB), "256 MiB"),
+        (Some(512 * MIB), "512 MiB"),
+        (Some(1024 * MIB), "1 GiB"),
+    ];
+    let selected = settings.retention.max_bytes;
+    let label = match selected {
+        None => choices[0].1.to_owned(),
+        Some(bytes) => choices
+            .iter()
+            .find(|(limit, _)| *limit == Some(bytes))
+            .map(|(_, label)| (*label).to_owned())
+            .unwrap_or_else(|| format!("{bytes} B")),
+    };
+    let items = choices
+        .iter()
+        .enumerate()
+        .map(|(index, (_, label))| MenuItem::item(index.to_string(), *label));
+    // Show the committed limit until the owner confirms the proposed cleanup.
+    let menu = Menu::new(
+        items,
+        Callback::new(move |key: Key| {
+            let Some(index) = key.as_str().and_then(|key| key.parse::<usize>().ok()) else {
+                return;
+            };
+            let Some(&(limit, _)) = choices.get(index) else {
+                return;
+            };
+            if selected != limit {
+                let mut next = settings.clone();
+                next.retention.max_bytes = limit;
+                on_event.call(Box::new(next));
+            }
+        }),
+    );
+    let title = strings.t("历史总容量上限", "Total history limit");
+    Button::new()
+        .content(font::label(format!("{title} · {label} ▾")))
+        .width(CONTROL_WIDTH)
+        .menu(menu)
+}
+
+fn pick_executable(owner: HWND, title: &str) -> windows::core::Result<Option<String>> {
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(
+            dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_DONTADDTORECENT,
+        )?;
+        dialog.SetTitle(PCWSTR(title.as_ptr()))?;
+        dialog.SetFileName(w!("*.exe"))?;
+        if let Err(error) = dialog.Show(Some(owner)) {
+            if error.code() == windows::core::HRESULT::from(ERROR_CANCELLED) {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let result = path.to_string();
+        CoTaskMemFree(Some(path.0 as _));
+        Ok(Some(result?))
     }
 }
 

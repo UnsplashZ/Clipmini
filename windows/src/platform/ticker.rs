@@ -44,6 +44,7 @@ pub fn wake() {
 
 pub struct Ticker {
     hwnd: HWND,
+    interval: Duration,
 }
 
 impl Ticker {
@@ -85,9 +86,26 @@ impl Ticker {
                 windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
                 callback as isize,
             );
-            SetTimer(Some(hwnd), 1, interval.as_millis().max(10) as u32, None);
+            let mut ticker = Self {
+                hwnd,
+                interval: Duration::ZERO,
+            };
+            ticker.set_interval(interval);
+            if ticker.interval.is_zero() {
+                return None;
+            }
             WAKE_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-            Some(Self { hwnd })
+            Some(ticker)
+        }
+    }
+
+    pub fn set_interval(&mut self, interval: Duration) {
+        if self.interval == interval {
+            return;
+        }
+        let millis = interval.as_millis().clamp(10, i32::MAX as u128) as u32;
+        if unsafe { SetTimer(Some(self.hwnd), 1, millis, None) } != 0 {
+            self.interval = interval;
         }
     }
 }

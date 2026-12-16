@@ -309,6 +309,9 @@ impl SystemObserver {
     fn update_capture_state(&self, flag: &std::sync::atomic::AtomicBool, value: bool) {
         let runtime = &self.ivars().runtime;
         flag.store(value, Ordering::SeqCst);
+        if runtime.locked.load(Ordering::SeqCst) || !runtime.session_active.load(Ordering::SeqCst) {
+            runtime.discard_undo();
+        }
         runtime.reset_clipboard_baseline_current();
         runtime.capture_queue.wake_monitor();
         let _ = runtime.ui.send(UiEvent::SystemChanged);

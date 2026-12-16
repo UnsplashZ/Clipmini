@@ -1,24 +1,29 @@
 //! Merge and transform preview window.
 
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use clipmini::History;
 
 use clipmini::transform::Transform;
 use windows_reactor::*;
 
 use crate::config::{COMPOSE_HEIGHT, COMPOSE_WIDTH};
 use crate::core::compose::{
-    self, ComposeEntry, ComposeError, ComposePreview, MergeOrder, Separator,
+    self, ComposeEntry, ComposeError, ComposePreview, ComposeRequest, MergeOrder, Separator,
 };
 use crate::ui::font::{self, WithUiFont};
 use crate::ui::strings::Strings;
 
-const SOURCE_LINES: usize = 6;
+const SOURCE_LINES: usize = 5;
 const SNIPPET_BYTES: usize = 72;
 
 #[derive(Clone)]
 pub struct ComposeInput {
     /// Selected entries in selection order.
     pub entries: Rc<Vec<ComposeEntry>>,
+    pub history: Arc<History>,
+    pub skipped_images: usize,
     pub order: MergeOrder,
     pub separator: Separator,
     pub transform: Option<Transform>,
@@ -41,6 +46,8 @@ impl PartialEq for ComposeInput {
             && self.transform == other.transform
             && self.strings == other.strings
             && Rc::ptr_eq(&self.entries, &other.entries)
+            && Arc::ptr_eq(&self.history, &other.history)
+            && self.skipped_images == other.skipped_images
             && self.on_order == other.on_order
             && self.on_separator == other.on_separator
             && self.on_transform == other.on_transform
@@ -53,7 +60,9 @@ impl PartialEq for ComposeInput {
 
 pub struct ComposeWindow {
     custom: String,
-    error: Option<ComposeError>,
+    request: ComposeRequest,
+    task: Option<ComponentTask>,
+    preview: Option<Result<ComposePreview, ComposeError>>,
 }
 
 #[derive(Clone)]
@@ -61,32 +70,88 @@ pub enum ComposeMessage {
     Order(MergeOrder),
     Separator(Separator),
     Transform(Option<Transform>),
-    Custom(Rc<str>),
+    Custom(String),
+    Ready(ComposeAction, Result<ComposePreview, ComposeError>),
     Copy,
     Paste,
     Cancel,
     Noop,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ComposeAction {
+    Preview,
+    Copy,
+    Paste,
+}
+
+impl ComposeInput {
+    fn request(&self) -> ComposeRequest {
+        ComposeRequest::new(
+            &self.entries,
+            self.order,
+            self.separator.text(),
+            self.transform,
+        )
+    }
+}
+
+impl ComposeWindow {
+    fn cancel_task(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.cancel();
+        }
+    }
+
+    fn start(&mut self, action: ComposeAction, context: &ComponentContext<Self>) {
+        // A cancelled transform may still be finishing. Don't allocate another
+        // full merge buffer for each edit to a custom separator.
+        static WORKER: Mutex<()> = Mutex::new(());
+        self.cancel_task();
+        let request = self.request.clone();
+        let history = Arc::clone(&context.input().history);
+        self.task = Some(context.spawn_background(move |token| {
+            let _guard = WORKER.lock().unwrap_or_else(|error| error.into_inner());
+            let result = request.load(&history, action == ComposeAction::Preview, || {
+                token.is_cancelled()
+            });
+            ComposeMessage::Ready(action, result)
+        }));
+    }
+
+    fn can_submit(&self) -> bool {
+        self.task.is_none() && matches!(self.preview, Some(Ok(_)))
+    }
+}
+
 impl Component for ComposeWindow {
     type Input = WindowInput;
     type Message = ComposeMessage;
 
-    fn create(input: &Self::Input, _: &ComponentContext<Self>) -> Self {
-        Self {
+    fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
+        let mut window = Self {
             custom: match &input.separator {
                 Separator::Custom(text) => text.clone(),
                 _ => String::new(),
             },
-            error: None,
-        }
+            request: input.request(),
+            task: None,
+            preview: None,
+        };
+        window.start(ComposeAction::Preview, context);
+        window
     }
 
-    fn input_changed(&mut self, input: &Self::Input, _: &ComponentContext<Self>) {
+    fn input_changed(&mut self, input: &Self::Input, context: &ComponentContext<Self>) {
         if let Separator::Custom(text) = &input.separator {
             self.custom.clone_from(text);
         }
-        self.error = None;
+        let request = input.request();
+        if self.request != request {
+            self.request = request;
+            self.preview = None;
+            self.start(ComposeAction::Preview, context);
+        }
     }
 
     fn update(&mut self, message: ComposeMessage, context: &ComponentContext<Self>) {
@@ -96,36 +161,25 @@ impl Component for ComposeWindow {
             ComposeMessage::Separator(separator) => input.on_separator.call(separator),
             ComposeMessage::Transform(transform) => input.on_transform.call(transform),
             ComposeMessage::Custom(text) => {
-                self.custom.clear();
-                self.custom.push_str(&text);
-                input.on_separator.call(Separator::Custom(text.to_string()));
+                self.custom.clone_from(&text);
+                input.on_separator.call(Separator::Custom(text));
             }
-            ComposeMessage::Copy => match compose::output(
-                &input.entries,
-                input.order,
-                input.separator.text(),
-                input.transform,
-            ) {
-                Ok(text) => {
-                    self.error = None;
-                    input.on_copy.call(text);
+            ComposeMessage::Copy if self.can_submit() => self.start(ComposeAction::Copy, context),
+            ComposeMessage::Paste if self.can_submit() => self.start(ComposeAction::Paste, context),
+            ComposeMessage::Ready(action, result) => {
+                self.task = None;
+                match (action, result) {
+                    (ComposeAction::Copy, Ok(output)) => input.on_copy.call(output.text),
+                    (ComposeAction::Paste, Ok(output)) => input.on_paste.call(output.text),
+                    (_, result) => self.preview = Some(result),
                 }
-                Err(error) => self.error = Some(error),
-            },
-            ComposeMessage::Paste => match compose::output(
-                &input.entries,
-                input.order,
-                input.separator.text(),
-                input.transform,
-            ) {
-                Ok(text) => {
-                    self.error = None;
-                    input.on_paste.call(text);
-                }
-                Err(error) => self.error = Some(error),
-            },
-            ComposeMessage::Cancel => input.on_cancel.call(()),
-            ComposeMessage::Noop => {}
+            }
+            ComposeMessage::Cancel => {
+                self.cancel_task();
+                self.preview = None;
+                input.on_cancel.call(());
+            }
+            ComposeMessage::Copy | ComposeMessage::Paste | ComposeMessage::Noop => {}
         }
     }
 
@@ -140,26 +194,30 @@ impl Component for ComposeWindow {
                 .theme(crate::ui::theme::window()),
         ));
 
-        let preview = compose::preview(
-            &input.entries,
-            input.order,
-            input.separator.text(),
-            input.transform,
-        );
-        let can_submit = preview.is_ok();
-        let preview_text = preview
-            .as_ref()
-            .map(|preview| preview.text.as_str())
-            .unwrap_or_default();
-        let status = match &self.error {
-            Some(error) => error.message(zh).to_owned(),
-            None => status_text(strings, input.entries.len(), &preview),
+        let can_submit = self.can_submit();
+        let preview_text = match &self.preview {
+            Some(Ok(preview)) => preview.text.as_str(),
+            _ => "",
+        };
+        let status = match &self.preview {
+            Some(Err(error)) => error.message(zh).to_owned(),
+            Some(Ok(preview)) if self.task.is_none() => status_text(strings, preview),
+            Some(Ok(_)) => strings
+                .t("正在生成完整文本…", "Preparing full text…")
+                .to_owned(),
+            None => strings
+                .t("正在读取所选文本…", "Loading selected text…")
+                .to_owned(),
         };
 
         let sources = TextBlock::new()
-            .text(sources_text(&input.entries, input.order, strings))
+            .text(format!(
+                "{}\n{}",
+                compose::selection_counts(input.entries.len(), input.skipped_images, zh),
+                sources_text(&input.entries, input.order, strings)
+            ))
             .font_size(11.0)
-            .max_lines(SOURCE_LINES as i32)
+            .max_lines((SOURCE_LINES + 1) as i32)
             .foreground(ThemeBrush::PrimaryText)
             .opacity(0.7)
             .ui_font();
@@ -232,7 +290,9 @@ impl Component for ComposeWindow {
             TextBox::new()
                 .placeholder_text(strings.t("自定义分隔符", "Custom separator"))
                 .text(self.custom.clone())
-                .on_text_changed(context.callback(|text: Rc<str>| ComposeMessage::Custom(text)))
+                .on_text_changed(
+                    context.callback(|text: Rc<str>| ComposeMessage::Custom(text.to_string())),
+                )
                 .into()
         } else {
             StackPanel::new().into()
@@ -265,7 +325,7 @@ impl Component for ComposeWindow {
         let status_text = TextBlock::new()
             .text(status)
             .font_size(12.0)
-            .foreground(if self.error.is_some() || !can_submit {
+            .foreground(if matches!(self.preview, Some(Err(_))) {
                 ThemeBrush::SystemCritical
             } else {
                 ThemeBrush::PrimaryText
@@ -298,7 +358,7 @@ impl Component for ComposeWindow {
                 buttons.grid_row(6),
             ));
 
-        let on_cancel = input.on_cancel.clone();
+        let on_cancel = context.message(ComposeMessage::Cancel);
         Border::new()
             .content(content.margin(20.0))
             .on_preview_key_down(RoutedCallback::new(move |event: KeyEventInfo| {
@@ -324,34 +384,21 @@ fn transform_index(transform: Option<Transform>) -> usize {
         .unwrap_or(0)
 }
 
-fn status_text(
-    strings: Strings,
-    count: usize,
-    preview: &Result<ComposePreview, ComposeError>,
-) -> String {
-    match preview {
-        Ok(preview) => {
-            if strings.zh() {
-                if preview.truncated {
-                    format!(
-                        "共 {count} 项 · 共 {} 字节 · 预览前 {} 字节",
-                        preview.bytes,
-                        preview.text.len()
-                    )
-                } else {
-                    format!("共 {count} 项 · {} 字节", preview.bytes)
-                }
-            } else if preview.truncated {
-                format!(
-                    "{count} items · {} bytes total · showing the first {} bytes",
-                    preview.bytes,
-                    preview.text.len()
-                )
-            } else {
-                format!("{count} items · {} bytes", preview.bytes)
-            }
+fn status_text(strings: Strings, preview: &ComposePreview) -> String {
+    let bytes = preview.bytes;
+    if strings.zh() {
+        if preview.truncated {
+            format!("共 {bytes} 字节 · 预览前 {} 字节", preview.text.len())
+        } else {
+            format!("{bytes} 字节")
         }
-        Err(error) => error.message(strings.zh()).to_owned(),
+    } else if preview.truncated {
+        format!(
+            "{bytes} bytes total · showing the first {} bytes",
+            preview.text.len()
+        )
+    } else {
+        format!("{bytes} bytes")
     }
 }
 

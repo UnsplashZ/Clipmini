@@ -27,6 +27,7 @@ use crate::macos::{bridge, keys, pasteboard, system, window};
 
 #[derive(Debug)]
 pub enum PasteSource {
+    CurrentText,
     History(i64),
     Sequence(i64),
     Ocr(i64, String),
@@ -40,6 +41,7 @@ pub enum PasteSource {
 impl PasteSource {
     fn history_ids(&self) -> &[i64] {
         match self {
+            Self::CurrentText => &[],
             Self::History(id) | Self::Sequence(id) | Self::Ocr(id, _) | Self::Image(id, _) => {
                 std::slice::from_ref(id)
             }
@@ -48,7 +50,7 @@ impl PasteSource {
     }
 
     fn requires_exact_window(&self) -> bool {
-        matches!(self, Self::Sequence(_))
+        matches!(self, Self::Sequence(_) | Self::CurrentText)
     }
 }
 
@@ -95,6 +97,23 @@ pub fn run_with_board(runtime: &Runtime, request: &PasteRequest, board: &NSPaste
         }
     }
     let capture = match &request.source {
+        PasteSource::CurrentText => {
+            if !base_state_current(runtime, request) {
+                return report(PasteOutcome::CancelStale);
+            }
+            if let Err(outcome) = checked_target(request, false) {
+                return report(outcome);
+            }
+            match current_text(board, request.expected_change_count) {
+                Ok(text) => Capture {
+                    created_at: now_millis(),
+                    source_app: None,
+                    mode: SaveMode::TextOnly,
+                    representations: vec![text],
+                },
+                Err(outcome) => return report(outcome),
+            }
+        }
         PasteSource::History(id) | PasteSource::Sequence(id) => {
             let Some(history) = history else {
                 report(PasteOutcome::Failed);
@@ -203,6 +222,54 @@ pub fn run_with_board(runtime: &Runtime, request: &PasteRequest, board: &NSPaste
     report(PasteOutcome::CopiedForManualPaste(written));
 }
 
+fn check_current_text_access(board: &NSPasteboard) -> Result<(), PasteOutcome> {
+    if system::secure_input_enabled() {
+        return Err(PasteOutcome::SecureInput);
+    }
+    if !pasteboard::access_behavior(board).allows_automatic_capture() {
+        return Err(PasteOutcome::ClipboardDenied);
+    }
+    Ok(())
+}
+
+fn current_text(board: &NSPasteboard, expected: i64) -> Result<Representation, PasteOutcome> {
+    check_current_text_access(board)?;
+    read_current_text(board, expected)
+}
+
+fn read_current_text(board: &NSPasteboard, expected: i64) -> Result<Representation, PasteOutcome> {
+    let meta = pasteboard::read_meta(board).ok_or(PasteOutcome::NoPlainText)?;
+    if meta.change_count != expected {
+        return Err(PasteOutcome::CancelClipboardChanged);
+    }
+    if meta.item_count != 1 || pasteboard::has_sensitive_marker(&meta.types) {
+        return Err(PasteOutcome::NoPlainText);
+    }
+    let uti = crate::clipboard::TYPED_TEXT_ORDER
+        .iter()
+        .copied()
+        .find(|uti| meta.types.iter().any(|kind| kind == uti))
+        .ok_or(PasteOutcome::NoPlainText)?;
+    let bytes = pasteboard::read_type_bytes(
+        board,
+        uti,
+        clipmini::constants::MAX_CONFIGURABLE_CAPTURE_BYTES,
+    );
+    if !clipboard_count_matches(board, expected) {
+        return Err(PasteOutcome::CancelClipboardChanged);
+    }
+    match bytes {
+        pasteboard::ReadBytes::Data(data) if !data.is_empty() => Ok(Representation {
+            uti: uti.to_owned(),
+            data,
+        }),
+        pasteboard::ReadBytes::Data(_) => Err(PasteOutcome::NoPlainText),
+        pasteboard::ReadBytes::Missing | pasteboard::ReadBytes::OverBudget => {
+            Err(PasteOutcome::Failed)
+        }
+    }
+}
+
 fn validate_sources(
     history: Option<&clipmini::History>,
     source: &PasteSource,
@@ -227,7 +294,8 @@ fn base_state_current(runtime: &Runtime, request: &PasteRequest) -> bool {
     state_matches(
         serial == request.task_generation,
         epoch == request.capture_epoch,
-        runtime.storage_ready.load(Ordering::SeqCst),
+        matches!(request.source, PasteSource::CurrentText)
+            || runtime.storage_ready.load(Ordering::SeqCst),
     )
 }
 
@@ -446,6 +514,11 @@ fn write_clipboard(
             return WriteResult::Cancel(outcome);
         }
     }
+    if matches!(request.source, PasteSource::CurrentText) {
+        if let Err(outcome) = check_current_text_access(board) {
+            return WriteResult::Cancel(outcome);
+        }
+    }
     let clipboard_current = clipboard_count_matches(board, request.expected_change_count);
     if !base_state_current(runtime, request) {
         return WriteResult::Cancel(PasteOutcome::CancelStale);
@@ -482,6 +555,48 @@ mod tests {
         assert!(!state_matches(false, true, true));
         assert!(!state_matches(true, false, true));
         assert!(!state_matches(true, true, false));
+    }
+
+    #[test]
+    fn current_clipboard_uses_only_declared_text_and_preserves_other_copies() {
+        bridge::pool(|| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let write = |items| {
+                let pasteboard::PasteboardWrite::Written(count) =
+                    pasteboard::write_representations(&board, items)
+                else {
+                    panic!("named board write failed");
+                };
+                count
+            };
+            let count = write(vec![
+                (UTI_HTML.into(), b"<b>rich</b>".to_vec()),
+                (UTI_UTF8_PLAIN_TEXT.into(), b" 001\n".to_vec()),
+            ]);
+            let text = read_current_text(&board, count).unwrap();
+            assert_eq!(text.uti, UTI_UTF8_PLAIN_TEXT);
+            assert_eq!(text.data, b" 001\n");
+            let image = write(vec![(clipmini::UTI_PNG.into(), vec![1])]);
+            assert_eq!(
+                read_current_text(&board, count).unwrap_err(),
+                PasteOutcome::CancelClipboardChanged
+            );
+            assert_eq!(
+                read_current_text(&board, image).unwrap_err(),
+                PasteOutcome::NoPlainText
+            );
+            assert!(clipboard_count_matches(&board, image));
+            let protected = write(vec![
+                (UTI_UTF8_PLAIN_TEXT.into(), b"text".to_vec()),
+                (pasteboard::SENSITIVE_TYPES[0].into(), vec![1]),
+            ]);
+            assert_eq!(
+                read_current_text(&board, protected).unwrap_err(),
+                PasteOutcome::NoPlainText
+            );
+            assert!(clipboard_count_matches(&board, protected));
+            board.clearContents();
+        });
     }
 
     #[test]

@@ -93,6 +93,7 @@ pub enum ValueType {
     I32,
     Icon,
     ImageSource,
+    Index,
     Key,
     KeyAccelerators,
     KeyEventInfo,
@@ -390,6 +391,7 @@ fn validate_object(
                 )
                 | (ValueType::PointerEventInfo, EventValue::PointerEventInfo(_))
                 | (ValueType::KeyEventInfo, EventValue::KeyEventInfo(_))
+                | (ValueType::Index, EventValue::Index(_))
                 | (ValueType::Selection, EventValue::Selection(_))
                 | (ValueType::SelectionIndex, EventValue::SelectionIndex(_))
                 | (ValueType::Key, EventValue::Key(_))

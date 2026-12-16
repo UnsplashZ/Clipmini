@@ -9,63 +9,25 @@ if (-not (Test-Path $exe)) {
 }
 
 $destination = Join-Path $env:LOCALAPPDATA 'Programs\Clipmini'
-function Get-Inventory([string]$Root) {
-    foreach ($file in Get-ChildItem -LiteralPath $Root -Recurse -Force) {
-        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link: $file" }
-        $name = $file.FullName.Substring($Root.Length + 1).Replace('\', '/')
-        if ($file.PSIsContainer) { "dir $name" }
-        elseif ($name -ne '.clipmini-install-v1') {
-            $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
-            "$digest $name"
-        }
-    }
-}
-
-$marker = Join-Path $destination '.clipmini-install-v1'
-if (Test-Path -LiteralPath $destination) {
-    if ((Get-Item -LiteralPath $destination -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        throw "Choose a dedicated directory instead of a link: $destination"
-    }
-    $inventory = @(Get-Inventory $destination)
-    if ($inventory.Count -or (Test-Path -LiteralPath $marker)) {
-        if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { throw "Move the existing folder aside before installing: $destination" }
-        $previous = [IO.File]::ReadAllLines($marker)
-        if (-not ($previous -match '^[0-9a-f]{64} clipmini\.exe$') -or (Compare-Object $previous $inventory -CaseSensitive)) {
-            throw "Installation contains unexpected files. Move it aside before installing: $destination"
-        }
-    }
-}
+. (Join-Path $PSScriptRoot 'uninstall.ps1')
 $installedExe = Join-Path $destination 'clipmini.exe'
-Get-Process -Name clipmini -ErrorAction SilentlyContinue | Where-Object {
-    $_.Path -eq $installedExe
-} | ForEach-Object {
-    if (-not $_.HasExited) {
-        $_.Kill()
-        if (-not $_.WaitForExit(5000)) { throw "Cannot stop $installedExe" }
-    }
-}
 $stage = Join-Path $env:LOCALAPPDATA ('Programs\Clipmini.install-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 try {
-    $excluded = @(
-        '.fingerprint', 'build', 'deps', 'examples', 'incremental', '.cargo-artifact-lock',
-        '.cargo-build-lock', '.cargo-lock', '.windows-reactor-setup.lock',
-        'clipmini.d', 'clipmini.pdb', 'clipmini.lib', 'clipmini.exp'
-    )
-    Get-ChildItem -LiteralPath $source | Where-Object {
-        $excluded -notcontains $_.Name -and
-        $_.Extension -notin @('.pdb', '.rlib', '.rmeta', '.d', '.lib', '.exp') -and
-        -not $_.Name.StartsWith('clipmini-')
-    } | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination $stage -Recurse -Force
-    }
-
-    Copy-Item (Join-Path $PSScriptRoot 'assets\Clipmini.ico') $stage -Force
-    Copy-Item (Join-Path $PSScriptRoot 'uninstall.ps1') $stage -Force
-
-    if (-not (Test-Path -LiteralPath (Join-Path $stage 'clipmini.exe') -PathType Leaf)) { throw 'Missing staged executable' }
+    & (Join-Path $PSScriptRoot 'installer\stage.ps1') -Source $source -Stage $stage
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'uninstall.ps1') -Destination $stage
     $manifest = [string[]]@(Get-Inventory $stage)
-    [IO.File]::WriteAllLines((Join-Path $stage '.clipmini-install-v1'), $manifest, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllLines((Join-Path $stage '.clipmini-install-v2'), $manifest, [Text.UTF8Encoding]::new($false))
+    $paths = @($manifest | ForEach-Object { ($_ -split ' ', 2)[1] })
+    if (Test-Path -LiteralPath $destination) { Assert-InstallDirectory $destination $paths }
+    Get-Process -Name clipmini -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -eq $installedExe
+    } | ForEach-Object {
+        if (-not $_.HasExited) {
+            $_.Kill()
+            if (-not $_.WaitForExit(5000)) { throw "Cannot stop $installedExe" }
+        }
+    }
     $backup = $stage + '.previous'
     if (Test-Path -LiteralPath $destination) { [IO.Directory]::Move($destination, $backup) }
     try { [IO.Directory]::Move($stage, $destination) }
@@ -74,9 +36,7 @@ try {
         throw
     }
     if (Test-Path -LiteralPath $backup) {
-        if (Compare-Object $inventory @(Get-Inventory $backup) -CaseSensitive) { throw "Previous files changed and remain at $backup" }
-        Remove-Item -LiteralPath $backup -Recurse -Force
-        if (Test-Path -LiteralPath $backup) { throw "Cannot remove $backup" }
+        Remove-Installation $backup $paths
     }
 } finally {
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
@@ -94,7 +54,7 @@ $shortcut.Description = 'Clipmini clipboard history'
 $shortcut.Save()
 
 $cargoToml = Get-Content (Join-Path $PSScriptRoot 'Cargo.toml') -Raw
-$version = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.5.6' }
+$version = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.5.7' }
 
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipmini'
 New-Item -Path $uninstallKey -Force | Out-Null

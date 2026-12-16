@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use clipmini::{Capture, Representation, UTI_UTF16_PLAIN_TEXT};
 
-use crate::config::{PasteOutcome, TargetSnapshot};
+use crate::config::{FrontmostApp, PasteOutcome, TargetSnapshot};
 use crate::platform::{clipboard, process};
 use crate::runtime::Runtime;
 
@@ -67,6 +67,28 @@ pub fn run(
         .ok_or(PasteOutcome::CancelStale)?;
     let representations = select(capture, text_only);
     replay(runtime, &representations, copy_only, target, task)
+}
+
+pub fn paste_current_plain_text(
+    runtime: &Runtime,
+    target: &TargetSnapshot,
+    task: Task,
+) -> Result<Option<(PasteOutcome, u32)>, PasteOutcome> {
+    task.validate(runtime)?;
+    if !process::is_alive(target) {
+        return Err(PasteOutcome::CancelTargetExited);
+    }
+    if !process::is_foreground(target) {
+        return Err(PasteOutcome::CancelTargetChanged);
+    }
+    let settings = runtime.settings();
+    if clipboard::excluded_source(&settings, &FrontmostApp::from(target)) {
+        return Ok(None);
+    }
+    let Some(text) = clipboard::read_current_plain_text(&settings, task.expected)? else {
+        return Ok(None);
+    };
+    replay(runtime, &[text], false, Some(target), task).map(Some)
 }
 
 fn replay(

@@ -24,6 +24,7 @@ use crate::model::{
 use crate::{Error, Result};
 
 mod search;
+mod undo;
 
 pub use search::{SearchHit, SearchResult, SourceNameResolver};
 
@@ -84,6 +85,7 @@ pub struct History {
     cipher: Cipher,
     readers: Mutex<Vec<Connection>>,
     writer: Mutex<Connection>,
+    undo: Mutex<undo::UndoState>,
     max_age_days: AtomicU32,
 }
 
@@ -132,6 +134,7 @@ impl History {
             cipher,
             readers: Mutex::new(Vec::new()),
             writer: Mutex::new(writer),
+            undo: Mutex::default(),
             max_age_days: AtomicU32::new(Retention::default().max_age_days),
         })
     }
@@ -299,6 +302,15 @@ impl History {
         Ok(summaries)
     }
 
+    /// All unexpired IDs, newest first, without reading summaries or bodies.
+    pub fn existing_ids(&self) -> Result<Vec<i64>> {
+        let conn = self.reader()?;
+        let mut stmt =
+            conn.prepare("SELECT id FROM entries WHERE created_at >= ?1 ORDER BY id DESC")?;
+        let rows = stmt.query_map([self.cutoff()], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Returns whether an entry is still present without decrypting its body.
     pub fn exists(&self, id: i64) -> Result<bool> {
         self.contains_all(&[id])
@@ -376,10 +388,11 @@ impl History {
     /// Returns the IDs deleted in the transaction, in input order.
     pub fn delete_ids(&self, ids: &[i64], start: i64, end: i64) -> Result<Vec<i64>> {
         if ids.is_empty() || start > end {
+            self.discard_undo();
             return Ok(Vec::new());
         }
 
-        let mut writer = self.lock_writer()?;
+        let mut writer = self.lock_privacy_writer()?;
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut deleted = Vec::new();
         {
@@ -399,7 +412,7 @@ impl History {
     }
 
     pub fn clear(&self) -> Result<()> {
-        let mut writer = self.lock_writer()?;
+        let mut writer = self.lock_privacy_writer()?;
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         delete_all(&tx)?;
         tx.commit()?;
@@ -407,8 +420,23 @@ impl History {
         Ok(())
     }
 
+    /// Counts entries that pruning would remove from the current read snapshot,
+    /// including expired entries. Later captures or expirations can change the count.
+    pub fn prune_count(&self, retention: &Retention) -> Result<usize> {
+        let conn = self.reader()?;
+        if retention.keeps_nothing() {
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))?;
+            return usize::try_from(count).map_err(|_| Error::Corrupt("invalid entry count"));
+        }
+        Ok(prune_ids(&conn, retention, model::now_millis())?.len())
+    }
+
     pub fn prune(&self, retention: &Retention) -> Result<()> {
         let mut writer = self.lock_writer()?;
+        if retention.keeps_nothing() {
+            self.discard_undo();
+        }
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         prune_tx(&tx, retention, model::now_millis())?;
         tx.commit()?;
@@ -418,7 +446,7 @@ impl History {
     }
 
     pub fn delete_source(&self, source_app: &str) -> Result<()> {
-        let mut writer = self.lock_writer()?;
+        let mut writer = self.lock_privacy_writer()?;
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM representations WHERE entry_id IN
@@ -897,64 +925,46 @@ fn prune_tx(tx: &Transaction<'_>, retention: &Retention, now_ms: i64) -> Result<
         return delete_all(tx);
     }
 
+    let ids = prune_ids(tx, retention, now_ms)?;
+    if !ids.is_empty() {
+        delete_entries(tx, ids.into_iter())?;
+    }
+    Ok(())
+}
+
+fn prune_ids(conn: &Connection, retention: &Retention, now_ms: i64) -> Result<Vec<i64>> {
     let cutoff = age_cutoff(now_ms, retention.max_age_days);
-    tx.execute(
-        "DELETE FROM representations WHERE entry_id IN
-            (SELECT id FROM entries WHERE created_at < ?1)",
-        params![cutoff],
-    )?;
-    tx.execute("DELETE FROM entries WHERE created_at < ?1", params![cutoff])?;
-
-    let keep = i64::try_from(retention.max_entries).unwrap_or(i64::MAX);
-    tx.execute(
-        "DELETE FROM representations WHERE entry_id IN
-            (SELECT id FROM entries ORDER BY id DESC LIMIT -1 OFFSET ?1)",
-        params![keep],
-    )?;
-    tx.execute(
-        "DELETE FROM entries WHERE id IN
-            (SELECT id FROM entries ORDER BY id DESC LIMIT -1 OFFSET ?1)",
-        params![keep],
-    )?;
-
-    let Some(max_bytes) = retention.max_bytes else {
-        return Ok(());
-    };
-    let max_bytes = i64::try_from(max_bytes).unwrap_or(i64::MAX);
-    let total: i64 = tx.query_row(
-        "SELECT COALESCE(SUM(size_bytes), 0) FROM entries",
-        [],
-        |row| row.get(0),
-    )?;
-    if total < 0 {
-        return Err(Error::Corrupt("negative history size"));
-    }
-    if total <= max_bytes {
-        return Ok(());
-    }
-
-    let entries: Vec<(i64, i64)> = {
-        let mut stmt = tx.prepare("SELECT id, size_bytes FROM entries ORDER BY id DESC")?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-
-    let mut running: i64 = 0;
-    let mut keep_count = 0usize;
-    for (index, (_, size)) in entries.iter().enumerate() {
-        if *size < 0 {
-            return Err(Error::Corrupt("negative entry size"));
+    let mut slots = retention.max_entries;
+    let mut remaining = retention.max_bytes.unwrap_or(u64::MAX);
+    let mut ids = Vec::new();
+    let mut stmt =
+        conn.prepare("SELECT id, created_at, size_bytes FROM entries ORDER BY id DESC")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        if slots == 0 || row.get::<_, i64>(1)? < cutoff {
+            ids.push(row.get(0)?);
+            continue;
         }
-        match running.checked_add(*size) {
-            Some(next) if next <= max_bytes => {
-                running = next;
-                keep_count = index + 1;
+        if let Some(limit) = retention.max_bytes {
+            let size = u64::try_from(row.get::<_, i64>(2)?)
+                .map_err(|_| Error::Corrupt("negative entry size"))?;
+            // A lowered limit can make a single existing entry impossible to
+            // retain. Skip it just as save would, without evicting older entries.
+            if size > limit {
+                ids.push(row.get(0)?);
+                continue;
             }
-            _ => break,
+            // Otherwise keep a contiguous newest-first prefix of eligible entries.
+            if size > remaining {
+                slots = 0;
+                ids.push(row.get(0)?);
+                continue;
+            }
+            remaining -= size;
         }
+        slots -= 1;
     }
-
-    delete_entries(tx, entries[keep_count..].iter().map(|&(id, _)| id))
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -966,13 +976,13 @@ mod tests {
     use rusqlite::params;
     use std::fs;
 
-    struct TempDb {
+    pub(super) struct TempDb {
         dir: PathBuf,
         path: PathBuf,
     }
 
     impl TempDb {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
@@ -985,11 +995,11 @@ mod tests {
             Self { dir, path }
         }
 
-        fn open(&self) -> History {
+        pub(super) fn open(&self) -> History {
             History::open(&self.path, [0x5A; 32]).expect("open history")
         }
 
-        fn raw(&self) -> Connection {
+        pub(super) fn raw(&self) -> Connection {
             Connection::open(&self.path).expect("open raw history")
         }
     }
@@ -1558,6 +1568,81 @@ mod tests {
     }
 
     #[test]
+    fn prune_count_matches_cleanup_without_changing_history_or_expiration() {
+        let db = TempDb::new();
+        let history = db.open();
+        let oldest = save_search_text(&history, None, "a");
+        let first = save_search_text(&history, None, "bb");
+        let expired = save_search_text(&history, None, "ccc");
+        let second = save_search_text(&history, None, "dd");
+        let oversized = save_search_text(&history, None, "eeeee");
+        db.raw()
+            .execute(
+                "UPDATE entries SET created_at = ?1 WHERE id = ?2",
+                [model::now_millis() - 2 * MILLIS_PER_DAY, expired],
+            )
+            .unwrap();
+
+        let before = history.usage_and_expiration().unwrap();
+        let policy = Retention {
+            max_entries: 2,
+            max_age_days: 1,
+            max_bytes: Some(8),
+        };
+        assert_eq!(history.prune_count(&Retention::default()).unwrap(), 0);
+        assert_eq!(history.prune_count(&policy).unwrap(), 3);
+        assert_eq!(history.usage().unwrap(), (before.entries, before.bytes));
+        assert_eq!(
+            history.usage_and_expiration().unwrap().next_expiration,
+            before.next_expiration
+        );
+        assert!(history
+            .contains_all(&[oldest, first, expired, second, oversized])
+            .unwrap());
+
+        history.prune(&policy).unwrap();
+        assert_eq!(history.usage().unwrap(), (2, 8));
+        assert!(history.contains_all(&[first, second]).unwrap());
+        assert_eq!(history.prune_count(&policy).unwrap(), 0);
+        let bodies: i64 = db
+            .raw()
+            .query_row("SELECT COUNT(*) FROM representations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(bodies, 2);
+    }
+
+    #[test]
+    fn retention_charges_summary_and_preserves_the_newest_prefix() {
+        let db = TempDb::new();
+        let history = db.open();
+        let oldest = save_search_text(&history, None, "a");
+        let middle = save_search_text(&history, None, "bb");
+        let newest = save_search_text(&history, None, "ccc");
+        let policy = Retention {
+            max_bytes: Some(8),
+            ..Retention::default()
+        };
+        let oversized = capture(
+            model::now_millis(),
+            None,
+            SaveMode::TextOnly,
+            vec![rep(UTI_UTF8_PLAIN_TEXT, b"12345".to_vec())],
+        );
+        assert_eq!(
+            history
+                .save(oversized, &policy, 0, &Default::default())
+                .unwrap(),
+            None
+        );
+        assert!(history.contains_all(&[oldest, middle, newest]).unwrap());
+        assert_eq!(history.usage().unwrap(), (3, 12));
+        assert_eq!(history.prune_count(&policy).unwrap(), 2);
+        history.prune(&policy).unwrap();
+        assert_eq!(history.usage().unwrap(), (1, 6));
+        assert!(history.load(newest).unwrap().is_some());
+    }
+
+    #[test]
     fn retention_age_uses_a_strict_cutoff() {
         let db = TempDb::new();
         let history = db.open();
@@ -1653,6 +1738,7 @@ mod tests {
                 .expect("cannot retain")
                 .is_none());
             assert_eq!(history.usage().expect("usage").0, 1);
+            assert_eq!(history.prune_count(&zero).unwrap(), 1);
             history.prune(&zero).expect("zero prune");
             assert_eq!(history.usage().expect("usage").0, 0);
         }
@@ -1823,6 +1909,7 @@ mod tests {
             cipher: Cipher::new(&[0x5A; 32]),
             readers: Mutex::new(Vec::new()),
             writer: Mutex::new(legacy),
+            undo: Mutex::default(),
             max_age_days: AtomicU32::new(policy.max_age_days),
         };
         let save = |store: &History| {
@@ -1918,8 +2005,10 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(!history.exists(id).unwrap());
+        assert!(history.existing_ids().unwrap().is_empty());
         assert!(history.load(id).unwrap().is_none());
         assert_eq!(history.usage().unwrap().0, 1);
+        assert_eq!(history.prune_count(&policy).unwrap(), 1);
         history.prune(&policy).unwrap();
         assert_eq!(history.usage().unwrap(), (0, 0));
         assert!(history
@@ -2015,6 +2104,12 @@ mod tests {
             Err(Error::Decryption)
         ));
         let history = db.open();
+        assert_eq!(history.existing_ids().unwrap(), [last, body, middle, first]);
+        let policy = Retention {
+            max_entries: 1,
+            ..Retention::default()
+        };
+        assert_eq!(history.prune_count(&policy).unwrap(), 3);
         assert_eq!(history.summaries(1, 0).unwrap()[0].id, body);
         assert_eq!(history.summaries(1, 1).unwrap()[0].id, first);
         let found = history.search("match", 2, || true).unwrap().unwrap();
@@ -2516,7 +2611,7 @@ mod tests {
         );
     }
 
-    fn save_search_text(history: &History, source: Option<&str>, text: &str) -> i64 {
+    pub(super) fn save_search_text(history: &History, source: Option<&str>, text: &str) -> i64 {
         history
             .save(
                 capture(

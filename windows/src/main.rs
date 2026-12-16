@@ -50,7 +50,8 @@ enum RootMsg {
     SaveRecoveredSettings,
     CloseSettings,
     SettingsChanged(Box<Settings>),
-    OnboardingDone,
+    OnboardingDone(bool),
+    RetrySettings,
     QuickLookNavigate(i32),
     CloseQuickLook,
     QuickLookCopy(i64, Option<String>),
@@ -70,6 +71,13 @@ enum RootMsg {
     ClearHistory,
     CheckUpdates,
     InstallUpdate,
+}
+
+#[derive(PartialEq)]
+enum TextSource {
+    QuickLook,
+    Compose,
+    Ocr,
 }
 
 struct QuickLookState {
@@ -153,6 +161,9 @@ struct RootApp {
     ocr_hwnd: Rc<Cell<isize>>,
     ocr_target: Option<config::TargetSnapshot>,
     rows: Vec<RowModel>,
+    // Captures must not move shortcuts while the panel is open.
+    panel_max_id: i64,
+    numbered_ids: Vec<i64>,
     checked: Vec<i64>,
     filters_open: bool,
     selected: Option<usize>,
@@ -161,6 +172,9 @@ struct RootApp {
     status_until: Option<i64>,
     history_ready: bool,
     settings_error: Option<String>,
+    settings_unsaved: bool,
+    cleanup_failed: bool,
+    action_error: Option<String>,
     settings_open: bool,
     visual_epoch: u64,
     onboarding_open: bool,
@@ -172,10 +186,12 @@ struct RootApp {
     update_status: String,
     update_release: Option<platform::update::ReleaseInfo>,
     update_busy: bool,
+    update_error: Option<String>,
     next_expiration: Option<i64>,
     usage_text: String,
     ocr_open: bool,
     ocr_id: i64,
+    ocr_paste_task: Option<u64>,
     ocr_generation: Arc<AtomicU64>,
     quicklook_token: Arc<AtomicU64>,
     thumbnails: Option<Arc<core::thumbnail::ThumbnailQueue>>,
@@ -186,6 +202,8 @@ struct RootApp {
     ocr_error: Option<String>,
     compose_open: bool,
     compose_target: Option<config::TargetSnapshot>,
+    compose_skipped_images: usize,
+    thumbnail_anchor: usize,
     compose_entries: Rc<Vec<ComposeEntry>>,
     compose_order: MergeOrder,
     compose_separator: Separator,
@@ -204,7 +222,11 @@ impl RootApp {
     }
 
     fn start_search(&mut self) {
+        platform::panel_keys::rows_ready(false);
+        self.checked.clear();
+        self.thumbnail_anchor = 0;
         let token = self.search_token.fetch_add(1, Ordering::SeqCst) + 1;
+        let max_id = self.panel_max_id;
         let query = self.query.trim().to_string();
         if query.is_empty() {
             self.searching = false;
@@ -218,6 +240,7 @@ impl RootApp {
         let text = text.trim().to_string();
         let now = now_millis();
         self.searching = true;
+        self.request_thumbnails();
         self.rows.clear();
         self.selected = None;
         let tx = self.tx.clone();
@@ -235,14 +258,14 @@ impl RootApp {
                     history.search_hits(
                         "",
                         SNAPSHOT_LIMIT,
-                        |summary| filters.matches(summary, now),
+                        |summary| summary.id <= max_id && filters.matches(summary, now),
                         is_current,
                     )
                 } else {
                     history.search_hits_matching(
                         &text,
                         SNAPSHOT_LIMIT,
-                        |summary| filters.matches(summary, now),
+                        |summary| summary.id <= max_id && filters.matches(summary, now),
                         Some(&mut |source: &str| {
                             Some(
                                 platform::process::app_name(std::path::Path::new(source))
@@ -273,7 +296,7 @@ impl RootApp {
             });
         if spawned.is_err() {
             self.searching = false;
-            self.set_transient_status(self.strings.history_error());
+            self.action_error = Some(self.strings.history_error().to_owned());
         }
     }
 
@@ -283,18 +306,79 @@ impl RootApp {
         {
             self.next_expiration = usage.next_expiration;
             self.usage_text = self.strings.usage_summary(usage.entries, usage.bytes);
+            if let Some(bytes) = platform::storage::database_size() {
+                let label = self.strings.t("数据库文件", "Database files");
+                self.usage_text
+                    .push_str(&format!(" · {label} {:.1} MiB", bytes as f64 / 1_048_576.0));
+            }
         }
+    }
+
+    // A capture can evict an existing row. Never reassign its shortcut while
+    // the user is selecting a result in the open panel.
+    fn reconcile_history(&mut self) {
+        if !self.panel_open && !self.ocr_open && !self.compose_open && self.sequence.is_none() {
+            self.rows.clear();
+            return;
+        }
+        let Some(history) = self.runtime.history() else {
+            return;
+        };
+        let Ok(ids) = history.existing_ids() else {
+            self.action_error = Some(self.strings.history_error().to_owned());
+            return;
+        };
+        let current: std::collections::HashSet<_> = ids.into_iter().collect();
+        let removed: Vec<_> = self
+            .rows
+            .iter()
+            .map(|r| r.summary.id)
+            .chain(self.compose_entries.iter().map(|e| e.id))
+            .chain(self.ocr_open.then_some(self.ocr_id))
+            .filter(|id| !current.contains(id))
+            .collect();
+        if !removed.is_empty() {
+            self.forget_ids(&removed);
+            let selected_id = self
+                .selected
+                .and_then(|index| self.rows.get(index))
+                .map(|row| row.summary.id);
+            self.rows.retain(|r| current.contains(&r.summary.id));
+            self.selected =
+                selected_id.and_then(|id| self.rows.iter().position(|row| row.summary.id == id));
+            self.close_hover();
+            self.request_thumbnails();
+        }
+        if self.panel_open && self.searching {
+            self.start_search();
+        }
+    }
+
+    fn assign_numbers(&mut self) {
+        self.numbered_ids = self
+            .rows
+            .iter()
+            .take(10)
+            .map(|row| row.summary.id)
+            .collect();
+        platform::panel_keys::rows_ready(true);
     }
 
     fn reload_rows(&mut self) {
         let Some(history) = self.runtime.history() else {
             return;
         };
-        let summaries = history.summaries(SNAPSHOT_LIMIT, 0).unwrap_or_default();
+        let Ok(summaries) = history.summaries(SNAPSHOT_LIMIT, 0) else {
+            self.action_error = Some(self.strings.history_error().to_owned());
+            self.rows.clear();
+            self.selected = None;
+            return;
+        };
         let strings = self.strings;
         let thumbnails = self.cached_thumbnails();
         self.rows = summaries
             .into_iter()
+            .filter(|summary| summary.id <= self.panel_max_id)
             .map(|summary| RowModel {
                 source_label: summary
                     .source_app
@@ -318,6 +402,7 @@ impl RootApp {
             self.rows.iter().map(|row| row.summary.id).collect();
         self.checked.retain(|id| visible.contains(id));
         self.request_thumbnails();
+        self.assign_numbers();
     }
 
     fn cached_thumbnails(&self) -> std::collections::HashMap<i64, Rc<config::Thumbnail>> {
@@ -331,18 +416,25 @@ impl RootApp {
             .collect()
     }
 
-    fn request_thumbnails(&self) {
+    fn request_thumbnails(&mut self) {
         let Some(queue) = self.thumbnails.as_ref() else {
             return;
         };
-        for row in &self.rows {
-            if row.kind == RowKind::Image && row.thumbnail.is_none() {
-                queue.push(core::thumbnail::ThumbnailJob {
-                    id: row.summary.id,
-                    token: self.thumbnail_token.fetch_add(1, Ordering::SeqCst) + 1,
-                });
+        let token = self.thumbnail_token.fetch_add(1, Ordering::SeqCst) + 1;
+        let settings = self.settings();
+        if !self.panel_open || settings.hide_previews || self.searching {
+            queue.clear();
+            for row in &mut self.rows {
+                row.thumbnail = None;
             }
+            return;
         }
+        queue.request(
+            &mut self.rows,
+            self.thumbnail_anchor,
+            settings.visible_rows,
+            token,
+        );
     }
 
     fn open_panel(&mut self, context: &ApplicationContext<Self>) {
@@ -354,7 +446,10 @@ impl RootApp {
             return;
         }
         self.panel_target = platform::process::foreground_target();
+        self.runtime
+            .capture_before_panel(self.panel_target.as_ref());
         self.panel_open = true;
+        self.thumbnail_anchor = 0;
         self.panel_focus_seen = false;
         self.panel_generation = self.panel_generation.wrapping_add(1).max(1);
         self.panel_hwnd = Rc::new(Cell::new(0));
@@ -374,7 +469,9 @@ impl RootApp {
         self.close_hover();
         self.quicklook = None;
         self.quicklook_hwnd.set(0);
+        self.panel_max_id = i64::MAX;
         self.reload_rows();
+        self.panel_max_id = self.rows.first().map_or(0, |row| row.summary.id);
         self.selected = (!self.rows.is_empty()).then_some(0);
         context.show_window("panel");
     }
@@ -407,6 +504,11 @@ impl RootApp {
             platform::process::hide_window(panel_hwnd);
         }
         self.panel_open = false;
+        self.panel_max_id = i64::MAX;
+        self.numbered_ids.clear();
+        self.search_token.fetch_add(1, Ordering::SeqCst);
+        self.searching = false;
+        self.request_thumbnails();
         self.close_quicklook();
         self.close_hover();
         self.actions_serial = 0;
@@ -443,6 +545,9 @@ impl RootApp {
     }
 
     fn hover_enter(&mut self, index: usize) {
+        if self.settings().hide_previews {
+            return;
+        }
         if !self.panel_open || self.quicklook.is_some() {
             return;
         }
@@ -623,7 +728,7 @@ impl RootApp {
                                 .representations
                                 .into_iter()
                                 .find(|rep| rep.uti == clipmini::UTI_PNG)
-                                .map(|rep| rep.data)
+                                .and_then(|rep| platform::image::thumbnail_png(&rep.data, 1024))
                         });
                     let _ = tx.send(UiEvent::HoverReady { id, token, image });
                 });
@@ -733,6 +838,8 @@ impl RootApp {
     fn handle_action_key(&mut self, key: &str, context: &ApplicationContext<Self>) {
         let parts: Vec<&str> = key.split(':').collect();
         match parts.as_slice() {
+            ["undo_delete"] => self.undo_delete(),
+            ["toggle_previews"] => self.toggle_previews(),
             ["a", index, "multi"] => {
                 if let Ok(index) = index.parse::<usize>() {
                     self.toggle_checked(index);
@@ -798,22 +905,8 @@ impl RootApp {
         let Some(transform) = Transform::ALL.get(transform_index).copied() else {
             return;
         };
-        let Some(history) = self.runtime.history() else {
-            return;
-        };
-        let Ok(Some(capture)) = history.load(row.summary.id) else {
-            self.set_transient_status(self.strings.history_error());
-            return;
-        };
-        let Some(text) = capture_text(&capture) else {
-            self.set_transient_status(self.strings.no_transform_text());
-            return;
-        };
-        self.compose_entries = Rc::new(vec![ComposeEntry {
-            id: row.summary.id,
-            text,
-            copied_at: row.summary.created_at,
-        }]);
+        self.compose_entries = Rc::new(vec![ComposeEntry::from(&row)]);
+        self.compose_skipped_images = 0;
         self.compose_order = MergeOrder::Selection;
         self.compose_separator = Separator::Newline;
         self.compose_transform = Some(transform);
@@ -838,9 +931,9 @@ impl RootApp {
             .any(|app| app.eq_ignore_ascii_case(&source))
         {
             settings.excluded_apps.push(source.clone());
-            self.runtime.update_settings(settings.clone());
-            self.runtime.reset_baseline();
-            self.persist_settings(&settings);
+            self.save_settings(settings);
+        } else {
+            self.offer_excluded_cleanup(&source);
         }
         self.set_transient_status(self.strings.excluded_app(&row.source_label));
     }
@@ -879,6 +972,9 @@ impl RootApp {
         selection: Option<[u32; 4]>,
         context: &ApplicationContext<Self>,
     ) {
+        if self.ocr_open {
+            self.close_ocr();
+        }
         let generation = self.ocr_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.ocr_open = true;
         self.ocr_id = id;
@@ -897,7 +993,7 @@ impl RootApp {
         let fail_generations = Arc::clone(&self.ocr_generation);
         let strings = self.strings;
         let is_current = Arc::new(move || generations.load(Ordering::SeqCst) == generation);
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("clipmini-ocr-load".into())
             .spawn(move || {
                 let fail = |message: &str| {
@@ -932,6 +1028,16 @@ impl RootApp {
                     ));
                     return;
                 };
+                let selection = match selection {
+                    Some(rect) => {
+                        let Some(mapped) = platform::image::preview_rect(&png, rect) else {
+                            fail(strings.t("无法读取图片选区", "Could not read image selection"));
+                            return;
+                        };
+                        Some(mapped)
+                    }
+                    None => None,
+                };
                 platform::ocr::spawn(
                     runtime,
                     platform::ocr::OcrJob {
@@ -943,6 +1049,18 @@ impl RootApp {
                     is_current,
                 );
             });
+        if spawned.is_err() {
+            self.ocr_busy = false;
+            self.ocr_status.clear();
+            self.ocr_error = Some(
+                strings
+                    .t(
+                        "无法启动文字识别，请重试。",
+                        "Could not start text recognition. Try again.",
+                    )
+                    .to_owned(),
+            );
+        }
     }
 
     fn ocr_geometry(&self) -> ScreenPoint {
@@ -1009,14 +1127,29 @@ impl RootApp {
         }
     }
 
+    fn check_for_updates(&mut self, manual: bool) {
+        if self.update_busy || self.settings_error.is_some() {
+            return;
+        }
+        let mut settings = self.settings();
+        let now = now_millis();
+        if !manual && update_deadline(&settings, now).is_none_or(|deadline| deadline > now) {
+            return;
+        }
+        settings.last_update_check_ms = Some(now);
+        self.runtime.update_settings(settings.clone());
+        self.persist_settings(&settings);
+        self.update_status = self.strings.checking_updates().to_string();
+        self.update_error = None;
+        self.update_release = None;
+        self.update_busy = true;
+        platform::update::spawn_check(Arc::clone(&self.runtime));
+    }
+
     fn pause_resume(&mut self) {
         let mut settings = self.settings();
         settings.paused = !settings.paused;
         settings.pause_until_ms = None;
-        if !settings.paused {
-            let mut coord = self.runtime.coord.lock().unwrap_or_else(|e| e.into_inner());
-            coord.skip_once = false;
-        }
         self.runtime.update_settings(settings.clone());
         self.runtime.set_paused(settings.paused);
         self.persist_settings(&settings);
@@ -1060,13 +1193,150 @@ impl RootApp {
     }
 
     fn persist_settings(&mut self, settings: &Settings) {
-        if self.settings_error.is_none() && runtime::save_settings_file(settings).is_err() {
-            self.set_transient_status(self.strings.history_error());
+        if self.settings_error.is_none() {
+            self.settings_unsaved = runtime::save_settings_file(settings).is_err();
         }
+    }
+
+    fn pending_error(&self) -> Option<String> {
+        if self.settings_unsaved {
+            return Some(
+                self.strings
+                    .t(
+                        "设置仅本次生效，重启后可能失效。请重试保存。",
+                        "Settings apply only to this session. Retry saving before you quit.",
+                    )
+                    .to_owned(),
+            );
+        }
+        if self.cleanup_failed {
+            return Some(
+                self.strings
+                    .t(
+                        "历史清理失败，请重试",
+                        "History cleanup failed. Retry cleanup.",
+                    )
+                    .to_owned(),
+            );
+        }
+        self.action_error
+            .clone()
+            .or_else(|| self.update_error.clone())
+    }
+
+    fn retry_settings(&mut self) {
+        if !self.settings_unsaved && !self.cleanup_failed {
+            if self.action_error.take().is_none() {
+                self.update_error = None;
+            }
+            return;
+        }
+        if self.settings_unsaved {
+            self.persist_settings(&self.settings());
+        }
+        if self.cleanup_failed {
+            self.prune_history();
+        }
+    }
+
+    fn prune_history(&mut self) {
+        let Some(history) = self.runtime.history() else {
+            return;
+        };
+        self.cleanup_failed = history.prune(&self.runtime.retention()).is_err();
+        self.refresh_usage();
+        if self.cleanup_failed {
+            self.next_expiration = Some(now_millis() + 30_000);
+        } else {
+            self.runtime.invalidate();
+            self.reconcile_history();
+        }
+    }
+
+    fn confirm_capacity(&mut self, settings: &Settings, previous: &Settings) -> bool {
+        let Some(limit) = settings.retention.max_bytes else {
+            return true;
+        };
+        if previous.retention.max_bytes.is_some_and(|old| limit >= old) {
+            return true;
+        }
+        let Some(history) = self.runtime.history() else {
+            self.action_error = Some(self.strings.storage_unavailable().to_owned());
+            return false;
+        };
+        let Ok(count) = history.prune_count(&settings.retention.retention()) else {
+            self.action_error = Some(self.strings.history_error().to_owned());
+            return false;
+        };
+        if count == 0 {
+            return true;
+        }
+        let message = if self.strings.zh() {
+            format!("按新上限预计删除 {count} 条最早的记录。确定继续？")
+        } else {
+            format!("The new limit would remove approximately {count} oldest entries. Continue?")
+        };
+        platform::process::confirm_dialog(
+            self.strings.t("调整历史容量", "Change History Limit"),
+            &message,
+        )
+    }
+
+    fn offer_excluded_cleanup(&mut self, source: &str) {
+        let Some(history) = self.runtime.history() else {
+            return;
+        };
+        let Ok(rows) = history.summaries(SNAPSHOT_LIMIT, 0) else {
+            self.action_error = Some(self.strings.history_error().to_owned());
+            return;
+        };
+        let filter = Settings {
+            excluded_apps: vec![source.to_owned()],
+            ..Settings::default()
+        };
+        let ids: Vec<_> = rows
+            .iter()
+            .filter(|row| filter.excludes_app(row.source_app.as_deref()))
+            .map(|row| row.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let count = ids.len();
+        let message = if self.strings.zh() {
+            format!("已排除 {source}。同时删除该来源的 {count} 条历史记录？")
+        } else {
+            format!("Excluded {source}. Also delete the {count} existing entries from this app?")
+        };
+        let now = now_millis();
+        if platform::process::confirm_dialog(
+            self.strings.t("清理旧记录", "Remove Existing Entries"),
+            &message,
+        ) {
+            self.delete_confirmed(&ids, i64::MIN, now);
+        }
+    }
+
+    fn toggle_previews(&mut self) {
+        let mut settings = self.settings();
+        settings.hide_previews = !settings.hide_previews;
+        self.save_settings(settings);
+    }
+
+    fn skip_armed(&self) -> bool {
+        self.runtime
+            .coord
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .skip_once
     }
 
     fn save_settings(&mut self, settings: Settings) {
         let previous = self.settings();
+        if !self.confirm_capacity(&settings, &previous) {
+            return;
+        }
+        self.action_error = None;
         // Register changed shortcuts first before committing state, so a
         // conflict leaves every setting and runtime flag untouched.
         for action in Shortcut::ALL {
@@ -1077,7 +1347,7 @@ impl RootApp {
                 for rollback in Shortcut::ALL {
                     let _ = self.hotkeys.register(rollback, previous.shortcut(rollback));
                 }
-                self.set_transient_status(
+                self.action_error = Some(
                     self.strings
                         .hotkey_unavailable(&next_key.map(display_hotkey).unwrap_or_default()),
                 );
@@ -1098,23 +1368,28 @@ impl RootApp {
         {
             self.runtime.reset_baseline();
         }
-        if self.settings_error.is_none()
-            && settings.retention != previous.retention
-            && let Some(history) = self.runtime.history()
-        {
-            let _ = history.prune(&settings.retention.retention());
-            self.runtime.invalidate();
-            self.refresh_usage();
-            if self.query.trim().is_empty() {
-                self.reload_rows();
-            } else {
-                self.start_search();
-            }
+        if settings.hide_previews != previous.hide_previews {
+            self.close_hover();
+            self.request_thumbnails();
         }
         if settings.font_family != previous.font_family || settings.theme != previous.theme {
             self.visual_epoch = self.visual_epoch.wrapping_add(1);
         }
         self.persist_settings(&settings);
+        if self.settings_error.is_none() && settings.retention != previous.retention {
+            self.prune_history();
+        }
+        for source in settings.excluded_apps.iter().filter(|source| {
+            !previous
+                .excluded_apps
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(source))
+        }) {
+            if let Some(history) = self.runtime.history() {
+                history.discard_undo();
+            }
+            self.offer_excluded_cleanup(source);
+        }
         ui::font::set_family(settings.font_family.clone());
         ui::theme::set(settings.theme);
     }
@@ -1129,6 +1404,9 @@ impl RootApp {
         let Some(row) = self.rows.get(index).cloned() else {
             return;
         };
+        if self.searching || !platform::panel_keys::can_use_rows() {
+            return;
+        }
         if text_only && !row.has_text() {
             self.set_transient_status(self.strings.paste_no_text());
             return;
@@ -1138,7 +1416,7 @@ impl RootApp {
 
     fn replay_entry(&mut self, id: i64, text_only: bool, copy_only: bool) {
         let Some(task) = PasteTask::new(&self.runtime) else {
-            self.set_transient_status(self.strings.paste_failed());
+            self.action_error = Some(self.strings.paste_failed().to_owned());
             return;
         };
         let explicit_copy = copy_only;
@@ -1168,7 +1446,7 @@ impl RootApp {
                 });
             });
         if spawned.is_err() {
-            self.set_transient_status(self.strings.paste_failed());
+            self.action_error = Some(self.strings.paste_failed().to_owned());
         }
     }
 
@@ -1273,8 +1551,8 @@ impl RootApp {
                         .iter()
                         .find(|rep| rep.uti == clipmini::UTI_PNG)
                         .map(|rep| {
-                            if platform::image::within_pixel_limit(&rep.data) {
-                                QuickLookPayload::Image(rep.data.clone())
+                            if let Some(preview) = platform::image::preview_png(&rep.data) {
+                                QuickLookPayload::Image(preview)
                             } else {
                                 QuickLookPayload::Text(
                                     strings
@@ -1321,8 +1599,14 @@ impl RootApp {
         }
         match key {
             PanelKey::Digit(index, shift) => {
-                if self.checked.is_empty() {
-                    self.paste(digit_row(index), shift, false, context);
+                if self.checked.is_empty()
+                    && let Some(position) = digit_row(
+                        index,
+                        &self.numbered_ids,
+                        self.rows.iter().map(|row| row.summary.id),
+                    )
+                {
+                    self.paste(position, shift, false, context);
                 }
             }
             PanelKey::Filters => {
@@ -1346,33 +1630,15 @@ impl RootApp {
     }
 
     fn open_compose(&mut self, context: &ApplicationContext<Self>) {
-        if self.checked.len() < 2 {
-            self.set_transient_status(self.strings.select_items_first());
-            return;
-        }
-        let Some(history) = self.runtime.history() else {
-            return;
-        };
-        let mut entries = Vec::new();
-        for id in &self.checked {
-            let Some(row) = self.rows.iter().find(|row| row.summary.id == *id) else {
-                continue;
+        let (entries, skipped) =
+            match core::compose::selection(&self.rows, &self.checked, self.strings.zh()) {
+                Ok(entries) => entries,
+                Err(message) => {
+                    self.set_transient_status(message);
+                    return;
+                }
             };
-            let Ok(Some(capture)) = history.load(*id) else {
-                continue;
-            };
-            if let Some(text) = capture_text(&capture) {
-                entries.push(ComposeEntry {
-                    id: *id,
-                    text,
-                    copied_at: row.summary.created_at,
-                });
-            }
-        }
-        if entries.len() < 2 {
-            self.set_transient_status(self.strings.select_items_first());
-            return;
-        }
+        self.compose_skipped_images = skipped;
         self.compose_entries = Rc::new(entries);
         self.compose_order = MergeOrder::Selection;
         self.compose_separator = Separator::Newline;
@@ -1384,12 +1650,75 @@ impl RootApp {
         context.show_window("compose");
     }
 
+    fn cancel_text_paste(&self, serial: u64) {
+        let _ = self.runtime.paste_serial.compare_exchange(
+            serial,
+            serial.wrapping_add(1),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    fn cancel_compose(&mut self) {
+        if let Some(task) = self.compose_task.take() {
+            self.cancel_text_paste(task);
+        }
+        self.compose_entries = Rc::new(Vec::new());
+        self.compose_open = false;
+        self.compose_target = None;
+    }
+
+    fn close_ocr(&mut self) {
+        if let Some(task) = self.ocr_paste_task.take() {
+            self.cancel_text_paste(task);
+        }
+        self.ocr_generation.fetch_add(1, Ordering::SeqCst);
+        self.ocr_text = Rc::from("");
+        self.ocr_target = None;
+        self.ocr_open = false;
+        self.ocr_busy = false;
+    }
+
+    fn paste_current_text(&mut self) {
+        let Some(target) = platform::process::foreground_target()
+            .filter(|target| target.pid != self.runtime.own_pid)
+        else {
+            self.action_error = Some(self.strings.paste_target_changed().to_owned());
+            return;
+        };
+        let Some(task) = PasteTask::new(&self.runtime) else {
+            self.action_error = Some(self.strings.paste_failed().to_owned());
+            return;
+        };
+        let runtime = Arc::clone(&self.runtime);
+        let worker = std::thread::Builder::new()
+            .name("clipmini-plain-text".into())
+            .spawn(move || {
+                let outcome =
+                    match platform::paste::paste_current_plain_text(&runtime, &target, task) {
+                        Ok(None) => {
+                            runtime.ui.send(UiEvent::NoPlainText(task.serial));
+                            return;
+                        }
+                        Ok(Some((outcome, _))) | Err(outcome) => outcome,
+                    };
+                runtime.ui.send(UiEvent::PasteOutcome {
+                    task: task.serial,
+                    outcome,
+                    explicit_copy: false,
+                });
+            });
+        if worker.is_err() {
+            self.action_error = Some(self.strings.paste_failed().to_owned());
+        }
+    }
+
     fn copy_text(&mut self, text: &str) -> bool {
         let copied = PasteTask::new(&self.runtime).is_some_and(|task| {
             platform::paste::write_text(&self.runtime, text, None, task).is_ok()
         });
         if !copied {
-            self.set_transient_status(self.strings.paste_failed());
+            self.action_error = Some(self.strings.paste_failed().to_owned());
         }
         copied
     }
@@ -1398,10 +1727,10 @@ impl RootApp {
         &mut self,
         text: String,
         target: Option<config::TargetSnapshot>,
-        compose: bool,
+        source: TextSource,
     ) {
         let Some(task) = PasteTask::new(&self.runtime) else {
-            self.set_transient_status(self.strings.paste_failed());
+            self.action_error = Some(self.strings.paste_failed().to_owned());
             return;
         };
         let runtime = Arc::clone(&self.runtime);
@@ -1418,9 +1747,12 @@ impl RootApp {
                 });
             });
         if spawned.is_err() {
-            self.set_transient_status(self.strings.paste_failed());
-        } else if compose {
+            self.action_error = Some(self.strings.paste_failed().to_owned());
+        } else if source == TextSource::Compose {
             self.compose_task = Some(task.serial);
+        } else if source == TextSource::Ocr {
+            self.ocr_paste_task = Some(task.serial);
+            self.ocr_busy = true;
         }
     }
 
@@ -1447,7 +1779,7 @@ impl RootApp {
             return;
         };
         let Some(task) = PasteTask::new(&self.runtime) else {
-            self.set_transient_status(self.strings.paste_failed());
+            self.action_error = Some(self.strings.paste_failed().to_owned());
             return;
         };
         if !platform::process::foreground_is_own() && !platform::process::is_foreground(&target) {
@@ -1525,11 +1857,14 @@ impl RootApp {
             });
         if spawned.is_err() {
             self.sequence = None;
-            self.set_transient_status(self.strings.paste_failed());
+            self.action_error = Some(self.strings.paste_failed().to_owned());
         }
     }
 
     fn sequence_snippet(&self, id: i64) -> String {
+        if self.settings().hide_previews {
+            return String::new();
+        }
         let Some(row) = self.rows.iter().find(|row| row.summary.id == id) else {
             return String::new();
         };
@@ -1703,9 +2038,7 @@ impl RootApp {
             self.close_hover();
         }
         if self.ocr_open && removed.contains(&self.ocr_id) {
-            self.ocr_open = false;
-            self.ocr_generation.fetch_add(1, Ordering::SeqCst);
-            self.ocr_busy = false;
+            self.close_ocr();
         }
         if self.compose_open
             && self
@@ -1713,7 +2046,7 @@ impl RootApp {
                 .iter()
                 .any(|entry| removed.contains(&entry.id))
         {
-            self.compose_open = false;
+            self.cancel_compose();
         }
     }
 
@@ -1727,7 +2060,10 @@ impl RootApp {
         let Some(history) = self.runtime.history() else {
             return;
         };
-        if history.delete(row.summary.id).is_ok() {
+        if history.delete_with_undo(row.summary.id).is_ok() {
+            if !self.session_active() {
+                history.discard_undo();
+            }
             self.forget_ids(&[row.summary.id]);
             self.runtime.invalidate();
             self.refresh_usage();
@@ -1739,11 +2075,52 @@ impl RootApp {
             }
             self.set_transient_status(self.strings.deleted());
         } else {
-            self.set_transient_status(self.strings.history_error());
+            self.action_error = Some(self.strings.history_error().to_owned());
+        }
+    }
+
+    fn session_active(&self) -> bool {
+        self.runtime.session_active.load(Ordering::SeqCst)
+            && !self.runtime.locked.load(Ordering::SeqCst)
+    }
+
+    fn can_undo(&self) -> bool {
+        self.session_active()
+            && self
+                .runtime
+                .history()
+                .is_some_and(|history| history.undo_available())
+    }
+
+    fn undo_delete(&mut self) {
+        let Some(history) = self.runtime.history() else {
+            return;
+        };
+        if !self.session_active() {
+            history.discard_undo();
+            return;
+        }
+        match history.undo_delete(&self.runtime.retention()) {
+            Ok(true) => {
+                self.runtime.invalidate();
+                self.refresh_usage();
+                if self.panel_open {
+                    self.start_search();
+                }
+                self.set_transient_status(self.strings.t("已撤销删除", "Deletion undone"));
+            }
+            Ok(false) => self.set_transient_status(self.strings.t(
+                "撤销已过期或超出保留限制",
+                "Undo expired or exceeds retention limits",
+            )),
+            Err(_) => self.action_error = Some(self.strings.history_error().to_owned()),
         }
     }
 
     fn shutdown_and_exit(&mut self, context: &ApplicationContext<Self>) {
+        if let Some(history) = self.runtime.history() {
+            history.discard_undo();
+        }
         self.runtime.shutdown();
         platform::panel_keys::uninstall();
         context.exit();
@@ -1757,6 +2134,9 @@ impl RootApp {
             Some("pause15") => self.pause_minutes(15),
             Some("pause60") => self.pause_minutes(60),
             Some("skip") => self.skip_next(),
+            Some("undo_delete") => self.undo_delete(),
+            Some("previews") => self.toggle_previews(),
+            Some("recover") => self.retry_settings(),
             Some("settings") => {
                 self.settings_open = true;
                 context.show_window("settings");
@@ -1785,7 +2165,7 @@ impl RootApp {
             return;
         };
         let Ok(summaries) = history.summaries(SNAPSHOT_LIMIT, 0) else {
-            self.set_transient_status(self.strings.history_error());
+            self.action_error = Some(self.strings.history_error().to_owned());
             return;
         };
         let ids: Vec<i64> = summaries
@@ -1794,6 +2174,7 @@ impl RootApp {
             .map(|summary| summary.id)
             .collect();
         if ids.is_empty() {
+            history.discard_undo();
             self.set_transient_status(
                 self.strings
                     .t("该时间段没有复制记录", "No entries in that time range"),
@@ -1816,39 +2197,44 @@ impl RootApp {
         if !platform::process::confirm_dialog(title, &message) {
             return;
         }
-        if history.delete_ids(&ids, start, now).is_ok() {
-            self.forget_ids(&ids);
-            self.runtime.invalidate();
-            self.refresh_usage();
-            if self.query.trim().is_empty() {
-                self.reload_rows();
-            } else {
-                self.start_search();
+        self.delete_confirmed(&ids, start, now);
+    }
+
+    fn delete_confirmed(&mut self, ids: &[i64], start: i64, end: i64) {
+        let Some(history) = self.runtime.history() else {
+            return;
+        };
+        match self
+            .runtime
+            .with_history_clear(|| history.delete_ids(ids, start, end))
+        {
+            Ok(deleted) => {
+                self.forget_ids(&deleted);
+                self.set_transient_status(self.strings.history_cleared());
             }
-            self.set_transient_status(self.strings.history_cleared());
-        } else {
-            self.set_transient_status(self.strings.history_error());
+            Err(_) => self.action_error = Some(self.strings.history_error().to_owned()),
         }
+        self.refresh_usage();
+        self.start_search();
     }
 
     fn clear_all(&mut self) {
         let Some(history) = self.runtime.history() else {
             return;
         };
-        if history.clear().is_ok() {
+        if self.runtime.with_history_clear(|| history.clear()).is_ok() {
             if let Some(queue) = self.thumbnails.as_ref() {
                 queue.clear();
             }
             self.sequence = None;
             self.close_quicklook();
             self.close_hover();
-            self.compose_open = false;
-            if self.ocr_open {
-                self.ocr_open = false;
-                self.ocr_generation.fetch_add(1, Ordering::SeqCst);
-                self.ocr_busy = false;
-            }
-            self.runtime.invalidate();
+            self.cancel_compose();
+            self.close_ocr();
+            self.details = None;
+            platform::panel_keys::set_details(false);
+            self.details_token.fetch_add(1, Ordering::SeqCst);
+            self.search_token.fetch_add(1, Ordering::SeqCst);
             self.refresh_usage();
             self.searching = false;
             self.rows.clear();
@@ -1856,7 +2242,9 @@ impl RootApp {
             self.selected = None;
             self.set_transient_status(self.strings.history_cleared());
         } else {
-            self.set_transient_status(self.strings.history_error());
+            self.refresh_usage();
+            self.start_search();
+            self.action_error = Some(self.strings.history_error().to_owned());
         }
     }
 
@@ -1897,27 +2285,24 @@ impl RootApp {
                 self.history_ready = true;
                 if let Some(history) = self.runtime.history() {
                     if self.settings_error.is_none() {
-                        let _ = history.prune(&self.runtime.retention());
+                        self.prune_history();
                     }
                     self.thumbnails = Some(core::thumbnail::ThumbnailQueue::new(
                         history,
                         self.tx.clone(),
                     ));
                 }
-                self.refresh_usage();
-                self.reload_rows();
+                if self.settings_error.is_some() {
+                    self.refresh_usage();
+                }
                 self.runtime.start_capture();
             }
             UiEvent::StorageError => {
-                self.set_transient_status(self.strings.storage_error());
+                self.action_error = Some(self.strings.storage_error().to_owned());
             }
             UiEvent::Captured => {
                 self.refresh_usage();
-                if self.query.trim().is_empty() {
-                    self.reload_rows();
-                } else {
-                    self.start_search();
-                }
+                self.reconcile_history();
             }
             UiEvent::CaptureProblem(CaptureProblem::TooLarge) => {
                 self.set_transient_status(self.strings.capture_too_large());
@@ -1929,7 +2314,9 @@ impl RootApp {
                 self.set_transient_status(self.strings.reading_slow());
             }
             UiEvent::CaptureFinished => {}
-            UiEvent::SkippedCopy => {}
+            UiEvent::SkippedCopy => {
+                self.set_transient_status(self.strings.t("已跳过一次复制", "Skipped one copy"));
+            }
             UiEvent::SequenceOutcome {
                 written_sequence,
                 task,
@@ -2007,23 +2394,47 @@ impl RootApp {
                     self.set_transient_status(text);
                 }
             }
+            UiEvent::NoPlainText(task) => {
+                if task == self.runtime.paste_serial.load(Ordering::SeqCst) {
+                    self.set_transient_status(self.strings.paste_no_text());
+                }
+            }
             UiEvent::PasteOutcome {
                 task,
                 outcome,
                 explicit_copy,
             } => {
-                if task != self.runtime.paste_serial.load(Ordering::SeqCst) {
-                    return;
+                let current = task == self.runtime.paste_serial.load(Ordering::SeqCst);
+                let delivered = current
+                    && matches!(
+                        outcome,
+                        PasteOutcome::Copied | PasteOutcome::Pasted | PasteOutcome::CopiedElevation
+                    );
+                if self.ocr_paste_task == Some(task) {
+                    self.ocr_paste_task = None;
+                    self.ocr_busy = false;
+                    if delivered {
+                        self.close_ocr();
+                    } else {
+                        self.ocr_error = Some(
+                            self.strings
+                                .t(
+                                    "粘贴未完成，可重试或复制编辑后的文字。",
+                                    "Paste did not complete. Retry or copy your edited text.",
+                                )
+                                .to_owned(),
+                        );
+                        context.show_window("ocr");
+                    }
                 }
                 if self.compose_task == Some(task) {
                     self.compose_task = None;
-                    if matches!(
-                        outcome,
-                        PasteOutcome::Copied | PasteOutcome::Pasted | PasteOutcome::CopiedElevation
-                    ) {
-                        self.compose_open = false;
-                        self.compose_target = None;
+                    if delivered {
+                        self.cancel_compose();
                     }
+                }
+                if !current {
+                    return;
                 }
                 // Successful automatic paste and an explicit "copy" command
                 // need no extra window; keep feedback only for failures and
@@ -2040,7 +2451,11 @@ impl RootApp {
                     PasteOutcome::CancelModifiersHeld => self.strings.paste_modifiers_held(),
                     PasteOutcome::Failed => self.strings.paste_failed(),
                 };
-                self.set_transient_status(text);
+                if delivered {
+                    self.set_transient_status(text);
+                } else {
+                    self.action_error = Some(text.to_owned());
+                }
             }
             UiEvent::SearchReady {
                 token,
@@ -2072,6 +2487,7 @@ impl RootApp {
                     self.status = None;
                 }
                 self.request_thumbnails();
+                self.assign_numbers();
             }
             UiEvent::SearchFailed {
                 token,
@@ -2087,7 +2503,7 @@ impl RootApp {
                 self.searching = false;
                 self.rows.clear();
                 self.selected = None;
-                self.set_transient_status(self.strings.history_error());
+                self.action_error = Some(self.strings.history_error().to_owned());
             }
             UiEvent::QuickLookReady { id, token, preview } => {
                 if token != self.quicklook_token.load(Ordering::SeqCst) {
@@ -2120,10 +2536,8 @@ impl RootApp {
                 if token != self.hover_token.load(Ordering::SeqCst) {
                     return;
                 }
-                let image = image.map(Rc::new);
-                let dimensions = image
-                    .as_ref()
-                    .and_then(|data| platform::image::dimensions(data.as_slice()));
+                let dimensions = image.as_ref().map(|thumb| (thumb.width, thumb.height));
+                let image = image.map(|thumb| Rc::new(thumb.png));
                 let dpi = platform::process::window_work_area(self.panel_hwnd.get())
                     .map(|(_, dpi)| dpi)
                     .unwrap_or(96) as f64
@@ -2190,8 +2604,11 @@ impl RootApp {
                     None => self.set_transient_status(self.strings.history_error()),
                 }
             }
-            UiEvent::ThumbnailReady { id, image } => {
-                if let Some(row) = self.rows.iter_mut().find(|row| row.summary.id == id) {
+            UiEvent::ThumbnailReady { id, image, token } => {
+                if self.panel_open
+                    && token == self.thumbnail_token.load(Ordering::SeqCst)
+                    && let Some(row) = self.rows.iter_mut().find(|row| row.summary.id == id)
+                {
                     row.thumbnail = image.map(Rc::new);
                 }
             }
@@ -2223,12 +2640,9 @@ impl RootApp {
             UiEvent::Hotkey(action) => match action {
                 HotkeyAction::Panel => self.toggle_panel(context),
                 HotkeyAction::Pause => self.pause_resume(),
+                HotkeyAction::PastePlain => self.paste_current_text(),
             },
             UiEvent::UpdateStatus(status) => {
-                let updating = status.starts_with("Downloading update")
-                    || status.starts_with("Verifying update")
-                    || status.starts_with("Extracting update")
-                    || status.starts_with("Installing update");
                 let status = if self.strings.zh() {
                     if status == "Checking for updates…" {
                         "正在检查更新…".to_string()
@@ -2253,17 +2667,24 @@ impl RootApp {
                 } else {
                     status
                 };
-                if !updating {
-                    self.update_busy = false;
-                }
                 self.update_status = status.clone();
                 self.set_transient_status(status);
             }
+            UiEvent::UpdateFailed(message) => {
+                self.update_busy = false;
+                if message == "Update cancelled." {
+                    self.update_status = self
+                        .strings
+                        .t("已取消更新", "Update cancelled.")
+                        .to_string();
+                } else {
+                    self.update_status = message;
+                    self.update_error = Some(self.update_status.clone());
+                }
+            }
             UiEvent::UpdateAvailable(release) => {
                 self.update_release = release;
-                if self.update_release.is_none() {
-                    self.update_busy = false;
-                }
+                self.update_busy = false;
             }
             UiEvent::UpdateInstalled => {
                 self.update_busy = false;
@@ -2306,6 +2727,7 @@ impl RootApp {
                 )
             })
             .unwrap_or((target_work, target_dpi));
+        let (scale, height) = fit_panel(work, dpi, scale, height, filter_height);
         let physical_width = (width * scale * dpi as f64 / 96.0) as i32;
         let physical_height = (height * scale * dpi as f64 / 96.0) as i32;
         let min_x = work[0] + 8;
@@ -2325,6 +2747,10 @@ impl RootApp {
         };
         PanelInput {
             rows: Rc::new(rows),
+            numbered_ids: self.numbered_ids.clone(),
+            hide_previews: self.settings().hide_previews,
+            can_undo: self.can_undo(),
+            shortcuts: self.hotkeys.bindings(),
             checked: Rc::new(self.checked.iter().copied().collect()),
             filters_open: self.filters_open,
             quicklook_open: self.quicklook.is_some(),
@@ -2332,10 +2758,20 @@ impl RootApp {
             query: self.query.clone(),
             status: if self.searching && self.rows.is_empty() {
                 Some(self.strings.searching().to_string())
+            } else if let Some(error) = self.pending_error() {
+                Some(error)
             } else if self.status.is_some() {
                 self.status.clone()
             } else if self.settings().paused {
                 Some(self.strings.paused().to_string())
+            } else if self.skip_armed() {
+                Some(self.strings.skip_armed().to_string())
+            } else if !self.settings().capture_enabled {
+                Some(
+                    self.strings
+                        .t("已关闭记录", "Recording disabled")
+                        .to_owned(),
+                )
             } else {
                 None
             },
@@ -2363,9 +2799,20 @@ impl Application for RootApp {
         let (raw_tx, rx) = mpsc::channel();
         let tx = UiSender::new(raw_tx);
         use platform::storage::SettingsLoad;
-        let (mut settings, settings_error) = match platform::storage::load_settings() {
-            SettingsLoad::Loaded(settings) => (*settings, None),
-            SettingsLoad::Missing => (Settings::default(), None),
+        let (settings, settings_error) = match platform::storage::load_settings() {
+            SettingsLoad::Loaded(mut settings) => {
+                if !settings.has_seen_onboarding {
+                    settings.capture_enabled = false;
+                }
+                (*settings, None)
+            }
+            SettingsLoad::Missing => (
+                Settings {
+                    capture_enabled: false,
+                    ..Settings::default()
+                },
+                None,
+            ),
             SettingsLoad::Failed(error) => (
                 Settings {
                     capture_enabled: false,
@@ -2407,6 +2854,8 @@ impl Application for RootApp {
             ocr_hwnd: Rc::new(Cell::new(0)),
             ocr_target: None,
             rows: Vec::new(),
+            panel_max_id: i64::MAX,
+            numbered_ids: Vec::new(),
             checked: Vec::new(),
             filters_open: false,
             selected: Some(0),
@@ -2415,6 +2864,9 @@ impl Application for RootApp {
             status_until: None,
             history_ready: false,
             settings_error,
+            settings_unsaved: false,
+            cleanup_failed: false,
+            action_error: None,
             settings_open: false,
             visual_epoch: 0,
             onboarding_open: false,
@@ -2426,10 +2878,12 @@ impl Application for RootApp {
             update_status: String::new(),
             update_release: None,
             update_busy: false,
+            update_error: None,
             next_expiration: None,
             usage_text: String::new(),
             ocr_open: false,
             ocr_id: 0,
+            ocr_paste_task: None,
             ocr_generation: Arc::new(AtomicU64::new(0)),
             quicklook_token: Arc::new(AtomicU64::new(0)),
             thumbnails: None,
@@ -2440,6 +2894,8 @@ impl Application for RootApp {
             ocr_error: None,
             compose_open: false,
             compose_target: None,
+            compose_skipped_images: 0,
+            thumbnail_anchor: 0,
             compose_entries: Rc::new(Vec::new()),
             compose_order: MergeOrder::Selection,
             compose_separator: Separator::Newline,
@@ -2467,17 +2923,7 @@ impl Application for RootApp {
             app.settings_open = true;
             context.show_window("settings");
         }
-        let due = app.settings_error.is_none()
-            && settings.auto_check_updates
-            && settings
-                .last_update_check_ms
-                .is_none_or(|last| now_millis() - last > 86_400_000);
-        if due {
-            settings.last_update_check_ms = Some(now_millis());
-            app.runtime.update_settings(settings.clone());
-            app.persist_settings(&settings);
-            platform::update::spawn_check(Arc::clone(&runtime));
-        }
+        app.check_for_updates(false);
         let sender = context.sender();
         app.ticker = Ticker::new(UI_TICK_INTERVAL, move || {
             let _ = sender.send(RootMsg::Tick);
@@ -2521,13 +2967,7 @@ impl Application for RootApp {
                         .pause_until_ms
                         .is_some_and(|until| now_millis() >= until)
                 {
-                    let mut next = settings;
-                    next.paused = false;
-                    next.pause_until_ms = None;
-                    self.runtime.update_settings(next.clone());
-                    self.runtime.set_paused(false);
-                    self.persist_settings(&next);
-                    self.set_transient_status(self.strings.resumed());
+                    self.pause_resume();
                 }
                 if let Some(until) = self.status_until
                     && (now_millis() >= until || self.status.is_none())
@@ -2539,17 +2979,10 @@ impl Application for RootApp {
                     && self
                         .next_expiration
                         .is_some_and(|deadline| deadline <= now_millis())
-                    && let Some(history) = self.runtime.history()
                 {
-                    self.next_expiration = Some(now_millis() + 30_000);
-                    if history.prune(&self.runtime.retention()).is_ok() {
-                        self.runtime.invalidate();
-                        self.refresh_usage();
-                        self.start_search();
-                    } else {
-                        self.set_transient_status(self.strings.history_error());
-                    }
+                    self.prune_history();
                 }
+                self.check_for_updates(false);
                 self.check_sequence();
                 // Check panel deactivation before scheduling a hover window so a
                 // single tick never requests `show_window("hover")` and then
@@ -2606,6 +3039,12 @@ impl Application for RootApp {
             }
             RootMsg::TogglePanel => self.toggle_panel(context),
             RootMsg::Panel(event) => match event {
+                PanelEvent::Viewport(first) => {
+                    if first != self.thumbnail_anchor {
+                        self.thumbnail_anchor = first;
+                        self.request_thumbnails();
+                    }
+                }
                 PanelEvent::Query(query) => {
                     if query != self.query {
                         self.query = query;
@@ -2681,6 +3120,7 @@ impl Application for RootApp {
             },
             RootMsg::Tray(key) => self.tray(key, context),
             RootMsg::OpenDataDir => platform::storage::open_data_dir(),
+            RootMsg::RetrySettings => self.retry_settings(),
             RootMsg::SaveRecoveredSettings => {
                 let settings = self.settings();
                 self.settings_error = runtime::save_settings_file(&settings).err();
@@ -2731,7 +3171,7 @@ impl Application for RootApp {
                     return;
                 };
                 let Some(task) = PasteTask::new(&self.runtime) else {
-                    self.set_transient_status(self.strings.paste_failed());
+                    self.action_error = Some(self.strings.paste_failed().to_owned());
                     return;
                 };
                 let runtime = Arc::clone(&self.runtime);
@@ -2749,7 +3189,7 @@ impl Application for RootApp {
                                     .find(|rep| rep.uti == clipmini::UTI_PNG)
                             })
                             .and_then(|rep| {
-                                platform::image::crop_png(
+                                platform::image::crop_preview_png(
                                     &rep.data, rect[0], rect[1], rect[2], rect[3],
                                 )
                             });
@@ -2773,7 +3213,7 @@ impl Application for RootApp {
                         });
                     });
                 if spawned.is_err() {
-                    self.set_transient_status(self.strings.paste_failed());
+                    self.action_error = Some(self.strings.paste_failed().to_owned());
                 }
             }
             RootMsg::QuickLookPaste => {
@@ -2791,7 +3231,7 @@ impl Application for RootApp {
                 if self.panel_open {
                     self.close_panel(false);
                 }
-                self.paste_plain_text_to(text, target, false);
+                self.paste_plain_text_to(text, target, TextSource::QuickLook);
             }
             RootMsg::QuickLookOcr(selection) => {
                 let Some(quicklook) = self.quicklook.as_ref() else {
@@ -2804,67 +3244,65 @@ impl Application for RootApp {
             RootMsg::ComposeSeparator(separator) => self.compose_separator = separator,
             RootMsg::ComposeTransform(transform) => self.compose_transform = transform,
             RootMsg::ComposeCopy(text) => {
-                if self.copy_text(&text) {
-                    self.compose_open = false;
-                    self.compose_target = None;
+                if self.compose_open && self.copy_text(&text) {
+                    self.cancel_compose();
                 }
             }
             RootMsg::ComposePaste(text) => {
-                self.paste_plain_text_to(text, self.compose_target.clone(), true)
-            }
-            RootMsg::CloseCompose => {
-                self.compose_open = false;
-                self.compose_target = None;
-                if let Some(task) = self.compose_task.take() {
-                    let _ = self.runtime.paste_serial.compare_exchange(
-                        task,
-                        task.wrapping_add(1),
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
+                if self.compose_open {
+                    self.paste_plain_text_to(
+                        text,
+                        self.compose_target.clone(),
+                        TextSource::Compose,
                     );
                 }
             }
+            RootMsg::CloseCompose => self.cancel_compose(),
             RootMsg::CloseOcr => {
-                self.ocr_open = false;
-                self.ocr_generation.fetch_add(1, Ordering::SeqCst);
-                self.ocr_target = None;
-                self.ocr_busy = false;
+                self.close_ocr();
                 if self.panel_open {
                     platform::process::activate_window(self.panel_hwnd.get());
                     self.panel_focus_serial = self.panel_focus_serial.wrapping_add(1);
                 }
             }
             RootMsg::OcrCopy(text) => {
-                self.copy_text(&text);
+                if self.ocr_open && !self.ocr_busy {
+                    self.ocr_error = (!self.copy_text(&text)).then(|| {
+                        self.strings
+                            .t("复制失败，请重试。", "Could not copy. Try again.")
+                            .to_owned()
+                    });
+                }
             }
             RootMsg::OcrPaste(text) => {
-                let target = self.ocr_target.take();
-                self.ocr_open = false;
-                if self.panel_open {
-                    self.close_panel(false);
-                    self.checked.clear();
-                    self.status_until = None;
-                    self.status = None;
+                if !self.ocr_open || self.ocr_busy {
+                    return;
                 }
-                self.paste_plain_text_to(text, target, false);
+                self.close_panel(false);
+                self.ocr_error = None;
+                self.ocr_text = Rc::from(text.as_str());
+                self.paste_plain_text_to(text, self.ocr_target.clone(), TextSource::Ocr);
+                if self.ocr_paste_task.is_none() {
+                    self.ocr_error = Some(self.strings.paste_failed().to_owned());
+                }
             }
             RootMsg::SettingsChanged(settings) => self.save_settings(*settings),
             RootMsg::ClearHistory => self.clear_all(),
-            RootMsg::CheckUpdates => {
-                if self.update_busy {
-                    return;
-                }
-                self.update_status = self.strings.checking_updates().to_string();
-                self.update_release = None;
-                platform::update::spawn_check(Arc::clone(&self.runtime));
-            }
+            RootMsg::CheckUpdates => self.check_for_updates(true),
             RootMsg::InstallUpdate => {
                 let Some(release) = self.update_release.clone() else {
                     return;
                 };
                 if self.update_busy {
+                    if platform::update::cancel_install() {
+                        self.update_status = self
+                            .strings
+                            .t("正在取消更新…", "Cancelling update…")
+                            .to_string();
+                    }
                     return;
                 }
+                self.update_error = None;
                 self.update_busy = true;
                 self.update_status = self
                     .strings
@@ -2872,12 +3310,42 @@ impl Application for RootApp {
                     .to_string();
                 platform::update::spawn_install(Arc::clone(&self.runtime), release);
             }
-            RootMsg::OnboardingDone => {
+            RootMsg::OnboardingDone(enable) => {
                 self.onboarding_open = false;
                 let mut settings = self.settings();
                 settings.has_seen_onboarding = true;
+                settings.capture_enabled = enable;
                 self.save_settings(settings);
             }
+        }
+        let interval = if self.panel_open || self.sequence.is_some() {
+            UI_TICK_INTERVAL
+        } else {
+            let now = now_millis();
+            let settings = self.settings();
+            let update = if self.update_busy || self.settings_error.is_some() {
+                None
+            } else {
+                update_deadline(&settings, now)
+            };
+            idle_interval(
+                now,
+                [
+                    self.status_until,
+                    self.next_expiration
+                        .filter(|_| self.settings_error.is_none()),
+                    settings.pause_until_ms.filter(|_| settings.paused),
+                    update,
+                ],
+            )
+        };
+        let interval = if self.can_undo() {
+            interval.min(Duration::from_millis(250))
+        } else {
+            interval
+        };
+        if let Some(ticker) = &mut self.ticker {
+            ticker.set_interval(interval);
         }
     }
 
@@ -2895,30 +3363,63 @@ impl Application for RootApp {
             .as_ref()
             .map(|release| strings.settings_with_update(&release.version.to_string()))
             .unwrap_or_else(|| strings.settings().to_owned());
-        let menu = Menu::new(
-            [
-                MenuItem::item("open", strings.open_history()),
-                MenuItem::separator("sep1"),
-                MenuItem::item("pause", pause_label),
-                MenuItem::item("pause5", strings.pause_for(5)),
-                MenuItem::item("pause15", strings.pause_for(15)),
-                MenuItem::item("pause60", strings.pause_for(60)),
-                MenuItem::item("skip", strings.skip_next()),
-                MenuItem::separator("sep2"),
-                MenuItem::item("settings", settings_label),
-                MenuItem::separator("sep3"),
-                MenuItem::item("clearHour", strings.clear_hour()),
-                MenuItem::item("clearToday", strings.clear_today()),
-                MenuItem::item("clearAll", strings.clear_all()),
-                MenuItem::separator("sep4"),
-                MenuItem::item("quit", strings.quit()),
-            ],
-            context.callback(RootMsg::Tray),
-        );
-        let tooltip = if let Some(text) = self.status.as_deref().filter(|_| !self.panel_open) {
+        let skip_armed = self.skip_armed();
+        let error = self.pending_error();
+        let mut items = vec![
+            MenuItem::item("open", strings.open_history()),
+            MenuItem::item(
+                "previews",
+                if self.settings().hide_previews {
+                    strings.t("显示预览", "Show Previews")
+                } else {
+                    strings.t("隐藏预览", "Hide Previews")
+                },
+            ),
+            MenuItem::separator("sep1"),
+            MenuItem::item("pause", pause_label),
+            MenuItem::item("pause5", strings.pause_for(5)),
+            MenuItem::item("pause15", strings.pause_for(15)),
+            MenuItem::item("pause60", strings.pause_for(60)),
+            MenuItem::item(
+                "skip",
+                if skip_armed {
+                    strings.t("取消跳过下次复制", "Cancel Skip Next Copy")
+                } else {
+                    strings.skip_next()
+                },
+            ),
+            MenuItem::separator("sep2"),
+            MenuItem::item("settings", settings_label),
+            MenuItem::separator("sep3"),
+            MenuItem::item("clearHour", strings.clear_hour()),
+            MenuItem::item("clearToday", strings.clear_today()),
+            MenuItem::item("clearAll", strings.clear_all()),
+            MenuItem::separator("sep4"),
+            MenuItem::item("quit", strings.quit()),
+        ];
+        if let Some(text) = &error {
+            let label = if self.settings_unsaved || self.cleanup_failed {
+                strings.t("重试", "Retry")
+            } else {
+                strings.t("知道了", "Dismiss")
+            };
+            items.insert(0, MenuItem::item("recover", format!("{text} · {label}")));
+        }
+        if self.can_undo() {
+            items.insert(
+                1,
+                MenuItem::item("undo_delete", strings.t("撤销删除", "Undo Delete")),
+            );
+        }
+        let menu = Menu::new(items, context.callback(RootMsg::Tray));
+        let tooltip = if let Some(text) = error.as_ref() {
+            format!("Clipmini — {text}")
+        } else if let Some(text) = self.status.as_deref().filter(|_| !self.panel_open) {
             format!("Clipmini — {text}")
         } else if paused {
             format!("Clipmini — {}", strings.paused())
+        } else if skip_armed {
+            format!("Clipmini — {}", strings.skip_armed())
         } else {
             "Clipmini".to_owned()
         };
@@ -2935,6 +3436,9 @@ impl Application for RootApp {
                 "settings",
                 ui::settings::SettingsInput {
                     load_error: self.settings_error.clone(),
+                    action_error: self.pending_error(),
+                    retryable: self.settings_unsaved || self.cleanup_failed,
+                    on_retry: context.callback(|_| RootMsg::RetrySettings),
                     on_recover: context.callback(|_| RootMsg::SaveRecoveredSettings),
                     settings: self.settings(),
                     strings,
@@ -2950,6 +3454,7 @@ impl Application for RootApp {
                             && !release.invalid_checksums
                     }),
                     update_busy: self.update_busy,
+                    can_cancel_install: platform::update::can_cancel_install(),
                     update_status: self.update_status.clone(),
                     usage: if self.usage_text.is_empty() {
                         self.strings.t("正在统计…", "Calculating…").to_string()
@@ -2964,16 +3469,20 @@ impl Application for RootApp {
                 "onboarding",
                 ui::onboarding::OnboardingInput {
                     strings,
-                    on_done: context.callback(|_| RootMsg::OnboardingDone),
+                    on_done: context.callback(RootMsg::OnboardingDone),
                     visual_epoch: self.visual_epoch,
                 },
             );
         }
-        if self.compose_open {
+        if self.compose_open
+            && let Some(history) = self.runtime.history()
+        {
             view = view.window::<ui::compose::ComposeWindow>(
                 "compose",
                 ui::compose::ComposeInput {
                     entries: Rc::clone(&self.compose_entries),
+                    history,
+                    skipped_images: self.compose_skipped_images,
                     order: self.compose_order,
                     separator: self.compose_separator.clone(),
                     transform: self.compose_transform,
@@ -3055,6 +3564,39 @@ impl Application for RootApp {
         }
         view
     }
+}
+
+fn fit_panel(work: [i32; 4], dpi: u32, scale: f64, height: f64, filter: f64) -> (f64, f64) {
+    let logical = 96.0 / dpi.max(96) as f64;
+    let available_width = f64::from((work[2] - 16).max(1)) * logical;
+    let available_height = f64::from((work[3] - 16).max(1)) * logical;
+    let fixed = SEARCH_HEIGHT + filter + FOOTER_HEIGHT + 2.0;
+    let scale = scale
+        .min(available_width / PANEL_WIDTH)
+        .min(available_height / (fixed + ROW_HEIGHT));
+    let rows = ((available_height / scale - fixed) / ROW_HEIGHT)
+        .floor()
+        .max(1.0);
+    (scale, height.min(fixed + rows * ROW_HEIGHT))
+}
+
+fn update_deadline(settings: &Settings, now: i64) -> Option<i64> {
+    if !settings.auto_check_updates {
+        return None;
+    }
+    // After a wall-clock correction a saved time may be in the future.
+    Some(match settings.last_update_check_ms {
+        Some(last) if last <= now => last.saturating_add(86_400_000),
+        _ => now,
+    })
+}
+
+fn idle_interval(now: i64, deadlines: [Option<i64>; 4]) -> Duration {
+    let next = deadlines.into_iter().flatten().min();
+    let millis = next.map_or(60_000, |deadline| {
+        deadline.saturating_sub(now).clamp(10, 60_000)
+    });
+    Duration::from_millis(millis as u64)
 }
 
 fn sanitize_tray_tooltip(text: &str) -> String {
@@ -3234,8 +3776,13 @@ fn decode_representations(rep: &clipmini::Representation) -> Option<String> {
     }
 }
 
-fn digit_row(index: u8) -> usize {
-    usize::from(index).saturating_sub(1)
+fn digit_row(
+    number: u8,
+    numbered_ids: &[i64],
+    mut visible_ids: impl Iterator<Item = i64>,
+) -> Option<usize> {
+    let target = *numbered_ids.get(usize::from(number.checked_sub(1)?))?;
+    visible_ids.position(|id| id == target)
 }
 
 fn row_from_result(result: clipmini::history::SearchResult, strings: Strings) -> RowModel {
@@ -3319,6 +3866,40 @@ fn main() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn fitting_panel_preserves_complete_rows_at_high_dpi() {
+        for dpi in [120, 144, 192] {
+            let work = [-1366, 0, 1366, 728];
+            let fixed = super::SEARCH_HEIGHT + super::FOOTER_HEIGHT + 40.0 + 2.0;
+            let (scale, height) = super::fit_panel(work, dpi, 1.35, fixed + 600.0, 40.0);
+            assert!(height * scale * dpi as f64 / 96.0 <= 712.0);
+            assert!(super::PANEL_WIDTH * scale * dpi as f64 / 96.0 <= 1350.0);
+            assert!(height >= fixed + super::ROW_HEIGHT);
+            assert_eq!((height - fixed) % super::ROW_HEIGHT, 0.0);
+        }
+    }
+
+    #[test]
+    fn idle_schedule_tracks_expiration_pause_and_daily_checks() {
+        use super::{Duration, Settings, idle_interval, update_deadline};
+        let mut settings = Settings::default();
+        assert_eq!(update_deadline(&settings, 10), Some(10));
+        settings.last_update_check_ms = Some(10);
+        assert_eq!(update_deadline(&settings, 20), Some(86_400_010));
+        assert_eq!(update_deadline(&settings, 1), Some(1));
+        settings.auto_check_updates = false;
+        assert_eq!(update_deadline(&settings, 20), None);
+        assert_eq!(idle_interval(20, [None; 4]), Duration::from_secs(60));
+        assert_eq!(
+            idle_interval(20, [None, Some(900), Some(400), None]),
+            Duration::from_millis(380)
+        );
+        assert_eq!(
+            idle_interval(20, [None, None, None, Some(15)]),
+            Duration::from_millis(10)
+        );
+    }
+
+    #[test]
     fn tooltip_respects_utf16_and_removes_controls() {
         use super::sanitize_tray_tooltip as clean;
         assert_eq!(clean("a\0b\r\n\t中"), "ab中");
@@ -3330,10 +3911,13 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_digits_are_one_based_in_the_message() {
-        assert_eq!(super::digit_row(1), 0);
-        assert_eq!(super::digit_row(9), 8);
-        assert_eq!(super::digit_row(10), 9);
+    fn ctrl_digits_keep_their_target_when_retention_evicts_a_row() {
+        let numbered = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6];
+        let resolve = |number| super::digit_row(number, &numbered, numbered[1..].iter().copied());
+        assert_eq!(resolve(1), None);
+        assert_eq!(resolve(2), Some(0));
+        assert_eq!(resolve(9), Some(7));
+        assert_eq!(resolve(10), Some(8));
     }
 
     #[test]

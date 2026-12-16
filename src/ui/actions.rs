@@ -165,6 +165,13 @@ define_class!(
             }
         }
 
+        #[unsafe(method(undoDelete:))]
+        fn undo_delete(&self, _sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.undo_delete();
+            }
+        }
+
         #[unsafe(method(deleteSelected:))]
         fn delete_selected(&self, _sender: Option<&AnyObject>) {
             if let Some(app) = self.ivars().app.upgrade() {
@@ -261,6 +268,32 @@ define_class!(
             if let Some(app) = self.ivars().app.upgrade() {
                 app.toggle_hotkey_recording(crate::config::Shortcut::Panel);
             }
+        }
+
+        #[unsafe(method(recordPlainPasteHotkey:))]
+        fn record_plain_paste_hotkey(&self, _sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.toggle_hotkey_recording(crate::config::Shortcut::PlainPaste);
+            }
+        }
+
+        #[unsafe(method(clearPlainPasteHotkey:))]
+        fn clear_plain_paste_hotkey(&self, _sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.clear_shortcut(crate::config::Shortcut::PlainPaste);
+            }
+        }
+
+        #[unsafe(method(toggleHidePreviews:))]
+        fn toggle_hide_previews(&self, _sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.toggle_hide_previews();
+            }
+        }
+
+        #[unsafe(method(reviewError:))]
+        fn review_error(&self, _sender: Option<&AnyObject>) {
+            self.show_window_after_menu(App::review_error);
         }
 
         #[unsafe(method(recordPauseHotkey:))]

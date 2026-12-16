@@ -52,6 +52,9 @@ pub struct StatusMenu {
     open_item: Retained<NSMenuItem>,
     pub pause_item: Retained<NSMenuItem>,
     skip_item: Retained<NSMenuItem>,
+    hide_previews_item: Retained<NSMenuItem>,
+    error_item: Retained<NSMenuItem>,
+    undo_item: Retained<NSMenuItem>,
     settings_item: Retained<NSMenuItem>,
     app_settings_item: Retained<NSMenuItem>,
 }
@@ -165,6 +168,29 @@ impl StatusMenu {
         );
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
+        let undo_item = add_action(
+            &menu,
+            strings.t("撤销删除", "Undo Delete"),
+            objc2::sel!(undoDelete:),
+            ns_string!(""),
+            actions,
+        );
+        undo_item.setHidden(true);
+        let hide_previews_item = add_action(
+            &menu,
+            strings.t("隐藏预览", "Hide Previews"),
+            objc2::sel!(toggleHidePreviews:),
+            ns_string!(""),
+            actions,
+        );
+        let error_item = add_action(
+            &menu,
+            strings.t("查看错误…", "Review Error…"),
+            objc2::sel!(reviewError:),
+            ns_string!(""),
+            actions,
+        );
+        error_item.setHidden(true);
         let settings_item = add_settings_and_quit(&menu);
         item.setMenu(Some(&menu));
 
@@ -228,11 +254,33 @@ impl StatusMenu {
             open_item,
             pause_item,
             skip_item,
+            undo_item,
+            hide_previews_item,
+            error_item,
             settings_item,
             app_settings_item,
         };
         status.set_paused(false, strings);
         status
+    }
+
+    pub fn set_undo_available(&self, available: bool) {
+        self.undo_item.setHidden(!available);
+    }
+
+    pub fn set_hide_previews(&self, hidden: bool) {
+        self.hide_previews_item.setState(if hidden {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+    }
+
+    pub fn set_error(&self, message: Option<&str>) {
+        self.error_item.setHidden(message.is_none());
+        self.error_item
+            .setToolTip(message.map(NSString::from_str).as_deref());
+        self.apply_indicator();
     }
 
     pub fn set_available_update(&self, tag: Option<&str>) {
@@ -265,6 +313,10 @@ impl StatusMenu {
         }
         if labels.len() == 1 {
             labels.push(strings.t("剪贴板历史", "Clipboard history"));
+        }
+        if !self.error_item.isHidden() {
+            symbol = "exclamationmark.triangle";
+            labels.push(self.strings.t("查看错误…", "Review Error…"));
         }
         let feedback = self.feedback.borrow();
         if let Some((kind, text)) = feedback.as_ref() {
@@ -330,6 +382,7 @@ impl StatusMenu {
         let item = match action {
             Shortcut::Panel => &self.open_item,
             Shortcut::Pause => &self.pause_item,
+            Shortcut::PlainPaste => return,
         };
         if let Some((key, mask)) = hotkey
             .as_ref()
@@ -408,12 +461,31 @@ pub(crate) mod tests {
                 "-",
                 strings.t("清理历史", "Clear History"),
                 "-",
+                strings.t("撤销删除", "Undo Delete"),
+                strings.t("隐藏预览", "Hide Previews"),
+                strings.t("查看错误…", "Review Error…"),
                 settings,
                 "-",
                 quit,
             ]
         );
         assert_eq!(titles(&app), [settings, "-", quit]);
+        assert!(status.undo_item.isHidden());
+        status.set_undo_available(true);
+        assert!(!status.undo_item.isHidden());
+        assert_eq!(status.undo_item.action(), Some(objc2::sel!(undoDelete:)));
+        status.set_undo_available(false);
+        assert!(status.undo_item.isHidden());
+        assert!(status.error_item.isHidden());
+        status.set_error(Some("failed"));
+        assert!(!status.error_item.isHidden());
+        assert_eq!(status.status_indicator().0, "exclamationmark.triangle");
+        status.set_error(None);
+        assert!(status.error_item.isHidden());
+        status.set_hide_previews(true);
+        assert_eq!(status.hide_previews_item.state(), NSControlStateValueOn);
+        status.set_hide_previews(false);
+        assert_eq!(status.hide_previews_item.state(), NSControlStateValueOff);
         for (action, index, modifiers) in [
             (Shortcut::Panel, 0, NSEventModifierFlags::Shift),
             (
@@ -422,7 +494,7 @@ pub(crate) mod tests {
                 NSEventModifierFlags::Control | NSEventModifierFlags::Option,
             ),
         ] {
-            status.set_shortcut(action, Some(crate::macos::hotkey::default_hotkey(action)));
+            status.set_shortcut(action, crate::macos::hotkey::default_hotkey(action));
             let item = menu.itemAtIndex(index).unwrap();
             assert_eq!(item.keyEquivalent().to_string(), "v");
             assert_eq!(
@@ -433,7 +505,7 @@ pub(crate) mod tests {
             assert_eq!(item.keyEquivalent().to_string(), "");
             assert!(item.keyEquivalentModifierMask().is_empty());
         }
-        for item in [menu.itemAtIndex(10).unwrap(), app.itemAtIndex(2).unwrap()] {
+        for item in [menu.itemAtIndex(13).unwrap(), app.itemAtIndex(2).unwrap()] {
             assert_eq!(item.action(), Some(objc2::sel!(quitApp:)));
             assert_eq!(item.keyEquivalent().to_string(), "q");
         }
@@ -462,7 +534,7 @@ pub(crate) mod tests {
             } else {
                 settings
             };
-            for item in [menu.itemAtIndex(8).unwrap(), app.itemAtIndex(0).unwrap()] {
+            for item in [menu.itemAtIndex(11).unwrap(), app.itemAtIndex(0).unwrap()] {
                 assert_eq!(item.title().to_string(), expected);
                 assert_eq!(item.action(), Some(objc2::sel!(openSettings:)));
                 assert_eq!(item.keyEquivalent().to_string(), ",");

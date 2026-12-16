@@ -175,6 +175,9 @@ impl App {
         let strings = self.ui.strings;
         let label = |action: &str, item: usize| {
             let mut label = format!("{action}  {} / {}", item + 1, sequence.ids.len());
+            if self.previews_hidden() {
+                return label;
+            }
             if let Some(row) = self
                 .fixed_history
                 .borrow()

@@ -7,7 +7,10 @@ use std::thread;
 use clipmini::now_millis;
 use clipmini::{History, Retention};
 
-use crate::config::{CaptureProblem, FrontmostApp, POLL_INTERVAL, SLOW_READ_THRESHOLD, Settings};
+use crate::config::{
+    CaptureProblem, FrontmostApp, POLL_INTERVAL, PasteOutcome, SLOW_READ_THRESHOLD, Settings,
+    TargetSnapshot,
+};
 use crate::events::{UiEvent, UiSender};
 use crate::platform::{clipboard, process, storage};
 
@@ -19,6 +22,41 @@ pub struct Coord {
     pub baseline_generation: u64,
     pub skip_once: bool,
     pub self_write_active: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Observation {
+    Ignore,
+    Skipped,
+    Capture,
+}
+
+impl Coord {
+    fn baseline(&mut self, sequence: Option<u32>) {
+        self.last_seen = sequence.unwrap_or_default();
+        self.baseline_ready = sequence.is_some();
+        self.self_write = None;
+    }
+
+    fn observe(&mut self, sequence: u32, is_own: impl FnOnce() -> bool) -> Observation {
+        // A replay can publish several intermediate sequences. Its final sequence
+        // is recorded by note_self_write while holding this same lock.
+        if self.self_write_active || self.last_seen == sequence {
+            return Observation::Ignore;
+        }
+        if !self.baseline_ready {
+            self.baseline(Some(sequence));
+            return Observation::Ignore;
+        }
+        self.last_seen = sequence;
+        if self.self_write.take() == Some(sequence) || is_own() {
+            return Observation::Ignore;
+        }
+        if std::mem::take(&mut self.skip_once) {
+            return Observation::Skipped;
+        }
+        Observation::Capture
+    }
 }
 
 pub struct Runtime {
@@ -47,6 +85,23 @@ struct CaptureJob {
     sequence: u32,
     epoch: u64,
     source: Option<FrontmostApp>,
+}
+
+impl CaptureJob {
+    fn new(sequence: u32, epoch: u64, target: Option<&TargetSnapshot>) -> Self {
+        Self {
+            sequence,
+            epoch,
+            source: target.map(FrontmostApp::from),
+        }
+    }
+
+    fn current(&self, runtime: &Runtime) -> bool {
+        self.epoch == runtime.capture_epoch.load(Ordering::SeqCst)
+            && !runtime.stopped.load(Ordering::SeqCst)
+            && runtime.gate_open()
+            && clipboard::sequence() == Some(self.sequence)
+    }
 }
 
 pub struct CaptureQueue {
@@ -151,13 +206,24 @@ impl Runtime {
 
     pub fn reset_baseline(&self) {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sequence) = clipboard::sequence() {
-            coord.last_seen = sequence;
-            coord.baseline_ready = true;
-        }
-        coord.self_write = None;
-        coord.baseline_generation = coord.baseline_generation.wrapping_add(1);
+        self.reset_locked(&mut coord);
+    }
+
+    fn reset_locked(&self, coord: &mut Coord) {
         self.capture_epoch.fetch_add(1, Ordering::SeqCst);
+        coord.baseline(clipboard::sequence());
+        coord.baseline_generation = coord.baseline_generation.wrapping_add(1);
+    }
+
+    pub fn with_history_clear<T>(&self, clear: impl FnOnce() -> T) -> T {
+        // Keep new observations out until the clear finishes. History::save and
+        // clear/delete_ids share the database writer. Save checks this epoch
+        // again under that writer and immediately before committing.
+        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+        self.reset_locked(&mut coord);
+        let result = clear();
+        self.history_version.fetch_add(1, Ordering::SeqCst);
+        result
     }
 
     pub fn invalidate(&self) {
@@ -166,41 +232,86 @@ impl Runtime {
     }
 
     pub fn set_paused(&self, paused: bool) {
+        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+        self.reset_locked(&mut coord);
+        if !paused {
+            coord.skip_once = false;
+        }
         self.paused.store(paused, Ordering::SeqCst);
-        self.reset_baseline();
     }
 
     pub fn set_capture_enabled(&self, enabled: bool) {
+        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+        self.reset_locked(&mut coord);
         self.capture_enabled.store(enabled, Ordering::SeqCst);
-        self.reset_baseline();
+    }
+
+    pub fn capture_before_panel(&self, target: Option<&TargetSnapshot>) {
+        self.observe_clipboard(|sequence, epoch| CaptureJob::new(sequence, epoch, target));
+    }
+
+    fn observe_clipboard(&self, job: impl FnOnce(u32, u64) -> CaptureJob) {
+        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.gate_open() || self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(sequence) = clipboard::sequence() else {
+            return;
+        };
+        match coord.observe(sequence, || {
+            clipboard::owner_pid() == Some(self.own_pid)
+                || process::foreground_is_own()
+                || clipboard::sequence() != Some(sequence)
+        }) {
+            Observation::Ignore => return,
+            Observation::Skipped => {
+                let _ = self.ui.send(UiEvent::SkippedCopy);
+                return;
+            }
+            Observation::Capture => {}
+        }
+        self.capture_queue
+            .push(job(sequence, self.capture_epoch.load(Ordering::SeqCst)));
     }
 
     pub fn self_write(
         &self,
-        write: impl FnOnce() -> Result<u32, crate::config::PasteOutcome>,
-    ) -> Result<u32, crate::config::PasteOutcome> {
+        write: impl FnOnce() -> Result<clipboard::WriteReceipt, PasteOutcome>,
+    ) -> Result<u32, PasteOutcome> {
         let _guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        self.begin_self_write();
-        let result = write();
-        match result {
-            Ok(sequence) => self.note_self_write(sequence),
-            Err(_) => self.cancel_self_write(),
+        let generation = self.begin_self_write();
+        match write() {
+            Ok(receipt) => {
+                self.note_self_write(receipt.sequence, generation);
+                if receipt.published {
+                    Ok(receipt.sequence)
+                } else {
+                    Err(PasteOutcome::Failed)
+                }
+            }
+            Err(error) => {
+                self.cancel_self_write();
+                Err(error)
+            }
         }
-        result
     }
 
-    fn begin_self_write(&self) {
+    fn begin_self_write(&self) -> u64 {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
         coord.self_write_active = true;
         coord.self_write = None;
+        coord.baseline_generation
     }
 
-    fn note_self_write(&self, sequence: u32) {
+    fn note_self_write(&self, sequence: u32, generation: u64) {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
         coord.self_write = Some(sequence);
         coord.self_write_active = false;
-        coord.last_seen = sequence;
-        coord.baseline_ready = true;
+        // A clear or resume during replay may already have sampled a newer copy.
+        if generation == coord.baseline_generation {
+            coord.last_seen = sequence;
+            coord.baseline_ready = true;
+        }
     }
 
     fn cancel_self_write(&self) {
@@ -228,30 +339,8 @@ impl Runtime {
 }
 
 fn monitor(runtime: Arc<Runtime>) {
-    let mut last_gate = runtime.gate_open();
-    loop {
-        if runtime.stopped.load(Ordering::SeqCst) {
-            return;
-        }
+    while !runtime.stopped.load(Ordering::SeqCst) {
         thread::sleep(POLL_INTERVAL);
-        let gate = runtime.gate_open();
-        if gate != last_gate {
-            runtime.reset_baseline();
-            last_gate = gate;
-        }
-        if !gate {
-            if let Some(sequence) = clipboard::sequence()
-                && let Ok(mut coord) = runtime.coord.lock()
-            {
-                coord.last_seen = sequence;
-                coord.baseline_ready = true;
-                coord.self_write = None;
-            }
-            continue;
-        }
-        let Some(sequence) = clipboard::sequence() else {
-            continue;
-        };
         if runtime.capture_busy.load(Ordering::SeqCst) {
             let started = runtime.capture_started_ms.load(Ordering::SeqCst);
             let elapsed = (now_millis().max(0) as u64).saturating_sub(started);
@@ -261,54 +350,8 @@ fn monitor(runtime: Arc<Runtime>) {
                 let _ = runtime.ui.send(UiEvent::CaptureSlow);
             }
         }
-        let mut coord = runtime.coord.lock().unwrap_or_else(|e| e.into_inner());
-        if clipboard::sequence() != Some(sequence) {
-            continue;
-        }
-        if !coord.baseline_ready {
-            coord.last_seen = sequence;
-            coord.baseline_ready = true;
-            continue;
-        }
-        if sequence == coord.last_seen {
-            continue;
-        }
-        coord.last_seen = sequence;
-        // A write spans EmptyClipboard and multiple SetClipboardData calls,
-        // each of which can advance the sequence before the final number is
-        // recorded. Skip every sequence observed during that window.
-        if coord.self_write_active {
-            continue;
-        }
-        if coord.self_write.take() == Some(sequence) {
-            continue;
-        }
-        if coord.skip_once {
-            coord.skip_once = false;
-            let _ = runtime.ui.send(UiEvent::SkippedCopy);
-            continue;
-        }
-        drop(coord);
-        if process::foreground_is_own() {
-            continue;
-        }
-        let epoch = runtime.capture_epoch.load(Ordering::SeqCst);
-        let source = process::foreground_target().map(|target| FrontmostApp {
-            pid: target.pid,
-            identity: target.identity.clone(),
-            exe: target.exe.clone(),
-            name: target.name.clone(),
-        });
-        if source
-            .as_ref()
-            .is_some_and(|app| app.pid == runtime.own_pid)
-        {
-            continue;
-        }
-        runtime.capture_queue.push(CaptureJob {
-            sequence,
-            epoch,
-            source,
+        runtime.observe_clipboard(|sequence, epoch| {
+            CaptureJob::new(sequence, epoch, process::foreground_target().as_ref())
         });
     }
 }
@@ -318,10 +361,7 @@ fn worker(runtime: Arc<Runtime>) {
         if runtime.stopped.load(Ordering::SeqCst) {
             return;
         }
-        if job.epoch != runtime.capture_epoch.load(Ordering::SeqCst)
-            || !runtime.gate_open()
-            || clipboard::sequence() != Some(job.sequence)
-        {
+        if !job.current(&runtime) {
             continue;
         }
         runtime.capture_busy.store(true, Ordering::SeqCst);
@@ -346,13 +386,10 @@ fn worker(runtime: Arc<Runtime>) {
         // still arriving.
         if matches!(capture, Err(CaptureProblem::ReadFailed)) {
             for _ in 0..3 {
-                if job.epoch != runtime.capture_epoch.load(Ordering::SeqCst)
-                    || !runtime.gate_open()
-                    || clipboard::sequence() != Some(job.sequence)
-                {
+                thread::sleep(std::time::Duration::from_millis(40));
+                if !job.current(&runtime) {
                     break;
                 }
-                thread::sleep(std::time::Duration::from_millis(40));
                 capture = clipboard::capture(&settings, job.source.clone(), job.sequence);
                 if !matches!(capture, Err(CaptureProblem::ReadFailed)) {
                     break;
@@ -369,10 +406,7 @@ fn worker(runtime: Arc<Runtime>) {
                         .send(UiEvent::CaptureProblem(CaptureProblem::StorageUnavailable));
                     continue;
                 };
-                if job.epoch != runtime.capture_epoch.load(Ordering::SeqCst)
-                    || !runtime.gate_open()
-                    || clipboard::sequence() != Some(job.sequence)
-                {
+                if !job.current(&runtime) {
                     continue;
                 }
                 match history.save(
@@ -395,7 +429,7 @@ fn worker(runtime: Arc<Runtime>) {
             }
             Ok(None) => {}
             Err(problem) => {
-                if clipboard::sequence() == Some(job.sequence) {
+                if job.current(&runtime) {
                     let _ = runtime.ui.send(UiEvent::CaptureProblem(problem));
                 }
             }
@@ -410,12 +444,153 @@ pub fn save_settings_file(settings: &Settings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::PasteOutcome;
+    use clipmini::{Capture, Representation, SaveMode, UTI_UTF8_PLAIN_TEXT};
+
+    fn test_runtime() -> Arc<Runtime> {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        Runtime::new(Settings::default(), UiSender::new(tx))
+    }
+
+    #[test]
+    fn internal_writes_and_control_copies_leave_skip_for_the_next_external_copy() {
+        let mut coord = Coord {
+            baseline_ready: true,
+            last_seen: 10,
+            skip_once: true,
+            self_write_active: true,
+            ..Coord::default()
+        };
+        assert_eq!(coord.observe(11, || false), Observation::Ignore);
+        coord.self_write_active = false;
+        coord.self_write = Some(12);
+        assert_eq!(coord.observe(12, || false), Observation::Ignore);
+        assert_eq!(coord.observe(13, || true), Observation::Ignore);
+        assert!(coord.skip_once);
+        assert_eq!(coord.observe(14, || false), Observation::Skipped);
+        assert_eq!(coord.observe(14, || false), Observation::Ignore);
+        assert_eq!(coord.observe(15, || false), Observation::Capture);
+    }
+
+    #[test]
+    fn panel_observation_snapshots_the_source_once_before_focus_changes() {
+        let mut coord = Coord::default();
+        coord.baseline(Some(19));
+        let target = TargetSnapshot {
+            pid: 8,
+            hwnd: 9,
+            exe: Some("editor.exe".into()),
+            identity: Some("editor.exe".into()),
+            name: Some("editor".into()),
+            window_rect: None,
+        };
+        assert_eq!(coord.observe(20, || false), Observation::Capture);
+        let job = CaptureJob::new(20, 2, Some(&target));
+        drop(target);
+        assert_eq!(coord.observe(20, || true), Observation::Ignore);
+        assert_eq!(job.source.unwrap().exe.as_deref(), Some("editor.exe"));
+        assert_eq!(coord.observe(21, || false), Observation::Capture);
+    }
+
+    #[test]
+    fn resuming_clears_skip_and_reopening_capture_invalidates_previous_jobs() {
+        let runtime = test_runtime();
+        runtime.set_paused(true);
+        runtime.coord.lock().unwrap().skip_once = true;
+        runtime.set_paused(false);
+        assert!(!runtime.coord.lock().unwrap().skip_once);
+        assert!(!runtime.paused.load(Ordering::SeqCst));
+        runtime.set_capture_enabled(false);
+        runtime.set_capture_enabled(true);
+        assert!(runtime.capture_enabled.load(Ordering::SeqCst));
+        assert_eq!(runtime.capture_epoch.load(Ordering::SeqCst), 4);
+        let mut coord = runtime.coord.lock().unwrap();
+        assert_eq!(coord.baseline_generation, 4);
+        coord.baseline(None);
+        assert_eq!(coord.observe(71, || false), Observation::Ignore);
+        assert_eq!(coord.observe(72, || false), Observation::Capture);
+    }
+
+    #[test]
+    fn clear_rejects_delayed_saves_and_keeps_new_copies_after_reopen() {
+        let runtime = test_runtime();
+        let dir = std::env::temp_dir().join(format!(
+            "clipmini-runtime-clear-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("history.db");
+        let key = [0x5a; 32];
+        let history = History::open(&path, key).unwrap();
+        let save = |epoch, text: &str| {
+            history
+                .save(
+                    Capture {
+                        created_at: now_millis(),
+                        source_app: None,
+                        mode: SaveMode::Standard,
+                        representations: vec![Representation {
+                            uti: UTI_UTF8_PLAIN_TEXT.to_owned(),
+                            data: text.as_bytes().to_vec(),
+                        }],
+                    },
+                    &runtime.retention(),
+                    epoch,
+                    &runtime.capture_epoch,
+                )
+                .unwrap()
+        };
+        let prior = runtime.capture_epoch.load(Ordering::SeqCst);
+        assert!(save(prior, "before").is_some());
+        runtime
+            .with_history_clear(|| {
+                assert!(runtime.coord.try_lock().is_err());
+                assert_eq!(save(prior, "pending commit"), None);
+                history.clear()
+            })
+            .unwrap();
+        assert_eq!(save(prior, "delayed read"), None);
+        let current = runtime.capture_epoch.load(Ordering::SeqCst);
+        let retained = save(current, "after").unwrap();
+        drop(history);
+        let reopened = History::open(&path, key).unwrap();
+        let rows = reopened.summaries(10, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, retained);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_clear_invalidates_search_results_and_propagates_the_error() {
+        let runtime = test_runtime();
+        let result: Result<(), &str> = runtime.with_history_clear(|| Err("clear failed"));
+        assert_eq!(result, Err("clear failed"));
+        assert_eq!(runtime.capture_epoch.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.history_version.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn late_write_receipt_cannot_rewind_the_resume_baseline() {
+        let runtime = test_runtime();
+        let result = runtime.self_write(|| {
+            runtime.set_paused(true);
+            runtime.set_paused(false);
+            runtime.coord.lock().unwrap().baseline(Some(52));
+            Ok(clipboard::WriteReceipt {
+                sequence: 51,
+                published: true,
+            })
+        });
+        assert_eq!(result, Ok(51));
+        let mut coord = runtime.coord.lock().unwrap();
+        assert_eq!(coord.observe(52, || false), Observation::Ignore);
+        assert_eq!(coord.observe(53, || false), Observation::Capture);
+    }
 
     #[test]
     fn writer_holds_lock_through_failure_and_records_next_sequence() {
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let runtime = Runtime::new(Settings::default(), UiSender::new(tx));
+        let runtime = test_runtime();
         let failed = runtime.self_write(|| {
             assert!(runtime.writer.try_lock().is_err());
             assert!(runtime.coord.lock().unwrap().self_write_active);
@@ -423,7 +598,26 @@ mod tests {
         });
         assert_eq!(failed, Err(PasteOutcome::Failed));
         assert!(!runtime.coord.lock().unwrap().self_write_active);
-        assert_eq!(runtime.self_write(|| Ok(42)), Ok(42));
+        runtime.coord.lock().unwrap().skip_once = true;
+        let partial = runtime.self_write(|| {
+            Ok(clipboard::WriteReceipt {
+                sequence: 41,
+                published: false,
+            })
+        });
+        assert_eq!(partial, Err(PasteOutcome::Failed));
+        {
+            let mut coord = runtime.coord.lock().unwrap();
+            assert_eq!(coord.observe(41, || false), Observation::Ignore);
+            assert!(coord.skip_once);
+        }
+        let complete = runtime.self_write(|| {
+            Ok(clipboard::WriteReceipt {
+                sequence: 42,
+                published: true,
+            })
+        });
+        assert_eq!(complete, Ok(42));
         let coord = runtime.coord.lock().unwrap();
         assert!(!coord.self_write_active);
         assert_eq!(coord.self_write, Some(42));

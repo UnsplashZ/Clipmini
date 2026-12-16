@@ -1,4 +1,6 @@
-# 打包
+# macOS 构建、安装与签名
+
+Windows 构建和按用户安装见 [Windows README](../windows/README.md)。以下命令从仓库根目录运行。
 
 构建产物默认写入仓库根目录的 `dist/`（已被 Git 忽略）。本地构建需要 Xcode 或
 Command Line Tools 提供 `swift`、`iconutil`、`codesign` 和 `xcrun`。Apple 公证
@@ -52,7 +54,7 @@ packaging/build-app.sh --output-dir "$clipmini_out"
 
 ### 版本与构建身份
 
-当前默认值为 **0.5.6（构建 14）**。应用版本和默认构建号来自 `packaging/Info.plist`。
+当前默认值为 **0.5.7（构建 15）**。应用版本和默认构建号来自 `packaging/Info.plist`。
 脚本要求 `CFBundleShortVersionString` 与 `Cargo.toml` 中的版本一致。
 `CLIPMINI_BUILD_NUMBER` 可为当次包覆盖 `CFBundleVersion`。源码修订取本地 Git 提交的
 12 位短哈希，工作区有改动时追加 `-dirty`。无法读取提交时省略修订显示。
@@ -75,7 +77,7 @@ packaging/build-app.sh --output-dir "$clipmini_out"
 Bundle 固定使用 `com.clipmini.Clipmini`，包含 `Contents/MacOS/clipmini`、
 `Contents/Info.plist`、`Contents/Resources/Clipmini.icns`、`LICENSE` 和
 `THIRD-PARTY-NOTICES.txt`。打包时从 [Clipmini.png](Clipmini.png) 生成各尺寸的图标，
-再用 `iconutil` 合成 `Clipmini.icns`。应用和“关于 Clipmini”窗口共用这份图标。
+再用 `iconutil` 合成 `Clipmini.icns`。应用和设置中的关于页共用这份图标。
 第三方许可与版权声明由 `make-notices.swift`
 从按 `aarch64-apple-darwin` 过滤后的 `cargo metadata` 和已解析 crate 的许可
 文件生成。发布 crate 缺许可文件时，使用 `packaging/licenses/` 中固定上游修订
@@ -86,27 +88,45 @@ Apple Development 签名包用于本机开发，不作为面向普通用户的�
 ## 检查更新与升级
 
 “设置 → 关于”支持默认每 24 小时自动检查新正式版（可在该页关闭），也可随时点击“立即检查”通过 HTTPS 向 `api.github.com` 请求公开发行信息，离线或查询失败时提示无法确认。
-发现新版后可在关于页主动触发应用内下载、SHA-256 与代码签名校验以及原子替换并重启；下载与安装均需用户手动确认，不在后台自动下载。
+用户从关于页发起下载和安装。当前源码要求同一发行下的 `SHA256SUMS.txt` 恰好有一条与 ZIP 文件名完全一致且摘要匹配的记录，ad hoc 版也执行这项检查。更新器再检查应用标识、签名、目标目录和版本。新包版本须与所选发行一致且高于已安装版本。取消或校验失败时保留原应用，替换或启动命令失败时尝试回滚。
 请求及访问 IP 对 GitHub 可见，历史、搜索词和设备标识留在本机。详见 [隐私与权限](../docs/PRIVACY.md)。
 构建期间 Cargo 获取依赖、Developer ID 时间戳和 Apple 公证属于开发或发布流程。
 
 ## 未公证下载包
 
-GitHub 的正式版和预发布标记用于版本检查。0.5.0 的 GitHub 下载包采用 ad hoc 签名，未经过 Apple 公证。应用的“关于”窗口会显示“开发构建”。
-
-```sh
-version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' packaging/Info.plist)
-out="dist/v$version"
-CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="--remap-path-prefix=$HOME=~" \
-    CLIPMINI_SIGN_IDENTITY=- packaging/build-app.sh --output-dir "$out"
-(cd "$out" && ditto -c -k --keepParent Clipmini.app "Clipmini-$version-arm64.zip" && \
-    shasum -a 256 "Clipmini-$version-arm64.zip" > SHA256SUMS.txt)
-```
+0.5.7 的 macOS 下载包使用 ad hoc 签名，未经 Apple 公证。设置中的关于页显示“开发构建”。
 
 发布时在下载页注明签名和公证状态，并提供 ZIP 的 SHA-256 校验文件。用户解压后将应用移入“应用程序”。
 如被系统拦截，确认下载来源和校验值后，到“系统设置 → 隐私与安全性”点击“仍要打开”。
 ad hoc 签名不提供 Apple 验证的开发者身份；更新时或从证书签名的开发版切换时，
 可能需要重新授予辅助功能权限。ad hoc 版使用数据库同目录的 `.history.key`（`0600`），仅在已有数据库且缺少该文件时从钥匙串迁移原密钥。更新前退出应用，用新版完整替换旧的 `.app`，避免保留多个副本。
+
+## 双端发行打包
+
+两端使用同一个干净的 Git 提交。先统一根目录和 `windows/` 下的 Cargo 版本与锁文件、`packaging/Info.plist` 版本。使用含已发布标签的检出目录，版本须高于本地已有的正式版 `vX.Y.Z` 标签。以下命令均从各自仓库根目录执行，产物保存在本地。
+
+在 Windows 上用 Inno Setup 6 和 x64 MSVC 工具链生成未签名的安装程序、便携 ZIP 和 `windows.json`。两种包共用同一次构建的应用文件。`-Release` 会在独立目录重新编译。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\build-installer.ps1 -Release -OutputDir .\dist\windows
+```
+
+把该目录中的三个文件复制到 macOS 的 `dist/windows/`。使用 Python 3 运行 [artifacts.py](artifacts.py)，为 `macos` 和 `combine` 分别指定尚未创建的输出目录。
+
+```sh
+packaging/artifacts.py macos dist/macos
+packaging/artifacts.py combine dist/macos dist/windows dist/release
+(cd dist/release && shasum -a 256 -c SHA256SUMS.txt)
+```
+
+`macos` 在临时目录中构建 ad hoc 应用，输出 ZIP 和 `macos.json`。`combine` 比对当前提交、两份构建记录、包内版本和修订，检查 Windows ZIP 内容，再核对三个文件的大小与摘要。命令输出可复制到发行页的文件表、签名状态和旧版手动升级步骤。仅分发 `dist/release/` 中的四个文件。
+
+- `Clipmini-<version>-arm64.zip`
+- `Clipmini-<version>-windows-x64.zip`
+- `Clipmini-<version>-windows-x64-setup.exe`
+- `SHA256SUMS.txt`，按上述顺序列出三个最终文件的 SHA-256 和文件名。
+
+可用 `python3 -B packaging/test_artifacts.py` 在临时目录验证汇总和拒绝混用制品的行为。
 
 ## Developer ID 签名与 Apple 公证
 
@@ -135,4 +155,4 @@ stapling 到 `.app`，运行 `stapler validate` 和 Gatekeeper 评估，最后�
 命令时发生。
 
 正式公证及发行升级保权仍待验收。证书、账号和 notarytool 配置需要发布者提供。
-当前验收记录见 [交付方案](../docs/DELIVERY.md)。
+`release.sh` 写出的 `SHA256SUMS.txt` 仅覆盖该 macOS ZIP。双端发行使用[双端发行打包](#双端发行打包)中的独立汇总入口。当前验证范围见[验收记录](../docs/DELIVERY.md)。

@@ -272,6 +272,8 @@ struct GeneratedSlider {
 }
 struct GeneratedListView {
     value: native::ListView,
+    viewport: Rc<RefCell<NativeValueEvent<usize>>>,
+    _viewport: Option<GeneratedRevoker>,
     selection_changed: Rc<RefCell<NativeSelectionIndexEvent>>,
     _selection_changed: GeneratedRevoker,
     drag_items_completed: Rc<RefCell<NativeKeysEvent>>,
@@ -953,6 +955,8 @@ impl GeneratedHandle {
                 let _drag_items_completed = GeneratedRevoker::Event(revoker);
                 Self::ListView(Box::new(GeneratedListView {
                     value,
+                    viewport: Rc::new(RefCell::new(NativeValueEvent::default())),
+                    _viewport: None,
                     selection_changed,
                     _selection_changed,
                     drag_items_completed,
@@ -4955,6 +4959,10 @@ impl GeneratedHandle {
                 Ok(())
             })()),
             Self::ListView(object) => Some((|| {
+                if clear.contains(&EventId::ViewportChanged) {
+                    object.viewport.borrow_mut().set(None);
+                    object._viewport = None;
+                }
                 if clear.contains(&EventId::SelectionChanged) {
                     object.selection_changed.borrow_mut().set(None);
                 }
@@ -4963,6 +4971,10 @@ impl GeneratedHandle {
                 }
                 for event in set {
                     match (event.id, &event.value) {
+                        (EventId::ViewportChanged, EventValue::Index(callback)) => {
+                            object.viewport.borrow_mut().set(Some(callback.clone()));
+                            object.subscribe_viewport(object_id, context)?;
+                        }
                         (EventId::SelectionChanged, EventValue::SelectionIndex(callback)) => {
                             object
                                 .selection_changed
@@ -6033,6 +6045,50 @@ impl GeneratedHandle {
             }),
             _ => None,
         }
+    }
+}
+impl GeneratedListView {
+    fn subscribe_viewport(
+        &mut self,
+        object: ObjectId,
+        context: EventContext,
+    ) -> Result<(), WinUiError> {
+        if self._viewport.is_some() {
+            return Ok(());
+        }
+        let element = self.value.cast::<native::IFrameworkElement>()?;
+        let items = self.value.cast::<native::IItemsControl>()?;
+        let event = Rc::clone(&self.viewport);
+        let queue = Rc::clone(context.event_queue);
+        let previous = Cell::new(None);
+        let report = move || {
+            // WinUI updates the visible indices during arrange. The template can
+            // replace its panel, and an empty viewport reports -1.
+            let first = items
+                .ItemsPanelRoot()
+                .and_then(|panel| panel.cast::<native::IItemsStackPanel>())
+                .and_then(|panel| panel.FirstVisibleIndex())
+                .ok()
+                .and_then(|index| usize::try_from(index).ok());
+            if previous.replace(first) != first
+                && let Some(index) = first
+            {
+                WinUiAdapter::dispatch(
+                    &event,
+                    &queue,
+                    object,
+                    EventId::ViewportChanged,
+                    None,
+                    index,
+                );
+            }
+        };
+        if element.IsLoaded()? {
+            report();
+        }
+        let revoker = element.LayoutUpdated(local::handler(move |_, _| report()))?;
+        self._viewport = Some(GeneratedRevoker::Event(revoker));
+        Ok(())
     }
 }
 impl GeneratedButton {

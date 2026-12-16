@@ -43,6 +43,19 @@ pub fn ensure_data_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+pub fn database_size() -> Option<u64> {
+    let dir = data_dir()?;
+    let mut bytes = 0;
+    for suffix in ["", "-wal", "-shm"] {
+        match fs::metadata(dir.join(format!("{HISTORY_DB_FILE}{suffix}"))) {
+            Ok(metadata) => bytes += metadata.len(),
+            Err(error) if !suffix.is_empty() && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(bytes)
+}
+
 pub fn settings_path() -> Option<PathBuf> {
     Some(data_dir()?.join(SETTINGS_FILE))
 }
@@ -74,6 +87,13 @@ fn load_settings_from(path: &Path) -> SettingsLoad {
         crate::config::MAX_ENTRY_MIN_MIB,
         crate::config::MAX_ENTRY_MAX_MIB,
     );
+    if let Some(limit) = settings.retention.max_bytes
+        && ![256, 512, 1024]
+            .into_iter()
+            .any(|mib| limit == mib * 1_048_576)
+    {
+        return SettingsLoad::Failed("Invalid history capacity.".into());
+    }
     settings.retention.max_entries = settings.retention.max_entries.clamp(
         crate::config::RETENTION_MIN_ENTRIES,
         crate::config::RETENTION_MAX_ENTRIES,
@@ -230,6 +250,29 @@ pub fn open_data_dir() {
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn old_preferences_preserve_recording_and_invalid_capacity_fails_closed() {
+        let path = std::env::temp_dir().join(format!(
+            "clipmini-settings-{}.json",
+            getrandom::u64().unwrap()
+        ));
+        fs::write(
+            &path,
+            br#"{"capture_enabled":false,"has_seen_onboarding":true,"paused":true}"#,
+        )
+        .unwrap();
+        let SettingsLoad::Loaded(settings) = load_settings_from(&path) else {
+            panic!("legacy preferences must load");
+        };
+        assert!(settings.has_seen_onboarding && settings.paused);
+        assert!(!settings.capture_enabled && !settings.hide_previews);
+        assert_eq!(settings.retention.max_bytes, None);
+        assert!(settings.shortcuts.paste_plain.is_none());
+        fs::write(&path, br#"{"retention":{"max_bytes":0}}"#).unwrap();
+        assert!(matches!(load_settings_from(&path), SettingsLoad::Failed(_)));
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn missing_and_broken_settings_are_distinct() {

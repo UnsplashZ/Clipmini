@@ -121,7 +121,7 @@ impl Component for OcrWindow {
         let status = StackPanel::new().spacing(6.0).children(status);
 
         let error = InfoBar::new()
-            .title(strings.t("识别失败", "Recognition Failed"))
+            .title(strings.t("操作未完成", "Action Incomplete"))
             .message(input.error.as_deref().unwrap_or_default())
             .severity(InfoBarSeverity::Error)
             .is_open(input.error.is_some())
@@ -130,12 +130,12 @@ impl Component for OcrWindow {
         let has_text = !self.edited.is_empty();
         let copy = Button::new()
             .content(font::label(strings.copy()))
-            .is_enabled(has_text)
+            .is_enabled(has_text && !input.busy)
             .on_click(context.message(OcrMessage::Copy));
         let paste = Button::new()
             .content(font::label(strings.paste()))
             .style(ButtonStyle::Accent)
-            .is_enabled(has_text)
+            .is_enabled(has_text && !input.busy)
             .on_click(context.message(OcrMessage::Paste));
         let close = Button::new()
             .content(font::label(strings.close()))

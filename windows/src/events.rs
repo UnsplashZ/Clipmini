@@ -43,7 +43,7 @@ pub enum UiEvent {
     HoverReady {
         id: i64,
         token: u64,
-        image: Option<Vec<u8>>,
+        image: Option<Thumbnail>,
     },
     DetailsReady {
         token: u64,
@@ -67,9 +67,11 @@ pub enum UiEvent {
         query: String,
     },
     ThumbnailReady {
+        token: u64,
         id: i64,
         image: Option<Thumbnail>,
     },
+    NoPlainText(u64),
     PasteOutcome {
         task: u64,
         outcome: PasteOutcome,
@@ -88,6 +90,7 @@ pub enum UiEvent {
     },
     Hotkey(crate::platform::hotkey::HotkeyAction),
     UpdateStatus(String),
+    UpdateFailed(String),
     UpdateAvailable(Option<crate::platform::update::ReleaseInfo>),
     UpdateInstalled,
 }

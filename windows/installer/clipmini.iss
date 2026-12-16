@@ -2,13 +2,17 @@
 ; Invoked via windows/build-installer.ps1 with /DMyAppVersion=... /DMyStageDir=... /DMyOutputDir=...
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.6"
+  #define MyAppVersion "0.5.7"
 #endif
 #ifndef MyStageDir
   #define MyStageDir "..\target\installer-stage"
 #endif
 #ifndef MyOutputDir
   #define MyOutputDir "..\dist"
+#endif
+
+#ifndef MyPackageList
+  #error Build using windows/build-installer.ps1
 #endif
 
 [Setup]
@@ -21,7 +25,7 @@ AppPublisherURL=https://github.com/UnsplashZ/Clipmini
 AppSupportURL=https://github.com/UnsplashZ/Clipmini/issues
 AppUpdatesURL=https://github.com/UnsplashZ/Clipmini/releases
 DefaultDirName={localappdata}\Programs\Clipmini
-DisableDirPage=yes
+DisableDirPage=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -46,6 +50,7 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "zh"; MessagesFile: "ChineseSimplified.isl"
 
 [CustomMessages]
+en.UnsafeFolder=Cannot verify the files in this folder. Keep the original folder and choose an empty dedicated folder, or move it aside manually.
 en.AdditionalIcons=Additional shortcuts:
 en.CreateDesktopIcon=Create a &desktop shortcut
 en.LaunchAtSignIn=Launch Clipmini when signing in to &Windows
@@ -57,6 +62,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "autostart"; Description: "{cm:LaunchAtSignIn}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+Source: "{#MyPackageList}"; Flags: dontcopy
 Source: "{#MyStageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
@@ -68,7 +74,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Clipmini"; Flags: dontcreatekey uninsdeletevalue
 
 [UninstallDelete]
-Type: files; Name: "{app}\.clipmini-install-v1"
+Type: files; Name: "{app}\.clipmini-install-v2"
 Type: dirifempty; Name: "{app}"
 
 [Run]
@@ -113,86 +119,158 @@ begin
   CloseHandle(Process);
 end;
 
-procedure CollectInventory(const Root, RelDir: String; Lines: TStringList);
+function FileAttributes(PathName: String): DWORD;
+external 'GetFileAttributesW@kernel32.dll stdcall';
+
+const
+  Marker = '.clipmini-install-v2';
+  LegacyMarker = '.clipmini-install-v1';
+
 var
-  Pattern, FullPath, Name, Rel, SlashRel: String;
-  FindRec: TFindRec;
+  PackageLines: TArrayOfString;
+
+function PackagePath(const Line: String): String;
 begin
-  Pattern := AddBackslash(Root);
-  if RelDir <> '' then
-    Pattern := Pattern + RelDir + '\';
-  Pattern := Pattern + '*';
-  if not FindFirst(Pattern, FindRec) then
+  Result := Copy(Line, Pos(' ', Line) + 1, Length(Line));
+end;
+
+// Enumerate only for comparison. Never add an on-disk discovery to the new marker.
+function CheckTree(const Root, Prefix, SelectedMarker: String;
+  Previous, Allowed: TStringList; var Found: Integer): Boolean;
+var
+  Entry: TFindRec;
+  Rel, FullPath, Line: String;
+begin
+  Result := False;
+  if not FindFirst(Root + Prefix + '*', Entry) then
     Exit;
   try
     repeat
-      Name := FindRec.Name;
-      if (Name <> '.') and (Name <> '..') and
-         ((FindRec.Attributes and $400) = 0) then
+      if (Entry.Name <> '.') and (Entry.Name <> '..') then
       begin
-        if RelDir = '' then
-          Rel := Name
-        else
-          Rel := RelDir + '\' + Name;
-        SlashRel := Rel;
-        StringChangeEx(SlashRel, '\', '/', True);
-        if (FindRec.Attributes and $10) <> 0 then
+        if (Entry.Attributes and $400) <> 0 then
+          Exit;
+        Rel := Prefix + Entry.Name;
+        if Rel <> SelectedMarker then
         begin
-          Lines.Add('dir ' + SlashRel);
-          CollectInventory(Root, Rel, Lines);
-        end
-        else if SlashRel <> '.clipmini-install-v1' then
-        begin
-          FullPath := AddBackslash(Root) + Rel;
-          Lines.Add(LowerCase(GetSHA256OfFile(FullPath)) + ' ' + SlashRel);
+          FullPath := Root + Rel;
+          StringChangeEx(Rel, '\', '/', True);
+          if Allowed.IndexOf(Rel) < 0 then
+            Exit;
+          if (Entry.Attributes and $10) <> 0 then
+          begin
+            Line := 'dir ' + Rel;
+            if not CheckTree(Root, Prefix + Entry.Name + '\', SelectedMarker, Previous, Allowed, Found) then
+              Exit;
+          end else
+            Line := LowerCase(GetSHA256OfFile(FullPath)) + ' ' + Rel;
+          if Previous.IndexOf(Line) < 0 then
+            Exit;
+          Found := Found + 1;
         end;
       end;
-    until not FindNext(FindRec);
+    until not FindNext(Entry);
+    Result := True;
   finally
-    FindClose(FindRec);
+    FindClose(Entry);
   end;
 end;
 
-procedure WriteInstallManifest(const AppDir: String);
+function CheckDestination(const Root: String; Upgrading: Boolean): Boolean;
 var
-  Lines: TStringList;
-  Output: TArrayOfString;
-  I: Integer;
-  Marker: String;
+  Previous, Allowed: TStringList;
+  Lines: TArrayOfString;
+  SelectedMarker: String;
+  I, Found: Integer;
 begin
-  Lines := TStringList.Create;
+  Result := False;
+  if not DirExists(Root) then
+  begin
+    Result := Upgrading and not FileExists(RemoveBackslashUnlessRoot(Root));
+    Exit;
+  end;
+  if (FileAttributes(RemoveBackslashUnlessRoot(Root)) and $400) <> 0 then
+    Exit;
+  Previous := TStringList.Create;
+  Allowed := TStringList.Create;
   try
-    CollectInventory(AppDir, '', Lines);
-    Lines.Sort;
-    SetArrayLength(Output, Lines.Count);
-    for I := 0 to Lines.Count - 1 do
-      Output[I] := Lines[I];
-    Marker := AddBackslash(AppDir) + '.clipmini-install-v1';
-    if not SaveStringsToUTF8FileWithoutBOM(Marker, Output, False) then
-      Log('Cannot write ' + Marker);
+    SelectedMarker := '';
+    if FileExists(Root + Marker) then
+      SelectedMarker := Marker
+    else if Upgrading and FileExists(Root + LegacyMarker) then
+      SelectedMarker := LegacyMarker;
+    if SelectedMarker <> '' then
+    begin
+      if ((FileAttributes(Root + SelectedMarker) and $400) <> 0) or
+         not LoadStringsFromFile(Root + SelectedMarker, Lines) then
+        Exit;
+      if not FileExists(Root + 'clipmini.exe') or not FileExists(Root + 'unins000.exe') or
+         not FileExists(Root + 'unins000.dat') then
+        Exit;
+      for I := 0 to GetArrayLength(Lines) - 1 do
+      begin
+        Previous.Add(Lines[I]);
+        if not Upgrading then
+          Allowed.Add(PackagePath(Lines[I]));
+      end;
+      if Upgrading then
+      begin
+        for I := 0 to GetArrayLength(PackageLines) - 1 do
+          Allowed.Add(PackagePath(PackageLines[I]));
+        Allowed.Add('unins000.exe');
+        Allowed.Add('unins000.dat');
+      end;
+    end else if not Upgrading then
+      Exit;
+    Found := 0;
+    if CheckTree(Root, '', SelectedMarker, Previous, Allowed, Found) then
+      Result := Found = Previous.Count;
   finally
-    Lines.Free;
+    Previous.Free;
+    Allowed.Free;
   end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+  Result := CustomMessage('UnsafeFolder');
+  ExtractTemporaryFile('clipmini-package.txt');
+  if not LoadStringsFromFile(ExpandConstant('{tmp}\clipmini-package.txt'), PackageLines) then
+    Exit;
+  if not CheckDestination(AddBackslash(ExpandConstant('{app}')), True) then
+    Exit;
   StopRunningClipmini;
   Result := '';
 end;
 
 function InitializeUninstall(): Boolean;
 begin
-  StopRunningClipmini;
-  Result := True;
+  Result := CheckDestination(AddBackslash(ExpandConstant('{app}')), False);
+  if Result then
+    StopRunningClipmini
+  else
+    SuppressibleMsgBox(CustomMessage('UnsafeFolder'), mbError, MB_OK, IDOK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Root, Uninstaller: String;
+  Count: Integer;
 begin
-  if CurStep = ssDone then
-  begin
-    WriteInstallManifest(ExpandConstant('{app}'));
-  end;
+  if CurStep <> ssDone then
+    Exit;
+  Root := AddBackslash(ExpandConstant('{app}'));
+  Uninstaller := ExpandConstant('{uninstallexe}');
+  if CompareText(Uninstaller, Root + 'unins000.exe') <> 0 then
+    RaiseException(CustomMessage('UnsafeFolder'));
+  Count := GetArrayLength(PackageLines);
+  SetArrayLength(PackageLines, Count + 2);
+  PackageLines[Count] := LowerCase(GetSHA256OfFile(Uninstaller)) + ' unins000.exe';
+  PackageLines[Count + 1] := LowerCase(GetSHA256OfFile(Root + 'unins000.dat')) + ' unins000.dat';
+  if not SaveStringsToUTF8FileWithoutBOM(Root + Marker, PackageLines, False) then
+    RaiseException(CustomMessage('UnsafeFolder'));
+  if FileExists(Root + LegacyMarker) and not DeleteFile(Root + LegacyMarker) then
+    RaiseException(CustomMessage('UnsafeFolder'));
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

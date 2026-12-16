@@ -33,9 +33,9 @@ use windows::Win32::UI::Shell::ITaskbarList;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GA_ROOT, GUI_INMENUMODE, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE,
     GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOPMOST,
-    IDYES, IsWindowVisible, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
-    SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDYES,
+    IsWindowVisible, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW, SW_HIDE,
+    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SwitchToThisWindow, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
@@ -43,7 +43,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows_reactor::ScreenPoint;
 
-use crate::config::TargetSnapshot;
+use crate::config::{FrontmostApp, TargetSnapshot};
+
+impl From<&TargetSnapshot> for FrontmostApp {
+    fn from(target: &TargetSnapshot) -> Self {
+        Self {
+            pid: target.pid,
+            identity: target.identity.clone(),
+            exe: target.exe.clone(),
+            name: target.name.clone(),
+        }
+    }
+}
 
 pub fn own_pid() -> u32 {
     unsafe { GetCurrentProcessId() }
@@ -61,9 +72,6 @@ pub fn foreground_target() -> Option<TargetSnapshot> {
             return None;
         }
         let exe = process_path(pid);
-        let mut title = [0u16; 256];
-        let len = GetWindowTextW(hwnd, &mut title);
-        let title = String::from_utf16_lossy(&title[..len.max(0) as usize]);
         let mut rect = RECT::default();
         let _ = GetWindowRect(hwnd, &mut rect);
         let name = exe.as_deref().and_then(|path| app_name(Path::new(path)));
@@ -72,7 +80,7 @@ pub fn foreground_target() -> Option<TargetSnapshot> {
             hwnd: hwnd.0 as isize,
             identity: exe.clone(),
             exe,
-            name: name.or((!title.trim().is_empty()).then_some(title)),
+            name,
             window_rect: Some([rect.left, rect.top, rect.right, rect.bottom]),
         })
     }

@@ -66,7 +66,7 @@ define_class!(
                 NSURL::URLWithString(&NSString::from_str(&release.html_url()))
             });
             if !url.is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url)) {
-                self.status(ui.strings.t("无法打开更新说明，请重试", "Couldn't open release notes. Try again."));
+                self.update_error(ui.strings.t("无法打开更新说明，请重试", "Couldn't open release notes. Try again."));
             }
         }
 
@@ -121,7 +121,7 @@ impl AboutTab {
         match ui.prepared.take() {
             Some(PreparedInstall::Ready(install)) => {
                 if installer::launch_installer_and_quit(install, self.mtm()).is_err() {
-                    self.status(strings.t(
+                    self.update_error(strings.t(
                         "无法启动安装程序，请重试",
                         "Couldn't start the installer. Try again.",
                     ));
@@ -138,7 +138,7 @@ impl AboutTab {
                         .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
                     directory.keep();
                 } else {
-                    self.status(strings.t(
+                    self.update_error(strings.t(
                         "无法在 Finder 中显示下载文件",
                         "Couldn't show the download in Finder.",
                     ));
@@ -169,6 +169,13 @@ impl AboutTab {
             }));
         });
         token
+    }
+
+    fn update_error(&self, text: &str) {
+        self.status(text);
+        if let Some(app) = self.ivars().app.upgrade() {
+            app.update_failed(text);
+        }
     }
 
     fn status(&self, text: &str) {
@@ -327,16 +334,35 @@ impl AboutTab {
                         if ui.strings.zh() {
                             format!("已下载 {tag}，重启后可能需要重新授予辅助功能权限")
                         } else {
-                            format!("{tag} ready. macOS may ask to re-authorize Accessibility after relaunch.")
+                            format!(
+                                "{tag} ready. macOS may ask to re-authorize Accessibility after relaunch."
+                            )
                         }
                     }
                 };
                 self.status(&message);
             }
-            Ok(PreparedInstall::RevealOnly { reason, .. }) | Err(reason) => self.status(reason),
+            Ok(PreparedInstall::RevealOnly { reason, .. }) => self.status(reason),
+            Err(reason) => self.update_error(reason),
+        }
+        if result.is_ok() {
+            if let Some(app) = ui.app.upgrade() {
+                app.update_prepared();
+            }
         }
         ui.prepared.replace(result.ok());
         self.refresh_buttons();
+    }
+}
+
+pub(crate) fn check_error_message(strings: Strings, error: &CheckError) -> &'static str {
+    match error {
+        CheckError::Offline => strings.t("网络未连接，请联网后重试", "No internet connection"),
+        CheckError::RateLimited => strings.t(
+            "请求过于频繁，请稍后重试",
+            "Too many requests. Try again later.",
+        ),
+        CheckError::Failed => strings.t("检查更新失败，请稍后重试", "Couldn't check for updates"),
     }
 }
 
@@ -549,18 +575,7 @@ impl AboutTab {
             }
             Err(error) if manual => {
                 self.refresh_buttons();
-                self.status(match error {
-                    CheckError::Offline => ui
-                        .strings
-                        .t("网络未连接，请联网后重试", "No internet connection"),
-                    CheckError::RateLimited => ui.strings.t(
-                        "请求过于频繁，请稍后重试",
-                        "Too many requests. Try again later.",
-                    ),
-                    CheckError::Failed => ui
-                        .strings
-                        .t("检查更新失败，请稍后重试", "Couldn't check for updates"),
-                });
+                self.status(check_error_message(ui.strings, error));
             }
             Err(_) => {}
         }

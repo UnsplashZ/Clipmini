@@ -32,6 +32,12 @@ pub const RETENTION_MAX_DAYS: u32 = 365;
 pub const MAX_ENTRY_MIN_MIB: u32 = 1;
 pub const MAX_ENTRY_MAX_MIB: u32 = 256;
 pub const DEFAULT_MAX_ENTRY_MIB: u32 = 64;
+pub const HISTORY_LIMITS_MIB: [u64; 4] = [0, 256, 512, 1024];
+
+pub fn history_byte_limit(mib: isize) -> Option<u64> {
+    let mib = u64::try_from(mib).ok()?;
+    (mib != 0 && HISTORY_LIMITS_MIB.contains(&mib)).then(|| mib * MIB)
+}
 pub const SNAPSHOT_LIMIT: usize = RETENTION_MAX_ENTRIES;
 
 pub const PANEL_WIDTH: f64 = 480.0;
@@ -90,10 +96,11 @@ impl TableMode {
 pub enum Shortcut {
     Panel,
     Pause,
+    PlainPaste,
 }
 
 impl Shortcut {
-    pub const ALL: [Self; 2] = [Self::Panel, Self::Pause];
+    pub const ALL: [Self; 3] = [Self::Panel, Self::Pause, Self::PlainPaste];
 }
 
 fn file_extension(value: &str) -> &str {
@@ -122,7 +129,7 @@ pub struct Settings {
     pub retention: Retention,
     pub table_mode: TableMode,
     pub has_seen_onboarding: bool,
-    pub shortcuts: [Option<HotKey>; 2],
+    pub shortcuts: [Option<HotKey>; Shortcut::ALL.len()],
 }
 
 impl Default for Settings {
@@ -134,8 +141,7 @@ impl Default for Settings {
             retention: Retention::default(),
             table_mode: TableMode::TextFirst,
             has_seen_onboarding: false,
-            shortcuts: Shortcut::ALL
-                .map(|action| Some(crate::macos::hotkey::default_hotkey(action))),
+            shortcuts: Shortcut::ALL.map(crate::macos::hotkey::default_hotkey),
         }
     }
 }
@@ -278,6 +284,9 @@ pub enum PasteOutcome {
     CancelTargetExited,
     CancelClipboardChanged,
     CancelModifiersHeld,
+    NoPlainText,
+    ClipboardDenied,
+    SecureInput,
     CancelStale,
     Failed,
 }
@@ -318,7 +327,7 @@ pub type Thumbnail = SizedImage<objc2::rc::Retained<objc2_app_kit::NSImage>>;
 #[derive(Clone, Debug)]
 pub enum HistoryAction {
     Clear,
-    Delete(i64),
+    Delete { id: i64, generation: u64 },
     DeleteRange { ids: Vec<i64>, start: i64, end: i64 },
     Prune,
     DeleteSource(String),
@@ -333,6 +342,11 @@ pub enum UiEvent {
         rows: Result<Vec<EntrySummary>, String>,
     },
     CaptureSaved(Result<(), ()>),
+    UndoFinished {
+        id: i64,
+        generation: u64,
+        result: Result<bool, ()>,
+    },
     HistoryFinished {
         action: HistoryAction,
         result: Result<(), ()>,
@@ -375,6 +389,7 @@ pub enum UiEvent {
         token: u64,
         version: u64,
         usage: Option<clipmini::history::HistoryUsage>,
+        database_bytes: Option<u64>,
     },
     PermissionChanged,
     AuthorizationFinished(ClipboardAccess),

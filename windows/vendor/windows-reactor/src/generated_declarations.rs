@@ -3354,6 +3354,14 @@ impl ListView {
         let declaration = Declaration::new(ObjectType::ListView);
         Self(declaration)
     }
+    /// Reports the zero-based first visible item after layout and whenever it changes.
+    /// Partially visible rows count. An empty viewport produces no index.
+    pub fn on_viewport(mut self, callback: Callback<usize>) -> Self {
+        self.0 = self
+            .0
+            .event(EventId::ViewportChanged, EventValue::Index(callback));
+        self
+    }
     pub fn selection_mode(mut self, selection_mode: ListViewSelectionMode) -> Self {
         self.0 = self
             .0

@@ -59,9 +59,13 @@ use crate::ui::strings::Strings;
 use crate::ui::Ui;
 
 mod commands;
+mod feedback;
 mod filters;
 mod privacy;
 mod sequence;
+mod undo;
+
+use feedback::Recovery;
 
 use clipmini::history::SearchResult;
 use commands::Commands;
@@ -130,6 +134,7 @@ pub struct Runtime {
     pub thumbnail_generation: AtomicU64,
     pub ocr_generation: AtomicU64,
     pub ocr_cancel: ocr::OcrCancel,
+    undo_generation: AtomicU64,
     pub capture_busy: AtomicBool,
     pub capture_serial: AtomicU64,
     pub capture_serial_last: AtomicU64,
@@ -141,6 +146,7 @@ pub struct Runtime {
     board_name: Option<String>,
     pub ui: Sender<UiEvent>,
     pub history: OnceLock<Arc<History>>,
+    database_path: OnceLock<PathBuf>,
     pub writer: OnceLock<Sender<WriterMsg>>,
     pub own_pid: i32,
     pub own_bundle: Option<String>,
@@ -170,6 +176,7 @@ impl Runtime {
             thumbnail_generation: AtomicU64::new(0),
             ocr_generation: AtomicU64::new(0),
             ocr_cancel: ocr::OcrCancel::default(),
+            undo_generation: AtomicU64::new(0),
             capture_busy: AtomicBool::new(false),
             capture_serial: AtomicU64::new(0),
             capture_serial_last: AtomicU64::new(0),
@@ -181,6 +188,7 @@ impl Runtime {
             board_name,
             ui,
             history: OnceLock::new(),
+            database_path: OnceLock::new(),
             writer: OnceLock::new(),
             own_pid: system::own_pid(),
             own_bundle: system::own_bundle_id(),
@@ -301,6 +309,10 @@ pub enum WriterMsg {
         ack: Sender<()>,
     },
     Apply(HistoryAction),
+    UndoDelete {
+        id: i64,
+        generation: u64,
+    },
     Shutdown(Sender<()>),
 }
 
@@ -374,12 +386,20 @@ impl PasteOutcome {
         let warning = match self {
             Self::AutoPasted(_) => return (FeedbackKind::Success, None),
             Self::CopiedForManualPaste(_) => {
-                return (FeedbackKind::Success, Some(strings.paste_copied()))
+                return (FeedbackKind::Success, Some(strings.paste_copied()));
             }
             Self::CancelTargetChanged => strings.paste_target_changed(),
             Self::CancelTargetExited => strings.paste_target_exited(),
             Self::CancelClipboardChanged => strings.paste_clipboard_changed(),
             Self::CancelModifiersHeld => strings.paste_modifiers_held(),
+            Self::NoPlainText => strings.t(
+                "剪贴板中没有可用的纯文本",
+                "No available plain text on the clipboard",
+            ),
+            Self::SecureInput => strings.secure_input(),
+            Self::ClipboardDenied => {
+                strings.t("请先允许读取剪贴板", "Allow clipboard access first")
+            }
             Self::CancelStale => strings.paste_stale(),
             Self::Failed => strings.paste_failed(),
         };
@@ -930,8 +950,9 @@ pub struct App {
     ui_rx: RefCell<Receiver<UiEvent>>,
     ui_tx: Sender<UiEvent>,
     hotkey_manager: RefCell<Option<GlobalHotKeyManager>>,
-    bindings: [ShortcutBinding; 2],
+    bindings: [ShortcutBinding; Shortcut::ALL.len()],
     hotkey_recording: Cell<Option<Shortcut>>,
+    hide_previews: Cell<bool>,
     command_held: Cell<bool>,
     local_monitor: RefCell<Option<Retained<AnyObject>>>,
     timer: RefCell<Option<Retained<NSTimer>>>,
@@ -939,6 +960,7 @@ pub struct App {
     ticking: Cell<bool>,
     hotkeys: RefCell<VecDeque<GlobalHotKeyEvent>>,
     feedback_until: Cell<Option<Instant>>,
+    errors: RefCell<Vec<(Recovery, String)>>,
     observers: RefCell<Option<system::SystemObservers>>,
     seen_onboarding: Cell<bool>,
     authorizing: Cell<bool>,
@@ -968,7 +990,7 @@ pub struct App {
     ocr_transfer: Cell<Option<OcrTransfer>>,
     ocr_copied_until: Cell<Option<Instant>>,
     ocr_target: RefCell<Option<TargetSnapshot>>,
-    usage: Cell<Option<(usize, u64)>>,
+    usage: Cell<Option<(usize, u64, Option<u64>)>>,
     next_expiration: Cell<Option<i64>>,
     usage_loading: Cell<bool>,
     usage_token: Cell<u64>,
@@ -979,6 +1001,8 @@ pub struct App {
     transient: RefCell<Option<(String, Instant)>>,
     last_status: RefCell<Option<String>>,
     slow_shown: Cell<bool>,
+    undo: Cell<Option<(i64, u64)>>,
+    restored_ids: RefCell<HashSet<i64>>,
     clear_pending: Cell<bool>,
 }
 
@@ -1061,6 +1085,7 @@ impl App {
                 hotkey_manager: RefCell::new(None),
                 bindings,
                 hotkey_recording: Cell::new(None),
+                hide_previews: Cell::new(false),
                 command_held: Cell::new(false),
                 local_monitor: RefCell::new(None),
                 timer: RefCell::default(),
@@ -1068,6 +1093,7 @@ impl App {
                 ticking: Cell::new(false),
                 hotkeys: RefCell::default(),
                 feedback_until: Cell::new(None),
+                errors: RefCell::default(),
                 observers: RefCell::new(None),
                 seen_onboarding: Cell::new(seen_onboarding),
                 authorizing: Cell::new(false),
@@ -1107,6 +1133,8 @@ impl App {
                 transient: RefCell::new(None),
                 last_status: RefCell::new(None),
                 slow_shown: Cell::new(false),
+                undo: Cell::new(None),
+                restored_ids: RefCell::default(),
                 clear_pending: Cell::new(false),
             }
         })
@@ -1116,6 +1144,7 @@ impl App {
     /// observers and the main-thread timer. Safe to call once after launch.
     pub fn start(self: &Rc<Self>) {
         if self.runtime.board_name.is_none() {
+            self.set_hide_previews(defaults::hide_previews());
             self.auto_check_updates.set(defaults::auto_check_updates());
             if self.auto_check_updates.get() {
                 self.next_update_check_ms.set(Some(next_auto_check_time_ms(
@@ -1314,6 +1343,7 @@ impl App {
                 Err(_) => break,
             }
         }
+        self.expire_undo();
         self.prune_if_due();
         if self.runtime.board_name.is_none()
             && self.auto_check_updates.get()
@@ -1439,6 +1469,7 @@ impl App {
         match action {
             Shortcut::Panel => self.toggle_panel(),
             Shortcut::Pause => self.pause_resume(),
+            Shortcut::PlainPaste => self.paste_current_text(),
         }
     }
 
@@ -1467,7 +1498,7 @@ impl App {
                 self.snapshot_ready.set(false);
                 self.snapshot_dirty.set(true);
                 self.update_empty_label();
-                self.show_feedback(FeedbackKind::Warning, self.ui.strings.storage_unavailable());
+                self.show_error(Recovery::Storage, self.ui.strings.storage_unavailable());
             }
             UiEvent::SummariesLoaded { token, rows } => {
                 let request = self.summary_request.get();
@@ -1496,6 +1527,7 @@ impl App {
                         *self.snapshot.borrow_mut() = rows;
                         self.snapshot_ready.set(true);
                         self.snapshot_dirty.set(false);
+                        self.reconcile_restored_ids();
                         if self.ui.panel.window.isVisible()
                             && request.apply_on_open
                             && request.open_token == self.open_token.get()
@@ -1519,8 +1551,19 @@ impl App {
                 }
             }
             UiEvent::CaptureSaved(Ok(())) => self.refresh_history(),
-            UiEvent::CaptureSaved(Err(())) => self.history_error(),
+            UiEvent::CaptureSaved(Err(())) => self.show_error(
+                Recovery::Save,
+                self.ui.strings.t(
+                    "历史保存失败，请检查磁盘空间后重新复制",
+                    "Could not save history. Check disk space and copy again.",
+                ),
+            ),
             UiEvent::HistoryFinished { action, result } => self.finish_history(action, result),
+            UiEvent::UndoFinished {
+                id,
+                generation,
+                result,
+            } => self.finish_undo(id, generation, result),
             UiEvent::SearchResults {
                 token,
                 version,
@@ -1551,6 +1594,7 @@ impl App {
                 token,
                 version,
                 usage,
+                database_bytes,
             } => {
                 if token != self.usage_token.get() {
                     return;
@@ -1561,15 +1605,20 @@ impl App {
                     return;
                 }
                 if let Some(usage) = usage {
-                    self.next_expiration.set(usage.next_expiration);
+                    if !self.has_error(Recovery::Prune) {
+                        self.next_expiration.set(usage.next_expiration);
+                    }
                 }
-                let usage = usage.map(|usage| (usage.entries, usage.bytes));
+                let usage = usage.map(|usage| (usage.entries, usage.bytes, database_bytes));
                 self.usage.set(usage);
                 if let Some(settings) = self.ui.settings.borrow().as_ref() {
                     settings.update_usage(usage, self.ui.strings);
                 }
             }
             UiEvent::PermissionChanged => {
+                if self.runtime.access().allows_automatic_capture() {
+                    self.resolve_error(Recovery::Clipboard);
+                }
                 self.update_permission_windows();
                 self.refresh_status();
             }
@@ -1582,6 +1631,7 @@ impl App {
                 self.update_permission_windows();
                 self.refresh_status();
                 if access == ClipboardAccess::AlwaysAllow {
+                    self.resolve_error(Recovery::Clipboard);
                     self.set_transient(self.ui.strings.recording_enabled());
                 }
             }
@@ -1621,6 +1671,7 @@ impl App {
                     || !self.runtime.session_active.load(Ordering::SeqCst)
                 {
                     self.hotkeys.borrow_mut().clear();
+                    self.set_undo(None);
                     self.cancel_composition();
                     self.stop_sequence();
                     self.cancel_ocr_window(false);
@@ -1642,8 +1693,8 @@ impl App {
                 self.refresh_status();
             }
             UiEvent::CaptureProblem(problem) => {
-                let (kind, text) = problem.feedback(self.ui.strings);
-                self.show_feedback(kind, text);
+                let (_, text) = problem.feedback(self.ui.strings);
+                self.show_error(Recovery::Save, text);
             }
             UiEvent::PasteOutcome(serial, outcome) => {
                 // Cancellation can advance the global serial before the worker replies.
@@ -1677,10 +1728,18 @@ impl App {
     }
 
     fn history_error(&self) {
-        self.show_feedback(FeedbackKind::Warning, self.ui.strings.history_error());
+        self.show_error(Recovery::History, self.ui.strings.history_error());
     }
 
     fn submit_history(&self, action: HistoryAction) -> bool {
+        if matches!(
+            action,
+            HistoryAction::Clear
+                | HistoryAction::DeleteRange { .. }
+                | HistoryAction::DeleteSource(_)
+        ) {
+            self.discard_undo();
+        }
         if self
             .runtime
             .writer
@@ -1689,7 +1748,7 @@ impl App {
         {
             true
         } else {
-            self.show_feedback(FeedbackKind::Warning, self.ui.strings.storage_unavailable());
+            self.show_error(Recovery::Storage, self.ui.strings.storage_unavailable());
             false
         }
     }
@@ -1719,24 +1778,48 @@ impl App {
                 FeedbackKind::Warning
             };
             self.exclusion_status(kind, &self.ui.strings.exclude_result(&name, result.is_ok()));
-        } else if result.is_err() {
-            self.history_error();
         }
         if result.is_err() {
+            let strings = self.ui.strings;
+            match action {
+                HistoryAction::Prune => self.show_error(
+                    Recovery::Prune,
+                    strings.t(
+                        "历史清理失败，可从菜单栏重试",
+                        "History cleanup failed. Retry from the menu bar.",
+                    ),
+                ),
+                HistoryAction::Clear => self.show_error(
+                    Recovery::Clear,
+                    strings.t("清空历史失败", "Could not clear history"),
+                ),
+                HistoryAction::Delete { .. } | HistoryAction::DeleteRange { .. } => self
+                    .show_error(
+                        Recovery::History,
+                        strings.t(
+                            "删除失败，请重新选择记录",
+                            "Deletion failed. Select entries again.",
+                        ),
+                    ),
+                HistoryAction::DeleteSource(_) => {}
+            }
             if matches!(action, HistoryAction::Prune) {
                 self.next_expiration.set(None);
                 self.invalidate_usage_requests();
                 self.invalidate_summary_requests();
                 self.request_cached_summaries();
+                self.request_usage();
                 return;
             }
         } else {
             match action {
                 HistoryAction::Clear => {
+                    self.resolve_error(Recovery::Clear);
                     self.show_feedback(FeedbackKind::Success, self.ui.strings.history_cleared())
                 }
-                HistoryAction::Delete(id) => {
+                HistoryAction::Delete { id, generation } => {
                     self.remove_history(|entry| entry.id == id);
+                    self.offer_undo(id, generation);
                     self.set_transient(self.ui.strings.deleted());
                 }
                 HistoryAction::DeleteSource(source) => {
@@ -1757,7 +1840,7 @@ impl App {
                     };
                     self.show_feedback(FeedbackKind::Success, &message);
                 }
-                HistoryAction::Prune => {}
+                HistoryAction::Prune => self.resolve_error(Recovery::Prune),
             }
         }
         self.refresh_history();
@@ -1806,9 +1889,6 @@ impl App {
         if !self.ui.panel.window.isVisible() {
             self.ui.panel.set_rows(Vec::new());
         } else if self.search_active.get() {
-            if !self.search_query.borrow().is_empty() {
-                self.replace_panel_rows();
-            }
             self.resubmit_search();
         } else if self.command_held.get() {
             self.queue_search_view(PendingSearchView::History);
@@ -1897,6 +1977,7 @@ impl App {
             return;
         };
         self.search_pending.set(true);
+        self.clear_stale_rows();
         queue.push(SearchJob {
             token,
             version,
@@ -1922,11 +2003,25 @@ impl App {
         self.publish_pending_search_view();
     }
 
+    fn clear_stale_rows(&self) {
+        if !self.command_held.get()
+            && !self.modal_or_menu_active.get()
+            && self.ui.panel.row_count() > 0
+        {
+            self.search_results.replace(Some(Vec::new()));
+            self.ui.panel.set_rows(Vec::new());
+        }
+    }
+
     fn publish_pending_search_view(&self) {
         if self.command_held.get()
             || self.modal_or_menu_active.get()
             || !self.ui.panel.window.isVisible()
         {
+            return;
+        }
+        if self.search_pending.get() || self.search_failed.get() {
+            self.clear_stale_rows();
             return;
         }
         let view = self.pending_search_view.borrow_mut().take();
@@ -1975,8 +2070,20 @@ impl App {
         self.refresh_status();
     }
 
+    // A result held back by Command or a menu is not yet the displayed result.
+    fn rows_current(&self) -> bool {
+        !self.search_pending.get()
+            && !self.search_failed.get()
+            && self.pending_search_view.borrow().is_none()
+            && !text_input::responder_has_marked_text(
+                self.ui.panel.window.firstResponder().as_deref(),
+            )
+            && self.ui.panel.search.stringValue().to_string() == *self.search_query.borrow()
+    }
+
     pub fn search_typed(&self) {
         if text_input::responder_has_marked_text(self.ui.panel.window.firstResponder().as_deref()) {
+            self.cancel_search_requests();
             return;
         }
         self.update_search(self.ui.panel.search.stringValue().to_string());
@@ -2037,6 +2144,7 @@ impl App {
             Err(_) => {
                 self.search_pending.set(false);
                 self.search_failed.set(true);
+                self.clear_stale_rows();
                 self.update_empty_label();
                 self.refresh_status();
             }
@@ -2141,7 +2249,7 @@ impl App {
     /// Fills a row that is about to become visible from the bounded cache and
     /// queues the id when the thumbnail has not been produced yet.
     pub fn prepare_row_thumbnail(&self, row: &mut RowModel) {
-        if row.summary.kind != EntryKind::Image {
+        if self.previews_hidden() || row.summary.kind != EntryKind::Image {
             return;
         }
         row.thumbnail = self.thumbnail_cache.borrow_mut().get(row.summary.id);
@@ -2152,8 +2260,18 @@ impl App {
 
     fn handle_paste_outcome(&self, outcome: PasteOutcome) {
         let (kind, text) = outcome.feedback(self.ui.strings);
-        if let Some(text) = text {
-            self.show_feedback(kind, text);
+        if kind == FeedbackKind::Success {
+            self.resolve_error(Recovery::Paste);
+            if let Some(text) = text {
+                self.show_feedback(kind, text);
+            }
+        } else if let Some(text) = text {
+            let recovery = if outcome == PasteOutcome::ClipboardDenied {
+                Recovery::Clipboard
+            } else {
+                Recovery::Paste
+            };
+            self.show_error(recovery, text);
         }
     }
 
@@ -2179,7 +2297,7 @@ impl App {
         }
 
         if self.next_expiration.get().is_none()
-            && self.usage.get().is_none_or(|(count, _)| count > 0)
+            && self.usage.get().is_none_or(|(count, ..)| count > 0)
         {
             self.request_usage();
         }
@@ -2191,14 +2309,7 @@ impl App {
                 self.panel_return_window.set(application.keyWindow());
                 return None;
             }
-            let window = window::front_window(front.pid);
-            Some(TargetSnapshot {
-                pid: front.pid,
-                bundle_id: front.bundle_id,
-                name: front.name,
-                window_id: window.map(|window| window.id),
-                window_frame: window.map(|window| window.frame),
-            })
+            Some(target_snapshot(front))
         });
         if let Ok(mut slot) = self.runtime.target.write() {
             *slot = target;
@@ -2313,6 +2424,30 @@ impl App {
         name
     }
 
+    pub fn toggle_hide_previews(&self) {
+        let hidden = !self.hide_previews.get();
+        self.set_hide_previews(hidden);
+        defaults::save_hide_previews(hidden);
+    }
+
+    pub(crate) fn previews_hidden(&self) -> bool {
+        self.hide_previews.get()
+    }
+
+    fn set_hide_previews(&self, hidden: bool) {
+        self.ui.menu.set_hide_previews(hidden);
+        if self.hide_previews.replace(hidden) == hidden {
+            return;
+        }
+        self.ui.panel.close_preview();
+        self.invalidate_thumbnails();
+        if self.ui.panel.window.isVisible() {
+            self.replace_panel_rows();
+        } else {
+            self.ui.panel.set_rows(Vec::new());
+        }
+    }
+
     fn row_models(&self) -> Vec<RowModel> {
         let history = self.fixed_history.borrow();
         let search = self.search_results.borrow();
@@ -2338,14 +2473,16 @@ impl App {
                     time_label,
                     PASTE_DIGITS.get(index).copied(),
                 );
-                if let Some(search) = search {
+                if self.previews_hidden() {
+                    row.summary.summary = self.ui.strings.t("预览已隐藏", "Preview hidden").into();
+                } else if let Some(search) = search {
                     row.hit = search[index].hit.clone();
                 }
                 if let Some(ids) = selection.as_ref() {
                     row.checked = Some(ids.contains(&summary.id));
                     row.digit = None;
                 }
-                if summary.kind == EntryKind::Image {
+                if !self.previews_hidden() && summary.kind == EntryKind::Image {
                     // Only visible rows should move an image to the back of the LRU.
                     row.thumbnail = self
                         .thumbnail_cache
@@ -2416,7 +2553,33 @@ impl App {
         }
     }
 
+    fn paste_current_text(&self) {
+        let Some(count) = pasteboard::change_count(&self.runtime.board()) else {
+            self.handle_paste_outcome(PasteOutcome::Failed);
+            return;
+        };
+        let target = if self.ui.panel.window.isKeyWindow() {
+            self.current_target()
+        } else {
+            system::frontmost_app()
+                .filter(|front| front.pid != self.runtime.own_pid)
+                .map(target_snapshot)
+        };
+        if target
+            .as_ref()
+            .is_none_or(|target| target.window_id.is_none())
+        {
+            self.handle_paste_outcome(PasteOutcome::CancelTargetChanged);
+            return;
+        }
+        self.stop_sequence();
+        self.dispatch_paste(PasteSource::CurrentText, true, false, target, count);
+    }
+
     pub fn paste_selected(&self, text_only: bool) {
+        if !self.rows_current() {
+            return;
+        }
         if self.commands.selection.borrow().is_some() {
             self.merge_selected();
             return;
@@ -2425,13 +2588,16 @@ impl App {
             return;
         };
         if text_only && !row.has_text() {
-            self.show_feedback(FeedbackKind::Warning, self.ui.strings.paste_no_text());
+            self.show_error(Recovery::Paste, self.ui.strings.paste_no_text());
             return;
         }
         self.begin_paste_source(PasteSource::History(row.summary.id), text_only, false);
     }
 
     pub fn copy_selected(&self) {
+        if !self.rows_current() {
+            return;
+        }
         let Some(row) = self.ui.panel.selected() else {
             return;
         };
@@ -2469,7 +2635,10 @@ impl App {
         expected_change_count: i64,
     ) -> Option<u64> {
         let from_ocr = matches!(source, PasteSource::Ocr(..));
-        if self.runtime.history().is_none() || !self.runtime.storage_ready.load(Ordering::SeqCst) {
+        if !matches!(source, PasteSource::CurrentText)
+            && (self.runtime.history().is_none()
+                || !self.runtime.storage_ready.load(Ordering::SeqCst))
+        {
             self.report_paste_failure(from_ocr, self.ui.strings.storage_unavailable());
             return None;
         }
@@ -2534,6 +2703,9 @@ impl App {
     }
 
     pub fn ocr_selected(&self) {
+        if !self.rows_current() {
+            return;
+        }
         let Some(row) = self.ui.panel.selected() else {
             return;
         };
@@ -2541,7 +2713,7 @@ impl App {
             return;
         }
         if self.runtime.history().is_none() || !self.runtime.storage_ready.load(Ordering::SeqCst) {
-            self.show_feedback(FeedbackKind::Warning, self.ui.strings.storage_unavailable());
+            self.show_error(Recovery::Storage, self.ui.strings.storage_unavailable());
             return;
         }
         let id = row.summary.id;
@@ -2631,7 +2803,7 @@ impl App {
                 window.restore_after_failure(message);
             }
         }
-        self.show_feedback(FeedbackKind::Warning, message);
+        self.show_error(Recovery::Paste, message);
     }
 
     fn finish_ocr_transfer(&self, transfer: OcrTransfer, outcome: PasteOutcome) {
@@ -2728,7 +2900,7 @@ impl App {
         }
         self.ui.panel.close_preview();
         if !self.runtime.storage_ready.load(Ordering::SeqCst) || self.runtime.history().is_none() {
-            self.show_feedback(FeedbackKind::Warning, self.ui.strings.storage_unavailable());
+            self.show_error(Recovery::Storage, self.ui.strings.storage_unavailable());
             return;
         }
         let alert = NSAlert::new(self.mtm);
@@ -2753,6 +2925,7 @@ impl App {
             return;
         }
         self.commands.selection.take();
+        self.restored_ids.borrow_mut().clear();
         self.filters.take();
         self.clear_search_state();
         self.ui.panel.reset_search();
@@ -2778,28 +2951,30 @@ impl App {
         self.set_transient(self.ui.strings.clearing_history());
     }
 
-    fn delete_selection(&self) {
-        let ids = self.commands.selection.borrow().clone();
-        let Some(ids) = ids.filter(|ids| !ids.is_empty()) else {
-            self.delete_selected();
-            return;
-        };
-        self.ui.panel.close_preview();
-        if self.submit_history(HistoryAction::DeleteRange {
-            ids,
-            start: i64::MIN,
-            end: i64::MAX,
-        }) {
-            self.runtime.cancel_paste_tasks();
-        }
-    }
-
     pub fn delete_selected(&self) {
-        let Some(row) = self.ui.panel.selected() else {
+        if !self.rows_current() {
             return;
+        }
+        let action = match self.commands.selection.borrow().as_deref() {
+            Some([]) => return,
+            Some(ids) => HistoryAction::DeleteRange {
+                ids: ids.to_vec(),
+                start: i64::MIN,
+                end: i64::MAX,
+            },
+            None => {
+                let Some(row) = self.ui.panel.selected() else {
+                    return;
+                };
+                self.discard_undo();
+                HistoryAction::Delete {
+                    id: row.summary.id,
+                    generation: self.runtime.undo_generation.load(Ordering::SeqCst),
+                }
+            }
         };
         self.ui.panel.close_preview();
-        if self.submit_history(HistoryAction::Delete(row.summary.id)) {
+        if self.submit_history(action) {
             self.runtime.cancel_paste_tasks();
         }
     }
@@ -2835,6 +3010,14 @@ impl App {
         updates::check(updates::installed_version(), move |result| {
             on_main(&runtime, move |app| {
                 app.update_check_in_flight.set(false);
+                if let Err(error) = result.as_ref() {
+                    app.show_error(
+                        Recovery::CheckUpdate,
+                        crate::ui::about::check_error_message(app.ui.strings, error),
+                    );
+                } else {
+                    app.resolve_error(Recovery::CheckUpdate);
+                }
                 if result.is_err() && automatic && app.auto_check_updates.get() {
                     app.next_update_check_ms
                         .set(Some(clipmini::now_millis().saturating_add(UPDATE_RETRY_MS)));
@@ -2920,6 +3103,7 @@ impl App {
         }
         self.observers.take();
         self.runtime.capture_queue.stop();
+        self.discard_undo();
         self.runtime.stop_writer();
     }
 
@@ -2947,7 +3131,9 @@ impl App {
         let window = settings_window.as_ref().expect("settings initialized");
         window.update_auto_check_updates(self.auto_check_updates.get());
         if let Some(releases) = self.latest_releases.borrow().as_ref() {
-            window.about().apply_releases(releases);
+            if !self.has_error(Recovery::Update) && !self.has_error(Recovery::CheckUpdate) {
+                window.about().apply_releases(releases);
+            }
             if releases
                 .stable_update(updates::installed_version().as_ref())
                 .is_some()
@@ -3037,7 +3223,7 @@ impl App {
         window.set_shortcut_feedback(if recording.is_some() {
             strings.hotkey_recording()
         } else {
-            ""
+            strings.plain_paste_note()
         });
         for action in Shortcut::ALL {
             let binding = &self.bindings[action as usize];
@@ -3208,6 +3394,41 @@ impl App {
         }
     }
 
+    fn confirm_capacity(&self, proposed: &Retention, window: &SettingsWindow) -> bool {
+        let strings = self.ui.strings;
+        let Some(count) = self
+            .runtime
+            .history()
+            .and_then(|history| history.prune_count(proposed).ok())
+        else {
+            let message = strings.t(
+                "无法估算清理条数，容量上限未更改。请重试。",
+                "Could not estimate cleanup. The limit is unchanged. Try again.",
+            );
+            window.set_history_error(message);
+            self.show_error(Recovery::HistorySettings, message);
+            return false;
+        };
+        self.resolve_error(Recovery::HistorySettings);
+        let alert = NSAlert::new(self.mtm);
+        alert.setMessageText(&NSString::from_str(
+            strings.t("调低历史总容量上限？", "Lower the history limit?"),
+        ));
+        let message = if strings.zh() {
+            format!("按当前保留规则，预计清理 {count} 条记录，优先保留较新的记录。")
+        } else {
+            format!(
+                "Estimated entries to remove under these settings: {count}. Newer entries take priority."
+            )
+        };
+        alert.setInformativeText(&NSString::from_str(&message));
+        alert.addButtonWithTitle(&NSString::from_str(strings.cancel()));
+        alert
+            .addButtonWithTitle(&NSString::from_str(strings.t("应用上限", "Apply Limit")))
+            .setHasDestructiveAction(count > 0);
+        self.run_alert(&alert) == NSAlertSecondButtonReturn
+    }
+
     pub fn apply_history_settings(&self) {
         let slot = self.ui.settings.borrow();
         let Some(window) = slot.as_ref() else {
@@ -3237,16 +3458,27 @@ impl App {
             return;
         };
         let mode = window.selected_table_mode();
+        let retention = Retention {
+            max_entries,
+            max_age_days,
+            max_bytes: window.selected_capacity(),
+        };
+        let previous = self.runtime.retention();
+        if retention
+            .max_bytes
+            .is_some_and(|limit| previous.max_bytes.is_none_or(|old| limit < old))
+        {
+            // Never hold the settings lock across a modal run loop.
+            window.set_capacity(previous.max_bytes);
+            if !self.confirm_capacity(&retention, window) {
+                return;
+            }
+        }
         let mut settings = self
             .runtime
             .settings
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let retention = Retention {
-            max_entries,
-            max_age_days,
-            max_bytes: settings.retention.max_bytes,
-        };
         let retention_changed = retention != settings.retention;
         let mode_changed = mode != settings.table_mode;
         let size_changed = max_entry_mib != settings.max_entry_mib;
@@ -3305,6 +3537,7 @@ impl App {
         }
         drop(settings);
         if changed {
+            self.discard_undo();
             defaults::save_excluded_file_types(&types);
         }
         window.update_excluded_file_types(&types);
@@ -3454,6 +3687,7 @@ impl App {
         let delete_old = response == NSAlertSecondButtonReturn;
 
         if !already_excluded {
+            self.discard_undo();
             let mut settings = self
                 .runtime
                 .settings
@@ -3491,7 +3725,9 @@ impl App {
         if let Some(window) = self.ui.settings.borrow().as_ref() {
             window.set_exclusions_status(Some(status));
         }
-        if self.ui.panel.window.isVisible() {
+        if kind == FeedbackKind::Warning {
+            self.show_error(Recovery::History, status);
+        } else if self.ui.panel.window.isVisible() {
             self.set_transient(status);
         } else if !self
             .ui
@@ -3600,6 +3836,9 @@ impl App {
             if let Some(label) = self.filter_label() {
                 return Some(label);
             }
+        }
+        if let Some((_, message)) = self.errors.borrow().last() {
+            return Some(message.clone());
         }
         if self.runtime.storage_failed.load(Ordering::SeqCst) {
             return Some(self.ui.strings.storage_unavailable().to_owned());
@@ -3732,11 +3971,14 @@ impl App {
         let version = self.history_version.get();
         self.usage_loading.set(true);
         let sender = self.ui_tx.clone();
+        let path = self.runtime.database_path.get().cloned();
         let spawn = thread::Builder::new()
             .name("clipmini-usage".into())
             .spawn(move || {
                 let usage = history.usage_and_expiration().ok();
+                let database_bytes = path.as_deref().and_then(database_file_bytes);
                 let _ = sender.send(UiEvent::UsageLoaded {
+                    database_bytes,
                     token,
                     version,
                     usage,
@@ -3892,7 +4134,7 @@ impl App {
             if command && !shift && !control && !option {
                 if key_code == 51 && !editing_query {
                     if !event.isARepeat() {
-                        self.delete_selection();
+                        self.delete_selected();
                     }
                     return true;
                 }
@@ -3938,7 +4180,7 @@ impl App {
                 if let Some(index) =
                     paste_shortcut_index(&chars.to_string(), self.ui.panel.row_count())
                 {
-                    if multi || self.search_pending.get() || self.search_failed.get() {
+                    if multi || !self.rows_current() {
                         return true;
                     }
                     self.ui.panel.select_index(index);
@@ -3958,7 +4200,7 @@ impl App {
             // Return must not paste a previous query's row while the worker is running.
             if self.search_failed.get() && !expanded {
                 self.submit_search();
-            } else if expanded || !self.search_pending.get() {
+            } else {
                 self.paste_selected(text_only);
             }
             return true;
@@ -4030,6 +4272,31 @@ impl App {
     }
 }
 
+fn target_snapshot(front: FrontmostApp) -> TargetSnapshot {
+    let window = window::front_window(front.pid);
+    TargetSnapshot {
+        pid: front.pid,
+        bundle_id: front.bundle_id,
+        name: front.name,
+        window_id: window.map(|window| window.id),
+        window_frame: window.map(|window| window.frame),
+    }
+}
+
+fn database_file_bytes(path: &std::path::Path) -> Option<u64> {
+    let mut total = path.metadata().ok()?.len();
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        match std::fs::metadata(sidecar) {
+            Ok(metadata) => total = total.checked_add(metadata.len())?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(total)
+}
+
 fn storage_thread(runtime: Arc<Runtime>) {
     let Some(home) = std::env::var_os("HOME") else {
         fail_storage(&runtime);
@@ -4058,6 +4325,7 @@ fn storage_thread(runtime: Arc<Runtime>) {
             return;
         }
     };
+    let _ = runtime.database_path.set(path);
     if install_history(&runtime, history).is_err() {
         fail_storage(&runtime);
         return;
@@ -4107,7 +4375,18 @@ fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Runtime, history: &Histor
             WriterMsg::Apply(mut action) => {
                 let result = match &mut action {
                     HistoryAction::Clear => history.clear(),
-                    HistoryAction::Delete(id) => history.delete(*id),
+                    HistoryAction::Delete { id, generation } => {
+                        let result = if runtime.undo_current(*generation) {
+                            history.delete_with_undo(*id)
+                        } else {
+                            history.delete(*id)
+                        };
+                        // A privacy boundary may have occurred while the writer was queued or deleting.
+                        if !runtime.undo_current(*generation) {
+                            history.discard_undo();
+                        }
+                        result
+                    }
                     HistoryAction::DeleteRange { ids, start, end } => history
                         .delete_ids(ids, *start, *end)
                         .map(|deleted| *ids = deleted),
@@ -4119,7 +4398,21 @@ fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Runtime, history: &Histor
                     result: result.map_err(|_| ()),
                 }
             }
+            WriterMsg::UndoDelete { id, generation } => {
+                let result = if runtime.undo_current(generation) {
+                    let retention = runtime.retention();
+                    history.undo_delete(&retention).map_err(|_| ())
+                } else {
+                    Ok(false)
+                };
+                UiEvent::UndoFinished {
+                    id,
+                    generation,
+                    result,
+                }
+            }
             WriterMsg::Shutdown(ack) => {
+                history.discard_undo();
                 let _ = ack.send(());
                 break;
             }
@@ -4212,7 +4505,7 @@ mod tests {
         assert_eq!(next_auto_check_time_ms(i64::MAX, Some(i64::MIN)), i64::MAX);
     }
 
-    fn summary(id: i64) -> EntrySummary {
+    pub(super) fn summary(id: i64) -> EntrySummary {
         EntrySummary {
             id,
             created_at: id,
@@ -4339,12 +4632,15 @@ mod tests {
             .unwrap();
         drop(connection);
         writer
-            .send(WriterMsg::Apply(HistoryAction::Delete(id)))
+            .send(WriterMsg::Apply(HistoryAction::Delete {
+                id,
+                generation: 0,
+            }))
             .unwrap();
         runtime.stop_writer();
         assert!(
             matches!(events.try_recv().unwrap(), UiEvent::HistoryFinished {
-            action: HistoryAction::Delete(deleted), result: Ok(())
+            action: HistoryAction::Delete { id: deleted, .. }, result: Ok(())
         } if deleted == id)
         );
         drop(runtime);
@@ -4540,6 +4836,8 @@ mod settings_tests {
                     }
                 }
                 "ocr_transfer" => check_ocr_transfer(mtm),
+                "panel_actions" => check_panel_actions(mtm),
+                "undo" => undo::tests::check_undo(mtm),
                 "edits" => check_settings_edits(mtm),
                 "menus" => {
                     for zh in [true, false] {
@@ -4584,6 +4882,119 @@ mod settings_tests {
     #[test]
     fn ocr_transfer_retains_edits_until_success_or_explicit_close() {
         run_native("ocr_transfer");
+    }
+
+    #[test]
+    fn single_delete_can_be_undone_until_discard_or_expiry() {
+        run_native("undo");
+    }
+
+    #[test]
+    fn empty_selection_and_stale_results_cannot_act_on_the_highlight() {
+        run_native("panel_actions");
+    }
+
+    fn check_panel_actions(mtm: MainThreadMarker) {
+        let app = App::with_clipboard_baseline(
+            mtm,
+            Settings::default(),
+            ClipboardAccess::AlwaysDeny,
+            None,
+            None,
+            0,
+        );
+        let (writer, requests) = mpsc::channel();
+        assert!(app.runtime.writer.set(writer).is_ok());
+        let panel = &app.ui.panel;
+        app.fixed_history
+            .replace(vec![tests::summary(11), tests::summary(12)]);
+        panel.set_rows(app.row_models());
+        let press = |code, key: &str| {
+            let chars = NSString::from_str(key);
+            let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown, objc2_foundation::NSPoint::ZERO, NSEventModifierFlags::Command,
+                0.0, 0, None, &chars, &chars, false, code,
+            ).unwrap();
+            assert!(app.handle_key(&event));
+        };
+        for id in [11, 12, 11, 12] {
+            app.toggle_multi(id, false);
+        }
+        assert_eq!(panel.selected().unwrap().summary.id, 11);
+        press(51, "\u{7f}");
+        app.delete_selected();
+        assert!(requests.try_recv().is_err());
+        app.toggle_multi(12, false);
+        app.delete_selected();
+        assert!(
+            matches!(requests.try_recv(), Ok(WriterMsg::Apply(HistoryAction::DeleteRange { ids, .. })) if ids == [12])
+        );
+        app.cancel_multi();
+        press(51, "\u{7f}");
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(WriterMsg::Apply(HistoryAction::Delete { id: 11, .. }))
+        ));
+
+        let result = SearchResult {
+            summary: tests::summary(12),
+            hit: Some(clipmini::history::SearchHit {
+                snippet: "private".into(),
+                range: 0..1,
+                source: false,
+            }),
+        };
+        app.search_active.set(true);
+        app.search_pending.set(true);
+        app.search_query.replace("p".into());
+        panel.search.setStringValue(&NSString::from_str("p"));
+        let token = app.runtime.search_token.load(Ordering::SeqCst);
+        let version = app.runtime.search_version.load(Ordering::SeqCst);
+        app.handle_search_result(token, version, "old", Ok(Vec::new()));
+        assert!(app.search_pending.get());
+        press(19, "2");
+        app.handle_search_result(token, version, "p", Ok(vec![result.clone()]));
+        assert!(!app.search_pending.get());
+        assert!(app.pending_search_view.borrow().is_some());
+        press(19, "2");
+        assert_eq!(panel.selected().unwrap().summary.id, 11);
+        panel.reset_search();
+        app.search_typed();
+        app.handle_search_result(token, version, "p", Ok(vec![result.clone()]));
+        assert!(matches!(
+            *app.pending_search_view.borrow(),
+            Some(PendingSearchView::History)
+        ));
+        press(19, "2");
+        assert_eq!(panel.selected().unwrap().summary.id, 11);
+        assert!(app.errors.borrow().is_empty());
+        app.clear_search_state();
+        assert!(app.rows_current());
+
+        app.search_results.replace(Some(vec![result]));
+        app.set_hide_previews(true);
+        let hidden = app.row_models();
+        assert!(hidden[0].hit.is_none());
+        assert_ne!(hidden[0].summary.summary, "12");
+        app.set_hide_previews(false);
+        let shown = app.row_models();
+        assert_eq!(shown[0].hit.as_ref().unwrap().snippet, "private");
+        assert_eq!(shown[0].summary.summary, "12");
+
+        app.handle_ui_event(UiEvent::CaptureSaved(Err(())));
+        app.handle_paste_outcome(PasteOutcome::Failed);
+        app.show_feedback(FeedbackKind::Success, "done");
+        app.transient.take();
+        assert_eq!(
+            app.status_text().as_deref(),
+            Some(app.ui.strings.paste_failed())
+        );
+        app.resolve_error(Recovery::Paste);
+        assert!(app.has_error(Recovery::Save));
+        app.update_failed("download");
+        assert_eq!(app.status_text().as_deref(), Some("download"));
+        app.update_prepared();
+        assert!(app.has_error(Recovery::Save));
     }
 
     fn check_ocr_transfer(mtm: MainThreadMarker) {
@@ -4651,6 +5062,8 @@ mod settings_tests {
         let saved = [
             ns_string!("toggleShortcut"),
             ns_string!("pauseShortcut"),
+            ns_string!("plainPasteShortcut"),
+            ns_string!("retentionMaxMib"),
             ns_string!("retentionMaxEntries"),
             ns_string!("retentionMaxDays"),
             ns_string!("maxEntryMib"),
@@ -4671,18 +5084,65 @@ mod settings_tests {
         let slot = app.ui.settings.borrow();
         let settings = slot.as_ref().unwrap();
         settings::tests::check_history_edits(settings, &app);
+        let test_database = check_capacity_confirmation(&app, settings);
         for action in Shortcut::ALL {
-            let key = hotkey::default_hotkey(action);
-            app.register_shortcut(action, key).unwrap();
+            let key =
+                hotkey::default_hotkey(action).unwrap_or_else(|| "Control+KeyB".parse().unwrap());
+            app.record_shortcut(action, key);
+            assert_eq!(defaults::load_settings().shortcut(action), Some(key));
+            assert!(app.shortcut_help().contains(&hotkey::display(&key)));
             settings::tests::click_clear(settings, action);
+            assert!(app
+                .shortcut_help()
+                .contains(app.ui.strings.hotkey_not_set()));
             assert_eq!(app.bindings[action as usize].key.get(), None);
             assert_eq!(defaults::load_settings().shortcut(action), None);
         }
-        assert_eq!(defaults::load_settings().shortcuts, [None, None]);
+        assert_eq!(
+            defaults::load_settings().shortcuts,
+            [None; Shortcut::ALL.len()]
+        );
         check_recording(&app);
+        drop(slot);
+        drop(app);
+        std::fs::remove_file(test_database).unwrap();
         for (key, value) in saved {
             unsafe { preferences.setObject_forKey(value.as_deref(), key) };
         }
+    }
+
+    fn check_capacity_confirmation(app: &App, settings: &SettingsWindow) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("clipmini-limit-{}.db", std::process::id()));
+        let history = Arc::new(History::open(&path, [2; 32]).unwrap());
+        app.runtime.history.set(history).unwrap();
+        for (response, expected) in [
+            (NSAlertFirstButtonReturn, None),
+            (
+                NSAlertSecondButtonReturn,
+                Some(256 * clipmini::constants::MIB),
+            ),
+        ] {
+            let mtm = app.mtm;
+            let stop = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+                NSApplication::sharedApplication(mtm).stopModalWithCode(response);
+            });
+            // Deliver the response only to the test process's native modal loop.
+            unsafe {
+                let timer = NSTimer::timerWithTimeInterval_repeats_block(0.05, false, &stop);
+                NSRunLoop::mainRunLoop()
+                    .addTimer_forMode(&timer, objc2_app_kit::NSModalPanelRunLoopMode);
+            }
+            settings.set_capacity(Some(256 * clipmini::constants::MIB));
+            app.apply_history_settings();
+            assert_eq!(settings.selected_capacity(), expected);
+            assert_eq!(app.runtime.retention().max_bytes, expected);
+            assert_eq!(defaults::load_settings().retention.max_bytes, expected);
+        }
+        settings.set_capacity(None);
+        app.apply_history_settings();
+        assert_eq!(app.runtime.retention().max_bytes, None);
+        assert_eq!(defaults::load_settings().retention.max_bytes, None);
+        path
     }
 
     fn check_recording(app: &App) {
@@ -4699,6 +5159,7 @@ mod settings_tests {
         for (action, other, code) in [
             (Shortcut::Panel, Shortcut::Pause, 51),
             (Shortcut::Pause, Shortcut::Panel, 117),
+            (Shortcut::PlainPaste, Shortcut::Panel, 51),
         ] {
             let binding = &app.bindings[action as usize];
             app.toggle_hotkey_recording(action);
@@ -4735,8 +5196,14 @@ mod settings_tests {
                 .0
                 .borrow()
                 .is_empty());
-            assert_eq!(app.runtime.settings.read().unwrap().shortcuts, [None, None]);
-            assert_eq!(defaults::load_settings().shortcuts, [None, None]);
+            assert_eq!(
+                app.runtime.settings.read().unwrap().shortcuts,
+                [None; Shortcut::ALL.len()]
+            );
+            assert_eq!(
+                defaults::load_settings().shortcuts,
+                [None; Shortcut::ALL.len()]
+            );
         }
     }
 

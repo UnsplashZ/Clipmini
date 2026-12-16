@@ -27,7 +27,7 @@ use crate::config::{
 };
 use crate::macos::{bridge, pasteboard, system};
 
-const TYPED_TEXT_ORDER: &[&str] = &[
+pub(crate) const TYPED_TEXT_ORDER: &[&str] = &[
     UTI_UTF8_PLAIN_TEXT,
     UTI_NS_STRING_PBOARD_TYPE,
     UTI_UTF16_EXTERNAL_PLAIN_TEXT,

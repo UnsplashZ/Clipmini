@@ -66,7 +66,12 @@ pub fn load_settings() -> Settings {
         excluded_apps,
         excluded_file_types,
         max_entry_mib,
-        retention: retention_limits(raw_entries, raw_days),
+        retention: Retention {
+            max_bytes: crate::config::history_byte_limit(
+                defaults.integerForKey(ns_string!("retentionMaxMib")),
+            ),
+            ..retention_limits(raw_entries, raw_days)
+        },
         table_mode,
         has_seen_onboarding: defaults.boolForKey(ns_string!("hasSeenOnboarding")),
         shortcuts,
@@ -129,6 +134,10 @@ pub fn save_exclusions(bundle_ids: &[String]) {
 pub fn save_retention(retention: Retention) {
     let defaults = NSUserDefaults::standardUserDefaults();
     defaults.setInteger_forKey(
+        (retention.max_bytes.unwrap_or(0) / clipmini::constants::MIB) as isize,
+        ns_string!("retentionMaxMib"),
+    );
+    defaults.setInteger_forKey(
         retention.max_entries as isize,
         ns_string!("retentionMaxEntries"),
     );
@@ -136,6 +145,14 @@ pub fn save_retention(retention: Retention) {
         retention.max_age_days as isize,
         ns_string!("retentionMaxDays"),
     );
+}
+
+pub fn hide_previews() -> bool {
+    NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("hidePreviews"))
+}
+
+pub fn save_hide_previews(hidden: bool) {
+    NSUserDefaults::standardUserDefaults().setBool_forKey(hidden, ns_string!("hidePreviews"));
 }
 
 pub fn save_table_mode(mode: TableMode) {
@@ -150,6 +167,7 @@ fn shortcut_key(action: Shortcut) -> &'static NSString {
     match action {
         Shortcut::Panel => ns_string!("toggleShortcut"),
         Shortcut::Pause => ns_string!("pauseShortcut"),
+        Shortcut::PlainPaste => ns_string!("plainPasteShortcut"),
     }
 }
 
@@ -157,11 +175,9 @@ fn parse_shortcut(action: Shortcut, value: Option<&str>) -> Option<HotKey> {
     if value == Some("") {
         return None;
     }
-    Some(
-        value
-            .and_then(|text| text.parse().ok())
-            .unwrap_or_else(|| crate::macos::hotkey::default_hotkey(action)),
-    )
+    value
+        .and_then(|text| text.parse().ok())
+        .or_else(|| crate::macos::hotkey::default_hotkey(action))
 }
 
 pub fn save_shortcut(action: Shortcut, hotkey: Option<HotKey>) {
@@ -329,7 +345,7 @@ mod tests {
     fn missing_and_corrupt_shortcuts_use_defaults_but_empty_clears() {
         let custom = "Control+KeyB".parse::<HotKey>().unwrap();
         for action in Shortcut::ALL {
-            let default = Some(crate::macos::hotkey::default_hotkey(action));
+            let default = crate::macos::hotkey::default_hotkey(action);
             assert_eq!(Settings::default().shortcut(action), default);
             assert_eq!(parse_shortcut(action, None), default);
             assert_eq!(parse_shortcut(action, Some("")), None);

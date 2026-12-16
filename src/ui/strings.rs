@@ -418,6 +418,13 @@ impl Strings {
         self.t("粘贴到之前使用的应用", "Paste into the previous app")
     }
 
+    pub fn plain_paste_note(&self) -> &'static str {
+        self.t(
+            "使用纯文本粘贴快捷键后，系统剪贴板将只保留纯文本。",
+            "The plain text shortcut replaces the system clipboard with plain text.",
+        )
+    }
+
     pub fn hotkey_record(&self) -> &'static str {
         self.t("录制快捷键…", "Record Shortcut…")
     }

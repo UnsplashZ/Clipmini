@@ -9,21 +9,38 @@ use crate::ui::strings::Strings;
 #[derive(Clone, PartialEq)]
 pub struct OnboardingInput {
     pub strings: Strings,
-    pub on_done: Callback<()>,
+    pub on_done: Callback<bool>,
     pub visual_epoch: u64,
 }
 
-pub struct OnboardingWindow;
+pub struct OnboardingWindow {
+    pending: Option<Callback<bool>>,
+}
+
+impl Drop for OnboardingWindow {
+    fn drop(&mut self) {
+        // Closing the window from the title bar also declines recording.
+        if let Some(done) = self.pending.take() {
+            done.call(false);
+        }
+    }
+}
 
 impl Component for OnboardingWindow {
     type Input = OnboardingInput;
-    type Message = ();
+    type Message = bool;
 
-    fn create(_: &Self::Input, _: &ComponentContext<Self>) -> Self {
-        Self
+    fn create(input: &Self::Input, _: &ComponentContext<Self>) -> Self {
+        Self {
+            pending: Some(input.on_done.clone()),
+        }
     }
 
-    fn update(&mut self, _: (), _: &ComponentContext<Self>) {}
+    fn update(&mut self, enable: bool, _: &ComponentContext<Self>) {
+        if let Some(done) = self.pending.take() {
+            done.call(enable);
+        }
+    }
 
     fn view(&self, input: &Self::Input, context: &mut ViewContext<Self>) -> View {
         let strings = input.strings;
@@ -65,7 +82,7 @@ impl Component for OnboardingWindow {
                 .into()
         };
 
-        StackPanel::new()
+        let content = StackPanel::new()
             .spacing(14.0)
             .margin(28.0)
             .children((
@@ -76,12 +93,26 @@ impl Component for OnboardingWindow {
                     "History stays on this PC, encrypted.",
                 )),
                 bullet(strings.t("可排除应用与文件类型。", "Exclude apps and file types.")),
-                Button::new()
-                    .content(font::label(strings.t("开始使用", "Get Started")))
-                    .style(ButtonStyle::Accent)
-                    .horizontal_alignment(HorizontalAlignment::Left)
-                    .on_click(input.on_done.clone()),
-            ))
-            .into()
+                TextBlock::new()
+                    .text(strings.t(
+                        "启用后才会记录接下来的复制内容。稍后可在设置的「隐私」页开启。",
+                        "Recording starts with your next copy after you enable it. You can also turn it on later in Settings under Privacy.",
+                    ))
+                    .text_wrapping(TextWrapping::Wrap)
+                    .ui_font(),
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(12.0)
+                    .children((
+                        Button::new()
+                            .content(font::label(strings.t("启用记录", "Enable recording")))
+                            .style(ButtonStyle::Accent)
+                            .on_click(context.message(true)),
+                        Button::new()
+                            .content(font::label(strings.t("暂不开启", "Not now")))
+                            .on_click(context.message(false)),
+                    )),
+            ));
+        ScrollViewer::new().content(content).into()
     }
 }

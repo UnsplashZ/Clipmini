@@ -138,7 +138,11 @@ fn session_changed(runtime: &Runtime, event: u32) {
 fn set_state(runtime: &Runtime, locked: bool, active: bool) {
     runtime.locked.store(locked, Ordering::SeqCst);
     runtime.session_active.store(active, Ordering::SeqCst);
+    if !active && let Some(history) = runtime.history() {
+        history.discard_undo();
+    }
     runtime.reset_baseline();
+    super::ticker::wake();
 }
 
 /// Sleep closes capture without touching `locked`: if the machine resumes on
@@ -146,7 +150,11 @@ fn set_state(runtime: &Runtime, locked: bool, active: bool) {
 /// and a resume after a remote disconnect stays paused as well.
 fn set_power_active(runtime: &Runtime, active: bool) {
     runtime.session_active.store(active, Ordering::SeqCst);
+    if !active && let Some(history) = runtime.history() {
+        history.discard_undo();
+    }
     runtime.reset_baseline();
+    super::ticker::wake();
 }
 
 fn wide(value: &str) -> Vec<u16> {

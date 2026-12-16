@@ -7,19 +7,21 @@
 //! GitHub API endpoint is requested there; redirects are disabled and every
 //! release asset URL must stay on an allowed HTTPS GitHub host. Update
 //! downloads follow up to five manually validated HTTPS redirects, are checked
-//! against the release's `SHA256SUMS.txt`, extracted with `tar.exe`, and handed
+//! against the release's `SHA256SUMS.txt`, extracted from checked ZIP entries, and handed
 //! to a copied helper process that swaps the install directory after the app
 //! exits.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::{Cursor, Read};
 use std::mem::size_of;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -41,7 +43,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW};
 use windows::core::PCWSTR;
 
-use crate::events::UiEvent;
+use crate::events::{UiEvent, UiSender};
 use crate::runtime::Runtime;
 
 const RELEASE_DOWNLOAD_PREFIX: &str = "https://github.com/UnsplashZ/Clipmini/releases/download/";
@@ -195,7 +197,10 @@ pub fn check(runtime: Arc<Runtime>) -> Result<Option<ReleaseInfo>, String> {
     let status = match &result {
         Ok(Some(release)) => format!("Clipmini {} is available.", release.version),
         Ok(None) => "Clipmini is up to date.".to_string(),
-        Err(message) => message.clone(),
+        Err(message) => {
+            runtime.ui.send(UiEvent::UpdateFailed(message.clone()));
+            return result;
+        }
     };
     let _ = runtime.ui.send(UiEvent::UpdateStatus(status));
     let _ = runtime.ui.send(UiEvent::UpdateAvailable(
@@ -210,6 +215,7 @@ pub fn spawn_check(runtime: Arc<Runtime>) {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
+    let ui = runtime.ui.clone();
     let spawned = thread::Builder::new()
         .name("clipmini-update-check".into())
         .spawn(move || {
@@ -217,8 +223,46 @@ pub fn spawn_check(runtime: Arc<Runtime>) {
             RUNNING.store(false, Ordering::SeqCst);
         });
     if spawned.is_err() {
-        RUNNING.store(false, Ordering::SeqCst);
+        check_spawn_failed(&RUNNING, &ui);
     }
+}
+
+fn check_spawn_failed(running: &AtomicBool, ui: &UiSender) {
+    running.store(false, Ordering::SeqCst);
+    ui.send(UiEvent::UpdateFailed(
+        "Cannot start the update check.".into(),
+    ));
+}
+
+const IDLE: u8 = 0;
+const DOWNLOADING: u8 = 1;
+const CANCELLED: u8 = 2;
+const INSTALLING: u8 = 3;
+static INSTALL_STATE: AtomicU8 = AtomicU8::new(IDLE);
+
+pub fn can_cancel_install() -> bool {
+    INSTALL_STATE.load(Ordering::SeqCst) == DOWNLOADING
+}
+
+/// A successful cancellation prevents helper launch, including during extraction.
+pub fn cancel_install() -> bool {
+    INSTALL_STATE
+        .compare_exchange(DOWNLOADING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+fn begin_install(state: &AtomicU8) -> Result<(), String> {
+    state
+        .compare_exchange(DOWNLOADING, INSTALLING, Ordering::SeqCst, Ordering::SeqCst)
+        .map(|_| ())
+        .map_err(|_| "Update cancelled.".to_string())
+}
+
+fn check_cancelled() -> Result<(), String> {
+    if INSTALL_STATE.load(Ordering::SeqCst) == CANCELLED {
+        return Err("Update cancelled.".into());
+    }
+    Ok(())
 }
 
 /// Downloads, verifies and stages `release`, then starts the helper process
@@ -227,27 +271,30 @@ pub fn spawn_check(runtime: Arc<Runtime>) {
 /// [`UiEvent::UpdateStatus`]. [`UiEvent::UpdateInstalled`] is sent only after
 /// the helper has been spawned successfully.
 pub fn spawn_install(runtime: Arc<Runtime>, release: ReleaseInfo) {
-    static RUNNING: AtomicBool = AtomicBool::new(false);
-    if RUNNING.swap(true, Ordering::SeqCst) {
+    if INSTALL_STATE
+        .compare_exchange(IDLE, DOWNLOADING, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return;
     }
     let worker_runtime = Arc::clone(&runtime);
     let spawned = thread::Builder::new()
         .name("clipmini-update-install".into())
         .spawn(move || {
-            match install(Arc::clone(&worker_runtime), release) {
+            let result = install(Arc::clone(&worker_runtime), release);
+            INSTALL_STATE.store(IDLE, Ordering::SeqCst);
+            match result {
                 Ok(()) => {
                     let _ = worker_runtime.ui.send(UiEvent::UpdateInstalled);
                 }
                 Err(message) => {
-                    let _ = worker_runtime.ui.send(UiEvent::UpdateStatus(message));
+                    worker_runtime.ui.send(UiEvent::UpdateFailed(message));
                 }
             }
-            RUNNING.store(false, Ordering::SeqCst);
         });
     if spawned.is_err() {
-        RUNNING.store(false, Ordering::SeqCst);
-        let _ = runtime.ui.send(UiEvent::UpdateStatus(
+        INSTALL_STATE.store(IDLE, Ordering::SeqCst);
+        let _ = runtime.ui.send(UiEvent::UpdateFailed(
             "Cannot start the update installation.".into(),
         ));
     }
@@ -257,7 +304,7 @@ pub fn spawn_install(runtime: Arc<Runtime>, release: ReleaseInfo) {
 ///
 /// The returned error is user-facing and never contains clipboard or history
 /// data. Progress is reported through [`UiEvent::UpdateStatus`].
-pub fn install(runtime: Arc<Runtime>, release: ReleaseInfo) -> Result<(), String> {
+fn install(runtime: Arc<Runtime>, release: ReleaseInfo) -> Result<(), String> {
     let plan = plan_install(&release)?;
     let exe = std::env::current_exe().map_err(|_| MANUAL_UPDATE)?;
     verify_install(exe.parent().ok_or(MANUAL_UPDATE)?)?;
@@ -266,7 +313,7 @@ pub fn install(runtime: Arc<Runtime>, release: ReleaseInfo) -> Result<(), String
         &plan.checksums_url,
         MAX_MANIFEST_BYTES,
         Some("text/plain"),
-        |_, _| {},
+        |_, _| check_cancelled(),
     )?;
     let manifest = String::from_utf8(manifest_bytes)
         .map_err(|_| "The update checksum file is not valid UTF-8.".to_string())?;
@@ -280,9 +327,11 @@ pub fn install(runtime: Arc<Runtime>, release: ReleaseInfo) -> Result<(), String
             if let Some(message) = progress.update(downloaded, total) {
                 send_status(&runtime, &message);
             }
+            check_cancelled()
         },
     )?;
 
+    check_cancelled()?;
     send_status(&runtime, "Verifying update…");
     verify_sha256(&asset, &manifest, &plan.download_name)?;
 
@@ -295,7 +344,7 @@ pub fn install(runtime: Arc<Runtime>, release: ReleaseInfo) -> Result<(), String
         &data_dir,
     ))?;
     prepare_staging_dir(&staging_dir)?;
-    let result = stage_and_launch(&runtime, &staging_dir, asset);
+    let result = stage_and_launch(&runtime, &staging_dir, &asset, &release.version);
     if result.is_err() {
         remove_path_best_effort(&staging_dir, CLEANUP_RETRY_ATTEMPTS);
     }
@@ -309,6 +358,11 @@ struct InstallPlan {
 }
 
 fn plan_install(release: &ReleaseInfo) -> Result<InstallPlan, String> {
+    if release.version <= installed_version()
+        || Version::parse(&release.tag).as_ref() != Some(&release.version)
+    {
+        return Err("This release is not a newer version of Clipmini.".into());
+    }
     if release.invalid_checksums {
         return Err("The update checksum manifest is missing or untrusted.".into());
     }
@@ -327,6 +381,12 @@ fn plan_install(release: &ReleaseInfo) -> Result<InstallPlan, String> {
         .as_deref()
         .filter(|url| trusted_release_download_url(url))
         .ok_or_else(|| "This release has no trusted update checksums.".to_string())?;
+    let prefix = format!("{RELEASE_DOWNLOAD_PREFIX}{}/", release.tag);
+    if download_url != format!("{prefix}{download_name}")
+        || checksums_url != format!("{prefix}SHA256SUMS.txt")
+    {
+        return Err("Update files must belong to the selected release.".into());
+    }
     Ok(InstallPlan {
         download_url: download_url.to_string(),
         download_name: download_name.to_string(),
@@ -342,18 +402,21 @@ fn is_update_asset_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-fn stage_and_launch(runtime: &Runtime, staging_dir: &Path, asset: Vec<u8>) -> Result<(), String> {
-    let zip_path = staging_dir.join("update.zip");
-    fs::write(&zip_path, &asset)
-        .map_err(|error| format!("Cannot save the downloaded update: {error}"))?;
-    drop(asset);
+fn stage_and_launch(
+    runtime: &Runtime,
+    staging_dir: &Path,
+    asset: &[u8],
+    version: &Version,
+) -> Result<(), String> {
     let extract_dir = staging_dir.join("extracted");
     fs::create_dir_all(&extract_dir)
         .map_err(|error| format!("Cannot prepare the update extraction directory: {error}"))?;
-    extract_zip(&zip_path, &extract_dir)?;
+    extract_zip(asset, &extract_dir)?;
     let staged_app_dir = find_app_dir(&extract_dir)
         .ok_or_else(|| "The update archive does not contain clipmini.exe.".to_string())?;
     let staged_app_dir = absolute_path(&staged_app_dir)?;
+    verify_payload(&staged_app_dir, version)?;
+    begin_install(&INSTALL_STATE)?;
     send_status(runtime, "Installing update…");
     launch_helper(&staged_app_dir, staging_dir)
 }
@@ -365,90 +428,87 @@ fn prepare_staging_dir(staging_dir: &Path) -> Result<(), String> {
         .map_err(|error| format!("Cannot create the update staging directory: {error}"))
 }
 
-fn system_tar_exe() -> PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
-    PathBuf::from(root).join("System32").join("tar.exe")
+const INSTALLER_FILES: &[&str] = &[
+    "uninstall.ps1",
+    "unins000.exe",
+    "unins000.dat",
+    "unins000.msg",
+];
+const LEGACY_MARKER: &str = ".clipmini-install-v1";
+
+fn safe_zip_component(part: &str) -> bool {
+    if part.is_empty()
+        || part.ends_with(['.', ' '])
+        || part.chars().any(char::is_control)
+        || part.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+        || part.eq_ignore_ascii_case(INSTALL_MARKER)
+        || part.eq_ignore_ascii_case(LEGACY_MARKER)
+        || INSTALLER_FILES
+            .iter()
+            .any(|name| part.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    let base = part
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !base
+        .strip_prefix("COM")
+        .or_else(|| base.strip_prefix("LPT"))
+        .is_some_and(|suffix| suffix.chars().count() == 1 && "0123456789¹²³".contains(suffix))
 }
 
-fn validate_zip_listing(listing: &str) -> Result<(), String> {
-    let mut total_bytes: u64 = 0;
-    let mut saw_entry = false;
-    for raw_line in listing.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
+fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
+    const INVALID: &str = "The update archive is invalid or contains unsafe entries.";
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| INVALID)?;
+    if zip.is_empty() || zip.has_duplicate_names() {
+        return Err(INVALID.into());
+    }
+    let mut remaining = MAX_ASSET_BYTES as u64;
+    let mut names = HashSet::new();
+    let mut paths = Vec::with_capacity(zip.len());
+    for index in 0..zip.len() {
+        let entry = zip.by_index_data(index).map_err(|_| INVALID)?;
+        let raw = std::str::from_utf8(entry.name_raw()).map_err(|_| INVALID)?;
+        let path = raw.strip_suffix('/').unwrap_or(raw);
+        let attributes = entry.external_attributes();
+        let kind = (attributes >> 16) & 0o170000;
+        let directory = entry.is_dir();
+        let expected_kind = if directory { 0o040000 } else { 0o100000 };
+        if !path.split('/').all(safe_zip_component)
+            || !names.insert(path.to_lowercase())
+            || entry.encrypted() || entry.is_symlink()
+            || attributes & 0x448 != 0 // reparse point, device or volume label
+            || (attributes & 0x10 != 0 && !directory)
+            || (kind != 0 && kind != expected_kind)
+            || (directory && entry.size() != 0)
+        {
+            return Err(INVALID.into());
+        }
+        remaining = remaining
+            .checked_sub(entry.size())
+            .ok_or("The extracted update exceeds the size limit.")?;
+        paths.push(destination.join(path));
+    }
+    for (index, path) in paths.into_iter().enumerate() {
+        check_cancelled()?;
+        let entry = zip.by_index(index).map_err(|_| INVALID)?;
+        if entry.is_dir() {
+            fs::create_dir_all(path).map_err(|_| INVALID)?;
             continue;
         }
-        saw_entry = true;
-        // Reject symbolic links / hard links / special device nodes (`tar -tvf` mode char).
-        let mode = line.as_bytes()[0] as char;
-        if !matches!(mode, '-' | 'd') {
-            return Err("The update archive contains an unsupported link or special entry.".into());
+        fs::create_dir_all(path.parent().ok_or(INVALID)?).map_err(|_| INVALID)?;
+        let mut output = fs::File::create_new(path).map_err(|_| INVALID)?;
+        let size = entry.size();
+        if std::io::copy(&mut entry.take(size + 1), &mut output).map_err(|_| INVALID)? != size {
+            return Err(INVALID.into());
         }
-        // `tar -tvf` columns: mode links owner group size mon day time/year name...
-        let mut fields = line.split_whitespace();
-        let _mode = fields.next();
-        let _links = fields.next();
-        let _owner = fields.next();
-        let _group = fields.next();
-        let size = fields
-            .next()
-            .and_then(|value| value.parse::<u64>().ok())
-            .ok_or_else(|| "The update archive listing could not be validated.".to_string())?;
-        total_bytes = total_bytes
-            .checked_add(size)
-            .filter(|&sum| sum <= MAX_ASSET_BYTES as u64)
-            .ok_or_else(|| "The extracted update exceeds the size limit.".to_string())?;
-        let _mon = fields.next();
-        let _day = fields.next();
-        let _time = fields.next();
-        let name = fields.collect::<Vec<_>>().join(" ");
-        if name.is_empty()
-            || name.starts_with('/')
-            || name.starts_with('\\')
-            || name.contains('\\')
-            || name.contains(':')
-            || name.split('/').any(|segment| segment == "..")
-        {
-            return Err("The update archive contains an unsafe file path.".into());
-        }
-    }
-    if !saw_entry {
-        return Err("The update archive is empty.".into());
-    }
-    Ok(())
-}
-
-fn extract_zip(zip_path: &Path, destination: &Path) -> Result<(), String> {
-    let tar = system_tar_exe();
-    let list = Command::new(&tar)
-        .arg("-tvf")
-        .arg(zip_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .output()
-        .map_err(|error| format!("Cannot inspect the update archive: {error}"))?;
-    if !list.status.success() {
-        return Err("The update archive could not be inspected.".into());
-    }
-    let listing = String::from_utf8(list.stdout)
-        .map_err(|_| "The update archive contains invalid file names.".to_string())?;
-    validate_zip_listing(&listing)?;
-
-    let status = Command::new(&tar)
-        .arg("-xf")
-        .arg(zip_path)
-        .arg("-C")
-        .arg(destination)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .status()
-        .map_err(|error| format!("Cannot start the update extractor: {error}"))?;
-    if !status.success() {
-        return Err("The update archive could not be extracted.".into());
     }
     Ok(())
 }
@@ -456,12 +516,12 @@ fn extract_zip(zip_path: &Path, destination: &Path) -> Result<(), String> {
 /// Finds `clipmini.exe` at the extraction root or in its single top-level
 /// wrapper directory. Ambiguous or more deeply nested layouts are rejected.
 fn find_app_dir(root: &Path) -> Option<PathBuf> {
-    if root.join("clipmini.exe").is_file() {
-        return Some(root.to_path_buf());
-    }
-    let mut found = None;
-    for entry in fs::read_dir(root).ok()?.flatten() {
-        let path = entry.path();
+    let mut found = root
+        .join("clipmini.exe")
+        .is_file()
+        .then(|| root.to_path_buf());
+    for entry in fs::read_dir(root).ok()? {
+        let path = entry.ok()?.path();
         if path.is_dir() && path.join("clipmini.exe").is_file() {
             if found.is_some() {
                 return None;
@@ -472,8 +532,8 @@ fn find_app_dir(root: &Path) -> Option<PathBuf> {
     found
 }
 
-const INSTALL_MARKER: &str = ".clipmini-install-v1";
-const MANUAL_UPDATE: &str = "Cannot verify this Clipmini installation. Replace Clipmini manually or reinstall with install.ps1 in a dedicated folder.";
+const INSTALL_MARKER: &str = ".clipmini-install-v2";
+const MANUAL_UPDATE: &str = "Cannot verify which files belong to Clipmini. Keep the original folder and reinstall manually in a dedicated folder.";
 
 // Only files shipped by the installer or verified release may be replaced.
 // Include empty directories and reject junctions before descending into them.
@@ -517,7 +577,34 @@ fn installation_inventory(root: &Path) -> std::io::Result<Vec<String>> {
     Ok(entries)
 }
 
+#[derive(Deserialize)]
+struct Package {
+    version: String,
+    files: Vec<String>,
+}
+
+fn verify_payload(dir: &Path, version: &Version) -> Result<Vec<String>, String> {
+    const INVALID: &str = "The staged update does not match the selected release.";
+    let bytes = fs::read(dir.join("Clipmini-build.json")).map_err(|_| INVALID)?;
+    let mut package: Package = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+    package
+        .files
+        .push(format!("{} Clipmini-build.json", sha256_hex(&bytes)));
+    package.files.sort();
+    if package.version != version.to_string()
+        || !dir.join("clipmini.exe").is_file()
+        || dir.join(INSTALL_MARKER).exists()
+        || installation_inventory(dir).map_err(|_| INVALID)? != package.files
+    {
+        return Err(INVALID.into());
+    }
+    Ok(package.files)
+}
+
 fn inventory_matches(dir: &Path) -> bool {
+    if dir.join(LEGACY_MARKER).exists() {
+        return false;
+    }
     let Ok(manifest) = fs::read_to_string(dir.join(INSTALL_MARKER)) else {
         return false;
     };
@@ -601,7 +688,9 @@ fn helper_nonce() -> u64 {
 }
 
 fn send_status(runtime: &Runtime, message: &str) {
-    let _ = runtime.ui.send(UiEvent::UpdateStatus(message.to_string()));
+    if !runtime.ui.send(UiEvent::UpdateStatus(message.to_string())) {
+        cancel_install();
+    }
 }
 
 fn clipmini_data_dir() -> Option<PathBuf> {
@@ -657,7 +746,7 @@ fn http_get(
     url: &str,
     max_bytes: usize,
     accept: Option<&str>,
-    mut on_progress: impl FnMut(u64, Option<u64>),
+    mut on_progress: impl FnMut(u64, Option<u64>) -> Result<(), String>,
 ) -> Result<Vec<u8>, String> {
     if !trusted_url(url) {
         return Err("The update URL is not a trusted HTTPS GitHub URL.".into());
@@ -766,7 +855,7 @@ fn http_get(
                         }
                         body.extend_from_slice(&buffer[..read]);
                         downloaded = downloaded.saturating_add(read as u64);
-                        on_progress(downloaded, content_length);
+                        on_progress(downloaded, content_length)?;
                     }
                     if body.is_empty() {
                         return Err("The update server returned an empty response.".into());
@@ -776,7 +865,7 @@ fn http_get(
                     {
                         return Err("The update download ended before completing.".into());
                     }
-                    on_progress(downloaded, content_length);
+                    on_progress(downloaded, content_length)?;
                     return Ok(body);
                 }
                 301 | 302 | 303 | 307 | 308 => {
@@ -968,23 +1057,23 @@ fn non_empty_path(value: OsString) -> Option<PathBuf> {
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
+fn staged_version(helper: &HelperArgs) -> Option<Version> {
+    let name = helper.staging_dir.file_name()?.to_str()?;
+    Version::parse(name.strip_suffix(&format!("-{}", helper.parent_pid))?)
+}
+
 fn valid_helper_paths(helper: &HelperArgs) -> bool {
     let Some(data) = clipmini_data_dir() else {
         return false;
     };
-    let Some(staging) = helper.staging_dir.file_name().and_then(OsStr::to_str) else {
-        return false;
-    };
-    let Some(version) = staging
-        .strip_suffix(&format!("-{}", helper.parent_pid))
-        .and_then(Version::parse)
-    else {
+    let Some(version) = staged_version(helper) else {
         return false;
     };
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    helper.staging_dir == staging_dir_for(&version, helper.parent_pid, &data)
+    version > installed_version()
+        && helper.staging_dir == staging_dir_for(&version, helper.parent_pid, &data)
         && helper
             .staged_app_dir
             .components()
@@ -1003,31 +1092,28 @@ fn apply_update(helper: &HelperArgs) -> Result<(), String> {
     wait_for_process_exit(helper.parent_pid)?;
     let install_dir = absolute_path(&helper.install_dir)?;
     let staged_app_dir = absolute_path(&helper.staged_app_dir)?;
-    if !staged_app_dir.join("clipmini.exe").is_file() {
-        return Err("The staged update is incomplete.".into());
-    }
+    let version = staged_version(helper).ok_or(MANUAL_UPDATE)?;
+    let mut entries = verify_payload(&staged_app_dir, &version)?;
     verify_install(&install_dir)?;
     // Portable ZIPs may omit installer/uninstaller assets referenced by the
     // Start menu and Windows Installed Apps registration. Retain whichever of
     // them exist in the verified installation.
-    for name in [
-        "uninstall.ps1",
-        "Clipmini.ico",
-        "unins000.exe",
-        "unins000.dat",
-        "unins000.msg",
-    ] {
+    for name in INSTALLER_FILES.iter().copied().chain(["Clipmini.ico"]) {
         let source = install_dir.join(name);
         let destination = staged_app_dir.join(name);
         if source.try_exists().map_err(|_| MANUAL_UPDATE)?
             && !destination.try_exists().map_err(|_| MANUAL_UPDATE)?
         {
-            fs::copy(source, destination).map_err(|_| MANUAL_UPDATE)?;
+            fs::copy(source, &destination).map_err(|_| MANUAL_UPDATE)?;
+            let bytes = fs::read(destination).map_err(|_| MANUAL_UPDATE)?;
+            entries.push(format!("{} {name}", sha256_hex(&bytes)));
         }
     }
-    let entries = installation_inventory(&staged_app_dir).map_err(|_| MANUAL_UPDATE)?;
     fs::write(staged_app_dir.join(INSTALL_MARKER), entries.join("\n"))
         .map_err(|_| MANUAL_UPDATE)?;
+    if !inventory_matches(&staged_app_dir) {
+        return Err(MANUAL_UPDATE.into());
+    }
     let backup = swap_install_dirs(&install_dir, &staged_app_dir, std::process::id())?;
     if let Err(message) = spawn_updated_app(&install_dir) {
         // Move the failed version back to staging. Never recursively remove a
@@ -1217,24 +1303,23 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub fn verify_sha256(bytes: &[u8], manifest: &str, file_name: &str) -> Result<(), String> {
     let mut matched: Option<&str> = None;
     for line in manifest.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some(split) = line.find(char::is_whitespace) else {
-            continue;
-        };
-        let expected = &line[..split];
-        let name = line[split..].trim_start();
-        let name = name.strip_prefix('*').unwrap_or(name);
+        let malformed = "The update checksum entry is malformed.";
+        let (expected, suffix) = line.split_at_checked(64).ok_or(malformed)?;
+        let name = suffix
+            .strip_prefix("  ")
+            .or_else(|| suffix.strip_prefix(" *"))
+            .ok_or(malformed)?;
+        if !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(malformed.into());
+        }
         if name != file_name {
             continue;
         }
         if matched.is_some() {
             return Err("The update checksum manifest contains duplicate entries.".into());
-        }
-        if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("The update checksum entry is malformed.".into());
         }
         matched = Some(expected);
     }
@@ -1255,7 +1340,7 @@ fn fetch_newest_release(installed: &Version) -> Result<Option<ReleaseInfo>, Stri
             &url,
             MAX_BODY_BYTES,
             Some("application/vnd.github+json"),
-            |_, _| {},
+            |_, _| Ok(()),
         )?;
         let body = String::from_utf8(bytes)
             .map_err(|_| "GitHub returned a response that is not valid UTF-8.".to_string())?;
@@ -1492,6 +1577,15 @@ mod tests {
     }
 
     #[test]
+    fn failed_check_spawn_releases_busy_and_completes_the_ui_request() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let running = AtomicBool::new(true);
+        check_spawn_failed(&running, &UiSender::new(tx));
+        assert!(!running.load(Ordering::SeqCst));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::UpdateFailed(message)) if !message.is_empty()));
+    }
+
+    #[test]
     fn versions_follow_semver_precedence() {
         assert!(tagged("v0.10.0") > tagged("0.9.9"));
         assert!(tagged("0.5.0") > tagged("0.5.0-rc.11"));
@@ -1586,20 +1680,69 @@ mod tests {
         assert!(verify_sha256(b"abc", &manifest, "other.zip").is_err());
         let dup = format!("{digest}  Clipmini-0.6.0-x64.zip\n{digest}  Clipmini-0.6.0-x64.zip\n");
         assert!(verify_sha256(b"abc", &dup, "Clipmini-0.6.0-x64.zip").is_err());
+        for invalid in [
+            format!("{digest}  test.zip "),
+            format!("{digest} test.zip"),
+            format!("{digest}  test.zip\nbad  test.zip"),
+            format!("{digest}  test.zip\n{digest} *test.zip"),
+        ] {
+            assert!(verify_sha256(b"abc", &invalid, "test.zip").is_err());
+        }
+    }
+
+    fn zip_fixture(names: &[&str]) -> Vec<u8> {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for &name in names {
+            if name == "link" {
+                writer.add_symlink(name, "clipmini.exe", options).unwrap();
+            } else if name.ends_with('/') {
+                writer.add_directory(name, options).unwrap();
+            } else {
+                writer.start_file(name, options).unwrap();
+                writer.write_all(b"payload").unwrap();
+            }
+        }
+        writer.finish().unwrap().into_inner()
     }
 
     #[test]
-    fn zip_listing_rejects_traversal_and_symlinks() {
-        assert!(
-            validate_zip_listing("-rw-r--r-- 0 0 0 1234 Jan 01 00:00 clipmini/clipmini.exe\n")
-                .is_ok()
+    fn structured_zip_handles_unicode_and_rejects_unsafe_entries_before_writing() {
+        let root = TestDir::new("zip");
+        let good = zip_fixture(&[
+            "clipmini.exe",
+            "zh-CN/",
+            "zh-CN/中文 资源.pri",
+            "en-US/resources.pri",
+        ]);
+        extract_zip(&good, root.path()).unwrap();
+        assert_eq!(
+            fs::read(root.path().join("zh-CN/中文 资源.pri")).unwrap(),
+            b"payload"
         );
-        assert!(validate_zip_listing("-rw-r--r-- 0 0 0 1234 Jan 01 00:00 ../evil.exe\n").is_err());
-        assert!(
-            validate_zip_listing("lrwxrwxrwx 0 0 0 0 Jan 01 00:00 clipmini/link -> target\n")
-                .is_err()
-        );
-        assert!(validate_zip_listing("").is_err());
+        for name in [
+            "../outside",
+            "a/../file",
+            "/root",
+            "C:/app",
+            "a\\b",
+            "a:stream",
+            "dir//file",
+            "AUX.txt",
+            "dir/file.",
+            "link",
+            "CLIPMINI.EXE",
+            "unins000.exe",
+            INSTALL_MARKER,
+        ] {
+            let stage = TestDir::new("rejected");
+            let bytes = zip_fixture(&["clipmini.exe", name]);
+            assert!(extract_zip(&bytes, stage.path()).is_err(), "{name}");
+            assert_eq!(fs::read_dir(stage.path()).unwrap().count(), 0, "{name}");
+        }
+        assert!(extract_zip(&zip_fixture(&[]), root.path()).is_err());
+        assert!(extract_zip(&good[..good.len() / 2], root.path()).is_err());
     }
 
     fn sample_release() -> ReleaseInfo {
@@ -1661,11 +1804,63 @@ mod tests {
         fs::remove_dir(dir.join("photos")).unwrap();
         fs::write(dir.join("notes.txt"), b"personal").unwrap();
         assert!(verify_install_dir(&dir, &dir).is_err());
+        fs::remove_file(dir.join(INSTALL_MARKER)).unwrap();
+        let legacy = installation_inventory(&dir).unwrap().join("\n");
+        fs::write(dir.join(".clipmini-install-v1"), legacy).unwrap();
+        assert!(verify_install_dir(&dir, &dir).is_err());
+        assert_eq!(fs::read(dir.join("notes.txt")).unwrap(), b"personal");
         let cargo = root.path().join("target/release");
         fs::create_dir_all(&cargo).unwrap();
         fs::write(cargo.join("clipmini.exe"), b"app").unwrap();
         fs::write(cargo.join(INSTALL_MARKER), manifest).unwrap();
         assert!(verify_install_dir(&cargo, &cargo).is_err());
+    }
+
+    #[test]
+    fn staged_files_must_match_release_version_and_packaged_inventory() {
+        let root = TestDir::new("payload");
+        let dir = root.path();
+        fs::write(dir.join("clipmini.exe"), b"app").unwrap();
+        let package = serde_json::json!({
+            "version": "0.7.0",
+            "files": installation_inventory(dir).unwrap(),
+        });
+        fs::write(dir.join("Clipmini-build.json"), package.to_string()).unwrap();
+        let version = tagged("0.7.0");
+        assert_eq!(
+            verify_payload(dir, &version).unwrap(),
+            installation_inventory(dir).unwrap()
+        );
+        assert!(verify_payload(dir, &tagged("0.8.0")).is_err());
+        fs::write(dir.join("extra.txt"), b"unknown").unwrap();
+        assert!(verify_payload(dir, &version).is_err());
+        fs::remove_file(dir.join("extra.txt")).unwrap();
+        fs::write(dir.join("clipmini.exe"), b"changed").unwrap();
+        assert!(verify_payload(dir, &version).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires CLIPMINI_TEST_ZIP from build-installer.ps1"]
+    fn packaged_windows_zip_matches_the_application_inventory() {
+        let path = std::env::var_os("CLIPMINI_TEST_ZIP").expect("Set CLIPMINI_TEST_ZIP");
+        let bytes = fs::read(path).unwrap();
+        assert!(bytes.len() <= MAX_ASSET_BYTES);
+        let root = TestDir::new("release-zip");
+        extract_zip(&bytes, root.path()).unwrap();
+        let app = find_app_dir(root.path()).unwrap();
+        verify_payload(&app, &installed_version()).unwrap();
+        assert!(app.join("Clipmini.ico").is_file());
+        assert!(app.join("Microsoft.UI.Xaml.dll").is_file());
+    }
+
+    #[test]
+    fn cancelled_download_cannot_enter_helper_phase() {
+        let state = AtomicU8::new(CANCELLED);
+        assert!(begin_install(&state).is_err());
+        assert_eq!(state.load(Ordering::SeqCst), CANCELLED);
+        state.store(DOWNLOADING, Ordering::SeqCst);
+        begin_install(&state).unwrap();
+        assert_eq!(state.load(Ordering::SeqCst), INSTALLING);
     }
 
     #[test]
@@ -1692,6 +1887,13 @@ mod tests {
         let mut invalid = sample_release();
         invalid.invalid_checksums = true;
         assert!(plan_install(&invalid).is_err());
+
+        let mut mixed = sample_release();
+        mixed.checksums_url = Some(format!("{RELEASE_DOWNLOAD_PREFIX}v0.7.0/SHA256SUMS.txt"));
+        assert!(plan_install(&mixed).is_err());
+        let mut old = sample_release();
+        old.version = installed_version();
+        assert!(plan_install(&old).is_err());
 
         let mut missing_url = sample_release();
         missing_url.download_url = None;
@@ -1724,6 +1926,10 @@ mod tests {
 
         let mut upper_name = sample_release();
         upper_name.download_name = Some("Clipmini-0.6.0-windows-x64.ZIP".into());
+        assert!(plan_install(&upper_name).is_err());
+        upper_name.download_url = Some(format!(
+            "{RELEASE_DOWNLOAD_PREFIX}v0.6.0/Clipmini-0.6.0-windows-x64.ZIP"
+        ));
         assert!(plan_install(&upper_name).is_ok());
 
         assert!(is_update_asset_name("Clipmini-0.6.0-windows-x64.zip"));
@@ -1851,6 +2057,8 @@ mod tests {
         std::fs::write(nested.join("clipmini.exe"), b"exe").unwrap();
         std::fs::write(wrapped.path().join("README.txt"), b"readme").unwrap();
         assert_eq!(find_app_dir(wrapped.path()), Some(nested));
+        fs::write(wrapped.path().join("clipmini.exe"), b"app").unwrap();
+        assert_eq!(find_app_dir(wrapped.path()), None);
 
         let ambiguous = TestDir::new("find-ambiguous");
         for name in ["a", "b"] {

@@ -2,6 +2,8 @@
 
 use clipmini::{EntryKind, SaveMode};
 
+use crate::config::{Shortcut, ShortcutSettings, display_hotkey};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Strings {
     zh: bool,
@@ -302,6 +304,25 @@ impl Strings {
 
     pub fn filters(&self) -> &'static str {
         self.t("筛选", "Filters")
+    }
+
+    pub fn shortcut_label(&self, action: Shortcut) -> &'static str {
+        match action {
+            Shortcut::Panel => self.open_history(),
+            Shortcut::Pause => self.t("暂停或恢复记录", "Pause or resume"),
+            Shortcut::PastePlain => self.t("粘贴纯文本", "Paste plain text"),
+        }
+    }
+
+    pub fn shortcut_value(&self, shortcuts: &ShortcutSettings, action: Shortcut) -> String {
+        shortcuts
+            .get(action)
+            .map(display_hotkey)
+            .unwrap_or_else(|| self.t("未绑定", "Unassigned").to_owned())
+    }
+
+    pub fn shortcut_help(&self) -> &'static str {
+        self.t("快捷键帮助", "Keyboard shortcuts")
     }
 
     pub fn shortcut_number(&self, index: usize) -> Option<String> {

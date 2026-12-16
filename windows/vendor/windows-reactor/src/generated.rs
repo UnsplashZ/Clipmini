@@ -350,6 +350,7 @@ pub enum EventId {
     Toggled,
     Unchecked,
     ValueChanged,
+    ViewportChanged,
 }
 pub fn object_category(kind: ObjectType) -> ObjectCategory {
     match kind {
@@ -691,6 +692,10 @@ pub fn event_contracts(kind: ObjectType) -> &'static [EventContract] {
         }],
         ObjectType::TreeNode => &[],
         ObjectType::ListView => &[
+            EventContract {
+                id: EventId::ViewportChanged,
+                value: ValueType::Index,
+            },
             EventContract {
                 id: EventId::SelectionChanged,
                 value: ValueType::SelectionIndex,

@@ -167,7 +167,7 @@ impl Release {
                 continue;
             };
             let url = string(ns_string!("browser_download_url"))
-                .filter(|url| url.starts_with(DOWNLOAD_PREFIX));
+                .filter(|url| *url == format!("{DOWNLOAD_PREFIX}{}/{name}", release.tag));
             if name == "SHA256SUMS.txt" {
                 // A broken manifest link must never downgrade a checked download.
                 release.invalid_checksums |= url.is_none() || release.checksums_url.is_some();
@@ -533,6 +533,7 @@ pub(crate) struct DownloadedRelease {
     pub(crate) temp_dir: TempDir,
     pub(crate) zip_path: PathBuf,
     pub(crate) zip_name: String,
+    pub(super) version: Version,
     pub(crate) checksums: Option<String>,
 }
 
@@ -810,11 +811,12 @@ pub(crate) fn download_release(
         if release.invalid_checksums {
             return Err(DownloadError::Checksum);
         }
-        let manifest_url = release
-            .checksums_url
-            .as_deref()
-            .map(asset_url)
-            .transpose()?;
+        let manifest_url = asset_url(
+            release
+                .checksums_url
+                .as_deref()
+                .ok_or(DownloadError::Checksum)?,
+        )?;
         if release
             .download_size
             .is_some_and(|size| size > MAX_ZIP_BYTES)
@@ -828,6 +830,7 @@ pub(crate) fn download_release(
             temp_dir,
             zip_path,
             zip_name: name.clone(),
+            version: release.version.clone(),
             checksums: None,
         };
         Ok((url, manifest_url, download, zip))
@@ -845,7 +848,7 @@ pub(crate) fn download_release(
     let transfer = Transfer {
         download,
         zip,
-        manifest_url,
+        manifest_url: Some(manifest_url),
         manifest: None,
         received: 0,
         expected: release.download_size,
@@ -897,6 +900,7 @@ mod tests {
             temp_dir,
             zip_path,
             zip_name: "test.zip".into(),
+            version: Version::parse("1.0.0").unwrap(),
             checksums: None,
         };
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -1002,6 +1006,19 @@ mod tests {
             stable.checksums_url,
             Some(format!("{DOWNLOAD_PREFIX}v1.1.0/SHA256SUMS.txt"))
         );
+        let mut missing = stable.clone();
+        missing.checksums_url = None;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = download_release(
+            &missing,
+            |_, _| panic!("unexpected download"),
+            move |result| sender.send(result.err()).unwrap(),
+        );
+        assert!(handle.session.is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Some(DownloadError::Checksum))
+        ));
         assert!(releases.stable_update(None).is_none());
         let installed = Version::parse("1.1.0");
         assert!(releases.stable_update(installed.as_ref()).is_none());
