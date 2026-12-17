@@ -1313,11 +1313,6 @@ fn row_view(
             .text_trimming(TextTrimming::CharacterEllipsis)
             .ui_font(),
     ));
-    let (icon_width, icon_height) = if thumbnail.is_some() {
-        (64.0, 44.0)
-    } else {
-        (32.0, 32.0)
-    };
     let leading: View = if let Some(thumbnail) = thumbnail {
         Image::new()
             .source_data(EncodedImage::new(thumbnail.png.as_slice()))
@@ -1345,8 +1340,8 @@ fn row_view(
         .children((
             focus_region(checkbox, &focus, PanelFocus::Checkbox(index)).grid_column(0),
             Border::new()
-                .width(icon_width * s)
-                .height(icon_height * s)
+                .width(32.0 * s)
+                .height(32.0 * s)
                 .corner_radius(CornerRadius::uniform(8.0 * s))
                 .background(ThemeBrush::CardBackground)
                 .border_brush(ThemeBrush::CardStroke)
