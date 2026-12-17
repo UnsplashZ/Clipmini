@@ -31,6 +31,19 @@
 
 [Windows 0.5.10 release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.10) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/SHA256SUMS.txt) · [macOS 0.5.8 release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.8) · [Changelog](CHANGELOG.md)
 
+## Preview
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/images/preview-macos.png" alt="macOS preview" width="380"></td>
+    <td align="center" width="50%"><img src="docs/images/preview-windows.png" alt="Windows preview" width="380"></td>
+  </tr>
+  <tr>
+    <td align="center">macOS</td>
+    <td align="center">Windows</td>
+  </tr>
+</table>
+
 ## Usage
 
 ### Keyboard shortcuts

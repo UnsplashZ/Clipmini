@@ -31,6 +31,19 @@
 
 [Windows 0.5.10 发行说明](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.10) · [SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/SHA256SUMS.txt) · [macOS 0.5.8 发行说明](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.8) · [更新日志](CHANGELOG.md)
 
+## 预览
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/images/preview-macos.png" alt="macOS 预览" width="380"></td>
+    <td align="center" width="50%"><img src="docs/images/preview-windows.png" alt="Windows 预览" width="380"></td>
+  </tr>
+  <tr>
+    <td align="center">macOS</td>
+    <td align="center">Windows</td>
+  </tr>
+</table>
+
 ## 说明
 
 ### 常用快捷键
