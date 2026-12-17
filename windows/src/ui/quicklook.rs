@@ -45,6 +45,7 @@ pub struct QuickLookInput {
     pub title: String,
     pub strings: Strings,
     pub position: ScreenPoint,
+    pub size: (f64, f64),
     pub hwnd: Rc<Cell<isize>>,
     pub on_close: Callback<()>,
     /// `Some` copies the given text; `None` lets the parent copy the entry
@@ -72,6 +73,7 @@ impl PartialEq for QuickLookInput {
             && self.title == other.title
             && self.strings == other.strings
             && self.position == other.position
+            && self.size == other.size
             && Rc::ptr_eq(&self.hwnd, &other.hwnd)
             && self.on_close == other.on_close
             && self.on_copy == other.on_copy
@@ -175,11 +177,12 @@ struct RunStyle {
 
 pub struct QuickLookWindow {
     entry_id: i64,
-    kind: u8,
+    preview: Rc<Preview>,
     image: Option<EncodedImage>,
     image_size: Option<(u32, u32)>,
     table: Option<Table>,
     zoom: f64,
+    fit_image: bool,
     find_open: bool,
     find_query: String,
     find_matches: Vec<(usize, usize)>,
@@ -245,7 +248,7 @@ pub enum QuickLookMessage {
     ImageMoved(PointerEventInfo),
     ImageReleased(PointerEventInfo),
     PointerCancelled,
-    GridViewport(ScrollViewMetrics),
+    Viewport(ScrollViewMetrics),
     Close,
 }
 
@@ -263,11 +266,12 @@ impl Component for QuickLookWindow {
         });
         let mut window = Self {
             entry_id: input.id,
-            kind: preview_kind(&input.preview),
+            preview: input.preview.clone(),
             image: None,
             image_size: None,
             table: None,
             zoom: 1.0,
+            fit_image: false,
             find_open: false,
             find_query: String::new(),
             find_matches: Vec::new(),
@@ -303,10 +307,17 @@ impl Component for QuickLookWindow {
     }
 
     fn input_changed(&mut self, input: &Self::Input, _: &ComponentContext<Self>) {
-        if input.id != self.entry_id || preview_kind(&input.preview) != self.kind {
+        // Root callbacks can change on each tick while the image is still the same.
+        if input.id == self.entry_id && Rc::ptr_eq(&input.preview, &self.preview) {
+            return;
+        }
+        if input.id != self.entry_id
+            || std::mem::discriminant(&*input.preview) != std::mem::discriminant(&*self.preview)
+        {
             self.load(input);
             return;
         }
+        self.preview = input.preview.clone();
         // The first render carries the summary; the worker delivers the full
         // payload later under the same id and kind.
         match &*input.preview {
@@ -397,18 +408,21 @@ impl Component for QuickLookWindow {
                 self.image_drag_anchor = None;
                 self.image_drag_rect = None;
                 self.image_dragging = false;
+                self.fit_image = false;
                 self.zoom = (self.zoom * ZOOM_STEP).min(ZOOM_MAX);
             }
             QuickLookMessage::ZoomOut => {
                 self.image_drag_anchor = None;
                 self.image_drag_rect = None;
                 self.image_dragging = false;
+                self.fit_image = false;
                 self.zoom = (self.zoom / ZOOM_STEP).max(ZOOM_MIN);
             }
             QuickLookMessage::ResetZoom => {
                 self.image_drag_anchor = None;
                 self.image_drag_rect = None;
                 self.image_dragging = false;
+                self.fit_image = false;
                 self.zoom = 1.0;
             }
             QuickLookMessage::ToggleTranspose => {
@@ -538,9 +552,15 @@ impl Component for QuickLookWindow {
                 self.image_drag_anchor = None;
                 self.image_drag_rect = None;
             }
-            QuickLookMessage::GridViewport(metrics) => {
-                if self.grid_scroll != Some(metrics) {
+            QuickLookMessage::Viewport(metrics) => {
+                if mode == BodyMode::Grid {
                     self.grid_scroll = Some(metrics);
+                } else if self.fit_image
+                    && let Some(size) = self.image_size
+                    && let Some(zoom) =
+                        fit_image_zoom(size, metrics.viewport_width, metrics.viewport_height)
+                {
+                    self.zoom = zoom;
                 }
             }
             QuickLookMessage::Close => input.on_close.call(()),
@@ -551,9 +571,15 @@ impl Component for QuickLookWindow {
         let strings = input.strings;
         let mode = self.body_mode(input);
         context.window_title(input.title.clone());
+        let hwnd = input.hwnd.clone();
+        let position = input.position;
+        context.use_effect("quicklook-position", position, move || {
+            crate::platform::process::move_window(hwnd.get(), position);
+            None
+        });
         context.window_visuals(
             WindowVisuals::new()
-                .client_size(QUICKLOOK_WIDTH, QUICKLOOK_HEIGHT)
+                .client_size(input.size.0, input.size.1)
                 .initial_position(input.position)
                 .backdrop(SystemBackdrop::Acrylic)
                 .always_on_top(true)
@@ -867,16 +893,15 @@ impl Component for QuickLookWindow {
             None
         });
 
-        let grid_scroll_ref = self.scroll_ref.clone();
-        let grid_observe = is_grid;
-        let viewport_callback =
-            context.callback(|metrics: ScrollViewMetrics| QuickLookMessage::GridViewport(metrics));
+        let viewport_ref = self.scroll_ref.clone();
+        let observe = is_grid || (is_image && self.fit_image);
+        let viewport_callback = context.callback(QuickLookMessage::Viewport);
         context.use_effect_guard(
-            "quicklook-grid-viewport",
-            (grid_observe, self.scroll_serial),
+            "quicklook-viewport",
+            (observe, self.scroll_serial),
             move || {
-                grid_observe.then(|| {
-                    grid_scroll_ref.observe_view(move |metrics| {
+                observe.then(|| {
+                    viewport_ref.observe_view(move |metrics| {
                         viewport_callback.call(metrics);
                     })
                 })
@@ -978,11 +1003,12 @@ impl Component for QuickLookWindow {
 impl QuickLookWindow {
     fn load(&mut self, input: &QuickLookInput) {
         self.entry_id = input.id;
-        self.kind = preview_kind(&input.preview);
+        self.preview = input.preview.clone();
         self.reset_find();
         self.find_open = false;
         self.find_serial = 0;
         self.zoom = 1.0;
+        self.fit_image = matches!(&*input.preview, Preview::Image(_));
         self.clear_text_selection();
         self.clear_grid_selection();
         self.clear_image_state();
@@ -1859,6 +1885,8 @@ impl QuickLookWindow {
             .on_pointer_capture_lost(context.message(QuickLookMessage::PointerCancelled))
             .on_pointer_canceled(context.message(QuickLookMessage::PointerCancelled));
         let canvas = Canvas::new()
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .vertical_alignment(VerticalAlignment::Center)
             .width(content_width)
             .height(content_height)
             .children((image, overlay, pointer_surface));
@@ -2346,6 +2374,24 @@ fn grid_cell_view(label: &str, rect: GridCellBox, state: GridCellState) -> View 
     cell.into()
 }
 
+fn fit_image_zoom(
+    (width, height): (u32, u32),
+    viewport_width: f64,
+    viewport_height: f64,
+) -> Option<f64> {
+    // WinUI reports a zero viewport before the first layout pass.
+    let available_width = viewport_width - 2.0 * IMAGE_MARGIN;
+    let available_height = viewport_height - 2.0 * IMAGE_MARGIN;
+    if available_width <= 0.0 || available_height <= 0.0 {
+        return None;
+    }
+    Some(
+        (available_width / f64::from(width))
+            .min(available_height / f64::from(height))
+            .clamp(ZOOM_MIN, 4.0),
+    )
+}
+
 fn display_rect_to_image_pixels(
     rect: (f64, f64, f64, f64),
     zoom: f64,
@@ -2388,14 +2434,6 @@ fn image_pixels_to_display(
     let w = (rect[2] as f64 * zoom).clamp(0.0, width as f64 * zoom - x);
     let h = (rect[3] as f64 * zoom).clamp(0.0, height as f64 * zoom - y);
     (x, y, w, h)
-}
-
-fn preview_kind(preview: &Preview) -> u8 {
-    match preview {
-        Preview::Text(_) => 0,
-        Preview::Image(_) => 1,
-        Preview::Table(_) => 2,
-    }
 }
 
 #[cfg(test)]
@@ -2604,6 +2642,19 @@ mod tests {
         let label = cell_label(&unicode);
         assert!(label.ends_with('…'));
         assert!(label.trim_end_matches('…').len() <= GRID_LABEL_MAX_BYTES);
+    }
+
+    #[test]
+    fn quicklook_fits_the_measured_viewport_and_keeps_selection_in_image_pixels() {
+        assert_eq!(fit_image_zoom((320, 180), 0.0, 0.0), None);
+        assert_eq!(fit_image_zoom((320, 180), 976.0, 616.0), Some(3.0));
+        assert_eq!(fit_image_zoom((8, 8), 976.0, 616.0), Some(4.0));
+        let zoom = fit_image_zoom((1024, 2048), 976.0, 784.0).unwrap();
+        assert_eq!(zoom, 0.375);
+        assert_eq!(
+            display_rect_to_image_pixels((0.0, 0.0, 384.0, 768.0), zoom, 1024, 2048),
+            Some([0, 0, 1024, 2048])
+        );
     }
 
     #[test]

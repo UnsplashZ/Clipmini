@@ -27,9 +27,9 @@
 | System requirements | Download |
 | --- | --- |
 | macOS 27+ · Apple silicon | [0.5.8 App ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.8/Clipmini-0.5.8-arm64.zip) |
-| Windows 11 22H2+ · x64 | [0.5.9 Installer](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/Clipmini-0.5.9-windows-x64-setup.exe) · [Portable ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/Clipmini-0.5.9-windows-x64.zip) |
+| Windows 11 22H2+ · x64 | [0.5.10 Installer](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/Clipmini-0.5.10-windows-x64-setup.exe) · [Portable ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/Clipmini-0.5.10-windows-x64.zip) |
 
-[Windows 0.5.9 release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.9) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/SHA256SUMS.txt) · [macOS 0.5.8 release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.8) · [Changelog](CHANGELOG.md)
+[Windows 0.5.10 release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.10) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/SHA256SUMS.txt) · [macOS 0.5.8 release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.8) · [Changelog](CHANGELOG.md)
 
 ## Usage
 
@@ -42,7 +42,7 @@
 | Select and paste | `↑` / `↓`, then `Return` | `↑` / `↓`, then `Enter` |
 | Paste items 1–10 | `⌘1` through `⌘9`, then `⌘0` for item 10 | `Ctrl+1` through `Ctrl+9`, then `Ctrl+0` for item 10 |
 | Paste the selected item as plain text | `⌘⇧Return` | `Ctrl+Shift+Enter` |
-| Quick Look | `⌘Y` | `Ctrl+Y` |
+| Quick Look | `⌘Y` | `Ctrl+Y` or `Space` when the search box is empty |
 | Filter history | `⌘F` | `Ctrl+F` |
 | Open the actions menu | `⌘K` | `Ctrl+K` |
 | Open settings | `⌘,` | `Ctrl+,` |

@@ -23,11 +23,12 @@ use windows_reactor::*;
 
 use config::{
     CaptureProblem, EMPTY_LIST_HEIGHT, FOOTER_HEIGHT, HOVER_HEADER_GAP, HOVER_HEADER_HEIGHT,
-    HOVER_IMAGE_HEIGHT, HOVER_LEAVE_DELAY_MS, HOVER_MIN_WIDTH, HOVER_PADDING, HOVER_SHOW_DELAY_MS,
-    HOVER_TEXT_HEIGHT, HOVER_WIDTH, OCR_HEIGHT, OCR_WIDTH, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN,
-    PANEL_WIDTH, PanelPosition, PasteOutcome, QUICKLOOK_HEIGHT, QUICKLOOK_WIDTH, ROW_HEIGHT,
-    RowKind, RowModel, SEARCH_HEIGHT, SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION, Settings,
-    Shortcut, UI_TICK_INTERVAL, display_hotkey,
+    HOVER_IMAGE_HEIGHT, HOVER_IMAGE_WIDTH, HOVER_LEAVE_DELAY_MS, HOVER_MIN_WIDTH, HOVER_PADDING,
+    HOVER_SHOW_DELAY_MS, HOVER_SWITCH_DELAY_MS, HOVER_TEXT_HEIGHT, HOVER_WIDTH, OCR_HEIGHT,
+    OCR_WIDTH, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, PANEL_WIDTH, PanelPosition, PasteOutcome,
+    QUICKLOOK_HEIGHT, QUICKLOOK_WIDTH, ROW_HEIGHT, RowKind, RowModel, SEARCH_HEIGHT,
+    SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION, Settings, Shortcut, UI_TICK_INTERVAL,
+    display_hotkey,
 };
 use events::UiSender;
 use events::{QuickLookPayload, UiEvent};
@@ -85,6 +86,7 @@ struct QuickLookState {
     id: i64,
     preview: Rc<ui::quicklook::Preview>,
     title: String,
+    size: (f64, f64),
     position: ScreenPoint,
 }
 
@@ -125,7 +127,7 @@ struct HoverState {
     kind: RowKind,
     summary: String,
     excerpt: bool,
-    image: Option<Rc<Vec<u8>>>,
+    image: Option<EncodedImage>,
     image_size: Option<(u32, u32)>,
     image_display: Option<(f64, f64)>,
     loaded: bool,
@@ -137,20 +139,20 @@ struct HoverState {
     row_top: f64,
 }
 
-type SearchTask = Box<dyn FnOnce() + Send>;
+type WorkerTask = Box<dyn FnOnce() + Send>;
 
-struct SearchWorker {
-    pending: Arc<Mutex<Option<SearchTask>>>,
+struct LatestWorker {
+    pending: Arc<Mutex<Option<WorkerTask>>>,
     wake: mpsc::SyncSender<()>,
 }
 
-impl SearchWorker {
-    fn start() -> Option<Self> {
+impl LatestWorker {
+    fn start(name: &str) -> Option<Self> {
         let (wake, rx) = mpsc::sync_channel(1);
-        let pending = Arc::new(Mutex::new(None::<SearchTask>));
+        let pending = Arc::new(Mutex::new(None::<WorkerTask>));
         let slot = Arc::clone(&pending);
         std::thread::Builder::new()
-            .name("clipmini-search".into())
+            .name(name.into())
             .spawn(move || {
                 while rx.recv().is_ok() {
                     let task = slot.lock().unwrap_or_else(|err| err.into_inner()).take();
@@ -163,7 +165,7 @@ impl SearchWorker {
         Some(Self { pending, wake })
     }
 
-    fn submit(&self, task: SearchTask) -> bool {
+    fn submit(&self, task: WorkerTask) -> bool {
         // Replace obsolete input even when the worker is decrypting a large clip.
         *self.pending.lock().unwrap_or_else(|err| err.into_inner()) = Some(task);
         !matches!(
@@ -219,7 +221,8 @@ struct RootApp {
     quicklook: Option<QuickLookState>,
     compose_task: Option<u64>,
     search_token: Arc<AtomicU64>,
-    searches: Option<SearchWorker>,
+    searches: Option<LatestWorker>,
+    hover_images: Option<LatestWorker>,
     searching: bool,
     update_status: String,
     update_release: Option<platform::update::ReleaseInfo>,
@@ -284,7 +287,7 @@ impl RootApp {
         let tx = self.tx.clone();
         let tokens = Arc::clone(&self.search_token);
         let version = self.runtime.history_version.load(Ordering::SeqCst);
-        let task: SearchTask = Box::new(move || {
+        let task: WorkerTask = Box::new(move || {
             if tokens.load(Ordering::SeqCst) != token {
                 return;
             }
@@ -330,7 +333,7 @@ impl RootApp {
             }
         });
         if self.searches.is_none() {
-            self.searches = SearchWorker::start();
+            self.searches = LatestWorker::start("clipmini-search");
         }
         if self
             .searches
@@ -608,6 +611,8 @@ impl RootApp {
             && hover.id == id
             && hover.index == index
         {
+            self.hover_target = None;
+            self.hover_due = None;
             if hover.row_top != row_top {
                 let position = self.hover_geometry(row_top, hover.width, hover.height);
                 let side = self.hover_indicator_side(position, hover.width);
@@ -626,36 +631,39 @@ impl RootApp {
             *top = row_top;
             return;
         }
-        if self.hover.is_some() {
+        let delay = if self.hover.is_none() {
+            HOVER_SHOW_DELAY_MS
+        } else if row.kind == RowKind::Image {
+            HOVER_SWITCH_DELAY_MS
+        } else {
             self.show_hover(index, row_top);
             return;
-        }
+        };
         self.hover_target = Some((id, index, row_top));
-        self.hover_due = Some(now_millis() + HOVER_SHOW_DELAY_MS);
+        self.hover_due = Some(now_millis() + delay);
     }
 
     fn hover_leave(&mut self, index: usize) {
-        if self
-            .hover_target
-            .is_some_and(|(_, target, _)| target == index)
-        {
+        if let Some((_, target, _)) = self.hover_target {
+            if target != index {
+                return;
+            }
             self.hover_target = None;
             self.hover_due = None;
+        } else if self.hover.as_ref().is_none_or(|hover| hover.index != index) {
+            return;
         }
-        if self
-            .hover
-            .as_ref()
-            .is_some_and(|hover| hover.index == index)
-            && self.hover_leave_at.is_none()
-        {
+        if self.hover.is_some() && self.hover_leave_at.is_none() {
             self.hover_leave_at = Some(now_millis() + HOVER_LEAVE_DELAY_MS);
         }
     }
 
     fn hover_moved_out(&mut self) {
-        if let Some(index) = self.hover.as_ref().map(|hover| hover.index) {
-            self.hover_leave(index);
-        } else if let Some((_, index, _)) = self.hover_target {
+        if let Some(index) = self
+            .hover_target
+            .map(|(_, index, _)| index)
+            .or_else(|| self.hover.as_ref().map(|hover| hover.index))
+        {
             self.hover_leave(index);
         }
     }
@@ -737,7 +745,7 @@ impl RootApp {
         let scale = self.settings().panel_scale as f64 / 100.0;
         let kind = row.kind;
         let is_image = kind == RowKind::Image;
-        let summary = row.summary.summary.clone();
+        let summary = row.summary.summary;
         let excerpt = summary.chars().count() >= SUMMARY_MAX_CHARS;
         let (width, height) = if is_image {
             (
@@ -772,22 +780,74 @@ impl RootApp {
         self.hover_due = None;
         self.hover_leave_at = None;
         if is_image {
+            if let Some(thumb) = row.thumbnail {
+                self.set_hover_image(&thumb);
+            }
             let tx = self.tx.clone();
             let history = self.runtime.history();
-            let _ = std::thread::Builder::new()
-                .name("clipmini-hover-image".into())
-                .spawn(move || {
-                    let image = history
-                        .and_then(|history| history.load(id).ok().flatten())
-                        .and_then(|capture| {
-                            capture
-                                .representations
-                                .into_iter()
-                                .find(|rep| rep.uti == clipmini::UTI_PNG)
-                                .and_then(|rep| platform::image::thumbnail_png(&rep.data, 1024))
-                        });
+            let tokens = Arc::clone(&self.hover_token);
+            let task = Box::new(move || {
+                let current = || tokens.load(Ordering::SeqCst) == token;
+                if !current() {
+                    return;
+                }
+                let image = history
+                    .and_then(|history| history.load(id).ok().flatten())
+                    .filter(|_| current())
+                    .and_then(|capture| {
+                        capture
+                            .representations
+                            .into_iter()
+                            .find(|rep| rep.uti == clipmini::UTI_PNG)
+                            .and_then(|rep| platform::image::thumbnail_png(&rep.data, 1024))
+                    });
+                if current() {
                     let _ = tx.send(UiEvent::HoverReady { id, token, image });
+                }
+            });
+            if self.hover_images.is_none() {
+                self.hover_images = LatestWorker::start("clipmini-hover-image");
+            }
+            if self
+                .hover_images
+                .as_ref()
+                .is_none_or(|worker| !worker.submit(task))
+            {
+                self.hover_images = None;
+                let _ = self.tx.send(UiEvent::HoverReady {
+                    id,
+                    token,
+                    image: None,
                 });
+            }
+        }
+    }
+
+    fn set_hover_image(&mut self, thumb: &config::Thumbnail) {
+        let Some(hover) = self.hover.as_ref() else {
+            return;
+        };
+        let panel = self.panel_hwnd.get();
+        let (work, dpi) = platform::process::window_work_area(panel)
+            .unwrap_or_else(|| platform::process::work_area(self.panel_target.as_ref()));
+        let source = (thumb.width, thumb.height);
+        let (width, height, display) = hover_image_metrics(
+            source,
+            hover.scale,
+            work,
+            dpi,
+            platform::process::window_rect(panel),
+        );
+        let position = self.hover_geometry(hover.row_top, width, height);
+        let indicator_side = self.hover_indicator_side(position, width);
+        if let Some(hover) = self.hover.as_mut() {
+            hover.image = Some(EncodedImage::new(thumb.png.as_slice()));
+            hover.image_size = Some(source);
+            hover.image_display = Some(display);
+            hover.width = width;
+            hover.height = height;
+            hover.position = position;
+            hover.indicator_side = indicator_side;
         }
     }
 
@@ -1510,13 +1570,23 @@ impl RootApp {
         self.paste(index, false, true, context);
     }
 
-    fn quicklook_geometry(&self) -> ScreenPoint {
+    fn quicklook_geometry(&self, image: bool) -> ((f64, f64), ScreenPoint) {
         let panel = self.panel_hwnd.get();
         let (work, dpi) = platform::process::window_work_area(panel)
             .unwrap_or_else(|| platform::process::work_area(self.panel_target.as_ref()));
         let scale = dpi as f64 / 96.0;
-        let width = (QUICKLOOK_WIDTH * scale).round() as i32;
-        let height = (QUICKLOOK_HEIGHT * scale).round() as i32;
+        let size = quicklook_size(work, dpi, image);
+        let width = (size.0 * scale).round() as i32;
+        let height = (size.1 * scale).round() as i32;
+        if image {
+            return (
+                size,
+                ScreenPoint::new(
+                    work[0] + (work[2] - width) / 2,
+                    work[1] + (work[3] - height) / 2,
+                ),
+            );
+        }
         let gap = (12.0 * scale).round() as i32;
         let margin = 8;
         let min_x = work[0] + margin;
@@ -1538,7 +1608,7 @@ impl RootApp {
                 (work[1] + (work[3] - height) / 2).clamp(min_y, max_y),
             )
         };
-        ScreenPoint::new(x, y)
+        (size, ScreenPoint::new(x, y))
     }
 
     fn toggle_quicklook(&mut self, index: usize, context: &ApplicationContext<Self>) {
@@ -1562,11 +1632,7 @@ impl RootApp {
         self.close_hover();
         let token = self.quicklook_token.fetch_add(1, Ordering::SeqCst) + 1;
         let preview = Rc::new(ui::quicklook::Preview::Text(row.summary.summary.clone()));
-        let position = self
-            .quicklook
-            .as_ref()
-            .map(|state| state.position)
-            .unwrap_or_else(|| self.quicklook_geometry());
+        let (size, position) = self.quicklook_geometry(row.kind == RowKind::Image);
         let initial_title = if row.kind == RowKind::Image {
             self.strings.hover_image_note().to_string()
         } else {
@@ -1582,6 +1648,7 @@ impl RootApp {
             id: row.summary.id,
             preview,
             title: initial_title,
+            size,
             position,
         });
         if show_window {
@@ -2593,59 +2660,10 @@ impl RootApp {
                 if token != self.hover_token.load(Ordering::SeqCst) {
                     return;
                 }
-                let dimensions = image.as_ref().map(|thumb| (thumb.width, thumb.height));
-                let image = image.map(|thumb| Rc::new(thumb.png));
-                let dpi = platform::process::window_work_area(self.panel_hwnd.get())
-                    .map(|(_, dpi)| dpi)
-                    .unwrap_or(96) as f64
-                    / 96.0;
-                let mut resize = None;
-                if let Some(hover) = self.hover.as_mut() {
-                    if hover.id != id {
-                        return;
-                    }
+                if let Some(hover) = self.hover.as_mut().filter(|h| h.id == id) {
                     hover.loaded = true;
-                    hover.image = image;
-                    hover.image_size = dimensions;
-                    let s = hover.scale;
-                    let pad = HOVER_PADDING * s;
-                    let header = HOVER_HEADER_HEIGHT * s;
-                    let gap = HOVER_HEADER_GAP * s;
-                    let mut width = hover.width;
-                    let mut height = hover.height;
-                    let mut display = None;
-                    if hover.image.is_some() {
-                        if let Some((pixel_width, pixel_height)) = dimensions {
-                            let natural_width = (pixel_width as f64 / dpi).max(1.0);
-                            let natural_height = (pixel_height as f64 / dpi).max(1.0);
-                            let max_width = (HOVER_WIDTH * s - 2.0 * pad).max(40.0);
-                            let max_height = (HOVER_IMAGE_HEIGHT * s).max(40.0);
-                            let fit = (max_width / natural_width)
-                                .min(max_height / natural_height)
-                                .min(1.0);
-                            let display_width = (natural_width * fit).max(1.0);
-                            let display_height = (natural_height * fit).max(1.0);
-                            width = (display_width + 2.0 * pad).max(HOVER_MIN_WIDTH * s);
-                            height = 2.0 * pad + header + gap + display_height;
-                            display = Some((display_width, display_height));
-                        }
-                    } else {
-                        width = HOVER_MIN_WIDTH * s;
-                        height =
-                            (HOVER_PADDING * 2.0 + HOVER_HEADER_HEIGHT + HOVER_HEADER_GAP + 36.0)
-                                * s;
-                    }
-                    resize = Some((hover.row_top, width, height, display));
-                }
-                if let Some((row_top, width, height, display)) = resize {
-                    let position = self.hover_geometry(row_top, width, height);
-                    let indicator_side = self.hover_indicator_side(position, width);
-                    if let Some(hover) = self.hover.as_mut() {
-                        hover.width = width;
-                        hover.height = height;
-                        hover.image_display = display;
-                        hover.position = position;
-                        hover.indicator_side = indicator_side;
+                    if let Some(thumb) = image {
+                        self.set_hover_image(&thumb);
                     }
                 }
             }
@@ -2669,6 +2687,14 @@ impl RootApp {
                         .find(|row| row.summary.id == id)
                 {
                     row.thumbnail = image.map(Rc::new);
+                    if let Some(thumb) = row.thumbnail.clone()
+                        && self
+                            .hover
+                            .as_ref()
+                            .is_some_and(|h| h.id == id && h.image.is_none())
+                    {
+                        self.set_hover_image(&thumb);
+                    }
                 }
             }
             UiEvent::OcrReady {
@@ -2935,6 +2961,7 @@ impl Application for RootApp {
             compose_task: None,
             search_token: Arc::new(AtomicU64::new(0)),
             searches: None,
+            hover_images: None,
             searching: false,
             update_status: String::new(),
             update_release: None,
@@ -3071,16 +3098,15 @@ impl Application for RootApp {
                     {
                         platform::process::activate_window(self.panel_hwnd.get());
                     }
-                    if self.hover.is_none() {
-                        if let (Some((id, index, row_top)), Some(due)) =
-                            (self.hover_target, self.hover_due)
-                            && now_millis() >= due
-                            && self.rows.get(index).is_some_and(|row| row.summary.id == id)
-                        {
-                            self.show_hover(index, row_top);
-                            if self.hover.is_some() {
-                                context.show_window("hover");
-                            }
+                    if let (Some((id, index, row_top)), Some(due)) =
+                        (self.hover_target, self.hover_due)
+                        && now_millis() >= due
+                        && self.rows.get(index).is_some_and(|row| row.summary.id == id)
+                    {
+                        let opening = self.hover.is_none();
+                        self.show_hover(index, row_top);
+                        if opening {
+                            context.show_window("hover");
                         }
                     } else if let Some(due) = self.hover_leave_at
                         && now_millis() >= due
@@ -3174,10 +3200,19 @@ impl Application for RootApp {
                 }
                 PanelEvent::QuickLook(index) => self.toggle_quicklook(index, context),
                 PanelEvent::QuickLookHover(index) => {
-                    let index = self.hover.as_ref().map_or(index, |hover| hover.index);
-                    if self.hover.is_some() && self.rows.get(index).is_some() {
-                        self.selected = Some(index);
-                    }
+                    let pending = self.hover_target.filter(|(id, target, _)| {
+                        self.rows
+                            .get(*target)
+                            .is_some_and(|row| row.summary.id == *id)
+                    });
+                    let index = if let Some(hover) = &self.hover {
+                        // Space during the switch delay should open the row under the pointer.
+                        let pointed = pending.map_or(hover.index, |(_, target, _)| target);
+                        self.selected = Some(pointed);
+                        pointed
+                    } else {
+                        index
+                    };
                     self.toggle_quicklook(index, context);
                 }
                 PanelEvent::Delete(index) => self.delete(index),
@@ -3591,7 +3626,7 @@ impl Application for RootApp {
                     kind: hover.kind,
                     summary: hover.summary.clone(),
                     excerpt: hover.excerpt,
-                    image: hover.image.as_ref().map(Rc::clone),
+                    image: hover.image.clone(),
                     image_size: hover.image_size,
                     image_display: hover.image_display,
                     loaded: hover.loaded,
@@ -3617,6 +3652,7 @@ impl Application for RootApp {
                     title: quicklook.title.clone(),
                     strings,
                     position: quicklook.position,
+                    size: quicklook.size,
                     hwnd: Rc::clone(&self.quicklook_hwnd),
                     on_close: context.callback(|_| RootMsg::CloseQuickLook),
                     on_copy: context.callback(move |text| RootMsg::QuickLookCopy(id, text)),
@@ -3684,6 +3720,22 @@ fn sanitize_tray_tooltip(text: &str) -> String {
     result
 }
 
+fn quicklook_size(work: [i32; 4], dpi: u32, image: bool) -> (f64, f64) {
+    let logical = 96.0 / f64::from(dpi);
+    let dimension = |pixels: i32, normal: f64| {
+        let available = f64::from(pixels - 16) * logical;
+        if image {
+            (available * 0.88).max(normal).min(available)
+        } else {
+            normal.min(available)
+        }
+    };
+    (
+        dimension(work[2], QUICKLOOK_WIDTH),
+        dimension(work[3], QUICKLOOK_HEIGHT),
+    )
+}
+
 fn hover_top(
     panel_top: i32,
     row_top: f64,
@@ -3696,6 +3748,39 @@ fn hover_top(
     let row = (row_top * dpi_scale).round() as i32;
     let inset = (8.0 * panel_scale * dpi_scale).round() as i32;
     (panel_top + row + inset).clamp(min_y, max_y)
+}
+
+fn hover_image_metrics(
+    (width, height): (u32, u32),
+    scale: f64,
+    work: [i32; 4],
+    dpi: u32,
+    panel: Option<[i32; 4]>,
+) -> (f64, f64, (f64, f64)) {
+    let density = f64::from(dpi) / 96.0;
+    let available = f64::from(work[2] - 16) / density;
+    let min_width = (HOVER_MIN_WIDTH * scale).min(available);
+    let side = panel.map_or(available, |[left, _, right, _]| {
+        let space = (left - work[0]).max(work[0] + work[2] - right);
+        f64::from(space - 8 - (10.0 * density).round() as i32) / density
+    });
+    // Reserve both the card and the image strokes.
+    let inset = 2.0 * HOVER_PADDING * scale + 4.0;
+    let chrome = inset + (HOVER_HEADER_HEIGHT + HOVER_HEADER_GAP) * scale;
+    let max_width = (HOVER_IMAGE_WIDTH * scale)
+        .min(side.max(min_width))
+        .min(available)
+        - inset;
+    let max_height = (HOVER_IMAGE_HEIGHT * scale).min(f64::from(work[3] - 16) / density - chrome);
+    let fit = (max_width.max(1.0) / f64::from(width))
+        .min(max_height.max(1.0) / f64::from(height))
+        .min(2.0);
+    let display = (f64::from(width) * fit, f64::from(height) * fit);
+    (
+        (display.0 + inset).max(min_width),
+        display.1 + chrome,
+        display,
+    )
 }
 
 fn hover_text_metrics(text: &str, excerpt: bool, scale: f64) -> (f64, f64) {
@@ -3950,7 +4035,7 @@ mod tests {
     #[test]
     fn search_worker_keeps_only_the_latest_pending_query() {
         use std::sync::mpsc;
-        let worker = super::SearchWorker::start().unwrap();
+        let worker = super::LatestWorker::start("clipmini-search").unwrap();
         let (results, received) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let started = results.clone();
@@ -3980,6 +4065,42 @@ mod tests {
             assert!(height >= fixed + super::ROW_HEIGHT);
             assert_eq!((height - fixed) % super::ROW_HEIGHT, 0.0);
         }
+    }
+
+    #[test]
+    fn hover_image_uses_side_space_and_preserves_aspect_at_high_dpi() {
+        let (width, _, display) = super::hover_image_metrics(
+            (1920, 1080),
+            1.0,
+            [0, 0, 1920, 1040],
+            96,
+            Some([720, 40, 1200, 640]),
+        );
+        assert_eq!(width, 600.0);
+        assert_eq!(display, (568.0, 319.5));
+        let (width, height, display) = super::hover_image_metrics(
+            (2048, 1024),
+            1.0,
+            [-1920, 0, 1920, 1040],
+            144,
+            Some([-1320, 40, -600, 900]),
+        );
+        assert!((width * 1.5).round() <= 600.0 - 15.0 - 8.0);
+        assert!(height * 1.5 <= 1024.0);
+        assert_eq!(display.0, display.1 * 2.0);
+        let (_, height, _) =
+            super::hover_image_metrics((100, 2400), 1.35, [0, 0, 1366, 728], 192, None);
+        assert!(height * 2.0 <= 712.0);
+    }
+
+    #[test]
+    fn quicklook_image_expands_and_stays_in_the_monitor_work_area() {
+        let work = [-3840, 0, 3840, 2080];
+        let (width, height) = super::quicklook_size(work, 192, true);
+        assert!(width > 1600.0 && height > 880.0);
+        assert_eq!(super::quicklook_size(work, 192, false), (720.0, 560.0));
+        let (width, height) = super::quicklook_size([0, 0, 1366, 728], 192, true);
+        assert!(width * 2.0 <= 1350.0 && height * 2.0 <= 712.0);
     }
 
     #[test]

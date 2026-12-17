@@ -2,15 +2,15 @@
 
 Windows 11 22H2+ x64 客户端使用 Rust、WinUI 3 和自包含 Windows App Runtime。共享数据层见[架构](ARCHITECTURE.md)，构建与安装见 [Windows README](../windows/README.md)。
 
-## 下载 0.5.9
+## 下载 0.5.10
 
-[安装程序](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/Clipmini-0.5.9-windows-x64-setup.exe) · [便携 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/Clipmini-0.5.9-windows-x64.zip) · [SHA-256 校验清单](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/SHA256SUMS.txt) · [发行说明](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.9)
+[安装程序](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/Clipmini-0.5.10-windows-x64-setup.exe) · [便携 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/Clipmini-0.5.10-windows-x64.zip) · [SHA-256 校验清单](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/SHA256SUMS.txt) · [发行说明](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.10)
 
 **旧版 `v0.5.6`（`8095f3f`）升级提示**　 该版默认开启记录，引导期间也可能保存新复制的内容。回写内容可能进入 Windows 剪贴板历史或参与跨设备同步。安装程序使用 `.clipmini-install-v1`，可能把安装目录已有文件计入清单，请使用独立目录。中文 Windows 上，旧更新器可能因解析 `tar.exe` 的本地化输出而拒绝合法 ZIP。
 
 ## 运行方式
 
-0.5.9 修复滚动列表关闭悬停预览时可能闪退的问题，改为在关闭窗口前释放非激活 Acrylic 控制器。0.5.8 改用系统剪贴板通知，并取消搜索前固定的 120 ms 等待。滚动列表会关闭旧预览，重新悬停时按当前行在窗口中的位置显示预览。
+0.5.9 修复滚动列表关闭悬停预览时可能闪退的问题，改为在关闭窗口前释放非激活 Acrylic 控制器。0.5.8 改用系统剪贴板通知，并取消搜索前固定的 120 ms 等待。滚动列表会关闭旧预览。在同一行内再次移动鼠标也会按当前位置重新显示预览。
 
 | 模块 | 实现 |
 | --- | --- |
@@ -18,7 +18,7 @@ Windows 11 22H2+ x64 客户端使用 Rust、WinUI 3 和自包含 Windows App Run
 | 复制与跳过 | [运行时](../windows/src/runtime.rs) 收到 `WM_CLIPBOARDUPDATE` 后检查剪贴板序列号，空闲时每 2 秒补查一次，注册失败或读取期间每 50 ms 检查一次，呼出面板时再检查一次并记录来源。应用自身回写和控件复制保留待跳过状态。托盘可取消跳过，手动或定时恢复也会取消。 |
 | 写回 | [剪贴板模块](../windows/src/platform/clipboard.rs) 写入正文前发布 `ExcludeClipboardContentFromMonitorProcessing`，并将 `CanIncludeInClipboardHistory` 和 `CanUploadToCloudClipboard` 设为零。标记失败会停止正文写入。系统历史和跨设备同步的实际效果待验证。 |
 | 键盘与搜索 | [前台钩子](../windows/src/platform/panel_keys.rs) 和[面板](../windows/src/ui/panel.rs) 在查询切换时暂停按编号粘贴。搜索任务立即提交给单个后台线程，连续输入时替换待查请求。搜索框保留剪切和撤销。按钮聚焦时回车和空格操作当前控件，组合输入交给输入法。 |
-| 显示与图片 | [本地 windows-reactor](../windows/vendor/windows-reactor) 固定为 0.101.0，扩展搜索字号和列表首个可见行通知。面板按工作区和 DPI 调整可见行数与缩放。[缩略图](../windows/src/core/thumbnail.rs) 优先加载可见范围并限制预取，[解码](../windows/src/platform/image.rs) 检查像素和 128 MiB 解码预算。 |
+| 显示与图片 | [本地 windows-reactor](../windows/vendor/windows-reactor) 固定为 0.101.0，扩展搜索字号和列表首个可见行通知。面板按工作区和 DPI 调整可见行数与缩放。悬停图片先显示已有缩略图，切换图片时等 60 毫秒再加载，独立的后台线程只保留最新的待处理请求。[缩略图](../windows/src/core/thumbnail.rs) 优先加载可见范围并限制预取，[解码](../windows/src/platform/image.rs) 检查像素和 128 MiB 解码预算。 |
 | 后台任务 | 采集、搜索、缩略图、文字识别、粘贴及[合并与转换](../windows/src/core/compose.rs) 在后台执行。合并按记录编号逐条加载，输出上限 64 MiB。摘要、用量、删除和保留规则清理仍在界面线程执行。 |
 | 唤醒 | 面板打开或逐项粘贴期间使用 50 ms 界面定时器。其余时间由后台消息唤醒，并按提示到期、暂停恢复、历史过期和更新检查安排下一次检查，最长间隔 60 秒。撤销可用时检查间隔最多 250 ms。 |
 | 数据与恢复 | 安装版和便携版共用 `%LOCALAPPDATA%\Clipmini` 下的 `history.db`、`history.key` 和 `settings.json`。设置保存与历史清理分别报告失败，可从设置或托盘重试。最近一次主动单条删除提供 5 秒[内存撤销](../src/history/undo.rs)，恢复受保留规则限制。 |
@@ -27,7 +27,7 @@ Windows 11 22H2+ x64 客户端使用 Rust、WinUI 3 和自包含 Windows App Run
 
 [打包脚本](../windows/build-installer.ps1) 从同一份暂存文件生成用户级安装程序和便携 ZIP。发行模式要求干净的源码修订并重新构建。包内 `Clipmini-build.json` 记录版本、修订和文件清单，`windows.json` 记录两份制品的名称、大小和 SHA-256，供[双端汇总](../packaging/artifacts.py)核对。
 
-从 0.5.6 迁移时，先退出 Clipmini。安装版手动运行 0.5.9 安装程序。新版依据打包清单和安装程序生成的文件建立 `.clipmini-install-v2`。旧目录通过文件归属和摘要检查后才能迁移。无法核对时保留原目录，另选空目录。便携版完整解压到新目录，继续使用原用户数据目录。
+从 0.5.6 迁移时，先退出 Clipmini。安装版手动运行 0.5.10 安装程序。新版依据打包清单和安装程序生成的文件建立 `.clipmini-install-v2`。旧目录通过文件归属和摘要检查后才能迁移。无法核对时保留原目录，另选空目录。便携版完整解压到新目录，继续使用原用户数据目录。
 
 开启自动检查后，程序按上次检查时间每 24 小时查询 GitHub 正式版，也可在「设置 → 关于」手动检查并启动下载。[更新器](../windows/src/platform/update.rs) 要求默认安装目录 `%LOCALAPPDATA%\Programs\Clipmini` 和匹配的 v2 清单。它核对版本、下载来源和 `SHA256SUMS.txt` 中唯一的同名摘要，读取 ZIP 结构并核对包内文件。便携版、自定义安装目录和直接运行的 Cargo 构建需手动更新。
 
@@ -44,7 +44,7 @@ Windows 11 22H2+ x64 客户端使用 Rust、WinUI 3 和自包含 Windows App Run
 | W03 | `Ctrl+1..0` | 连续复制后立即呼出，核对第 1–10 条。输入、清空和确认候选词期间，旧编号不得触发粘贴 |
 | W04 | 文本 | 中文、Emoji、多行、制表符、空行完整回放 |
 | W05 | 富文本 | RTF/HTML 原格式回放；纯文本回退 |
-| W06 | 图片 | PNG/DIB 采集；缩略图；PNG+DIB 写回；超出解码预算时跳过预览并检查原图回放 |
+| W06 | 图片 | PNG/DIB 采集、缩略图和 PNG+DIB 写回。快速划过多张图片后核对最后一张，滚动后在同一行移动鼠标并检查预览。按空格检查横竖图适配、手动缩放与选区复制。超出解码预算时跳过预览并检查原图回放 |
 | W07 | 表格 | Excel/WPS 文本优先；大表格保存、重启、回放；行列边界正确 |
 | W08 | 搜索/筛选 | 来源、类型、日期、`@`/`#`；高亮片段；旧结果不覆盖 |
 | W09 | 粘贴目标 | Notepad、Word、Excel、WPS、Chrome/Edge、VS Code、Terminal 各一次 |

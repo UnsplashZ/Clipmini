@@ -4,18 +4,18 @@ Native Windows clipboard history built with Rust and WinUI 3 (Windows App SDK)
 through `windows-reactor`. Requires Windows 11 22H2 or later on x64. The
 [shared Rust core](../src/lib.rs) handles history, encryption, tables and transforms.
 
-## Download 0.5.9
+## Download 0.5.10
 
-[Per-user installer](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/Clipmini-0.5.9-windows-x64-setup.exe) · [Portable ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/Clipmini-0.5.9-windows-x64.zip) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.9/SHA256SUMS.txt) · [Release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.9)
+[Per-user installer](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/Clipmini-0.5.10-windows-x64-setup.exe) · [Portable ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/Clipmini-0.5.10-windows-x64.zip) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/SHA256SUMS.txt) · [Release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.10)
 
 Use a dedicated installation folder. For portable use, extract the entire ZIP
 into a new folder and run `clipmini.exe`. Windows may show an unknown publisher
 for these unsigned files. Recording starts after you enable it on first use.
 
-**Upgrading from 0.5.8** Quit Clipmini and run the 0.5.9 installer manually to
-fix the hover preview crash when scrolling. If the installer cannot verify the
-old folder, keep it and select an empty folder. Portable users can extract the
-new ZIP separately. Both editions reuse `%LOCALAPPDATA%\Clipmini`.
+**Upgrading** Use Settings → About to check for updates, or quit Clipmini and
+run the 0.5.10 installer. This version includes the scrolling crash fix from
+0.5.9. If the installer cannot verify the old folder, keep it and select an
+empty folder. Portable users can extract the new ZIP separately. Both editions reuse `%LOCALAPPDATA%\Clipmini`.
 
 ## Build
 
@@ -64,7 +64,11 @@ The script writes the unsigned installer, portable ZIP and `windows.json` under 
 - Settings → General offers an optional global **Paste plain text** shortcut.
   It reads the current clipboard, leaves it alone when no eligible text is
   available and replaces its contents with plain text on success.
-- Scrolling dismisses the hover preview. Hover over an entry to preview it at its current position.
+- Hover over an image to see a larger preview beside the panel. After scrolling,
+  move the pointer within the row to show its preview again.
+- With the search box empty, press `Space` to open Quick Look. Images fit a
+  centered window covering about 88% of the work area's width and height.
+  Use `Ctrl++` and `Ctrl+-` to zoom or `Ctrl+0` to return to 100% in Quick Look.
 - Type to search. `#今天`/`#today`, `#昨天`/`#yesterday`, `#文本`/`#text`,
   `#富文本`/`#rich`, `#图片`/`#image`, `#表格`/`#table`, and `@app` filter
   history.

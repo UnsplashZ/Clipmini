@@ -133,8 +133,6 @@ pub enum PanelMessage {
     Action(String),
     CloseHover,
     RowContext(usize),
-    RowHover(usize, f64),
-    RowLeave(usize),
     CloseDetails,
     Noop,
     Ready(u64, isize),
@@ -196,12 +194,6 @@ impl Component for Panel {
             PanelMessage::Action(key) => input.on_event.call(PanelEvent::Action(key)),
             PanelMessage::CloseHover => input.on_event.call(PanelEvent::CloseHover),
             PanelMessage::RowContext(index) => input.on_event.call(PanelEvent::RowContext(index)),
-            PanelMessage::RowHover(index, row_top) => {
-                if !input.hide_previews && !self.help_open {
-                    input.on_event.call(PanelEvent::RowHover(index, row_top));
-                }
-            }
-            PanelMessage::RowLeave(index) => input.on_event.call(PanelEvent::RowLeave(index)),
             PanelMessage::CloseDetails if self.help_open => {
                 self.help_open = false;
                 panel_keys::set_details(input.details.is_some());
@@ -602,6 +594,15 @@ impl Component for Panel {
         let menu_click: Callback<Key> = context
             .callback(|key: Key| PanelMessage::Action(key.as_str().unwrap_or_default().to_owned()));
         let multi_active = !checked.is_empty();
+        // Deliver pointer changes directly to the root. A panel message would
+        // rebuild every list item on each row crossing.
+        let hover_enabled = !input.hide_previews && !self.help_open && input.details.is_none();
+        let on_hover = hover_events(input.on_event.clone(), hover_enabled);
+        let on_hover = Callback::new(move |event| {
+            if panel_keys::current(generation) {
+                on_hover.call(event);
+            }
+        });
         let items: Vec<DataItem> = rows
             .iter()
             .enumerate()
@@ -621,6 +622,7 @@ impl Component for Panel {
                         title,
                         highlight,
                         hide_previews: input.hide_previews,
+                        on_hover: on_hover.clone(),
                         scale: s,
                         strings,
                     },
@@ -629,13 +631,10 @@ impl Component for Panel {
                 ))
             })
             .collect();
-        let viewport_event = input.on_event.clone();
         let list = ListView::new()
             .items(items)
             .on_viewport(Callback::new(move |index| {
-                if panel_keys::current(generation) {
-                    viewport_event.call(PanelEvent::Viewport(index));
-                }
+                on_hover.call(PanelEvent::Viewport(index));
             }))
             .selection_mode(ListViewSelectionMode::Single)
             .selected_index(selected)
@@ -1203,6 +1202,24 @@ fn build_row_menu(row: &RowModel, index: usize, strings: Strings, on_click: Call
     Menu::new(items, on_click)
 }
 
+fn hover_events(on_event: Callback<PanelEvent>, enabled: bool) -> Callback<PanelEvent> {
+    let pointed = Cell::new(None);
+    Callback::new(move |event| {
+        match event {
+            // A scroll invalidates the row position even when its index stays the same.
+            PanelEvent::Viewport(_) => pointed.set(None),
+            PanelEvent::RowHover(index, _) => {
+                if !enabled || pointed.replace(Some(index)) == Some(index) {
+                    return;
+                }
+            }
+            PanelEvent::RowLeave(index) if pointed.get() == Some(index) => pointed.set(None),
+            _ => {}
+        }
+        on_event.call(event);
+    })
+}
+
 struct RowViewParams {
     shortcut: Option<usize>,
     index: usize,
@@ -1212,6 +1229,7 @@ struct RowViewParams {
     title: String,
     highlight: Option<std::ops::Range<usize>>,
     hide_previews: bool,
+    on_hover: Callback<PanelEvent>,
     scale: f64,
     strings: Strings,
 }
@@ -1231,6 +1249,7 @@ fn row_view(
         title,
         highlight,
         hide_previews,
+        on_hover,
         scale: s,
         strings,
     } = params;
@@ -1294,12 +1313,15 @@ fn row_view(
             .text_trimming(TextTrimming::CharacterEllipsis)
             .ui_font(),
     ));
+    let (icon_width, icon_height) = if thumbnail.is_some() {
+        (64.0, 44.0)
+    } else {
+        (32.0, 32.0)
+    };
     let leading: View = if let Some(thumbnail) = thumbnail {
         Image::new()
             .source_data(EncodedImage::new(thumbnail.png.as_slice()))
-            .width(32.0 * s)
-            .height(32.0 * s)
-            .stretch(Stretch::UniformToFill)
+            .stretch(Stretch::Uniform)
             .into()
     } else {
         icon
@@ -1323,8 +1345,8 @@ fn row_view(
         .children((
             focus_region(checkbox, &focus, PanelFocus::Checkbox(index)).grid_column(0),
             Border::new()
-                .width(32.0 * s)
-                .height(32.0 * s)
+                .width(icon_width * s)
+                .height(icon_height * s)
                 .corner_radius(CornerRadius::uniform(8.0 * s))
                 .background(ThemeBrush::CardBackground)
                 .border_brush(ThemeBrush::CardStroke)
@@ -1357,6 +1379,10 @@ fn row_view(
     // Let the native ListViewItem own hover, focus and selected visuals; its
     // built-in Fluent state styling avoids a duplicate accent bar.
     let row_menu = build_row_menu(row, index, strings, menu_click);
+    let enter = on_hover.clone();
+    let hover = Callback::new(move |event: PointerEventInfo| {
+        enter.call(PanelEvent::RowHover(index, event.window_y - event.y));
+    });
     Border::new()
         .height(ROW_HEIGHT * s)
         .padding(Thickness {
@@ -1368,12 +1394,11 @@ fn row_view(
         .corner_radius(CornerRadius::uniform(6.0 * s))
         .background(Color::transparent())
         .content(row_grid)
-        .on_pointer_entered(context.callback(move |event: PointerEventInfo| {
-            PanelMessage::RowHover(index, event.window_y - event.y)
+        .on_pointer_entered(hover.clone())
+        .on_pointer_moved(hover)
+        .on_pointer_exited(Callback::new(move |_: PointerEventInfo| {
+            on_hover.call(PanelEvent::RowLeave(index));
         }))
-        .on_pointer_exited(
-            context.callback(move |_: PointerEventInfo| PanelMessage::RowLeave(index)),
-        )
         .on_pointer_pressed(context.callback(move |event: PointerEventInfo| {
             if event.is_right_button_pressed {
                 PanelMessage::RowContext(index)
@@ -1418,6 +1443,31 @@ fn panel_label(text: impl AsRef<str>, size: f64) -> TextBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_resumes_on_the_same_row_after_scrolling_and_ignores_repeated_moves() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let events = seen.clone();
+        let send = Callback::new(move |event| {
+            if let PanelEvent::RowHover(index, top) = event {
+                events.borrow_mut().push((index, top));
+            }
+        });
+        let hover = hover_events(send.clone(), true);
+        for index in 0..100 {
+            hover.call(PanelEvent::RowHover(index, 120.0));
+            hover.call(PanelEvent::RowHover(index, 120.0));
+        }
+        hover.call(PanelEvent::RowLeave(98));
+        hover.call(PanelEvent::RowHover(99, 120.0));
+        hover.call(PanelEvent::Viewport(97));
+        hover.call(PanelEvent::RowHover(99, 116.5));
+        hover.call(PanelEvent::RowLeave(99));
+        hover.call(PanelEvent::RowHover(99, 116.5));
+        hover_events(send, false).call(PanelEvent::RowHover(100, 180.0));
+        assert_eq!(seen.borrow().len(), 102);
+        assert_eq!(seen.borrow()[100..], [(99, 116.5), (99, 116.5)]);
+    }
 
     #[test]
     fn shift_delete_cuts_in_search_and_only_deletes_once_in_the_list() {

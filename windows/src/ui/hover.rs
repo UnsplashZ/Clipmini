@@ -15,7 +15,7 @@ pub struct HoverInput {
     pub kind: RowKind,
     pub summary: String,
     pub excerpt: bool,
-    pub image: Option<Rc<Vec<u8>>>,
+    pub image: Option<EncodedImage>,
     pub image_size: Option<(u32, u32)>,
     pub image_display: Option<(f64, f64)>,
     pub loaded: bool,
@@ -38,11 +38,7 @@ impl PartialEq for HoverInput {
             && self.kind == other.kind
             && self.summary == other.summary
             && self.excerpt == other.excerpt
-            && match (&self.image, &other.image) {
-                (Some(left), Some(right)) => Rc::ptr_eq(left, right),
-                (None, None) => true,
-                _ => false,
-            }
+            && self.image == other.image
             && self.image_size == other.image_size
             && self.image_display == other.image_display
             && self.loaded == other.loaded
@@ -191,7 +187,7 @@ impl Component for HoverWindow {
                     .image_display
                     .unwrap_or((input.width - HOVER_PADDING * 2.0 * s, max_body));
                 let image_view: View = Image::new()
-                    .source_data(EncodedImage::new(image.as_slice()))
+                    .source_data(image.clone())
                     .width(display_width)
                     .height(display_height)
                     .stretch(Stretch::Uniform)
