@@ -7,8 +7,40 @@ use std::sync::{Arc, Mutex};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
-use crate::config::{Shortcut, ShortcutSettings};
+use crate::config::{Shortcut, ShortcutSettings, reserved_paste_shortcut};
 use crate::events::{UiEvent, UiSender};
+
+#[derive(Debug)]
+pub enum RegisterError {
+    ReservedPaste,
+    Manager(global_hotkey::Error),
+}
+
+impl From<global_hotkey::Error> for RegisterError {
+    fn from(error: global_hotkey::Error) -> Self {
+        Self::Manager(error)
+    }
+}
+
+impl std::fmt::Display for RegisterError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReservedPaste => {
+                formatter.write_str("Ctrl+V is reserved for pasting")
+            }
+            Self::Manager(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for RegisterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ReservedPaste => None,
+            Self::Manager(error) => Some(error),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
@@ -88,7 +120,10 @@ impl Hotkeys {
         &mut self,
         action: Shortcut,
         key: Option<HotKey>,
-    ) -> Result<(), global_hotkey::Error> {
+    ) -> Result<(), RegisterError> {
+        if key.is_some_and(|key| reserved_paste_shortcut(&key)) {
+            return Err(RegisterError::ReservedPaste);
+        }
         let index = action as usize;
         if self.registered[index] == key {
             return Ok(());
@@ -105,7 +140,7 @@ impl Hotkeys {
             if let Some(key) = key {
                 self.manager.unregister(key)?;
             }
-            return Err(error);
+            return Err(error.into());
         }
         let mut ids = self.ids.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(old) = previous {

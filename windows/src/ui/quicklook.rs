@@ -50,15 +50,15 @@ pub struct QuickLookInput {
     pub on_close: Callback<()>,
     /// `Some` copies the given text; `None` lets the parent copy the entry
     /// in its original formats by [`QuickLookInput::id`].
-    pub on_copy: Callback<Option<String>>,
-    pub on_paste: Callback<()>,
+    pub on_copy: Callback<(i64, Option<String>)>,
+    pub on_paste: Callback<i64>,
     /// `None` selects the whole image, `Some([x, y, w, h])` a rectangle in
     /// original image pixels.
-    pub on_ocr: Callback<Option<[u32; 4]>>,
+    pub on_ocr: Callback<(i64, Option<[u32; 4]>)>,
     /// Pastes arbitrary text into the target application.
-    pub on_paste_text: Callback<String>,
+    pub on_paste_text: Callback<(i64, String)>,
     /// Crops the original image to `[x, y, w, h]` pixels and copies the PNG.
-    pub on_copy_image_selection: Callback<[u32; 4]>,
+    pub on_copy_image_selection: Callback<(i64, [u32; 4])>,
     pub on_navigate: Callback<i32>,
     pub visual_epoch: u64,
 }
@@ -248,7 +248,7 @@ pub enum QuickLookMessage {
     ImageMoved(PointerEventInfo),
     ImageReleased(PointerEventInfo),
     PointerCancelled,
-    Viewport(ScrollViewMetrics),
+    Viewport(u64, ScrollViewMetrics),
     Close,
 }
 
@@ -430,7 +430,7 @@ impl Component for QuickLookWindow {
                     self.toggle_transpose(input.strings, input);
                 }
             }
-            QuickLookMessage::Copy => input.on_copy.call(None),
+            QuickLookMessage::Copy => input.on_copy.call((input.id, None)),
             QuickLookMessage::CopyKey if !input.loaded && self.selection.is_some() => {
                 self.selection_status = Some(
                     input
@@ -439,22 +439,22 @@ impl Component for QuickLookWindow {
                         .to_owned(),
                 );
             }
-            QuickLookMessage::CopyKey if !input.loaded => input.on_copy.call(None),
+            QuickLookMessage::CopyKey if !input.loaded => input.on_copy.call((input.id, None)),
             QuickLookMessage::CopyKey => self.copy_key(input),
             QuickLookMessage::CopySelection | QuickLookMessage::PasteSelection if !input.loaded => {
             }
             QuickLookMessage::CopySelection => self.copy_selection(input, mode),
-            QuickLookMessage::Paste => input.on_paste.call(()),
+            QuickLookMessage::Paste => input.on_paste.call(input.id),
             QuickLookMessage::PasteSelection => self.paste_selection(input, mode),
             QuickLookMessage::CopyResult => {
                 if let Some(output) = self.grid_output.clone() {
-                    input.on_copy.call(Some(output));
+                    input.on_copy.call((input.id, Some(output)));
                     self.selection_status = None;
                 }
             }
             QuickLookMessage::PasteResult => {
                 if let Some(output) = self.grid_output.clone() {
-                    input.on_paste_text.call(output);
+                    input.on_paste_text.call((input.id, output));
                     self.selection_status = None;
                 }
             }
@@ -466,17 +466,17 @@ impl Component for QuickLookWindow {
             }
             QuickLookMessage::Ocr => {
                 if mode == BodyMode::Image {
-                    input.on_ocr.call(None);
+                    input.on_ocr.call((input.id, None));
                 }
             }
             QuickLookMessage::OcrSelection => {
                 if let Some(rect) = self.image_selection {
-                    input.on_ocr.call(Some(rect));
+                    input.on_ocr.call((input.id, Some(rect)));
                 }
             }
             QuickLookMessage::CopyImageSelection => {
                 if let Some(rect) = self.image_selection {
-                    input.on_copy_image_selection.call(rect);
+                    input.on_copy_image_selection.call((input.id, rect));
                 }
             }
             QuickLookMessage::TextPressed(event) => {
@@ -552,17 +552,18 @@ impl Component for QuickLookWindow {
                 self.image_drag_anchor = None;
                 self.image_drag_rect = None;
             }
-            QuickLookMessage::Viewport(metrics) => {
-                if mode == BodyMode::Grid {
-                    self.grid_scroll = Some(metrics);
-                } else if self.fit_image
-                    && let Some(size) = self.image_size
-                    && let Some(zoom) =
-                        fit_image_zoom(size, metrics.viewport_width, metrics.viewport_height)
-                {
-                    self.zoom = zoom;
-                }
-            }
+            QuickLookMessage::Viewport(serial, metrics) => match viewport_update(
+                self.scroll_serial,
+                serial,
+                mode,
+                self.fit_image,
+                self.image_size,
+                metrics,
+            ) {
+                ViewportUpdate::None => {}
+                ViewportUpdate::Grid(metrics) => self.grid_scroll = Some(metrics),
+                ViewportUpdate::ImageZoom(zoom) => self.zoom = zoom,
+            },
             QuickLookMessage::Close => input.on_close.call(()),
         }
     }
@@ -895,7 +896,10 @@ impl Component for QuickLookWindow {
 
         let viewport_ref = self.scroll_ref.clone();
         let observe = is_grid || (is_image && self.fit_image);
-        let viewport_callback = context.callback(QuickLookMessage::Viewport);
+        let viewport_serial = self.scroll_serial;
+        let viewport_callback = context.callback(move |metrics| {
+            QuickLookMessage::Viewport(viewport_serial, metrics)
+        });
         context.use_effect_guard(
             "quicklook-viewport",
             (observe, self.scroll_serial),
@@ -1333,7 +1337,7 @@ impl QuickLookWindow {
         match mode {
             BodyMode::Grid => {
                 if let Some(text) = self.export_grid_selection(input, false) {
-                    input.on_copy.call(Some(text));
+                    input.on_copy.call((input.id, Some(text)));
                     self.selection_status = None;
                 } else {
                     self.selection_status = Some(
@@ -1351,7 +1355,7 @@ impl QuickLookWindow {
             }
             BodyMode::Text | BodyMode::TableRaw | BodyMode::TableOutput => {
                 if let Some(text) = self.selected_text_from(input) {
-                    input.on_copy.call(Some(text));
+                    input.on_copy.call((input.id, Some(text)));
                     self.selection_status = None;
                 } else {
                     self.selection_status =
@@ -1367,7 +1371,7 @@ impl QuickLookWindow {
         match mode {
             BodyMode::Grid => {
                 if let Some(text) = self.export_grid_selection(input, false) {
-                    input.on_paste_text.call(text);
+                    input.on_paste_text.call((input.id, text));
                     self.selection_status = None;
                 } else {
                     self.selection_status = Some(
@@ -1385,7 +1389,7 @@ impl QuickLookWindow {
             }
             BodyMode::Text | BodyMode::TableRaw | BodyMode::TableOutput => {
                 if let Some(text) = self.selected_text_from(input) {
-                    input.on_paste_text.call(text);
+                    input.on_paste_text.call((input.id, text));
                     self.selection_status = None;
                 } else {
                     self.selection_status =
@@ -1402,33 +1406,33 @@ impl QuickLookWindow {
                 if self.grid_selection.is_some() {
                     self.copy_selection(input, BodyMode::Grid);
                 } else {
-                    input.on_copy.call(None);
+                    input.on_copy.call((input.id, None));
                 }
             }
             BodyMode::Text | BodyMode::TableRaw => {
                 if let Some(text) = self.selected_text_from(input) {
-                    input.on_copy.call(Some(text));
+                    input.on_copy.call((input.id, Some(text)));
                     self.selection_status = None;
                 } else {
-                    input.on_copy.call(None);
+                    input.on_copy.call((input.id, None));
                 }
             }
             BodyMode::TableOutput => {
                 if let Some(text) = self.selected_text_from(input) {
-                    input.on_copy.call(Some(text));
+                    input.on_copy.call((input.id, Some(text)));
                     self.selection_status = None;
                 } else if let Some(output) = self.grid_output.clone() {
-                    input.on_copy.call(Some(output));
+                    input.on_copy.call((input.id, Some(output)));
                     self.selection_status = None;
                 } else {
-                    input.on_copy.call(None);
+                    input.on_copy.call((input.id, None));
                 }
             }
             BodyMode::Image => {
                 if let Some(rect) = self.image_selection {
-                    input.on_copy_image_selection.call(rect);
+                    input.on_copy_image_selection.call((input.id, rect));
                 } else {
-                    input.on_copy.call(None);
+                    input.on_copy.call((input.id, None));
                 }
             }
         }
@@ -2374,6 +2378,36 @@ fn grid_cell_view(label: &str, rect: GridCellBox, state: GridCellState) -> View 
     cell.into()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ViewportUpdate {
+    None,
+    Grid(ScrollViewMetrics),
+    ImageZoom(f64),
+}
+
+fn viewport_update(
+    current_serial: u64,
+    message_serial: u64,
+    mode: BodyMode,
+    fit_image: bool,
+    image_size: Option<(u32, u32)>,
+    metrics: ScrollViewMetrics,
+) -> ViewportUpdate {
+    if message_serial != current_serial {
+        return ViewportUpdate::None;
+    }
+    if mode == BodyMode::Grid {
+        ViewportUpdate::Grid(metrics)
+    } else if fit_image
+        && let Some(size) = image_size
+        && let Some(zoom) = fit_image_zoom(size, metrics.viewport_width, metrics.viewport_height)
+    {
+        ViewportUpdate::ImageZoom(zoom)
+    } else {
+        ViewportUpdate::None
+    }
+}
+
 fn fit_image_zoom(
     (width, height): (u32, u32),
     viewport_width: f64,
@@ -2681,5 +2715,52 @@ mod tests {
     fn image_pixels_render_back_from_original_selection() {
         let (x, y, w, h) = image_pixels_to_display([25, 25, 50, 25], 2.0, 100, 50);
         assert_eq!((x, y, w, h), (50.0, 50.0, 100.0, 50.0));
+    }
+
+    #[test]
+    fn stale_viewport_messages_are_ignored_after_scroll_serial_changes() {
+        let grid_metrics = ScrollViewMetrics {
+            horizontal_offset: 120.0,
+            vertical_offset: 104.0,
+            viewport_width: 700.0,
+            viewport_height: 300.0,
+            extent_width: 2000.0,
+            extent_height: 4000.0,
+        };
+        let image_metrics = ScrollViewMetrics {
+            horizontal_offset: 0.0,
+            vertical_offset: 0.0,
+            viewport_width: 976.0,
+            viewport_height: 616.0,
+            extent_width: 976.0,
+            extent_height: 616.0,
+        };
+
+        // A queued grid viewport must not drive image-fit zoom after navigation.
+        assert_eq!(
+            viewport_update(5, 4, BodyMode::Image, true, Some((320, 180)), grid_metrics),
+            ViewportUpdate::None
+        );
+        assert_eq!(
+            viewport_update(5, 5, BodyMode::Image, true, Some((320, 180)), image_metrics),
+            ViewportUpdate::ImageZoom(3.0)
+        );
+        // A superseded grid observation must not overwrite newer grid metrics.
+        assert_eq!(
+            viewport_update(5, 4, BodyMode::Grid, false, None, grid_metrics),
+            ViewportUpdate::None
+        );
+        assert_eq!(
+            viewport_update(5, 5, BodyMode::Grid, false, None, grid_metrics),
+            ViewportUpdate::Grid(grid_metrics)
+        );
+        assert_eq!(
+            viewport_update(5, 5, BodyMode::Text, false, Some((320, 180)), image_metrics),
+            ViewportUpdate::None
+        );
+        assert_eq!(
+            viewport_update(5, 5, BodyMode::Image, false, Some((320, 180)), image_metrics),
+            ViewportUpdate::None
+        );
     }
 }

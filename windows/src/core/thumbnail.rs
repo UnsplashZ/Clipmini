@@ -4,7 +4,8 @@
 //! `public.png` representation and decodes a bounded thumbnail. The cache is
 //! charged in decoded pixels, so encoded PNG size cannot hide memory use.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -148,29 +149,36 @@ struct State {
 }
 
 impl State {
-    fn request(&mut self, rows: &mut [RowModel], first: usize, visible: usize, token: u64) {
+    fn request(
+        &mut self,
+        rows: &[RowModel],
+        thumbnails: &HashMap<i64, Rc<Thumbnail>>,
+        first: usize,
+        visible: usize,
+        token: u64,
+    ) -> HashSet<i64> {
         self.pending.clear();
         let first = first.min(rows.len());
         // A partially visible row can straddle either edge of the viewport.
         let end = (first + visible.min(*VISIBLE_ROWS.end() + 1)).min(rows.len());
         let start = first.saturating_sub(PREFETCH_ROWS);
         let stop = (end + PREFETCH_ROWS).min(rows.len());
-        for (index, row) in rows.iter_mut().enumerate() {
-            if first == end || !(start..stop).contains(&index) {
-                row.thumbnail = None;
-            }
-        }
         if first == end {
             self.running = None;
-            return;
+            return HashSet::new();
         }
+        let keep = rows[start..stop]
+            .iter()
+            .filter(|row| row.kind == RowKind::Image)
+            .map(|row| row.summary.id)
+            .collect();
 
         // Reuse a decode across scroll events only while the same ID remains wanted.
         let running = self.running.take();
         let indices = (first..end).chain(end..stop).chain((start..first).rev());
         for index in indices {
             let row = &rows[index];
-            if row.kind != RowKind::Image || row.thumbnail.is_some() {
+            if row.kind != RowKind::Image || thumbnails.contains_key(&row.summary.id) {
                 continue;
             }
             let job = ThumbnailJob {
@@ -183,6 +191,7 @@ impl State {
                 self.pending.push_back(job);
             }
         }
+        keep
     }
 
     fn invalidate(&mut self, id: i64) {
@@ -265,15 +274,23 @@ impl ThumbnailQueue {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    pub fn request(&self, rows: &mut [RowModel], first: usize, visible: usize, token: u64) {
+    pub fn request(
+        &self,
+        rows: &[RowModel],
+        thumbnails: &HashMap<i64, Rc<Thumbnail>>,
+        first: usize,
+        visible: usize,
+        token: u64,
+    ) -> HashSet<i64> {
         let mut state = self.lock();
         if state.stopped {
-            return;
+            return HashSet::new();
         }
-        state.request(rows, first, visible, token);
+        let keep = state.request(rows, thumbnails, first, visible, token);
         if !state.pending.is_empty() {
             self.ready.notify_one();
         }
+        keep
     }
 
     pub fn invalidate(&self, id: i64) {
@@ -406,7 +423,6 @@ mod tests {
                 source_label: String::new(),
                 time_label: String::new(),
                 kind: RowKind::Image,
-                thumbnail: None,
             })
             .collect()
     }
@@ -414,35 +430,47 @@ mod tests {
     #[test]
     fn hundred_images_prioritize_visible_rows_and_bound_prefetch() {
         let mut rows = rows();
+        let mut thumbnails = HashMap::new();
         let mut state = State::default();
-        state.request(&mut rows, 0, 7, 1);
+        let keep = state.request(&rows, &thumbnails, 0, 7, 1);
+        assert_eq!(keep, (0..9).collect::<HashSet<_>>());
         assert_eq!(state.pending.len(), 9);
         assert_eq!(state.next(), Some(0));
-        rows[0].thumbnail = Some(std::rc::Rc::new(thumbnail(16, 16)));
+        thumbnails.insert(0, Rc::new(thumbnail(16, 16)));
         rows[51].kind = RowKind::Text;
-        rows[52].thumbnail = rows[0].thumbnail.clone();
-        state.request(&mut rows, 50, 5, 2);
-        assert!(rows[0].thumbnail.is_none());
+        thumbnails.insert(52, Rc::new(thumbnail(16, 16)));
+        let keep = state.request(&rows, &thumbnails, 50, 5, 2);
+        assert_eq!(
+            keep,
+            [48, 49, 50, 52, 53, 54, 55, 56]
+                .into_iter()
+                .collect::<HashSet<_>>()
+        );
         assert_eq!(
             state.pending.iter().map(|job| job.id).collect::<Vec<_>>(),
             [50, 53, 54, 55, 56, 49, 48]
         );
         assert!(state.finish(Some(thumbnail(16, 16))).is_none());
         assert!(state.cache.is_empty());
-        state.request(&mut rows, 99, 7, 3);
+        let keep = state.request(&rows, &thumbnails, 99, 7, 3);
+        assert_eq!(keep, [97, 98, 99].into_iter().collect::<HashSet<_>>());
         assert_eq!(state.pending.len(), 3);
-        state.request(&mut rows, 0, 0, 4);
+        let keep = state.request(&rows, &thumbnails, 0, 0, 4);
+        assert!(keep.is_empty());
         assert!(state.pending.is_empty());
-        assert!(rows.iter().all(|row| row.thumbnail.is_none()));
+        assert_eq!(thumbnails.len(), 2);
     }
 
     #[test]
     fn overlapping_viewports_reuse_running_job_and_revoke_deleted_or_closed_results() {
-        let mut rows = rows();
+        let rows = rows();
         let mut state = State::default();
-        state.request(&mut rows, 0, 7, 1);
+        let thumbnails = HashMap::new();
+        let keep = state.request(&rows, &thumbnails, 0, 7, 1);
+        assert_eq!(keep, (0..9).collect::<HashSet<_>>());
         assert_eq!(state.next(), Some(0));
-        state.request(&mut rows, 1, 7, 2);
+        let keep = state.request(&rows, &thumbnails, 1, 7, 2);
+        assert_eq!(keep, (0..10).collect::<HashSet<_>>());
         assert!(state.pending.iter().all(|job| job.id != 0));
         assert!(matches!(
             state.finish(Some(thumbnail(32, 32))),
@@ -454,7 +482,8 @@ mod tests {
         ));
         assert_eq!(state.next(), Some(1));
         state.invalidate(1);
-        state.request(&mut rows, 0, 4, 3);
+        let keep = state.request(&rows, &thumbnails, 0, 4, 3);
+        assert_eq!(keep, (0..6).collect::<HashSet<_>>());
         assert!(state.finish(Some(thumbnail(32, 32))).is_none());
         assert_eq!(state.cache.len(), 1);
         assert_eq!(state.next(), Some(0));
@@ -462,5 +491,25 @@ mod tests {
         assert!(state.finish(Some(thumbnail(32, 32))).is_none());
         assert!(state.pending.is_empty());
         assert_eq!(state.cache.bytes(), 0);
+    }
+
+    #[test]
+    fn keep_set_covers_only_image_rows_inside_window() {
+        let mut rows = rows();
+        rows[9].kind = RowKind::Text;
+        let mut thumbnails = HashMap::new();
+        thumbnails.insert(20, Rc::new(thumbnail(16, 16)));
+        let mut state = State::default();
+        // first=10, visible=5, start=8, end=15, stop=17.
+        let keep = state.request(&rows, &thumbnails, 10, 5, 1);
+        assert_eq!(
+            keep,
+            (8..17)
+                .filter(|&id| id != 9)
+                .collect::<HashSet<_>>()
+        );
+        assert!(!keep.contains(&20));
+        assert!(!keep.contains(&7));
+        assert!(keep.contains(&10));
     }
 }

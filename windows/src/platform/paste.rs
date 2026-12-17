@@ -25,14 +25,14 @@ impl Task {
                 .paste_serial
                 .fetch_add(1, Ordering::SeqCst)
                 .wrapping_add(1),
-            epoch: runtime.capture_epoch.load(Ordering::SeqCst),
+            epoch: runtime.paste_epoch.load(Ordering::SeqCst),
             expected,
         })
     }
 
     pub fn current(&self, runtime: &Runtime) -> bool {
         self.serial == runtime.paste_serial.load(Ordering::SeqCst)
-            && self.epoch == runtime.capture_epoch.load(Ordering::SeqCst)
+            && self.epoch == runtime.paste_epoch.load(Ordering::SeqCst)
             && !runtime.locked.load(Ordering::SeqCst)
             && runtime.session_active.load(Ordering::SeqCst)
             && !runtime.stopped.load(Ordering::SeqCst)
@@ -42,7 +42,7 @@ impl Task {
         if !self.current(runtime) {
             return Err(PasteOutcome::CancelStale);
         }
-        if clipboard::sequence() != Some(self.expected) {
+        if !clipboard::sequence_matches(self.expected) {
             return Err(PasteOutcome::CancelClipboardChanged);
         }
         Ok(())
@@ -72,7 +72,7 @@ pub fn run(
 pub fn paste_current_plain_text(
     runtime: &Runtime,
     target: &TargetSnapshot,
-    task: Task,
+    mut task: Task,
 ) -> Result<Option<(PasteOutcome, u32)>, PasteOutcome> {
     task.validate(runtime)?;
     if !process::is_alive(target) {
@@ -85,9 +85,10 @@ pub fn paste_current_plain_text(
     if clipboard::excluded_source(&settings, &FrontmostApp::from(target)) {
         return Ok(None);
     }
-    let Some(text) = clipboard::read_current_plain_text(&settings, task.expected)? else {
+    let Some((text, sequence)) = clipboard::read_current_plain_text(&settings, task.expected)? else {
         return Ok(None);
     };
+    task.expected = sequence;
     replay(runtime, &[text], false, Some(target), task).map(Some)
 }
 
@@ -104,9 +105,6 @@ fn replay(
     }
     // A sequence remains bound to its target even for manual-copy steps.
     if let Some(target) = target {
-        if !copy_only && !process::wait_modifiers_released() {
-            return Err(PasteOutcome::CancelModifiersHeld);
-        }
         task.validate(runtime)?;
         if !process::is_alive(target) {
             return Err(PasteOutcome::CancelTargetExited);
@@ -132,14 +130,18 @@ fn replay(
     let Some(target) = target.filter(|_| !copy_only) else {
         return Ok((PasteOutcome::Copied, written));
     };
-    if process::target_elevated(target) && !process::own_elevated() {
+    if process::target_elevated(target) == Some(true) && !process::own_elevated() {
         return Ok((PasteOutcome::CopiedElevation, written));
     }
     task.expected = written;
     thread::sleep(Duration::from_millis(20));
+    let released = process::wait_modifiers_released();
     task.validate(runtime)?;
     if !process::is_foreground(target) {
         return Err(PasteOutcome::CancelTargetChanged);
+    }
+    if !released {
+        return Ok((PasteOutcome::Copied, written));
     }
     let outcome = if process::send_paste() {
         PasteOutcome::Pasted
@@ -190,7 +192,7 @@ mod tests {
         let runtime = Runtime::new(Settings::default(), UiSender::new(tx));
         let mut task = Task {
             serial: 0,
-            epoch: 0,
+            epoch: runtime.paste_epoch.load(Ordering::SeqCst),
             expected: 1,
         };
         assert!(task.current(&runtime));
@@ -207,7 +209,17 @@ mod tests {
         runtime.set_paused(true);
         assert!(!task.current(&runtime));
         assert_eq!(runtime.history_version.load(Ordering::SeqCst), 0);
+        runtime.set_paused(false);
+        let task = Task {
+            serial: 1,
+            epoch: runtime.paste_epoch.load(Ordering::SeqCst),
+            expected: 1,
+        };
+        assert!(task.current(&runtime));
         runtime.invalidate();
         assert_eq!(runtime.history_version.load(Ordering::SeqCst), 1);
+        assert!(task.current(&runtime));
+        runtime.set_paused(true);
+        assert!(!task.current(&runtime));
     }
 }

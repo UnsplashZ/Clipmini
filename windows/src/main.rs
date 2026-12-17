@@ -55,11 +55,11 @@ enum RootMsg {
     RetrySettings,
     QuickLookNavigate(i32),
     CloseQuickLook,
-    QuickLookCopy(i64, Option<String>),
-    QuickLookCopyImage(i64, [u32; 4]),
-    QuickLookPaste,
-    QuickLookPasteText(String),
-    QuickLookOcr(Option<[u32; 4]>),
+    QuickLookCopy((i64, Option<String>)),
+    QuickLookCopyImage((i64, [u32; 4])),
+    QuickLookPaste(i64),
+    QuickLookPasteText((i64, String)),
+    QuickLookOcr((i64, Option<[u32; 4]>)),
     CloseOcr,
     OcrCopy(String),
     OcrPaste(String),
@@ -196,6 +196,7 @@ struct RootApp {
     hover_due: Option<i64>,
     hover_leave_at: Option<i64>,
     hover_hwnd: Rc<Cell<isize>>,
+    hover_epoch: u64,
     hover_token: Arc<AtomicU64>,
     ocr_hwnd: Rc<Cell<isize>>,
     ocr_target: Option<config::TargetSnapshot>,
@@ -220,6 +221,7 @@ struct RootApp {
     sequence: Option<SequenceState>,
     quicklook: Option<QuickLookState>,
     compose_task: Option<u64>,
+    compose_copy_task: Option<u64>,
     search_token: Arc<AtomicU64>,
     searches: Option<LatestWorker>,
     hover_images: Option<LatestWorker>,
@@ -233,10 +235,12 @@ struct RootApp {
     ocr_open: bool,
     ocr_id: i64,
     ocr_paste_task: Option<u64>,
+    ocr_copy_task: Option<u64>,
     ocr_generation: Arc<AtomicU64>,
     quicklook_token: Arc<AtomicU64>,
     thumbnails: Option<Arc<core::thumbnail::ThumbnailQueue>>,
     thumbnail_token: Arc<AtomicU64>,
+    row_thumbnails: Rc<std::collections::HashMap<i64, Rc<config::Thumbnail>>>,
     ocr_text: Rc<str>,
     ocr_status: String,
     ocr_busy: bool,
@@ -258,7 +262,9 @@ impl RootApp {
     }
 
     fn set_transient_status(&mut self, text: impl Into<String>) {
-        self.status = Some(text.into());
+        let text = text.into();
+        clear_paste_error_for_status(self.strings, &mut self.action_error, &text);
+        self.status = Some(text);
         self.status_until = Some(now_millis() + STATUS_TRANSIENT_DURATION.as_millis() as i64);
     }
 
@@ -275,6 +281,12 @@ impl RootApp {
             return;
         }
         let Some(history) = self.runtime.history() else {
+            self.searching = false;
+            self.rows = Rc::default();
+            self.row_thumbnails = Rc::default();
+            self.selected = None;
+            self.request_thumbnails();
+            self.assign_numbers();
             return;
         };
         let (text, filters) = core::filters::Filters::parse_query(&query);
@@ -342,7 +354,11 @@ impl RootApp {
         {
             self.searches = None;
             self.searching = false;
+            self.rows = Rc::default();
+            self.row_thumbnails = Rc::default();
+            self.selected = None;
             self.action_error = Some(self.strings.history_error().to_owned());
+            self.assign_numbers();
         }
     }
 
@@ -412,16 +428,23 @@ impl RootApp {
 
     fn reload_rows(&mut self) {
         let Some(history) = self.runtime.history() else {
+            self.rows = Rc::default();
+            self.row_thumbnails = Rc::default();
+            self.selected = None;
+            self.request_thumbnails();
+            self.assign_numbers();
             return;
         };
         let Ok(summaries) = history.summaries(SNAPSHOT_LIMIT, 0) else {
             self.action_error = Some(self.strings.history_error().to_owned());
             self.rows = Rc::default();
+            self.row_thumbnails = Rc::default();
             self.selected = None;
+            self.request_thumbnails();
+            self.assign_numbers();
             return;
         };
         let strings = self.strings;
-        let thumbnails = self.cached_thumbnails();
         self.rows = summaries
             .into_iter()
             .filter(|summary| summary.id <= self.panel_max_id)
@@ -434,7 +457,6 @@ impl RootApp {
                     .unwrap_or_else(|| strings.source_unknown().to_owned()),
                 time_label: relative_time(summary.created_at, strings),
                 kind: RowKind::from_entry(&summary),
-                thumbnail: thumbnails.get(&summary.id).cloned(),
                 hit: None,
                 summary,
             })
@@ -447,41 +469,31 @@ impl RootApp {
         }
         let visible: std::collections::HashSet<i64> =
             self.rows.iter().map(|row| row.summary.id).collect();
+        Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| visible.contains(id));
         self.checked.retain(|id| visible.contains(id));
         self.request_thumbnails();
         self.assign_numbers();
     }
 
-    fn cached_thumbnails(&self) -> std::collections::HashMap<i64, Rc<config::Thumbnail>> {
-        self.rows
-            .iter()
-            .filter_map(|row| {
-                row.thumbnail
-                    .as_ref()
-                    .map(|thumbnail| (row.summary.id, Rc::clone(thumbnail)))
-            })
-            .collect()
-    }
-
     fn request_thumbnails(&mut self) {
-        let Some(queue) = self.thumbnails.as_ref() else {
+        let Some(queue) = self.thumbnails.as_ref().cloned() else {
             return;
         };
         let token = self.thumbnail_token.fetch_add(1, Ordering::SeqCst) + 1;
         let settings = self.settings();
         if !self.panel_open || settings.hide_previews || self.searching {
             queue.clear();
-            for row in Rc::make_mut(&mut self.rows) {
-                row.thumbnail = None;
-            }
+            self.row_thumbnails = Rc::default();
             return;
         }
-        queue.request(
-            Rc::make_mut(&mut self.rows).as_mut_slice(),
+        let keep = queue.request(
+            self.rows.as_slice(),
+            &self.row_thumbnails,
             self.thumbnail_anchor,
             settings.visible_rows,
             token,
         );
+        Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| keep.contains(id));
     }
 
     fn open_panel(&mut self, context: &ApplicationContext<Self>) {
@@ -492,7 +504,7 @@ impl RootApp {
             self.set_transient_status(self.strings.storage_unavailable());
             return;
         }
-        self.panel_target = platform::process::foreground_target();
+        self.panel_target = platform::process::panel_target();
         self.runtime
             .capture_before_panel(self.panel_target.as_ref());
         self.panel_open = true;
@@ -589,6 +601,7 @@ impl RootApp {
         self.hover_target = None;
         self.hover_due = None;
         self.hover_leave_at = None;
+        self.hover_epoch = self.hover_epoch.wrapping_add(1);
         if hover_hwnd != 0 {
             platform::process::hide_window(hover_hwnd);
         }
@@ -780,7 +793,7 @@ impl RootApp {
         self.hover_due = None;
         self.hover_leave_at = None;
         if is_image {
-            if let Some(thumb) = row.thumbnail {
+            if let Some(thumb) = self.row_thumbnails.get(&id).cloned() {
                 self.set_hover_image(&thumb);
             }
             let tx = self.tx.clone();
@@ -1027,6 +1040,9 @@ impl RootApp {
         self.compose_separator = Separator::Newline;
         self.compose_transform = Some(transform);
         self.compose_task = None;
+        if let Some(task) = self.compose_copy_task.take() {
+            self.cancel_text_paste(task);
+        }
         self.compose_open = true;
         self.compose_target = self.panel_target.take();
         self.close_panel(false);
@@ -1090,6 +1106,9 @@ impl RootApp {
     ) {
         if self.ocr_open {
             self.close_ocr();
+        }
+        if let Some(task) = self.ocr_copy_task.take() {
+            self.cancel_text_paste(task);
         }
         let generation = self.ocr_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.ocr_open = true;
@@ -1530,7 +1549,12 @@ impl RootApp {
         self.replay_entry(row.summary.id, text_only, copy_only);
     }
 
+    fn clear_paste_error(&mut self) {
+        clear_paste_error_in(self.strings, &mut self.action_error);
+    }
+
     fn replay_entry(&mut self, id: i64, text_only: bool, copy_only: bool) {
+        self.clear_paste_error();
         let Some(task) = PasteTask::new(&self.runtime) else {
             self.action_error = Some(self.strings.paste_failed().to_owned());
             return;
@@ -1767,6 +1791,9 @@ impl RootApp {
         self.compose_separator = Separator::Newline;
         self.compose_transform = None;
         self.compose_task = None;
+        if let Some(task) = self.compose_copy_task.take() {
+            self.cancel_text_paste(task);
+        }
         self.compose_open = true;
         self.compose_target = self.panel_target.take();
         self.close_panel(false);
@@ -1786,6 +1813,9 @@ impl RootApp {
         if let Some(task) = self.compose_task.take() {
             self.cancel_text_paste(task);
         }
+        if let Some(task) = self.compose_copy_task.take() {
+            self.cancel_text_paste(task);
+        }
         self.compose_entries = Rc::new(Vec::new());
         self.compose_open = false;
         self.compose_target = None;
@@ -1793,6 +1823,9 @@ impl RootApp {
 
     fn close_ocr(&mut self) {
         if let Some(task) = self.ocr_paste_task.take() {
+            self.cancel_text_paste(task);
+        }
+        if let Some(task) = self.ocr_copy_task.take() {
             self.cancel_text_paste(task);
         }
         self.ocr_generation.fetch_add(1, Ordering::SeqCst);
@@ -1803,6 +1836,7 @@ impl RootApp {
     }
 
     fn paste_current_text(&mut self) {
+        self.clear_paste_error();
         let Some(target) = platform::process::foreground_target()
             .filter(|target| target.pid != self.runtime.own_pid)
         else {
@@ -1836,14 +1870,33 @@ impl RootApp {
         }
     }
 
-    fn copy_text(&mut self, text: &str) -> bool {
-        let copied = PasteTask::new(&self.runtime).is_some_and(|task| {
-            platform::paste::write_text(&self.runtime, text, None, task).is_ok()
-        });
-        if !copied {
+    fn copy_text(&mut self, text: &str) -> Option<u64> {
+        self.clear_paste_error();
+        let Some(task) = PasteTask::new(&self.runtime) else {
             self.action_error = Some(self.strings.paste_failed().to_owned());
+            return None;
+        };
+        let serial = task.serial;
+        let runtime = Arc::clone(&self.runtime);
+        let tx = self.tx.clone();
+        let text = text.to_owned();
+        let spawned = std::thread::Builder::new()
+            .name("clipmini-copy-text".into())
+            .spawn(move || {
+                let outcome = platform::paste::write_text(&runtime, &text, None, task)
+                    .map_or_else(|error| error, |(outcome, _)| outcome);
+                let _ = tx.send(UiEvent::PasteOutcome {
+                    task: task.serial,
+                    outcome,
+                    explicit_copy: true,
+                });
+            });
+        if spawned.is_err() {
+            self.action_error = Some(self.strings.paste_failed().to_owned());
+            None
+        } else {
+            Some(serial)
         }
-        copied
     }
 
     fn paste_plain_text_to(
@@ -1852,6 +1905,7 @@ impl RootApp {
         target: Option<config::TargetSnapshot>,
         source: TextSource,
     ) {
+        self.clear_paste_error();
         let Some(task) = PasteTask::new(&self.runtime) else {
             self.action_error = Some(self.strings.paste_failed().to_owned());
             return;
@@ -1891,6 +1945,7 @@ impl RootApp {
     }
 
     fn start_sequence(&mut self, _context: &ApplicationContext<Self>) {
+        self.clear_paste_error();
         let ids = self.checked.clone();
         if ids.len() < 2 {
             self.set_transient_status(self.strings.select_items_first());
@@ -1940,6 +1995,7 @@ impl RootApp {
     }
 
     fn send_sequence_current(&mut self, force_copy: bool) {
+        self.clear_paste_error();
         let Some(sequence) = self.sequence.as_mut() else {
             return;
         };
@@ -2138,6 +2194,7 @@ impl RootApp {
                 queue.invalidate(id);
             }
         }
+        Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| !removed.contains(id));
         self.checked.retain(|id| !removed.contains(id));
         if self
             .sequence
@@ -2349,6 +2406,8 @@ impl RootApp {
             if let Some(queue) = self.thumbnails.as_ref() {
                 queue.clear();
             }
+            self.row_thumbnails = Rc::default();
+            self.thumbnail_token.fetch_add(1, Ordering::SeqCst);
             self.sequence = None;
             self.close_quicklook();
             self.close_hover();
@@ -2363,6 +2422,7 @@ impl RootApp {
             self.rows = Rc::default();
             self.checked.clear();
             self.selected = None;
+            self.assign_numbers();
             self.set_transient_status(self.strings.history_cleared());
         } else {
             self.refresh_usage();
@@ -2476,9 +2536,6 @@ impl RootApp {
                                 self.strings.paste_target_changed()
                             }
                             PasteOutcome::CancelTargetExited => self.strings.paste_target_exited(),
-                            PasteOutcome::CancelModifiersHeld => {
-                                self.strings.paste_modifiers_held()
-                            }
                             PasteOutcome::Pasted
                             | PasteOutcome::Copied
                             | PasteOutcome::CopiedElevation => unreachable!(),
@@ -2528,11 +2585,8 @@ impl RootApp {
                 explicit_copy,
             } => {
                 let current = task == self.runtime.paste_serial.load(Ordering::SeqCst);
-                let delivered = current
-                    && matches!(
-                        outcome,
-                        PasteOutcome::Copied | PasteOutcome::Pasted | PasteOutcome::CopiedElevation
-                    );
+                let succeeded = paste_outcome_succeeded(outcome);
+                let delivered = current && succeeded;
                 if self.ocr_paste_task == Some(task) {
                     self.ocr_paste_task = None;
                     self.ocr_busy = false;
@@ -2556,9 +2610,39 @@ impl RootApp {
                         self.cancel_compose();
                     }
                 }
+                if explicit_copy {
+                    if self.compose_copy_task == Some(task) {
+                        self.compose_copy_task = None;
+                        if succeeded {
+                            if self.compose_open {
+                                self.cancel_compose();
+                            }
+                        } else if self.compose_open
+                            && let Some(message) = paste_failure_message(self.strings, outcome)
+                        {
+                            self.action_error = Some(message.to_owned());
+                        }
+                    }
+                    if self.ocr_copy_task == Some(task) {
+                        self.ocr_copy_task = None;
+                        if succeeded {
+                            self.ocr_error = None;
+                        } else {
+                            self.ocr_error = Some(
+                                self.strings
+                                    .t("复制失败，请重试。", "Could not copy. Try again.")
+                                    .to_owned(),
+                            );
+                            if self.ocr_open {
+                                context.show_window("ocr");
+                            }
+                        }
+                    }
+                }
                 if !current {
                     return;
                 }
+                clear_paste_error_for_outcome(self.strings, &mut self.action_error, outcome);
                 // Successful automatic paste and an explicit "copy" command
                 // need no extra window; keep feedback only for failures and
                 // the automatic-paste fallback to manual Ctrl+V.
@@ -2571,7 +2655,6 @@ impl RootApp {
                     PasteOutcome::CancelClipboardChanged => self.strings.paste_clipboard_changed(),
                     PasteOutcome::CancelTargetChanged => self.strings.paste_target_changed(),
                     PasteOutcome::CancelTargetExited => self.strings.paste_target_exited(),
-                    PasteOutcome::CancelModifiersHeld => self.strings.paste_modifiers_held(),
                     PasteOutcome::Failed => self.strings.paste_failed(),
                 };
                 if delivered {
@@ -2593,20 +2676,17 @@ impl RootApp {
                     return;
                 }
                 self.searching = false;
-                let thumbnails = self.cached_thumbnails();
                 let strings = self.strings;
                 self.rows = rows
                     .into_iter()
-                    .map(|result| {
-                        let id = result.summary.id;
-                        let mut row = row_from_result(result, strings);
-                        row.thumbnail = thumbnails.get(&id).cloned();
-                        row
-                    })
+                    .map(|result| row_from_result(result, strings))
                     .collect::<Vec<_>>()
                     .into();
                 self.selected = (!self.rows.is_empty()).then_some(0);
                 self.checked.clear();
+                let visible: std::collections::HashSet<i64> =
+                    self.rows.iter().map(|row| row.summary.id).collect();
+                Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| visible.contains(id));
                 if self.status_until.is_none() {
                     self.status = None;
                 }
@@ -2628,6 +2708,7 @@ impl RootApp {
                 self.rows = Rc::default();
                 self.selected = None;
                 self.action_error = Some(self.strings.history_error().to_owned());
+                self.assign_numbers();
             }
             UiEvent::QuickLookReady { id, token, preview } => {
                 if token != self.quicklook_token.load(Ordering::SeqCst) {
@@ -2680,14 +2761,20 @@ impl RootApp {
                 }
             }
             UiEvent::ThumbnailReady { id, image, token } => {
-                if self.panel_open
-                    && token == self.thumbnail_token.load(Ordering::SeqCst)
-                    && let Some(row) = Rc::make_mut(&mut self.rows)
-                        .iter_mut()
-                        .find(|row| row.summary.id == id)
-                {
-                    row.thumbnail = image.map(Rc::new);
-                    if let Some(thumb) = row.thumbnail.clone()
+                if self.panel_open && token == self.thumbnail_token.load(Ordering::SeqCst) {
+                    let hover_thumb = match image {
+                        Some(image) => {
+                            let thumb = Rc::new(image);
+                            Rc::make_mut(&mut self.row_thumbnails)
+                                .insert(id, Rc::clone(&thumb));
+                            Some(thumb)
+                        }
+                        None => {
+                            Rc::make_mut(&mut self.row_thumbnails).remove(&id);
+                            None
+                        }
+                    };
+                    if let Some(thumb) = hover_thumb
                         && self
                             .hover
                             .as_ref()
@@ -2833,6 +2920,7 @@ impl RootApp {
         };
         PanelInput {
             rows,
+            thumbnails: Rc::clone(&self.row_thumbnails),
             numbered_ids: self.numbered_ids.clone(),
             hide_previews: settings.hide_previews,
             can_undo: self.can_undo(),
@@ -2867,6 +2955,7 @@ impl RootApp {
             focus_serial: self.panel_focus_serial,
             actions_serial: self.actions_serial,
             visual_epoch: self.visual_epoch,
+            hover_epoch: self.hover_epoch,
             details: self.details.clone(),
             position: ScreenPoint::new(x, y),
             strings,
@@ -2936,6 +3025,7 @@ impl Application for RootApp {
             hover_due: None,
             hover_leave_at: None,
             hover_hwnd: Rc::new(Cell::new(0)),
+            hover_epoch: 0,
             hover_token: Arc::new(AtomicU64::new(0)),
             ocr_hwnd: Rc::new(Cell::new(0)),
             ocr_target: None,
@@ -2959,6 +3049,7 @@ impl Application for RootApp {
             sequence: None,
             quicklook: None,
             compose_task: None,
+            compose_copy_task: None,
             search_token: Arc::new(AtomicU64::new(0)),
             searches: None,
             hover_images: None,
@@ -2972,10 +3063,12 @@ impl Application for RootApp {
             ocr_open: false,
             ocr_id: 0,
             ocr_paste_task: None,
+            ocr_copy_task: None,
             ocr_generation: Arc::new(AtomicU64::new(0)),
             quicklook_token: Arc::new(AtomicU64::new(0)),
             thumbnails: None,
             thumbnail_token: Arc::new(AtomicU64::new(0)),
+            row_thumbnails: Rc::default(),
             ocr_text: Rc::from(""),
             ocr_status: String::new(),
             ocr_busy: false,
@@ -3040,6 +3133,7 @@ impl Application for RootApp {
     fn update(&mut self, message: RootMsg, context: &ApplicationContext<Self>) {
         match message {
             RootMsg::Tick => {
+                let _ = platform::process::remember_external_foreground();
                 if self.panel_open
                     && platform::panel_keys::current(self.panel_generation)
                     && self.panel_hwnd.get() != 0
@@ -3245,26 +3339,37 @@ impl Application for RootApp {
                     self.open_quicklook(next, context, false);
                 }
             }
-            RootMsg::QuickLookCopy(id, text) => {
-                let Some(state) = self.quicklook.as_ref().filter(|state| state.id == id) else {
+            RootMsg::QuickLookCopy((id, text)) => {
+                let Some((current_id, loaded)) = self
+                    .quicklook
+                    .as_ref()
+                    .map(|state| (state.id, state.loaded))
+                else {
                     return;
                 };
+                if id != current_id {
+                    return;
+                }
                 if let Some(text) = text {
-                    if state.loaded {
-                        self.copy_text(&text);
+                    if loaded {
+                        let _ = self.copy_text(&text);
                     }
                 } else {
                     self.replay_entry(id, false, true);
                 }
             }
-            RootMsg::QuickLookCopyImage(id, rect) => {
-                if !self
+            RootMsg::QuickLookCopyImage((id, rect)) => {
+                let Some((current_id, loaded)) = self
                     .quicklook
                     .as_ref()
-                    .is_some_and(|state| state.id == id && state.loaded)
-                {
+                    .map(|state| (state.id, state.loaded))
+                else {
+                    return;
+                };
+                if id != current_id || !loaded {
                     return;
                 }
+                self.clear_paste_error();
                 let Some(history) = self.runtime.history() else {
                     self.set_transient_status(self.strings.storage_unavailable());
                     return;
@@ -3315,16 +3420,19 @@ impl Application for RootApp {
                     self.action_error = Some(self.strings.paste_failed().to_owned());
                 }
             }
-            RootMsg::QuickLookPaste => {
-                if let Some(state) = self.quicklook.as_ref() {
-                    let id = state.id;
-                    if let Some(index) = self.rows.iter().position(|row| row.summary.id == id) {
-                        self.close_quicklook();
-                        self.paste(index, false, false, context);
-                    }
+            RootMsg::QuickLookPaste(id) => {
+                if !self.quicklook.as_ref().is_some_and(|state| state.id == id) {
+                    return;
+                }
+                if let Some(index) = self.rows.iter().position(|row| row.summary.id == id) {
+                    self.close_quicklook();
+                    self.paste(index, false, false, context);
                 }
             }
-            RootMsg::QuickLookPasteText(text) => {
+            RootMsg::QuickLookPasteText((id, text)) => {
+                if !self.quicklook.as_ref().is_some_and(|state| state.id == id) {
+                    return;
+                }
                 let target = self.panel_target.clone();
                 self.close_quicklook();
                 if self.panel_open {
@@ -3332,19 +3440,18 @@ impl Application for RootApp {
                 }
                 self.paste_plain_text_to(text, target, TextSource::QuickLook);
             }
-            RootMsg::QuickLookOcr(selection) => {
-                let Some(quicklook) = self.quicklook.as_ref() else {
+            RootMsg::QuickLookOcr((id, selection)) => {
+                if !self.quicklook.as_ref().is_some_and(|state| state.id == id) {
                     return;
-                };
-                let id = quicklook.id;
+                }
                 self.start_ocr(id, selection, context);
             }
             RootMsg::ComposeOrder(order) => self.compose_order = order,
             RootMsg::ComposeSeparator(separator) => self.compose_separator = separator,
             RootMsg::ComposeTransform(transform) => self.compose_transform = transform,
             RootMsg::ComposeCopy(text) => {
-                if self.compose_open && self.copy_text(&text) {
-                    self.cancel_compose();
+                if self.compose_open && self.compose_copy_task.is_none() {
+                    self.compose_copy_task = self.copy_text(&text);
                 }
             }
             RootMsg::ComposePaste(text) => {
@@ -3365,12 +3472,18 @@ impl Application for RootApp {
                 }
             }
             RootMsg::OcrCopy(text) => {
-                if self.ocr_open && !self.ocr_busy {
-                    self.ocr_error = (!self.copy_text(&text)).then(|| {
-                        self.strings
-                            .t("复制失败，请重试。", "Could not copy. Try again.")
-                            .to_owned()
-                    });
+                if self.ocr_open && !self.ocr_busy && self.ocr_copy_task.is_none() {
+                    self.ocr_error = None;
+                    match self.copy_text(&text) {
+                        Some(serial) => self.ocr_copy_task = Some(serial),
+                        None => {
+                            self.ocr_error = Some(
+                                self.strings
+                                    .t("复制失败，请重试。", "Could not copy. Try again.")
+                                    .to_owned(),
+                            );
+                        }
+                    }
                 }
             }
             RootMsg::OcrPaste(text) => {
@@ -3642,7 +3755,6 @@ impl Application for RootApp {
             );
         }
         if let Some(quicklook) = &self.quicklook {
-            let id = quicklook.id;
             view = view.window::<ui::quicklook::QuickLookWindow>(
                 "quicklook",
                 ui::quicklook::QuickLookInput {
@@ -3655,10 +3767,9 @@ impl Application for RootApp {
                     size: quicklook.size,
                     hwnd: Rc::clone(&self.quicklook_hwnd),
                     on_close: context.callback(|_| RootMsg::CloseQuickLook),
-                    on_copy: context.callback(move |text| RootMsg::QuickLookCopy(id, text)),
-                    on_copy_image_selection: context
-                        .callback(move |rect| RootMsg::QuickLookCopyImage(id, rect)),
-                    on_paste: context.callback(|_| RootMsg::QuickLookPaste),
+                    on_copy: context.callback(RootMsg::QuickLookCopy),
+                    on_copy_image_selection: context.callback(RootMsg::QuickLookCopyImage),
+                    on_paste: context.callback(RootMsg::QuickLookPaste),
                     on_paste_text: context.callback(RootMsg::QuickLookPasteText),
                     on_ocr: context.callback(RootMsg::QuickLookOcr),
                     on_navigate: context.callback(RootMsg::QuickLookNavigate),
@@ -3952,6 +4063,67 @@ fn digit_row(
     visible_ids.position(|id| id == target)
 }
 
+fn is_paste_message(strings: Strings, text: &str) -> bool {
+    [
+        strings.paste_failed(),
+        strings.paste_copied(),
+        strings.paste_requires_elevation(),
+        strings.paste_stale(),
+        strings.paste_clipboard_changed(),
+        strings.paste_target_changed(),
+        strings.paste_target_exited(),
+        strings.paste_modifiers_held(),
+    ]
+    .contains(&text)
+}
+
+fn paste_outcome_succeeded(outcome: PasteOutcome) -> bool {
+    matches!(
+        outcome,
+        PasteOutcome::Copied | PasteOutcome::Pasted | PasteOutcome::CopiedElevation
+    )
+}
+
+fn paste_failure_message(strings: Strings, outcome: PasteOutcome) -> Option<&'static str> {
+    match outcome {
+        PasteOutcome::Pasted | PasteOutcome::Copied | PasteOutcome::CopiedElevation => None,
+        PasteOutcome::CancelStale => Some(strings.paste_stale()),
+        PasteOutcome::CancelClipboardChanged => Some(strings.paste_clipboard_changed()),
+        PasteOutcome::CancelTargetChanged => Some(strings.paste_target_changed()),
+        PasteOutcome::CancelTargetExited => Some(strings.paste_target_exited()),
+        PasteOutcome::Failed => Some(strings.paste_failed()),
+    }
+}
+
+fn clear_paste_error_in(strings: Strings, action_error: &mut Option<String>) {
+    let stale = action_error
+        .as_deref()
+        .is_some_and(|error| is_paste_message(strings, error));
+    if stale {
+        *action_error = None;
+    }
+}
+
+fn clear_paste_error_for_status(
+    strings: Strings,
+    action_error: &mut Option<String>,
+    status: &str,
+) {
+    if !is_paste_message(strings, status) {
+        clear_paste_error_in(strings, action_error);
+    }
+}
+
+fn clear_paste_error_for_outcome(
+    strings: Strings,
+    action_error: &mut Option<String>,
+    outcome: PasteOutcome,
+) {
+    if matches!(outcome, PasteOutcome::Pasted) {
+        clear_paste_error_in(strings, action_error);
+    }
+}
+
 fn row_from_result(result: clipmini::history::SearchResult, strings: Strings) -> RowModel {
     let summary = result.summary;
     RowModel {
@@ -3963,7 +4135,6 @@ fn row_from_result(result: clipmini::history::SearchResult, strings: Strings) ->
             .unwrap_or_else(|| strings.source_unknown().to_owned()),
         time_label: relative_time(summary.created_at, strings),
         kind: RowKind::from_entry(&summary),
-        thumbnail: None,
         hit: result.hit,
         summary,
     }
@@ -4154,6 +4325,75 @@ mod tests {
         assert_eq!(resolve(2), Some(0));
         assert_eq!(resolve(9), Some(7));
         assert_eq!(resolve(10), Some(8));
+    }
+
+    #[test]
+    fn explicit_copy_outcomes_are_not_mistaken_for_failures() {
+        use super::{PasteOutcome, paste_failure_message, paste_outcome_succeeded};
+        let strings = super::Strings::new(false);
+        for outcome in [
+            PasteOutcome::Copied,
+            PasteOutcome::Pasted,
+            PasteOutcome::CopiedElevation,
+        ] {
+            assert!(paste_outcome_succeeded(outcome));
+            assert_eq!(paste_failure_message(strings, outcome), None);
+        }
+        for outcome in [
+            PasteOutcome::CancelStale,
+            PasteOutcome::CancelClipboardChanged,
+            PasteOutcome::CancelTargetChanged,
+            PasteOutcome::CancelTargetExited,
+            PasteOutcome::Failed,
+        ] {
+            assert!(!paste_outcome_succeeded(outcome));
+            assert!(paste_failure_message(strings, outcome).is_some());
+        }
+    }
+
+    #[test]
+    fn paste_messages_are_distinct_from_other_action_errors() {
+        let strings = super::Strings::new(false);
+        assert!(super::is_paste_message(strings, strings.paste_failed()));
+        assert!(super::is_paste_message(
+            strings,
+            strings.paste_requires_elevation()
+        ));
+        assert!(!super::is_paste_message(strings, strings.history_error()));
+        assert!(!super::is_paste_message(strings, ""));
+    }
+
+    #[test]
+    fn paste_errors_clear_on_success_and_non_paste_status() {
+        use super::{PasteOutcome, clear_paste_error_for_outcome, clear_paste_error_for_status};
+        let strings = super::Strings::new(false);
+        let paste_failed = strings.paste_failed().to_owned();
+        let paste_copied = strings.paste_copied().to_owned();
+        let history_error = strings.history_error().to_owned();
+
+        let mut error = Some(paste_copied.clone());
+        clear_paste_error_for_status(strings, &mut error, &history_error);
+        assert_eq!(error, None);
+
+        let mut error = Some(paste_copied.clone());
+        clear_paste_error_for_status(strings, &mut error, strings.paste_requires_elevation());
+        assert_eq!(error.as_deref(), Some(paste_copied.as_str()));
+
+        let mut error = Some(history_error.clone());
+        clear_paste_error_for_status(strings, &mut error, strings.history_cleared());
+        assert_eq!(error.as_deref(), Some(history_error.as_str()));
+
+        let mut error = Some(paste_failed.clone());
+        clear_paste_error_for_outcome(strings, &mut error, PasteOutcome::Pasted);
+        assert_eq!(error, None);
+
+        let mut error = Some(paste_copied.clone());
+        clear_paste_error_for_outcome(strings, &mut error, PasteOutcome::Copied);
+        assert_eq!(error.as_deref(), Some(paste_copied.as_str()));
+
+        let mut error = Some(history_error.clone());
+        clear_paste_error_for_outcome(strings, &mut error, PasteOutcome::Pasted);
+        assert_eq!(error.as_deref(), Some(history_error.as_str()));
     }
 
     #[test]

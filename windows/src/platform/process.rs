@@ -1,8 +1,9 @@
 //! Foreground target capture, focus restoration, elevation checks and key injection.
 
 use std::path::Path;
+use std::sync::{Mutex, Once};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
@@ -33,9 +34,10 @@ use windows::Win32::UI::Shell::ITaskbarList;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GA_ROOT, GUI_INMENUMODE, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE,
     GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDYES,
-    IsWindowVisible, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW, SW_HIDE,
-    SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDYES, IsIconic,
+    IsWindow, IsWindowVisible, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG,
+    MessageBoxW, PM_NOREMOVE, PeekMessageW, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SwitchToThisWindow, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
@@ -60,29 +62,299 @@ pub fn own_pid() -> u32 {
     unsafe { GetCurrentProcessId() }
 }
 
-pub fn foreground_target() -> Option<TargetSnapshot> {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return None;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == own_pid() {
-            return None;
-        }
-        let exe = process_path(pid);
-        let mut rect = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut rect);
-        let name = exe.as_deref().and_then(|path| app_name(Path::new(path)));
-        Some(TargetSnapshot {
+const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Clone)]
+struct Remembered {
+    target: TargetSnapshot,
+}
+
+static LAST_EXTERNAL_FOREGROUND: Mutex<Option<Remembered>> = Mutex::new(None);
+static WATCH: Once = Once::new();
+
+/// Desktop shell classes: switching here must not let a tray-opened panel paste
+/// into the previously focused application.
+fn desktop_class(name: &str) -> bool {
+    matches!(name, "Progman" | "WorkerW")
+}
+
+/// Tray and popup-menu classes: a panel opened from the tray may fall back to
+/// the last external application, without replacing it in the remembered slot.
+fn tray_class(name: &str) -> bool {
+    matches!(
+        name,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "#32768"
+    )
+}
+
+/// Shell surfaces that must not be used or remembered as paste targets
+/// (Start/Search, lock screen, UAC consent, input UI, task switcher).
+fn shell_block_class(name: &str) -> bool {
+    matches!(
+        name,
+        "XamlExplorerHostIslandWindow"
+            | "ForegroundStaging"
+            | "MultitaskingViewFrame"
+            | "TaskListThumbnailWnd"
+    )
+}
+
+/// Shell-host processes: their windows are shell surfaces even when the window
+/// class is not recognized (Start/Search, lock screen, UAC consent, input UI).
+fn shell_block_process(path: &str) -> bool {
+    let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "shellexperiencehost.exe"
+            | "textinputhost.exe"
+            | "lockapp.exe"
+            | "consent.exe"
+            | "searchapp.exe"
+            | "searchui.exe"
+            | "windowsinternal.composableshell.experiences.textinput.inputapp.exe"
+            | "tabtip.exe"
+            | "cortana.exe"
+    )
+}
+
+fn window_class(hwnd: HWND) -> Option<String> {
+    let mut buffer = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    if len <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buffer[..len as usize]))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowKind {
+    Desktop,
+    Tray,
+    ShellBlock,
+    Own,
+    External,
+}
+
+struct Inspected {
+    kind: WindowKind,
+    pid: u32,
+    exe: Option<String>,
+}
+
+fn inspect_window(hwnd: HWND) -> Inspected {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid != 0 && pid == own_pid() {
+        return Inspected {
+            kind: WindowKind::Own,
             pid,
-            hwnd: hwnd.0 as isize,
-            identity: exe.clone(),
-            exe,
-            name,
-            window_rect: Some([rect.left, rect.top, rect.right, rect.bottom]),
-        })
+            exe: None,
+        };
+    }
+    let Some(class) = window_class(hwnd) else {
+        return Inspected {
+            kind: WindowKind::ShellBlock,
+            pid: 0,
+            exe: None,
+        };
+    };
+    if desktop_class(&class) {
+        return Inspected {
+            kind: WindowKind::Desktop,
+            pid: 0,
+            exe: None,
+        };
+    }
+    if tray_class(&class) {
+        return Inspected {
+            kind: WindowKind::Tray,
+            pid: 0,
+            exe: None,
+        };
+    }
+    if shell_block_class(&class) {
+        return Inspected {
+            kind: WindowKind::ShellBlock,
+            pid: 0,
+            exe: None,
+        };
+    }
+    if pid == 0 {
+        return Inspected {
+            kind: WindowKind::ShellBlock,
+            pid: 0,
+            exe: None,
+        };
+    }
+    let exe = process_path(pid);
+    if exe.as_deref().is_some_and(shell_block_process) {
+        return Inspected {
+            kind: WindowKind::ShellBlock,
+            pid,
+            exe: None,
+        };
+    }
+    Inspected {
+        kind: WindowKind::External,
+        pid,
+        exe,
+    }
+}
+
+fn valid_rect(rect: RECT) -> Option<[i32; 4]> {
+    let width = rect.right.checked_sub(rect.left)?;
+    let height = rect.bottom.checked_sub(rect.top)?;
+    (width > 0 && height > 0).then_some([rect.left, rect.top, rect.right, rect.bottom])
+}
+
+fn snapshot(hwnd: HWND, pid: u32, exe: Option<String>) -> TargetSnapshot {
+    let mut rect = RECT::default();
+    let rect = unsafe { GetWindowRect(hwnd, &mut rect) }
+        .ok()
+        .and_then(|()| valid_rect(rect));
+    let name = exe.as_deref().and_then(|path| app_name(Path::new(path)));
+    TargetSnapshot {
+        pid,
+        hwnd: hwnd.0 as isize,
+        identity: exe.clone(),
+        exe,
+        name,
+        window_rect: rect,
+    }
+}
+
+fn lock_remembered() -> std::sync::MutexGuard<'static, Option<Remembered>> {
+    LAST_EXTERNAL_FOREGROUND
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn take_valid_remembered(slot: &mut Option<Remembered>) -> Option<TargetSnapshot> {
+    let valid = slot
+        .as_ref()
+        .is_some_and(|remembered| is_alive(&remembered.target));
+    if valid {
+        slot.as_ref().map(|remembered| remembered.target.clone())
+    } else {
+        *slot = None;
+        None
+    }
+}
+
+fn record_watch(
+    slot: &mut Option<Remembered>,
+    kind: WindowKind,
+    snapshot: impl FnOnce() -> TargetSnapshot,
+) {
+    match kind {
+        WindowKind::External => {
+            *slot = Some(Remembered {
+                target: snapshot(),
+            });
+        }
+        WindowKind::Tray | WindowKind::Own => {}
+        WindowKind::Desktop | WindowKind::ShellBlock => {
+            *slot = None;
+        }
+    }
+}
+
+fn start_foreground_watch() {
+    WATCH.call_once(|| {
+        let _ = thread::Builder::new()
+            .name("clipmini-foreground".into())
+            .spawn(watch_foreground);
+    });
+}
+
+/// Polls the foreground window so the remembered external application stays
+/// fresh while it remains focused and is cleared once focus moves to a desktop
+/// or blocked shell surface. The thread lives until process exit.
+fn watch_foreground() {
+    loop {
+        thread::sleep(FOREGROUND_POLL_INTERVAL);
+        let mut slot = lock_remembered();
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            continue;
+        }
+        let Inspected { kind, pid, exe } = inspect_window(hwnd);
+        record_watch(&mut slot, kind, || snapshot(hwnd, pid, exe));
+    }
+}
+
+/// Resolves the current external foreground target and updates the remembered
+/// slot when one is found. Called from the UI tick so tray-opened panels can
+/// fall back to the last real application window.
+pub fn remember_external_foreground() -> Option<TargetSnapshot> {
+    foreground_target()
+}
+
+/// Target for a panel opened from the current foreground state. External
+/// windows update the remembered slot, tray surfaces and an active own menu
+/// fall back to the last remembered external window, plain own windows
+/// preserve the remembered slot and return `None`, and desktop/shell surfaces
+/// clear it.
+pub fn panel_target() -> Option<TargetSnapshot> {
+    start_foreground_watch();
+    let mut slot = lock_remembered();
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let Inspected { kind, pid, exe } = inspect_window(hwnd);
+    match kind {
+        WindowKind::External => {
+            let target = snapshot(hwnd, pid, exe);
+            *slot = Some(Remembered {
+                target: target.clone(),
+            });
+            Some(target)
+        }
+        WindowKind::Tray => take_valid_remembered(&mut slot),
+        WindowKind::Own => {
+            if menu_active() {
+                take_valid_remembered(&mut slot)
+            } else {
+                None
+            }
+        }
+        WindowKind::Desktop | WindowKind::ShellBlock => {
+            *slot = None;
+            None
+        }
+    }
+}
+
+pub fn foreground_target() -> Option<TargetSnapshot> {
+    start_foreground_watch();
+    let mut slot = lock_remembered();
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let Inspected { kind, pid, exe } = inspect_window(hwnd);
+    match kind {
+        WindowKind::External => {
+            let target = snapshot(hwnd, pid, exe);
+            *slot = Some(Remembered {
+                target: target.clone(),
+            });
+            Some(target)
+        }
+        WindowKind::Tray | WindowKind::Own => None,
+        WindowKind::Desktop | WindowKind::ShellBlock => {
+            *slot = None;
+            None
+        }
     }
 }
 
@@ -163,7 +435,10 @@ pub fn window_pid(hwnd: isize) -> u32 {
 }
 
 pub fn is_alive(target: &TargetSnapshot) -> bool {
-    target.pid != 0 && target.hwnd != 0 && window_pid(target.hwnd) == target.pid
+    target.pid != 0
+        && target.hwnd != 0
+        && unsafe { IsWindow(Some(HWND(target.hwnd as *mut _))).as_bool() }
+        && window_pid(target.hwnd) == target.pid
 }
 
 pub fn is_foreground(target: &TargetSnapshot) -> bool {
@@ -174,24 +449,87 @@ pub fn visible(hwnd: isize) -> bool {
     hwnd_is_own(hwnd) && unsafe { IsWindowVisible(HWND(hwnd as *mut _)) }.as_bool()
 }
 
+const FOREGROUND_RESTORE_ATTEMPTS: usize = 3;
+const FOREGROUND_RESTORE_DELAY: Duration = Duration::from_millis(15);
+
 pub fn restore_foreground(target: &TargetSnapshot) -> bool {
+    let own = own_pid();
+    if target.pid == own || !is_alive(target) {
+        return false;
+    }
+    unsafe {
+        // AttachThreadInput requires the calling thread to own a message queue;
+        // paste workers have not touched the Win32 UI queue yet.
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    }
+    let hwnd = HWND(target.hwnd as *mut _);
+    for attempt in 0..FOREGROUND_RESTORE_ATTEMPTS {
+        if attempt > 0 {
+            thread::sleep(FOREGROUND_RESTORE_DELAY);
+        }
+        if !is_alive(target) || window_pid(target.hwnd) == own {
+            return false;
+        }
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+        if unsafe { try_restore_foreground(target, own) } {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn try_restore_foreground(target: &TargetSnapshot, own: u32) -> bool {
     unsafe {
         let hwnd = HWND(target.hwnd as *mut _);
         if !is_alive(target) {
             return false;
         }
-        if SetForegroundWindow(hwnd).as_bool() {
+        if foreground_hwnd() == target.hwnd {
             return true;
         }
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return true;
+        }
+        let current = GetCurrentThreadId();
+        // Lend foreground rights by attaching to the thread that currently owns
+        // the foreground queue; attaching to the target's thread does not grant
+        // the foreground process permission to call SetForegroundWindow.
+        let foreground = GetForegroundWindow();
+        let foreground_thread = if foreground.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, None)
+        };
+        if foreground_thread != 0
+            && foreground_thread != current
+            && AttachThreadInput(current, foreground_thread, true).as_bool()
+        {
+            let ok = SetForegroundWindow(hwnd).as_bool();
+            let _ = AttachThreadInput(current, foreground_thread, false);
+            if ok && GetForegroundWindow() == hwnd {
+                return true;
+            }
+        }
+        // Last resort: attach to the target window's thread.
         let mut pid = 0u32;
         let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let current = GetCurrentThreadId();
-        if tid != 0 && pid == target.pid && AttachThreadInput(current, tid, true).as_bool() {
+        if tid != 0
+            && tid != current
+            && tid != foreground_thread
+            && pid == target.pid
+            && pid != own
+            && AttachThreadInput(current, tid, true).as_bool()
+        {
             let ok = SetForegroundWindow(hwnd).as_bool();
             let _ = AttachThreadInput(current, tid, false);
-            return ok;
+            return ok && GetForegroundWindow() == hwnd;
         }
-        false
+        GetForegroundWindow() == hwnd
     }
 }
 
@@ -437,11 +775,9 @@ pub fn window_rect(hwnd: isize) -> Option<[i32; 4]> {
         return None;
     }
     let mut rect = RECT::default();
-    if unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }.is_ok() {
-        Some([rect.left, rect.top, rect.right, rect.bottom])
-    } else {
-        None
-    }
+    unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }
+        .ok()
+        .and_then(|()| valid_rect(rect))
 }
 
 /// Work area and effective DPI of the monitor that owns a window.
@@ -658,26 +994,27 @@ pub fn wait_modifiers_released() -> bool {
 pub fn own_elevated() -> bool {
     unsafe {
         let process = windows::Win32::System::Threading::GetCurrentProcess();
-        token_elevated(process)
+        token_elevated(process).unwrap_or(false)
     }
 }
 
-pub fn target_elevated(target: &TargetSnapshot) -> bool {
+/// Returns `Some(true)` for an elevated target, `Some(false)` for a normal
+/// one, or `None` when the token cannot be queried (for example a protected
+/// or higher-integrity process), so callers can let `SendInput` decide.
+pub fn target_elevated(target: &TargetSnapshot) -> Option<bool> {
     unsafe {
-        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target.pid) else {
-            return false;
-        };
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target.pid).ok()?;
         let elevated = token_elevated(process);
         let _ = CloseHandle(process);
         elevated
     }
 }
 
-unsafe fn token_elevated(process: HANDLE) -> bool {
+unsafe fn token_elevated(process: HANDLE) -> Option<bool> {
     unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err() {
-            return false;
+            return None;
         }
         let mut elevation = TOKEN_ELEVATION::default();
         let mut size = 0u32;
@@ -690,7 +1027,10 @@ unsafe fn token_elevated(process: HANDLE) -> bool {
         )
         .is_ok();
         let _ = CloseHandle(token);
-        ok && elevation.TokenIsElevated != 0
+        if !ok {
+            return None;
+        }
+        Some(elevation.TokenIsElevated != 0)
     }
 }
 
@@ -730,5 +1070,192 @@ pub fn send_paste() -> bool {
             },
         };
         SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_classes_are_recognized() {
+        assert!(desktop_class("Progman"));
+        assert!(desktop_class("WorkerW"));
+        assert!(!desktop_class("Shell_TrayWnd"));
+        assert!(!desktop_class("CabinetWClass"));
+    }
+
+    #[test]
+    fn tray_classes_cover_taskbar_overflow_and_popup_menus() {
+        for class in [
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "NotifyIconOverflowWindow",
+            "TopLevelWindowForOverflowXamlIsland",
+            "#32768",
+        ] {
+            assert!(tray_class(class), "{class} should be a tray class");
+            assert!(!desktop_class(class), "{class} should not be a desktop class");
+            assert!(
+                !shell_block_class(class),
+                "{class} should not be a shell-block class"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_block_classes_cover_start_task_switcher_and_staging() {
+        for class in [
+            "XamlExplorerHostIslandWindow",
+            "ForegroundStaging",
+            "MultitaskingViewFrame",
+            "TaskListThumbnailWnd",
+        ] {
+            assert!(
+                shell_block_class(class),
+                "{class} should be a shell-block class"
+            );
+            assert!(!desktop_class(class), "{class} should not be a desktop class");
+            assert!(!tray_class(class), "{class} should not be a tray class");
+        }
+    }
+
+    #[test]
+    fn application_window_classes_are_not_shell() {
+        for class in [
+            "CabinetWClass",
+            "ApplicationFrameWindow",
+            "Chrome_WidgetWin_1",
+            "Notepad",
+            "ConsoleWindowClass",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+        ] {
+            assert!(!desktop_class(class), "{class} should not be a desktop class");
+            assert!(!tray_class(class), "{class} should not be a tray class");
+            assert!(
+                !shell_block_class(class),
+                "{class} should not be a shell-block class"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_block_processes_are_filtered_and_explorer_is_kept() {
+        for path in [
+            r"C:\Windows\System32\StartMenuExperienceHost.exe",
+            r"C:\Windows\System32\SearchHost.exe",
+            r"C:\Windows\System32\ShellExperienceHost.exe",
+            r"C:\Windows\System32\TextInputHost.exe",
+            r"C:\Windows\System32\LockApp.exe",
+            r"C:\Windows\System32\consent.exe",
+            r"C:\Windows\System32\SearchApp.exe",
+            r"C:\Windows\System32\SearchUI.exe",
+            r"C:\Windows\System32\TabTip.exe",
+            r"C:\Windows\System32\Cortana.exe",
+            r"C:\Windows\System32\WindowsInternal.ComposableShell.Experiences.TextInput.InputApp.exe",
+        ] {
+            assert!(shell_block_process(path), "{path} should be a shell host");
+        }
+        for path in [
+            r"C:\Windows\explorer.exe",
+            r"C:\Windows\System32\ApplicationFrameHost.exe",
+            r"C:\Program Files\Notepad++\notepad++.exe",
+            "",
+        ] {
+            assert!(!shell_block_process(path), "{path} should not be a shell host");
+        }
+    }
+
+    #[test]
+    fn invalid_rects_are_rejected_without_overflow() {
+        assert_eq!(
+            valid_rect(RECT {
+                left: -10,
+                top: 0,
+                right: 20,
+                bottom: 30
+            }),
+            Some([-10, 0, 20, 30])
+        );
+        assert_eq!(valid_rect(RECT::default()), None);
+        assert_eq!(
+            valid_rect(RECT {
+                left: 10,
+                top: 0,
+                right: 10,
+                bottom: 30
+            }),
+            None
+        );
+        assert_eq!(
+            valid_rect(RECT {
+                left: i32::MAX,
+                top: 0,
+                right: i32::MIN,
+                bottom: 30
+            }),
+            None
+        );
+    }
+
+    fn test_target(hwnd: isize, pid: u32) -> TargetSnapshot {
+        TargetSnapshot {
+            pid,
+            hwnd,
+            exe: Some(r"C:\Windows\explorer.exe".into()),
+            name: None,
+            window_rect: None,
+            identity: None,
+        }
+    }
+
+    #[test]
+    fn restore_foreground_rejects_own_and_destroyed_windows() {
+        assert!(!restore_foreground(&test_target(1234, own_pid())));
+        let destroyed = TargetSnapshot {
+            pid: own_pid().wrapping_add(1),
+            hwnd: 0,
+            ..test_target(0, 0)
+        };
+        assert!(!restore_foreground(&destroyed));
+    }
+
+    #[test]
+    fn watcher_updates_external_preserves_tray_and_own_and_clears_shell_targets() {
+        let mut slot = None;
+        record_watch(&mut slot, WindowKind::External, || test_target(10, 100));
+        let first = slot.as_ref().expect("external target should be remembered");
+        assert_eq!((first.target.hwnd, first.target.pid), (10, 100));
+
+        for kind in [WindowKind::Tray, WindowKind::Own] {
+            record_watch(&mut slot, kind, || {
+                panic!("tray and own windows must not overwrite the remembered target")
+            });
+            let remembered = slot.as_ref().expect("surface should keep the target");
+            assert_eq!((remembered.target.hwnd, remembered.target.pid), (10, 100));
+        }
+
+        record_watch(&mut slot, WindowKind::External, || {
+            TargetSnapshot {
+                name: Some("refreshed".into()),
+                ..test_target(10, 100)
+            }
+        });
+        let refreshed = slot.as_ref().expect("external target should be updated");
+        assert_eq!(refreshed.target.name.as_deref(), Some("refreshed"));
+
+        record_watch(&mut slot, WindowKind::External, || test_target(20, 200));
+        let replaced = slot.as_ref().expect("new external target should be remembered");
+        assert_eq!((replaced.target.hwnd, replaced.target.pid), (20, 200));
+
+        for kind in [WindowKind::Desktop, WindowKind::ShellBlock] {
+            slot = Some(Remembered {
+                target: test_target(30, 300),
+            });
+            record_watch(&mut slot, kind, || {
+                panic!("shell surfaces must not snapshot")
+            });
+            assert!(slot.is_none(), "{kind:?} should clear remembered target");
+        }
     }
 }

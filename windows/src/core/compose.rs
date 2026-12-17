@@ -602,7 +602,6 @@ mod tests {
                     hit: None,
                     source_label: String::new(),
                     time_label: String::new(),
-                    thumbnail: None,
                 }
             })
             .collect();

@@ -110,6 +110,10 @@ fn load_settings_from(path: &Path) -> SettingsLoad {
         .panel_scale
         .clamp(crate::config::SCALE_MIN, crate::config::SCALE_MAX);
     settings.font_family = crate::ui::font::validate(settings.font_family.as_deref());
+    if settings.sanitize_reserved_shortcuts() {
+        // Persist the cleaned bindings; a write failure still leaves memory sanitized.
+        let _ = save_settings_to(path, &settings);
+    }
     SettingsLoad::Loaded(Box::new(settings))
 }
 
@@ -117,6 +121,10 @@ pub fn save_settings(settings: &Settings) -> Result<(), String> {
     let Some(path) = settings_path() else {
         return Err("Cannot locate the Clipmini data directory.".into());
     };
+    save_settings_to(&path, settings)
+}
+
+fn save_settings_to(path: &Path, settings: &Settings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -271,6 +279,45 @@ mod settings_tests {
         assert!(settings.shortcuts.paste_plain.is_none());
         fs::write(&path, br#"{"retention":{"max_bytes":0}}"#).unwrap();
         assert!(matches!(load_settings_from(&path), SettingsLoad::Failed(_)));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reserved_paste_shortcut_is_cleared_and_persisted_on_load() {
+        use crate::config::{Shortcut, storage_hotkey};
+        use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+
+        let path = std::env::temp_dir().join(format!(
+            "clipmini-settings-{}.json",
+            getrandom::u64().unwrap()
+        ));
+        let ctrl_v = storage_hotkey(HotKey::new(Some(Modifiers::CONTROL), Code::KeyV));
+        let pause = HotKey::new(Some(Modifiers::ALT), Code::KeyP);
+        let raw = serde_json::json!({
+            "shortcuts": {
+                "panel": ctrl_v.clone(),
+                "pause": storage_hotkey(pause),
+                "paste_plain": ctrl_v,
+            }
+        });
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let SettingsLoad::Loaded(settings) = load_settings_from(&path) else {
+            panic!("settings with reserved shortcut must load sanitized");
+        };
+        assert_eq!(settings.shortcuts.panel, None);
+        assert_eq!(settings.shortcuts.paste_plain, None);
+        assert_eq!(settings.shortcut(Shortcut::Pause), Some(pause));
+
+        let saved: Settings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.shortcuts.panel, None);
+        assert_eq!(saved.shortcuts.paste_plain, None);
+        assert_eq!(saved.shortcut(Shortcut::Pause), Some(pause));
+
+        let SettingsLoad::Loaded(reloaded) = load_settings_from(&path) else {
+            panic!("sanitized settings must reload");
+        };
+        assert_eq!(reloaded.shortcuts, saved.shortcuts);
         fs::remove_file(path).unwrap();
     }
 

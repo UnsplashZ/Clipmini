@@ -8,7 +8,7 @@ use windows_reactor::*;
 
 use crate::config::{
     FOOTER_HEIGHT, PANEL_CORNER_RADIUS, PANEL_WIDTH, ROW_HEIGHT, RowModel, Shortcut,
-    ShortcutSettings,
+    ShortcutSettings, Thumbnail,
 };
 use crate::platform::panel_keys;
 use crate::ui::font::{self, WithUiFont};
@@ -41,10 +41,11 @@ pub enum PanelEvent {
     CloseDetails,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct PanelInput {
     pub generation: u64,
     pub rows: Rc<Vec<RowModel>>,
+    pub thumbnails: Rc<std::collections::HashMap<i64, Rc<Thumbnail>>>,
     pub numbered_ids: Vec<i64>,
     pub checked: Rc<std::collections::HashSet<i64>>,
     pub filters_open: bool,
@@ -61,11 +62,42 @@ pub struct PanelInput {
     pub focus_serial: u64,
     pub actions_serial: u64,
     pub visual_epoch: u64,
+    pub hover_epoch: u64,
     pub details: Option<String>,
     pub position: ScreenPoint,
     pub strings: Strings,
     pub on_event: Callback<PanelEvent>,
     pub hwnd: Rc<std::cell::Cell<isize>>,
+}
+
+impl PartialEq for PanelInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && Rc::ptr_eq(&self.rows, &other.rows)
+            && self.numbered_ids == other.numbered_ids
+            && self.checked == other.checked
+            && self.filters_open == other.filters_open
+            && self.hide_previews == other.hide_previews
+            && self.can_undo == other.can_undo
+            && self.shortcuts == other.shortcuts
+            && self.quicklook_open == other.quicklook_open
+            && self.selected == other.selected
+            && self.query == other.query
+            && self.status == other.status
+            && self.height == other.height
+            && self.width == other.width
+            && self.scale == other.scale
+            && self.focus_serial == other.focus_serial
+            && self.actions_serial == other.actions_serial
+            && self.visual_epoch == other.visual_epoch
+            && Rc::ptr_eq(&self.thumbnails, &other.thumbnails)
+            && self.hover_epoch == other.hover_epoch
+            && self.details == other.details
+            && self.position == other.position
+            && self.strings == other.strings
+            && self.on_event == other.on_event
+            && Rc::ptr_eq(&self.hwnd, &other.hwnd)
+    }
 }
 
 impl std::fmt::Debug for PanelInput {
@@ -608,9 +640,11 @@ impl Component for Panel {
             .enumerate()
             .map(|(index, row)| {
                 let (title, highlight) = row_title(row, strings, input.hide_previews);
+                let thumbnail = input.thumbnails.get(&row.summary.id).cloned();
                 DataItem::new(index.to_string(), &title).content(row_view(
                     row,
                     RowViewParams {
+                        thumbnail,
                         shortcut: input
                             .numbered_ids
                             .iter()
@@ -1221,6 +1255,7 @@ fn hover_events(on_event: Callback<PanelEvent>, enabled: bool) -> Callback<Panel
 }
 
 struct RowViewParams {
+    thumbnail: Option<Rc<Thumbnail>>,
     shortcut: Option<usize>,
     index: usize,
     checked: bool,
@@ -1241,6 +1276,7 @@ fn row_view(
     context: &mut ViewContext<Panel>,
 ) -> View {
     let RowViewParams {
+        thumbnail,
         shortcut,
         index,
         checked,
@@ -1277,7 +1313,7 @@ fn row_view(
             .into(),
     };
     let title_view = row_title_view(&title, highlight, s);
-    let thumbnail = row.thumbnail.as_ref().filter(|_| !hide_previews);
+    let thumbnail = thumbnail.as_deref().filter(|_| !hide_previews);
     let size_suffix = thumbnail
         .map(|thumb| format!(" · {} × {}", thumb.width, thumb.height))
         .unwrap_or_default();
@@ -1439,6 +1475,51 @@ fn panel_label(text: impl AsRef<str>, size: f64) -> TextBlock {
 mod tests {
     use super::*;
 
+    fn panel_input() -> PanelInput {
+        PanelInput {
+            generation: 1,
+            rows: Rc::new(Vec::new()),
+            thumbnails: Rc::default(),
+            numbered_ids: Vec::new(),
+            checked: Rc::default(),
+            filters_open: false,
+            hide_previews: false,
+            can_undo: false,
+            shortcuts: ShortcutSettings::default(),
+            quicklook_open: false,
+            selected: None,
+            query: String::new(),
+            status: None,
+            height: 1.0,
+            width: 1.0,
+            scale: 1.0,
+            focus_serial: 0,
+            actions_serial: 0,
+            visual_epoch: 0,
+            hover_epoch: 0,
+            details: None,
+            position: ScreenPoint::new(0, 0),
+            strings: Strings::new(false),
+            on_event: Callback::new(|_| ()),
+            hwnd: Rc::new(Cell::new(0)),
+        }
+    }
+
+    #[test]
+    fn panel_input_compares_hover_epoch_and_shared_collections_by_pointer() {
+        let input = panel_input();
+        assert!(input == input.clone());
+        let mut hovered = input.clone();
+        hovered.hover_epoch = 1;
+        assert!(!(input == hovered));
+        let mut rows = input.clone();
+        rows.rows = Rc::new(Vec::new());
+        assert!(!(input == rows));
+        let mut thumbnails = input.clone();
+        thumbnails.thumbnails = Rc::default();
+        assert!(!(input == thumbnails));
+    }
+
     #[test]
     fn hover_resumes_on_the_same_row_after_scrolling_and_ignores_repeated_moves() {
         let seen = Rc::new(RefCell::new(Vec::new()));
@@ -1508,7 +1589,6 @@ mod tests {
             source_label: String::new(),
             time_label: String::new(),
             kind: crate::config::RowKind::Text,
-            thumbnail: None,
         };
         assert_eq!(
             row_title(&row, strings, false),

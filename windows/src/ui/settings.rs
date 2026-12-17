@@ -18,7 +18,7 @@ use crate::config::{
     AppTheme, MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES,
     RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SCALE_MAX, SCALE_MIN, SCALE_STEP, SETTINGS_HEIGHT,
     SETTINGS_WIDTH, Settings, Shortcut, TableMode, VISIBLE_ROWS, format_excluded_file_types,
-    parse_excluded_file_types,
+    parse_excluded_file_types, reserved_paste_shortcut,
 };
 use crate::platform::{autostart, hotkey};
 use crate::ui::font::{self, WithUiFont};
@@ -514,6 +514,18 @@ impl SettingsWindow {
             return;
         };
         let hotkey = HotKey::new(Some(modifiers), code);
+        if reserved_paste_shortcut(&hotkey) {
+            self.recording = None;
+            self.record_hint = Some(
+                strings
+                    .t(
+                        "Ctrl+V 用于粘贴，请换一个快捷键",
+                        "Ctrl+V is reserved for pasting. Choose another shortcut.",
+                    )
+                    .to_owned(),
+            );
+            return;
+        }
         if Shortcut::ALL
             .into_iter()
             .any(|other| other != action && input.settings.shortcut(other) == Some(hotkey))

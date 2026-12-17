@@ -109,6 +109,10 @@ impl Shortcut {
     pub const ALL: [Self; 3] = [Self::Panel, Self::Pause, Self::PastePlain];
 }
 
+pub fn reserved_paste_shortcut(hotkey: &HotKey) -> bool {
+    hotkey.key == Code::KeyV && hotkey.mods == Modifiers::CONTROL
+}
+
 pub fn storage_hotkey(hotkey: HotKey) -> String {
     hotkey.to_string()
 }
@@ -339,6 +343,22 @@ impl Settings {
         self.shortcuts.set(action, hotkey);
     }
 
+    /// Clears any saved binding that uses the reserved plain Ctrl+V paste combination.
+    /// Returns `true` when at least one shortcut was cleared.
+    pub fn sanitize_reserved_shortcuts(&mut self) -> bool {
+        let mut cleared = false;
+        for action in Shortcut::ALL {
+            if self
+                .shortcut(action)
+                .is_some_and(|hotkey| reserved_paste_shortcut(&hotkey))
+            {
+                self.set_shortcut(action, None);
+                cleared = true;
+            }
+        }
+        cleared
+    }
+
     pub fn excludes_file_extension(&self, ext: &str) -> bool {
         let ext = file_extension(ext);
         self.excluded_file_types
@@ -435,7 +455,6 @@ pub struct RowModel {
     pub source_label: String,
     pub time_label: String,
     pub kind: RowKind,
-    pub thumbnail: Option<std::rc::Rc<Thumbnail>>,
 }
 
 impl RowModel {
@@ -465,7 +484,6 @@ pub enum PasteOutcome {
     CancelClipboardChanged,
     CancelTargetChanged,
     CancelTargetExited,
-    CancelModifiersHeld,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -620,5 +638,59 @@ mod tests {
         })
         .expect("serialize");
         assert!(json.contains(r#""theme":"light""#));
+    }
+
+    #[test]
+    fn sanitize_clears_ctrl_v_for_every_shortcut() {
+        let ctrl_v = HotKey::new(Some(Modifiers::CONTROL), Code::KeyV);
+        let mut settings = Settings::default();
+        for action in Shortcut::ALL {
+            settings.set_shortcut(action, Some(ctrl_v));
+        }
+        assert!(settings.sanitize_reserved_shortcuts());
+        for action in Shortcut::ALL {
+            assert_eq!(settings.shortcut(action), None, "{action:?}");
+        }
+        assert!(!settings.sanitize_reserved_shortcuts());
+    }
+
+    #[test]
+    fn sanitize_keeps_allowed_shortcuts() {
+        let bindings = [
+            (
+                Shortcut::Panel,
+                HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyV),
+            ),
+            (
+                Shortcut::Pause,
+                HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyV),
+            ),
+            (
+                Shortcut::PastePlain,
+                HotKey::new(Some(Modifiers::ALT), Code::KeyV),
+            ),
+        ];
+        let mut settings = Settings::default();
+        for (action, hotkey) in bindings {
+            settings.set_shortcut(action, Some(hotkey));
+        }
+        assert!(!settings.sanitize_reserved_shortcuts());
+        for (action, hotkey) in bindings {
+            assert_eq!(settings.shortcut(action), Some(hotkey), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn paste_shortcut_is_reserved_only_for_plain_ctrl_v() {
+        let ctrl_v = HotKey::new(Some(Modifiers::CONTROL), Code::KeyV);
+        assert!(reserved_paste_shortcut(&ctrl_v));
+        for hotkey in [
+            HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyV),
+            HotKey::new(Some(Modifiers::CONTROL), Code::KeyC),
+            HotKey::new(Some(Modifiers::ALT), Code::KeyV),
+            HotKey::new(None, Code::KeyV),
+        ] {
+            assert!(!reserved_paste_shortcut(&hotkey), "{hotkey:?}");
+        }
     }
 }
