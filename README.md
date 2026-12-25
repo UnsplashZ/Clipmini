@@ -26,10 +26,10 @@
 
 | 系统要求 | 下载 |
 | --- | --- |
-| macOS 27+ · Apple 芯片 | [0.5.11 应用 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.11/Clipmini-0.5.11-arm64.zip) |
-| Windows 11 22H2+ · x64 | [0.5.11 安装程序](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.11/Clipmini-0.5.11-windows-x64-setup.exe) · [便携 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.11/Clipmini-0.5.11-windows-x64.zip) |
+| macOS 27+ · Apple 芯片 | [0.5.12 应用 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.12/Clipmini-0.5.12-arm64.zip) |
+| Windows 11 22H2+ · x64 | [0.5.12 安装程序](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.12/Clipmini-0.5.12-windows-x64-setup.exe) · [便携 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.12/Clipmini-0.5.12-windows-x64.zip) |
 
-[0.5.11 发行说明](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.11) · [SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.11/SHA256SUMS.txt) · [更新日志](CHANGELOG.md)
+[0.5.12 发行说明](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.12) · [SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.12/SHA256SUMS.txt) · [更新日志](CHANGELOG.md)
 
 ## 预览
 
@@ -54,6 +54,7 @@
 | 暂停或继续记录 | `⌃⌥⌘V` | `Win+Alt+Shift+V` |
 | 选择并粘贴 | `↑` / `↓` 后按 `Return` | `↑` / `↓` 后按 `Enter` |
 | 粘贴第 1 至 10 条 | `⌘1` 至 `⌘9`、`⌘0` | `Ctrl+1` 至 `Ctrl+9`、`Ctrl+0` |
+| 按编号粘贴纯文本 | `⌘⌥1` 至 `⌘⌥9`、`⌘⌥0` | `Ctrl+Shift+1` 至 `Ctrl+Shift+9`、`Ctrl+Shift+0` |
 | 仅粘贴所选记录的文字 | `⌘⇧Return` | `Ctrl+Shift+Enter` |
 | 快速查看 | `⌘Y` | `Ctrl+Y`，搜索框为空时也可按空格 |
 | 筛选记录 | `⌘F` | `Ctrl+F` |

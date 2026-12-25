@@ -104,7 +104,16 @@ pub fn run_with_board(runtime: &Runtime, request: &PasteRequest, board: &NSPaste
             if let Err(outcome) = checked_target(request, false) {
                 return report(outcome);
             }
-            match current_text(board, request.expected_change_count) {
+            let limit = runtime
+                .settings
+                .read()
+                .map(|settings| {
+                    settings
+                        .max_entry_bytes()
+                        .max(clipmini::constants::MAX_CONFIGURABLE_CAPTURE_BYTES)
+                })
+                .unwrap_or(clipmini::constants::MAX_CONFIGURABLE_CAPTURE_BYTES);
+            match current_text(board, request.expected_change_count, limit) {
                 Ok(text) => Capture {
                     created_at: now_millis(),
                     source_app: None,
@@ -232,12 +241,29 @@ fn check_current_text_access(board: &NSPasteboard) -> Result<(), PasteOutcome> {
     Ok(())
 }
 
-fn current_text(board: &NSPasteboard, expected: i64) -> Result<Representation, PasteOutcome> {
+fn current_text(
+    board: &NSPasteboard,
+    expected: i64,
+    limit: u64,
+) -> Result<Representation, PasteOutcome> {
     check_current_text_access(board)?;
-    read_current_text(board, expected)
+    read_current_text_with_limit(board, expected, limit)
 }
 
+#[cfg(test)]
 fn read_current_text(board: &NSPasteboard, expected: i64) -> Result<Representation, PasteOutcome> {
+    read_current_text_with_limit(
+        board,
+        expected,
+        clipmini::constants::MAX_CONFIGURABLE_CAPTURE_BYTES,
+    )
+}
+
+fn read_current_text_with_limit(
+    board: &NSPasteboard,
+    expected: i64,
+    limit: u64,
+) -> Result<Representation, PasteOutcome> {
     let meta = pasteboard::read_meta(board).ok_or(PasteOutcome::NoPlainText)?;
     if meta.change_count != expected {
         return Err(PasteOutcome::CancelClipboardChanged);
@@ -250,11 +276,7 @@ fn read_current_text(board: &NSPasteboard, expected: i64) -> Result<Representati
         .copied()
         .find(|uti| meta.types.iter().any(|kind| kind == uti))
         .ok_or(PasteOutcome::NoPlainText)?;
-    let bytes = pasteboard::read_type_bytes(
-        board,
-        uti,
-        clipmini::constants::MAX_CONFIGURABLE_CAPTURE_BYTES,
-    );
+    let bytes = pasteboard::read_type_bytes(board, uti, limit);
     if !clipboard_count_matches(board, expected) {
         return Err(PasteOutcome::CancelClipboardChanged);
     }

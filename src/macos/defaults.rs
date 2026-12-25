@@ -38,8 +38,14 @@ pub fn load_settings() -> Settings {
         })
         .unwrap_or_default();
 
-    let raw_entries = defaults.integerForKey(ns_string!("retentionMaxEntries"));
-    let raw_days = defaults.integerForKey(ns_string!("retentionMaxDays"));
+    let entries_key = ns_string!("retentionMaxEntries");
+    let raw_entries = defaults
+        .objectForKey(entries_key)
+        .map(|_| defaults.integerForKey(entries_key));
+    let days_key = ns_string!("retentionMaxDays");
+    let raw_days = defaults
+        .objectForKey(days_key)
+        .map(|_| defaults.integerForKey(days_key));
     let size_key = ns_string!("maxEntryMib");
     let max_entry_mib = entry_limit(
         defaults
@@ -82,7 +88,10 @@ fn entry_limit(raw: Option<isize>) -> u32 {
     let Some(value) = raw else {
         return DEFAULT_MAX_ENTRY_MIB;
     };
-    u32::try_from(value.max(0))
+    if value < 0 {
+        return DEFAULT_MAX_ENTRY_MIB;
+    }
+    u32::try_from(value)
         .unwrap_or(MAX_ENTRY_MAX_MIB)
         .clamp(MAX_ENTRY_MIN_MIB, MAX_ENTRY_MAX_MIB)
 }
@@ -103,17 +112,21 @@ pub fn save_excluded_file_types(types: &[String]) {
     }
 }
 
-fn retention_limits(raw_entries: isize, raw_days: isize) -> Retention {
+fn retention_limits(raw_entries: Option<isize>, raw_days: Option<isize>) -> Retention {
     let mut limits = Retention::default();
-    if raw_entries > 0 {
-        limits.max_entries = usize::try_from(raw_entries)
-            .unwrap_or(RETENTION_MAX_ENTRIES)
-            .clamp(RETENTION_MIN_ENTRIES, RETENTION_MAX_ENTRIES);
+    if let Some(raw_entries) = raw_entries {
+        if raw_entries >= 0 {
+            limits.max_entries = usize::try_from(raw_entries)
+                .unwrap_or(RETENTION_MAX_ENTRIES)
+                .clamp(RETENTION_MIN_ENTRIES, RETENTION_MAX_ENTRIES);
+        }
     }
-    if raw_days > 0 {
-        limits.max_age_days = u32::try_from(raw_days)
-            .unwrap_or(RETENTION_MAX_DAYS)
-            .clamp(RETENTION_MIN_DAYS, RETENTION_MAX_DAYS);
+    if let Some(raw_days) = raw_days {
+        if raw_days >= 0 {
+            limits.max_age_days = u32::try_from(raw_days)
+                .unwrap_or(RETENTION_MAX_DAYS)
+                .clamp(RETENTION_MIN_DAYS, RETENTION_MAX_DAYS);
+        }
     }
     limits
 }
@@ -332,9 +345,11 @@ mod tests {
     #[test]
     fn missing_entry_limit_defaults_and_extremes_clamp_without_wrapping() {
         assert_eq!(entry_limit(None), 64);
-        for raw in [isize::MIN, -1, 0, 1] {
-            assert_eq!(entry_limit(Some(raw)), 1);
+        for raw in [isize::MIN, -1] {
+            assert_eq!(entry_limit(Some(raw)), 64);
         }
+        assert_eq!(entry_limit(Some(0)), 0);
+        assert_eq!(entry_limit(Some(1)), 1);
         assert_eq!(entry_limit(Some(128)), 128);
         for raw in [256, 257, u32::MAX as isize + 2, isize::MAX] {
             assert_eq!(entry_limit(Some(raw)), 256);
@@ -359,13 +374,17 @@ mod tests {
 
     #[test]
     fn large_days_saturate_instead_of_wrapping() {
-        assert_eq!(retention_limits(-1, 0), Retention::default());
-        let limits = retention_limits(isize::MAX, u32::MAX as isize + 2);
+        assert_eq!(retention_limits(None, None), Retention::default());
+        assert_eq!(retention_limits(Some(-1), Some(-1)), Retention::default());
+        let unlimited = retention_limits(Some(0), Some(0));
+        assert_eq!(unlimited.max_entries, 0);
+        assert_eq!(unlimited.max_age_days, 0);
+        let limits = retention_limits(Some(isize::MAX), Some(u32::MAX as isize + 2));
         assert_eq!(limits.max_entries, RETENTION_MAX_ENTRIES);
         assert_eq!(limits.max_age_days, RETENTION_MAX_DAYS);
         assert_eq!(limits.max_bytes, None);
-        assert_eq!(retention_limits(1, 14).max_entries, RETENTION_MIN_ENTRIES);
-        assert_eq!(retention_limits(100, 14).max_age_days, 14);
+        assert_eq!(retention_limits(Some(1), Some(14)).max_entries, 1);
+        assert_eq!(retention_limits(Some(100), Some(14)).max_age_days, 14);
     }
 
     #[test]

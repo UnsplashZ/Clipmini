@@ -361,6 +361,10 @@ fn list_formats() -> Option<Vec<u32>> {
     }
 }
 
+fn unicode_read_cap(size: usize, limit: u64) -> usize {
+    usize::try_from(limit).map_or(size, |cap| size.min((cap & !1).saturating_add(2)))
+}
+
 fn read_handle(format: u32, limit: u64) -> Result<Vec<u8>, ReadError> {
     let handle = match unsafe { GetClipboardData(format) } {
         Ok(handle) if !handle.0.is_null() => handle,
@@ -374,7 +378,7 @@ fn read_handle(format: u32, limit: u64) -> Result<Vec<u8>, ReadError> {
     // GlobalSize may include arbitrary padding. Read through at most the
     // first code unit beyond the budget so read_text can detect overflow.
     let size = if format == CF_UNICODETEXT.0 as u32 {
-        size.min((limit as usize & !1) + 2)
+        unicode_read_cap(size, limit)
     } else if size as u64 > limit {
         return Err(ReadError::OverBudget);
     } else {
@@ -2446,5 +2450,14 @@ mod tests {
             Some(51),
             &renamed
         ));
+    }
+
+    #[test]
+    fn unicode_read_cap_handles_unlimited_budget_without_overflow() {
+        assert_eq!(unicode_read_cap(1024, u64::MAX), 1024);
+        assert_eq!(unicode_read_cap(1024, 10), 12);
+        assert_eq!(unicode_read_cap(1024, 11), 12);
+        assert_eq!(unicode_read_cap(8, 10), 8);
+        assert_eq!(unicode_read_cap(8, 0), 2);
     }
 }

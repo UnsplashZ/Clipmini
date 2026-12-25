@@ -11,7 +11,7 @@ pub mod constants {
     pub const KIB: u64 = 1024;
     pub const MIB: u64 = 1024 * KIB;
 
-    /// Storage ceiling across selected representations, independent of user settings.
+    /// Upper bound for finite per-entry limits; `0` disables the per-entry cap.
     pub const MAX_CONFIGURABLE_CAPTURE_BYTES: u64 = 256 * MIB;
     pub const MAX_TEXT_CAPTURE_BYTES: u64 = MAX_CONFIGURABLE_CAPTURE_BYTES;
     pub const MAX_STANDARD_CAPTURE_BYTES: u64 = MAX_CONFIGURABLE_CAPTURE_BYTES;
@@ -221,7 +221,8 @@ impl fmt::Debug for EntrySummary {
     }
 }
 
-/// Hard retention limits. Zero means "keep nothing" for every field.
+/// Hard retention limits. Zero disables the count or age limit; `Some(0)` for
+/// `max_bytes` keeps nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Retention {
     pub max_entries: usize,
@@ -242,7 +243,7 @@ impl Default for Retention {
 
 impl Retention {
     pub(crate) fn keeps_nothing(&self) -> bool {
-        self.max_entries == 0 || self.max_age_days == 0 || self.max_bytes == Some(0)
+        self.max_bytes == Some(0)
     }
 }
 
@@ -290,15 +291,8 @@ pub(crate) fn inspect_capture(
             {
                 return Err("text modes require plain text representations");
             }
-            if payload_bytes > constants::MAX_TEXT_CAPTURE_BYTES {
-                return Err("capture exceeds the text budget");
-            }
         }
-        SaveMode::Standard => {
-            if payload_bytes > constants::MAX_STANDARD_CAPTURE_BYTES {
-                return Err("capture exceeds the standard budget");
-            }
-        }
+        SaveMode::Standard => {}
     }
 
     let has_text = representations

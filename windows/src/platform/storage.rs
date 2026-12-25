@@ -291,6 +291,18 @@ mod settings_tests {
         assert!(settings.shortcuts.paste_plain.is_none());
         fs::write(&path, br#"{"retention":{"max_bytes":0}}"#).unwrap();
         assert!(matches!(load_settings_from(&path), SettingsLoad::Failed(_)));
+        fs::write(
+            &path,
+            br#"{"max_entry_mib":0,"retention":{"max_entries":0,"max_age_days":0}}"#,
+        )
+        .unwrap();
+        let SettingsLoad::Loaded(unlimited) = load_settings_from(&path) else {
+            panic!("zero retention and item size limits must load as unlimited");
+        };
+        assert_eq!(unlimited.max_entry_mib, 0);
+        assert_eq!(unlimited.max_entry_bytes(), u64::MAX);
+        assert_eq!(unlimited.retention.max_entries, 0);
+        assert_eq!(unlimited.retention.max_age_days, 0);
         fs::remove_file(path).unwrap();
     }
 

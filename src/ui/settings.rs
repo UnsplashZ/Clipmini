@@ -218,11 +218,20 @@ fn button(
 }
 
 fn value_field(page: &Page, y: f64, title: &str, range: String) -> Retained<NSTextField> {
-    page.row(y, title);
-    let mut hint_frame = page.trailing(y, Page::CONTROL, 18.0);
     let input_frame = page.trailing(y, 100.0, 24.0);
-    hint_frame.size.width -= input_frame.size.width + 12.0;
+    let hint_width = 152.0;
+    let mut hint_frame = page.trailing(y, input_frame.size.width + 12.0 + hint_width, 18.0);
+    hint_frame.size.width = hint_width;
+    page.label(
+        title,
+        page.leading(
+            y,
+            page.width - input_frame.size.width - hint_width - 24.0,
+            18.0,
+        ),
+    );
     let hint = page.label(&range, hint_frame);
+    hint.setAlignment(NSTextAlignment::Right);
     hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
     hint.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
     let field = editable_field(page, input_frame, title);
@@ -777,23 +786,30 @@ impl SettingsWindow {
             strings.t("表格复制", "Spreadsheet Copies"),
             second,
         );
+        let range_hint = |min: usize, max: usize| {
+            if strings.zh() {
+                format!("{min}–{max}（0 为不限）")
+            } else {
+                format!("{min}–{max} (0 = unlimited)")
+            }
+        };
         let entries_field = value_field(
             &history,
             first,
             strings.t("保留条数", "Maximum entries"),
-            format!("{RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}"),
+            range_hint(RETENTION_MIN_ENTRIES, RETENTION_MAX_ENTRIES),
         );
         let days_field = value_field(
             &history,
             first + row,
             strings.t("保留天数", "Days to keep"),
-            format!("{RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}"),
+            range_hint(RETENTION_MIN_DAYS as usize, RETENTION_MAX_DAYS as usize),
         );
         let max_entry_field = value_field(
             &history,
             first + 2.0 * row,
             strings.t("单条上限 (MiB)", "Max item size (MiB)"),
-            format!("{MAX_ENTRY_MIN_MIB}–{MAX_ENTRY_MAX_MIB}"),
+            range_hint(MAX_ENTRY_MIN_MIB as usize, MAX_ENTRY_MAX_MIB as usize),
         );
         let capacity_title = strings.t("历史总容量上限", "Total history limit");
         let capacity_y = first + 3.0 * row;
@@ -1504,7 +1520,7 @@ pub(crate) mod tests {
             None
         );
         assert!(!status().is_empty());
-        for invalid in ["abc", "0", "366"] {
+        for invalid in ["abc", "-1", "366"] {
             fields.days.setStringValue(&NSString::from_str(invalid));
             editor.apply_if_changed(&fields.actions);
             assert_eq!(status(), strings.settings_invalid_numbers());
@@ -1521,6 +1537,10 @@ pub(crate) mod tests {
         };
         editor.controlTextDidChange(&edit);
         assert_eq!(status(), "");
+        fields.days.setStringValue(ns_string!("0"));
+        editor.controlTextDidEndEditing(&edit);
+        assert_eq!(status(), "");
+        assert_eq!(load_settings().retention.max_age_days, 0);
         fields.days.setStringValue(ns_string!("14"));
         editor.controlTextDidEndEditing(&edit);
         assert_eq!(status(), "");
@@ -1530,9 +1550,13 @@ pub(crate) mod tests {
                 .max_age_days,
             14
         );
-        fields.entries.setStringValue(ns_string!("9"));
+        fields.entries.setStringValue(ns_string!("2001"));
         app.apply_history_settings();
         assert_eq!(status(), strings.settings_invalid_numbers());
+        fields.entries.setStringValue(ns_string!("0"));
+        app.apply_history_settings();
+        assert_eq!(status(), "");
+        assert_eq!(load_settings().retention.max_entries, 0);
         fields.entries.setStringValue(ns_string!("500"));
         app.apply_history_settings();
         assert_eq!(status(), "");
@@ -1553,7 +1577,7 @@ pub(crate) mod tests {
         settings.tab_view.selectTabViewItemAtIndex(1);
         let epoch = || app.runtime.epoch.load(Ordering::SeqCst);
         let initial = epoch();
-        for invalid in ["", "0", "257", "4294967297", "1.5"] {
+        for invalid in ["", "-1", "257", "4294967297", "1.5"] {
             fields
                 .max_entry
                 .setStringValue(&NSString::from_str(invalid));
@@ -1562,12 +1586,22 @@ pub(crate) mod tests {
             assert_eq!(app.runtime.settings.read().unwrap().max_entry_mib, 64);
             assert_eq!(epoch(), initial);
         }
+        fields.max_entry.setStringValue(ns_string!("0"));
+        editor.controlTextDidEndEditing(&edit);
+        assert_eq!(status(), "");
+        assert_eq!(load_settings().max_entry_mib, 0);
+        assert_eq!(app.runtime.settings.read().unwrap().max_entry_mib, 0);
+        assert_eq!(
+            app.runtime.settings.read().unwrap().max_entry_bytes(),
+            u64::MAX
+        );
+        assert_eq!(epoch(), initial + 1);
         fields.max_entry.setStringValue(ns_string!("128"));
         settings.tab_view.selectTabViewItemAtIndex(2);
         assert_eq!(status(), "");
         assert_eq!(load_settings().max_entry_mib, 128);
         assert_eq!(app.runtime.settings.read().unwrap().max_entry_mib, 128);
-        assert_eq!(epoch(), initial + 1);
+        assert_eq!(epoch(), initial + 2);
 
         fields
             .file_types
@@ -1579,11 +1613,11 @@ pub(crate) mod tests {
             app.runtime.settings.read().unwrap().excluded_file_types,
             ["png", "pdf"]
         );
-        assert_eq!(epoch(), initial + 2);
+        assert_eq!(epoch(), initial + 3);
         fields.file_types.setStringValue(ns_string!("PNG,.PDF"));
         settings.tab_view.selectTabViewItemAtIndex(1);
         assert_eq!(settings.excluded_file_types_value(), "png, pdf");
-        assert_eq!(epoch(), initial + 2);
+        assert_eq!(epoch(), initial + 3);
 
         fields.max_entry.setStringValue(ns_string!("256"));
         fields.file_types.setStringValue(ns_string!(" .html,RTF"));
@@ -1651,7 +1685,11 @@ pub(crate) mod tests {
         );
         assert_eq!(
             fields.max_entry.accessibilityHelp().unwrap().to_string(),
-            "1–256"
+            if strings.zh() {
+                "0–256（0 为不限）"
+            } else {
+                "0–256 (0 = unlimited)"
+            }
         );
         assert_eq!(
             fields.file_types.accessibilityLabel().unwrap().to_string(),

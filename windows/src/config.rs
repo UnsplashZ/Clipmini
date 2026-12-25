@@ -21,11 +21,11 @@ pub const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub const HISTORY_DB_FILE: &str = "history.db";
 pub const SETTINGS_FILE: &str = "settings.json";
 
-pub const RETENTION_MIN_ENTRIES: usize = 10;
+pub const RETENTION_MIN_ENTRIES: usize = 0;
 pub const RETENTION_MAX_ENTRIES: usize = 2_000;
-pub const RETENTION_MIN_DAYS: u32 = 1;
+pub const RETENTION_MIN_DAYS: u32 = 0;
 pub const RETENTION_MAX_DAYS: u32 = 365;
-pub const MAX_ENTRY_MIN_MIB: u32 = 1;
+pub const MAX_ENTRY_MIN_MIB: u32 = 0;
 pub const MAX_ENTRY_MAX_MIB: u32 = 256;
 pub const DEFAULT_MAX_ENTRY_MIB: u32 = 64;
 pub const SNAPSHOT_LIMIT: usize = RETENTION_MAX_ENTRIES;
@@ -332,7 +332,11 @@ impl Default for Settings {
 
 impl Settings {
     pub fn max_entry_bytes(&self) -> u64 {
-        u64::from(self.max_entry_mib) * MIB
+        if self.max_entry_mib == 0 {
+            u64::MAX
+        } else {
+            u64::from(self.max_entry_mib) * MIB
+        }
     }
 
     pub fn shortcut(&self, action: Shortcut) -> Option<HotKey> {
@@ -682,6 +686,24 @@ mod tests {
         for (action, hotkey) in bindings {
             assert_eq!(settings.shortcut(action), Some(hotkey), "{action:?}");
         }
+    }
+
+    #[test]
+    fn zero_limits_mean_unlimited_and_omitted_fields_keep_defaults() {
+        let defaults: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.max_entry_mib, DEFAULT_MAX_ENTRY_MIB);
+        assert_eq!(defaults.max_entry_bytes(), 64 * MIB);
+        assert_eq!(defaults.retention.max_entries, 500);
+        assert_eq!(defaults.retention.max_age_days, 7);
+
+        let unlimited: Settings = serde_json::from_str(
+            r#"{"max_entry_mib":0,"retention":{"max_entries":0,"max_age_days":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(unlimited.max_entry_mib, 0);
+        assert_eq!(unlimited.max_entry_bytes(), u64::MAX);
+        assert_eq!(unlimited.retention.max_entries, 0);
+        assert_eq!(unlimited.retention.max_age_days, 0);
     }
 
     #[test]

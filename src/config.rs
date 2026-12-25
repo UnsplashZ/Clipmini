@@ -25,11 +25,11 @@ pub const HISTORY_DB_FILE: &str = "history.db";
 
 pub const TABLE_APP_BUNDLE_IDS: &[&str] = &["com.microsoft.Excel", "com.apple.iWork.Numbers"];
 
-pub const RETENTION_MIN_ENTRIES: usize = 10;
+pub const RETENTION_MIN_ENTRIES: usize = 0;
 pub const RETENTION_MAX_ENTRIES: usize = 2_000;
-pub const RETENTION_MIN_DAYS: u32 = 1;
+pub const RETENTION_MIN_DAYS: u32 = 0;
 pub const RETENTION_MAX_DAYS: u32 = 365;
-pub const MAX_ENTRY_MIN_MIB: u32 = 1;
+pub const MAX_ENTRY_MIN_MIB: u32 = 0;
 pub const MAX_ENTRY_MAX_MIB: u32 = 256;
 pub const DEFAULT_MAX_ENTRY_MIB: u32 = 64;
 pub const HISTORY_LIMITS_MIB: [u64; 4] = [0, 256, 512, 1024];
@@ -148,7 +148,11 @@ impl Default for Settings {
 
 impl Settings {
     pub fn max_entry_bytes(&self) -> u64 {
-        u64::from(self.max_entry_mib) * MIB
+        if self.max_entry_mib == 0 {
+            u64::MAX
+        } else {
+            u64::from(self.max_entry_mib) * MIB
+        }
     }
 
     pub fn excludes_file_extension(&self, ext: &str) -> bool {
@@ -460,6 +464,14 @@ mod tests {
     #[test]
     fn entry_limits_match_storage_ceiling() {
         assert_eq!(Settings::default().max_entry_bytes(), 64 * MIB);
+        assert_eq!(
+            Settings {
+                max_entry_mib: 0,
+                ..Settings::default()
+            }
+            .max_entry_bytes(),
+            u64::MAX
+        );
         assert_eq!(
             u64::from(MAX_ENTRY_MAX_MIB) * MIB,
             clipmini::constants::MAX_CONFIGURABLE_CAPTURE_BYTES

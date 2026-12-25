@@ -290,8 +290,8 @@ impl App {
         }
         lines.push(String::new());
         lines.push(strings.t(
-            "↑ / ↓    选择记录\n↩    粘贴或合并所选记录\n⇧⌘↩    粘贴所选记录的纯文本\n⌘1–9 / ⌘0    粘贴第 1–10 条\n⌘Y    快速查看\n⌘F    筛选\n⌘K    操作\n多选时按空格    勾选或取消\n⌘⌫    删除所选记录\nEsc    返回或关闭",
-            "↑ / ↓    Select entry\n↩    Paste or merge selection\n⇧⌘↩    Paste selected entry as plain text\n⌘1–9 / ⌘0    Paste entries 1–10\n⌘Y    Quick Look\n⌘F    Filters\n⌘K    Actions\nSpace in multiple selection    Toggle entry\n⌘⌫    Delete selection\nEsc    Back or close",
+            "↑ / ↓    选择记录\n↩    粘贴或合并所选记录\n⇧⌘↩    粘贴所选记录的纯文本\n⌘1–9 / ⌘0    粘贴第 1–10 条\n⌥⌘1–9 / ⌥⌘0    按编号粘贴纯文本\n⌘Y    快速查看\n⌘F    筛选\n⌘K    操作\n多选时按空格    勾选或取消\n⌘⌫    删除所选记录\nEsc    返回或关闭",
+            "↑ / ↓    Select entry\n↩    Paste or merge selection\n⇧⌘↩    Paste selected entry as plain text\n⌘1–9 / ⌘0    Paste entries 1–10\n⌥⌘1–9 / ⌥⌘0    Paste entries 1–10 as plain text\n⌘Y    Quick Look\n⌘F    Filters\n⌘K    Actions\nSpace in multiple selection    Toggle entry\n⌘⌫    Delete selection\nEsc    Back or close",
         ).to_owned());
         lines.join("\n")
     }

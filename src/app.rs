@@ -439,6 +439,33 @@ fn paste_shortcut_index(key: &str, row_count: usize) -> Option<usize> {
         .position(|&value| value == digit)
 }
 
+fn paste_shortcut_key_code(key_code: u16, row_count: usize) -> Option<usize> {
+    let digit = match key_code {
+        18 => 1,
+        19 => 2,
+        20 => 3,
+        21 => 4,
+        23 => 5,
+        22 => 6,
+        26 => 7,
+        28 => 8,
+        25 => 9,
+        29 => 0,
+        _ => return None,
+    };
+    PASTE_DIGITS
+        .iter()
+        .take(row_count)
+        .position(|&value| value == digit)
+}
+
+fn paste_shortcut_index_for_event(event: &NSEvent, row_count: usize) -> Option<usize> {
+    event
+        .charactersIgnoringModifiers()
+        .and_then(|chars| paste_shortcut_index(&chars.to_string(), row_count))
+        .or_else(|| paste_shortcut_key_code(event.keyCode(), row_count))
+}
+
 struct ShortcutBinding {
     key: Cell<Option<HotKey>>,
     registered: Cell<bool>,
@@ -4052,7 +4079,13 @@ impl App {
             .runtime
             .settings
             .read()
-            .map(|settings| settings.retention.max_entries.min(SNAPSHOT_LIMIT))
+            .map(|settings| {
+                if settings.retention.max_entries == 0 {
+                    SNAPSHOT_LIMIT
+                } else {
+                    settings.retention.max_entries.min(SNAPSHOT_LIMIT)
+                }
+            })
             .unwrap_or(SNAPSHOT_LIMIT);
         let sender = self.ui_tx.clone();
         let runtime = Arc::clone(&self.runtime);
@@ -4328,20 +4361,20 @@ impl App {
             return true;
         }
 
-        if command && !shift && !option && !control {
-            if let Some(chars) = event.charactersIgnoringModifiers() {
-                if let Some(index) =
-                    paste_shortcut_index(&chars.to_string(), self.panel().row_count())
-                {
-                    if multi || !self.rows_current() {
-                        return true;
-                    }
-                    self.panel().select_index(index);
-                    self.paste_selected(false);
+        if command && !shift && !control {
+            if let Some(index) =
+                paste_shortcut_index_for_event(event, self.panel().row_count())
+            {
+                if multi || !self.rows_current() {
                     return true;
                 }
+                if !event.isARepeat() {
+                    self.panel().select_index(index);
+                    self.paste_selected(option);
+                }
+                return true;
             }
-            if key_code == 43 {
+            if !option && key_code == 43 {
                 self.show_settings();
                 return true;
             }
@@ -4884,12 +4917,17 @@ mod tests {
 
     #[test]
     fn command_zero_targets_only_the_tenth_result() {
-        use super::paste_shortcut_index;
+        use super::{paste_shortcut_index, paste_shortcut_key_code};
         assert_eq!(paste_shortcut_index("0", 9), None);
         assert_eq!(paste_shortcut_index("0", 10), Some(9));
         assert_eq!(paste_shortcut_index("0", 50), Some(9));
         assert_eq!(paste_shortcut_index("1", 10), Some(0));
         assert_eq!(paste_shortcut_index("9", 10), Some(8));
+        assert_eq!(paste_shortcut_key_code(29, 9), None);
+        assert_eq!(paste_shortcut_key_code(29, 10), Some(9));
+        assert_eq!(paste_shortcut_key_code(18, 10), Some(0));
+        assert_eq!(paste_shortcut_key_code(25, 10), Some(8));
+        assert_eq!(paste_shortcut_key_code(0, 10), None);
     }
 
     #[test]
@@ -5294,10 +5332,38 @@ mod settings_tests {
             Some(PendingSearchView::History)
         ));
         press(19, "2");
+        assert!(key_down(
+            19,
+            "™",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Option
+        ));
         assert_eq!(panel.selected().unwrap().summary.id, 11);
         assert!(app.errors.borrow().is_empty());
         app.clear_search_state();
         assert!(app.rows_current());
+        assert!(app.shortcut_help().contains("⌥⌘1–9 / ⌥⌘0"));
+
+        let mut image_row = tests::summary(13);
+        image_row.kind = EntryKind::Image;
+        image_row.has_text = false;
+        app.fixed_history
+            .replace(vec![tests::summary(11), image_row]);
+        panel.set_rows(app.row_models());
+        assert!(key_down(
+            19,
+            "™",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Option
+        ));
+        assert_eq!(panel.selected().unwrap().summary.id, 13);
+        assert!(app.has_error(Recovery::Paste));
+        assert_eq!(
+            app.status_text().as_deref(),
+            Some(app.ui.strings.paste_no_text())
+        );
+        app.resolve_error(Recovery::Paste);
+        app.fixed_history
+            .replace(vec![tests::summary(11), tests::summary(12)]);
+        panel.set_rows(app.row_models());
 
         app.search_results.replace(Some(vec![result]));
         app.set_hide_previews(true);

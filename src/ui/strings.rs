@@ -338,11 +338,11 @@ impl Strings {
     pub fn settings_invalid_numbers(&self) -> String {
         if self.zh {
             format!(
-                "保留条数 {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}，保留天数 {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}，单条上限 {MAX_ENTRY_MIN_MIB}–{MAX_ENTRY_MAX_MIB} MiB"
+                "保留条数 {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}，保留天数 {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}，单条上限 {MAX_ENTRY_MIN_MIB}–{MAX_ENTRY_MAX_MIB} MiB（0 为不限）"
             )
         } else {
             format!(
-                "Entries {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}, days {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}, item size {MAX_ENTRY_MIN_MIB}–{MAX_ENTRY_MAX_MIB} MiB"
+                "Entries {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}, days {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}, item size {MAX_ENTRY_MIN_MIB}–{MAX_ENTRY_MAX_MIB} MiB (0 = unlimited)"
             )
         }
     }

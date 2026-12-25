@@ -683,11 +683,11 @@ fn capture_from_types(
             representations.clear();
             representations.push(read(uti, budget)?);
         } else {
-            let mut remaining = budget - text_len.unwrap_or_default() as u64;
+            let mut remaining = budget.saturating_sub(text_len.unwrap_or_default() as u64);
             for uti in rich_utis {
                 match read(uti, remaining) {
                     Ok(representation) => {
-                        remaining -= representation.data.len() as u64;
+                        remaining = remaining.saturating_sub(representation.data.len() as u64);
                         representations.push(representation);
                     }
                     Err(CaptureError::Missing) if text_uti.is_some() => {
@@ -898,16 +898,21 @@ mod tests {
             ),
             (UTI_PNG, None, TableMode::TextFirst, SaveMode::Standard),
         ] {
-            for (max_entry_mib, size) in [(1, 2 * MIB), (128, 65 * MIB)] {
+            for (max_entry_mib, size) in [(0, 65 * MIB), (1, 2 * MIB), (128, 65 * MIB)] {
                 let settings = Settings {
                     max_entry_mib,
                     table_mode,
                     ..Settings::default()
                 };
+                let expected_budget = if max_entry_mib == 0 {
+                    u64::MAX
+                } else {
+                    u64::from(max_entry_mib) * MIB
+                };
                 let result =
                     capture_from_types(&settings, None, source, &[uti.into()], |kind, budget| {
                         assert_eq!(kind, uti);
-                        assert_eq!(budget, u64::from(max_entry_mib) * MIB);
+                        assert_eq!(budget, expected_budget);
                         if size > budget {
                             return Err(CaptureError::OverBudget);
                         }

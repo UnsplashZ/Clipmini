@@ -510,12 +510,17 @@ impl History {
         )?;
         let count = usize::try_from(count).map_err(|_| Error::Corrupt("negative entry count"))?;
         let bytes = u64::try_from(bytes).map_err(|_| Error::Corrupt("negative history size"))?;
-        let max_age = age_millis(self.max_age_days.load(Ordering::Relaxed));
+        let max_age_days = self.max_age_days.load(Ordering::Relaxed);
+        let next_expiration = (max_age_days != 0)
+            .then(|| {
+                let max_age = age_millis(max_age_days);
+                oldest.map(|created| created.saturating_add(max_age).saturating_add(1))
+            })
+            .flatten();
         Ok(HistoryUsage {
             entries: count,
             bytes,
-            next_expiration: oldest
-                .map(|created| created.saturating_add(max_age).saturating_add(1)),
+            next_expiration,
         })
     }
 
@@ -850,7 +855,11 @@ fn age_millis(days: u32) -> i64 {
 }
 
 fn age_cutoff(now_ms: i64, max_age_days: u32) -> i64 {
-    now_ms.saturating_sub(age_millis(max_age_days))
+    if max_age_days == 0 {
+        i64::MIN
+    } else {
+        now_ms.saturating_sub(age_millis(max_age_days))
+    }
 }
 
 fn latest_duplicate(
@@ -980,7 +989,11 @@ fn prune_tx(tx: &Transaction<'_>, retention: &Retention, now_ms: i64) -> Result<
 
 fn prune_ids(conn: &Connection, retention: &Retention, now_ms: i64) -> Result<Vec<i64>> {
     let cutoff = age_cutoff(now_ms, retention.max_age_days);
-    let mut slots = retention.max_entries;
+    let mut slots = if retention.max_entries == 0 {
+        usize::MAX
+    } else {
+        retention.max_entries
+    };
     let mut remaining = retention.max_bytes.unwrap_or(u64::MAX);
     let mut ids = Vec::new();
     let mut stmt =
@@ -1347,102 +1360,44 @@ mod tests {
     }
 
     #[test]
-    fn enforces_capture_budgets_at_exact_boundaries() {
-        let db = TempDb::new();
-        let history = db.open();
-        let epoch = std::sync::atomic::AtomicU64::new(1);
-        let retention = Retention::default();
-        let now = crate::model::now_millis();
-        let text_limit = usize::try_from(crate::constants::MAX_TEXT_CAPTURE_BYTES)
-            .expect("text budget fits usize");
-        let standard_limit = usize::try_from(crate::constants::MAX_STANDARD_CAPTURE_BYTES)
-            .expect("standard budget fits usize");
-
-        let below = capture(
-            now,
-            None,
+    fn inspect_capture_allows_payloads_above_finite_configurable_limit() {
+        let over_limit = usize::try_from(crate::constants::MAX_CONFIGURABLE_CAPTURE_BYTES)
+            .expect("limit fits usize")
+            + 1;
+        let text_meta = model::inspect_capture(
+            &[rep(UTI_UTF8_PLAIN_TEXT, vec![b'a'; over_limit])],
             SaveMode::TextOnly,
-            vec![rep(UTI_UTF8_PLAIN_TEXT, vec![b'a'; text_limit - 1])],
+        )
+        .expect("unlimited text capture");
+        assert_eq!(text_meta.kind, EntryKind::Text);
+        assert!(text_meta.has_text);
+        assert_eq!(
+            text_meta.charged_bytes,
+            over_limit as u64 + text_meta.summary.len() as u64
         );
-        assert!(history
-            .save(below, &retention, 1, &epoch)
-            .expect("below text budget")
-            .is_some());
 
-        let at = capture(
-            now + 1,
-            None,
-            SaveMode::TextOnly,
-            vec![rep(UTI_UTF8_PLAIN_TEXT, vec![b'a'; text_limit])],
-        );
-        assert!(history
-            .save(at, &retention, 1, &epoch)
-            .expect("at text budget")
-            .is_some());
-
-        let count_before = history.usage().expect("usage").0;
-        let above = capture(
-            now + 2,
-            None,
-            SaveMode::TextOnly,
-            vec![rep(UTI_UTF8_PLAIN_TEXT, vec![b'a'; text_limit + 1])],
-        );
-        let error = history
-            .save(above, &retention, 1, &epoch)
-            .expect_err("over text budget");
-        assert!(matches!(error, Error::InvalidCapture(_)));
-        assert_eq!(history.usage().expect("usage").0, count_before);
-
-        let half_a = standard_limit / 2;
-        let half_b = standard_limit - half_a;
-        let combined_below = capture(
-            now + 3,
-            None,
-            SaveMode::Standard,
-            vec![
-                rep(UTI_UTF8_PLAIN_TEXT, vec![b'a'; half_a]),
-                rep(UTI_HTML, vec![b'b'; half_b - 1]),
-            ],
-        );
-        let combined_id = history
-            .save(combined_below, &retention, 1, &epoch)
-            .expect("below standard budget")
-            .expect("combined id");
-        let combined_summaries = history.summaries(1, 0).expect("summary");
-        let combined_summary = &combined_summaries[0];
-        assert_eq!(combined_summary.id, combined_id);
-        assert_eq!(combined_summary.kind, EntryKind::RichText);
-        assert!(combined_summary.has_text);
-
-        let combined_at = capture(
-            now + 4,
-            None,
-            SaveMode::Standard,
-            vec![
+        let half_a = over_limit / 2;
+        let half_b = over_limit - half_a;
+        let rich_meta = model::inspect_capture(
+            &[
                 rep(UTI_UTF8_PLAIN_TEXT, vec![b'a'; half_a]),
                 rep(UTI_HTML, vec![b'b'; half_b]),
             ],
-        );
-        assert!(history
-            .save(combined_at, &retention, 1, &epoch)
-            .expect("at standard budget")
-            .is_some());
-
-        let count_before = history.usage().expect("usage").0;
-        let combined_above = capture(
-            now + 5,
-            None,
             SaveMode::Standard,
-            vec![
-                rep(UTI_UTF8_PLAIN_TEXT, vec![b'a'; half_a]),
-                rep(UTI_HTML, vec![b'b'; half_b + 1]),
-            ],
+        )
+        .expect("unlimited standard capture");
+        assert_eq!(rich_meta.kind, EntryKind::RichText);
+        assert!(rich_meta.has_text);
+        assert_eq!(
+            rich_meta.charged_bytes,
+            over_limit as u64 + rich_meta.summary.len() as u64
         );
-        let error = history
-            .save(combined_above, &retention, 1, &epoch)
-            .expect_err("over standard budget");
-        assert!(matches!(error, Error::InvalidCapture(_)));
-        assert_eq!(history.usage().expect("usage").0, count_before);
+
+        let rejected = model::inspect_capture(
+            &[rep(UTI_HTML, b"<b>rich</b>".to_vec())],
+            SaveMode::TextOnly,
+        );
+        assert!(rejected.is_err());
     }
 
     #[test]
@@ -1745,49 +1700,77 @@ mod tests {
     }
 
     #[test]
-    fn zero_retention_keeps_nothing() {
+    fn zero_count_and_age_disable_limits_while_zero_bytes_keeps_nothing() {
         let db = TempDb::new();
         let history = db.open();
         let epoch = std::sync::atomic::AtomicU64::new(1);
         let now = crate::model::now_millis();
         let defaults = Retention::default();
-        let sample = || {
-            capture(
-                now,
-                None,
-                SaveMode::TextOnly,
-                vec![rep(UTI_UTF8_PLAIN_TEXT, b"zero".to_vec())],
-            )
+        let unlimited = Retention {
+            max_entries: 0,
+            max_age_days: 0,
+            max_bytes: None,
         };
 
-        for zero in [
-            Retention {
-                max_entries: 0,
-                ..defaults
-            },
-            Retention {
-                max_age_days: 0,
-                ..defaults
-            },
-            Retention {
-                max_bytes: Some(0),
-                ..defaults
-            },
-        ] {
-            history
-                .save(sample(), &defaults, 1, &epoch)
-                .expect("seed save")
-                .expect("seed id");
-            assert_eq!(history.usage().expect("usage").0, 1);
-            assert!(history
-                .save(sample(), &zero, 1, &epoch)
-                .expect("cannot retain")
-                .is_none());
-            assert_eq!(history.usage().expect("usage").0, 1);
-            assert_eq!(history.prune_count(&zero).unwrap(), 1);
-            history.prune(&zero).expect("zero prune");
-            assert_eq!(history.usage().expect("usage").0, 0);
-        }
+        let ancient_id = history
+            .save(
+                capture(
+                    now - 400 * MILLIS_PER_DAY,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, b"ancient".to_vec())],
+                ),
+                &unlimited,
+                1,
+                &epoch,
+            )
+            .expect("save ancient")
+            .expect("ancient id");
+        let recent_id = history
+            .save(
+                capture(
+                    now,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, b"recent".to_vec())],
+                ),
+                &unlimited,
+                1,
+                &epoch,
+            )
+            .expect("save recent")
+            .expect("recent id");
+
+        assert_eq!(history.prune_count(&unlimited).unwrap(), 0);
+        history.prune(&unlimited).expect("unlimited prune");
+        let usage = history.usage_and_expiration().expect("usage");
+        assert_eq!(usage.entries, 2);
+        assert_eq!(usage.next_expiration, None);
+        assert!(history.contains_all(&[ancient_id, recent_id]).unwrap());
+        assert_eq!(history.summaries(10, 0).unwrap().len(), 2);
+
+        let zero_bytes = Retention {
+            max_bytes: Some(0),
+            ..defaults
+        };
+        assert!(history
+            .save(
+                capture(
+                    now + 1,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, b"zero".to_vec())],
+                ),
+                &zero_bytes,
+                1,
+                &epoch,
+            )
+            .expect("cannot retain")
+            .is_none());
+        assert_eq!(history.usage().expect("usage").0, 2);
+        assert_eq!(history.prune_count(&zero_bytes).unwrap(), 2);
+        history.prune(&zero_bytes).expect("zero bytes prune");
+        assert_eq!(history.usage().expect("usage").0, 0);
     }
 
     #[test]
@@ -2082,6 +2065,7 @@ mod tests {
         let before = history.usage_and_expiration().unwrap().next_expiration;
         let policy = Retention {
             max_age_days: 0,
+            max_bytes: Some(0),
             ..Retention::default()
         };
         assert!(matches!(history.prune(&policy), Err(Error::Sqlite(error))

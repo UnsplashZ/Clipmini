@@ -822,7 +822,7 @@ impl SettingsWindow {
         let entries = NumberBox::new()
             .header(
                 TextBlock::new()
-                    .text(strings.t("最多保留条数", "Maximum entries"))
+                    .text(strings.t("最多保留条数（0 为不限）", "Maximum entries (0 = unlimited)"))
                     .ui_font(),
             )
             .minimum(RETENTION_MIN_ENTRIES as f64)
@@ -853,7 +853,7 @@ impl SettingsWindow {
         let days = NumberBox::new()
             .header(
                 TextBlock::new()
-                    .text(strings.t("保留天数", "Days to keep"))
+                    .text(strings.t("保留天数（0 为不限）", "Days to keep (0 = unlimited)"))
                     .ui_font(),
             )
             .minimum(RETENTION_MIN_DAYS as f64)
@@ -884,7 +884,7 @@ impl SettingsWindow {
         let max_size = NumberBox::new()
             .header(
                 TextBlock::new()
-                    .text(strings.t("单条上限 (MiB)", "Entry limit (MiB)"))
+                    .text(strings.t("单条上限 (MiB，0 为不限)", "Entry limit (MiB, 0 = unlimited)"))
                     .ui_font(),
             )
             .minimum(MAX_ENTRY_MIN_MIB as f64)
@@ -968,8 +968,8 @@ impl SettingsWindow {
                 vec![
                     entries.into(), days.into(), max_size.into(), capacity,
                     hint(strings.t(
-                        "总容量按正文和摘要计算，优先保留较新的记录。超过总上限的单条内容会跳过。",
-                        "The total includes content and summaries. Newer entries are kept first. A single entry over the limit is skipped.",
+                        "保留条数、保留天数、单条上限填 0 表示无上限。总容量按正文和摘要计算，优先保留较新的记录。超过总上限的单条内容会跳过。",
+                        "Enter 0 for no limit on entries, days, or item size. The total includes content and summaries. Newer entries are kept first. A single entry over the limit is skipped.",
                     )),
                 ],
             ),
