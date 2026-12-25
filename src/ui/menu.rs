@@ -46,6 +46,7 @@ pub struct StatusMenu {
     item: Retained<NSStatusItem>,
     strings: Strings,
     indicator: Cell<Option<(bool, bool, bool)>>,
+    capture_restriction: Cell<Option<&'static str>>,
     feedback: RefCell<Option<(FeedbackKind, String)>>,
     _menu: Retained<NSMenu>,
     file_menu: Retained<NSMenu>,
@@ -248,6 +249,7 @@ impl StatusMenu {
             item,
             strings,
             indicator: Cell::new(None),
+            capture_restriction: Cell::new(None),
             feedback: RefCell::new(None),
             _menu: menu,
             file_menu,
@@ -311,16 +313,25 @@ impl StatusMenu {
             labels.push(strings.t("逐项粘贴中", "Sequential paste active"));
             symbol = "list.number";
         }
+        let restriction = self.capture_restriction.get();
+        if let Some(reason) = restriction {
+            labels.push(reason);
+            if !paused && !skip_next && !sequence_active {
+                symbol = "lock.fill";
+            }
+        }
         if labels.len() == 1 {
             labels.push(strings.t("剪贴板历史", "Clipboard history"));
         }
         if !self.error_item.isHidden() {
-            symbol = "exclamationmark.triangle";
+            if !paused && restriction.is_none() {
+                symbol = "exclamationmark.triangle";
+            }
             labels.push(self.strings.t("查看错误…", "Review Error…"));
         }
         let feedback = self.feedback.borrow();
         if let Some((kind, text)) = feedback.as_ref() {
-            if !paused && !skip_next && !sequence_active {
+            if !paused && restriction.is_none() && !skip_next && !sequence_active {
                 symbol = match kind {
                     FeedbackKind::Success => "checkmark.circle",
                     FeedbackKind::Warning => "exclamationmark.triangle",
@@ -329,6 +340,12 @@ impl StatusMenu {
             labels.push(text);
         }
         (symbol, labels.join(" · "), paused)
+    }
+
+    pub fn set_capture_restriction(&self, reason: Option<&'static str>) {
+        if self.capture_restriction.replace(reason) != reason {
+            self.apply_indicator();
+        }
     }
 
     pub fn set_status_indicator(&self, paused: bool, skip_next: bool, sequence_active: bool) {
@@ -480,6 +497,15 @@ pub(crate) mod tests {
         status.set_error(Some("failed"));
         assert!(!status.error_item.isHidden());
         assert_eq!(status.status_indicator().0, "exclamationmark.triangle");
+        status.set_paused(true, strings);
+        assert_eq!(status.status_indicator().0, "pause.circle.fill");
+        status.set_paused(false, strings);
+        status.set_capture_restriction(Some(strings.locked()));
+        let (symbol, tip, _) = status.status_indicator();
+        assert_eq!(symbol, "lock.fill");
+        assert!(tip.contains(strings.locked()));
+        assert!(!status.error_item.isHidden());
+        status.set_capture_restriction(None);
         status.set_error(None);
         assert!(status.error_item.isHidden());
         status.set_hide_previews(true);

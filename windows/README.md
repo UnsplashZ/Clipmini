@@ -4,16 +4,16 @@ Native Windows clipboard history built with Rust and WinUI 3 (Windows App SDK)
 through `windows-reactor`. Requires Windows 11 22H2 or later on x64. The
 [shared Rust core](../src/lib.rs) handles history, encryption, tables and transforms.
 
-## Download 0.5.10
+## Download 0.5.11
 
-[Per-user installer](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/Clipmini-0.5.10-windows-x64-setup.exe) · [Portable ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/Clipmini-0.5.10-windows-x64.zip) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.10/SHA256SUMS.txt) · [Release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.10)
+[Per-user installer](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.11/Clipmini-0.5.11-windows-x64-setup.exe) · [Portable ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.11/Clipmini-0.5.11-windows-x64.zip) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.11/SHA256SUMS.txt) · [Release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.11)
 
 Use a dedicated installation folder. For portable use, extract the entire ZIP
 into a new folder and run `clipmini.exe`. Windows may show an unknown publisher
 for these unsigned files. Recording starts after you enable it on first use.
 
 **Upgrading** Use Settings → About to check for updates, or quit Clipmini and
-run the 0.5.10 installer. This version includes the scrolling crash fix from
+run the 0.5.11 installer. This version includes the scrolling crash fix from
 0.5.9. If the installer cannot verify the old folder, keep it and select an
 empty folder. Portable users can extract the new ZIP separately. Both editions reuse `%LOCALAPPDATA%\Clipmini`.
 

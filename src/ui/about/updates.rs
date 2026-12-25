@@ -195,6 +195,9 @@ fn archive_rank(name: &str) -> u8 {
         return 0;
     }
     let lower = name.to_ascii_lowercase();
+    if lower.contains("windows") {
+        return 0;
+    }
     if ["x86_64", "amd64", "intel", "x64"]
         .iter()
         .any(|arch| lower.contains(arch))
@@ -218,7 +221,7 @@ impl Releases {
         let installed = installed?;
         self.stable
             .as_ref()
-            .filter(|release| release.version > *installed)
+            .filter(|release| release.download_url.is_some() && release.version > *installed)
     }
 
     pub(crate) fn update(&self, installed: Option<&Version>) -> Option<&Release> {
@@ -272,7 +275,10 @@ impl Releases {
                 .as_ref()
                 .is_none_or(|current| version > current.version)
             {
-                self.stable = Some(Release::from_entry(tag, version, &entry));
+                let release = Release::from_entry(tag, version, &entry);
+                if release.download_url.is_some() {
+                    self.stable = Some(release);
+                }
             }
         }
         Ok(())
@@ -1065,22 +1071,58 @@ mod tests {
         }
     }
 
+    fn release_page(entries: &[(&str, &str)]) -> Retained<NSData> {
+        let entries = entries.iter().map(|(version, platform)| {
+            let name = format!("Clipmini-{version}-{platform}.zip");
+            format!(r#"{{
+                "tag_name":"v{version}","draft":false,"prerelease":false,
+                "assets":[{{"name":"{name}","browser_download_url":"{DOWNLOAD_PREFIX}v{version}/{name}"}}]
+            }}"#)
+        }).collect::<Vec<_>>();
+        NSData::with_bytes(format!("[{}]", entries.join(",")).as_bytes())
+    }
+
+    #[test]
+    fn windows_only_releases_do_not_stop_pagination_or_replace_a_mac_update() {
+        let mut releases = Releases::default();
+        let installed = Version::parse("0.5.8");
+        let windows = release_page(&[("0.5.10", "windows-x64"), ("0.5.9", "windows-arm64")]);
+        releases.add_page(&windows).unwrap();
+        assert!(releases.stable.is_none());
+        assert!(releases.update(installed.as_ref()).is_none());
+        assert!(releases.needs_page(1, true, installed.as_ref()));
+
+        let mac = release_page(&[("0.5.10", "windows-x64"), ("0.5.9", "arm64")]);
+        releases.add_page(&mac).unwrap();
+        assert!(!releases.needs_page(2, true, installed.as_ref()));
+        releases.add_page(&windows).unwrap();
+        let update = releases.stable_update(installed.as_ref()).unwrap();
+        assert_eq!(
+            update.download_name.as_deref(),
+            Some("Clipmini-0.5.9-arm64.zip")
+        );
+        assert!(releases.update(Version::parse("0.5.9").as_ref()).is_none());
+    }
+
     #[test]
     fn only_the_highest_public_stable_release_is_kept() {
         let mut releases = Releases::default();
-        let fixture = br#"[
-            {"tag_name":"v9.0.0","draft":true,"prerelease":false},
-            {"tag_name":"v0.9.9","draft":false,"prerelease":false},
-            {"tag_name":"v0.10.0","draft":false,"prerelease":false},
-            {"tag_name":"v0.11.0","draft":false,"prerelease":true},
-            {"tag_name":"v0.12.0-rc.1","draft":false,"prerelease":false},
+        let fixture = r#"[
+            {"tag_name":"v9.0.0","draft":true,"prerelease":false,"assets":[
+                {"name":"mac.zip","browser_download_url":"PREFIXv9.0.0/mac.zip"}]},
+            {"tag_name":"v0.11.0","draft":false,"prerelease":true,"assets":[
+                {"name":"mac.zip","browser_download_url":"PREFIXv0.11.0/mac.zip"}]},
+            {"tag_name":"v0.12.0-rc.1","draft":false,"prerelease":false,"assets":[
+                {"name":"mac.zip","browser_download_url":"PREFIXv0.12.0-rc.1/mac.zip"}]},
             {"tag_name":"nightly","draft":false,"prerelease":false}
-        ]"#;
-        releases.add_page(&NSData::with_bytes(fixture)).unwrap();
+        ]"#.replace("PREFIX", DOWNLOAD_PREFIX);
+        releases.add_page(&NSData::with_bytes(fixture.as_bytes())).unwrap();
         releases
-            .add_page(&NSData::with_bytes(
-                br#"[{"tag_name":"v0.8.0","draft":false,"prerelease":false}]"#,
-            ))
+            .add_page(&release_page(&[
+                ("0.9.9", "arm64"),
+                ("0.10.0", "arm64"),
+                ("0.8.0", "arm64"),
+            ]))
             .unwrap();
         let installed = Version::parse("0.10.0-rc.1");
         assert_eq!(releases.update(installed.as_ref()).unwrap().tag, "v0.10.0");
@@ -1133,17 +1175,13 @@ mod tests {
         let installed = Version::parse("1.0.0");
         assert!(!releases.needs_page(1, false, installed.as_ref()));
         releases
-            .add_page(&NSData::with_bytes(
-                br#"[{"tag_name":"v1.0.0","draft":false,"prerelease":false}]"#,
-            ))
+            .add_page(&release_page(&[("1.0.0", "arm64")]))
             .unwrap();
         assert!(releases.needs_page(1, true, installed.as_ref()));
         assert!(!releases.needs_page(MAX_PAGES, true, installed.as_ref()));
         assert!(releases.update(installed.as_ref()).is_none());
         releases
-            .add_page(&NSData::with_bytes(
-                br#"[{"tag_name":"v1.1.0","draft":false,"prerelease":false}]"#,
-            ))
+            .add_page(&release_page(&[("1.1.0", "arm64")]))
             .unwrap();
         assert!(!releases.needs_page(2, true, installed.as_ref()));
         assert!(releases.needs_page(2, true, None));

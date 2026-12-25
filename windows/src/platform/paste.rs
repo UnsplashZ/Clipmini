@@ -73,7 +73,7 @@ pub fn paste_current_plain_text(
     runtime: &Runtime,
     target: &TargetSnapshot,
     mut task: Task,
-) -> Result<Option<(PasteOutcome, u32)>, PasteOutcome> {
+) -> Replay {
     task.validate(runtime)?;
     if !process::is_alive(target) {
         return Err(PasteOutcome::CancelTargetExited);
@@ -83,13 +83,11 @@ pub fn paste_current_plain_text(
     }
     let settings = runtime.settings();
     if clipboard::excluded_source(&settings, &FrontmostApp::from(target)) {
-        return Ok(None);
+        return Err(PasteOutcome::TargetExcluded);
     }
-    let Some((text, sequence)) = clipboard::read_current_plain_text(&settings, task.expected)? else {
-        return Ok(None);
-    };
+    let (text, sequence) = clipboard::read_current_plain_text(&settings, task.expected)?;
     task.expected = sequence;
-    replay(runtime, &[text], false, Some(target), task).map(Some)
+    replay(runtime, &[text], false, Some(target), task)
 }
 
 fn replay(

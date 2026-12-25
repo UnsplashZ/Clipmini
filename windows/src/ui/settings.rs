@@ -78,6 +78,9 @@ fn hint(text: impl Into<String>) -> View {
 #[derive(Clone, PartialEq)]
 pub struct SettingsInput {
     pub load_error: Option<String>,
+    pub storage_error: Option<String>,
+    pub on_retry_history: Callback<()>,
+    pub inactive_shortcuts: [bool; Shortcut::ALL.len()],
     pub action_error: Option<String>,
     pub retryable: bool,
     pub on_retry: Callback<()>,
@@ -369,7 +372,10 @@ impl Component for SettingsWindow {
 
         let mut banner_items: Vec<View> = Vec::new();
         if let Some(error) = &input.load_error {
-            let warning = strings.t("无法读取 settings.json。采集已暂停。保存将覆盖原设置。", "Cannot read settings.json. Recording paused. Saving replaces the original settings.");
+            let warning = strings.t(
+                "无法读取 settings.json。请先保存或恢复设置，再启用记录或检查更新。保存将覆盖原设置。",
+                "Cannot read settings.json. Save or restore settings before enabling recording or checking updates. Saving replaces the original settings.",
+            );
             banner_items.push(
                 TextBlock::new()
                     .text(format!("{warning} {error}"))
@@ -388,7 +394,7 @@ impl Component for SettingsWindow {
         }
         if let Some(error) = &input.action_error {
             let action_label = if input.retryable {
-                strings.t("重试", "Retry")
+                strings.retry()
             } else {
                 strings.t("知道了", "Dismiss")
             };
@@ -764,7 +770,11 @@ impl SettingsWindow {
         let strings = input.strings;
         let label = strings.shortcut_label(action);
         let current = input.settings.shortcut(action);
-        let value = strings.shortcut_value(&input.settings.shortcuts, action);
+        let mut value = strings.shortcut_value(&input.settings.shortcuts, action);
+        let inactive = input.inactive_shortcuts[action as usize];
+        if inactive {
+            value = format!("{value} · {}", strings.hotkey_inactive());
+        }
         let recording = self.recording == Some(action);
         let record_label = if recording {
             strings.t("取消录制", "Cancel recording")
@@ -784,7 +794,12 @@ impl SettingsWindow {
                         TextBlock::new()
                             .text(value)
                             .text_wrapping(TextWrapping::Wrap)
-                            .opacity(0.7)
+                            .foreground(if inactive {
+                                ThemeBrush::SystemCritical
+                            } else {
+                                ThemeBrush::PrimaryText
+                            })
+                            .opacity(if inactive { 1.0 } else { 0.7 })
                             .ui_font(),
                     ))
                     .grid_column(0),
@@ -929,8 +944,25 @@ impl SettingsWindow {
                 table_event.call(Box::new(next));
             }));
 
-        page(vec![
-            page_title(strings.t("历史", "History")),
+        let mut items = vec![page_title(strings.t("历史", "History"))];
+        if let Some(error) = &input.storage_error {
+            items.push(
+                StackPanel::new()
+                    .spacing(8.0)
+                    .children((
+                        TextBlock::new()
+                            .text(error)
+                            .foreground(ThemeBrush::SystemCritical)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .ui_font(),
+                        Button::new()
+                            .content(font::label(strings.retry_history()))
+                            .on_click(input.on_retry_history.clone()),
+                    ))
+                    .into(),
+            );
+        }
+        items.extend([
             section(
                 strings.t("保留规则", "Retention"),
                 vec![
@@ -955,7 +987,8 @@ impl SettingsWindow {
                         .into(),
                 ],
             ),
-        ])
+        ]);
+        page(items)
     }
 
     fn privacy_page(&self, input: &SettingsInput, context: &mut ViewContext<Self>) -> View {
@@ -988,6 +1021,7 @@ impl SettingsWindow {
         }
 
         let app_box = TextBox::new()
+            .automation_name(strings.t("要排除的应用名或路径", "App name or path to exclude"))
             .placeholder_text(strings.t("应用名或 .exe 路径", "App name or .exe path"))
             .text(self.app_input.clone())
             .width(CONTROL_WIDTH)
@@ -1003,6 +1037,7 @@ impl SettingsWindow {
             )
             .on_content(font::label(strings.t("开", "On")))
             .off_content(font::label(strings.t("关", "Off")))
+            .is_enabled(input.load_error.is_none())
             .is_on(settings.capture_enabled)
             .on_toggled(Callback::new(move |value: bool| {
                 if value == capture_setting.capture_enabled {
@@ -1014,6 +1049,7 @@ impl SettingsWindow {
             }));
 
         let file_box = TextBox::new()
+            .automation_name(strings.t("排除文件类型", "Excluded file types"))
             .placeholder_text(strings.t(
                 "逗号分隔，如 png, html, pdf",
                 "Comma-separated, e.g. png, html, pdf",
@@ -1151,7 +1187,7 @@ impl SettingsWindow {
                             let mut row: Vec<View> = vec![
                                 Button::new()
                                     .content(font::label(strings.t("立即检查", "Check now")))
-                                    .is_enabled(!input.update_busy)
+                                    .is_enabled(!input.update_busy && input.load_error.is_none())
                                     .on_click(input.on_check_updates.clone())
                                     .into(),
                             ];

@@ -40,10 +40,11 @@ use crate::clipboard;
 use crate::config::{
     parse_excluded_file_types, CaptureProblem, ClipboardAccess, FeedbackKind, FrontmostApp,
     HistoryAction, OcrOutcome, PasteOutcome, PreviewBody, PreviewKind, RowModel, Settings,
-    Shortcut, SizedImage, TargetSnapshot, Thumbnail, UiEvent, HISTORY_DB_FILE, MAX_ENTRY_MAX_MIB,
-    MAX_ENTRY_MIN_MIB, MENU_FEEDBACK_DURATION, MODIFIER_POLL_INTERVAL, PANEL_BOTTOM_MARGIN,
-    PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES,
-    RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION,
+    Shortcut, SizedImage, StorageFailure, TargetSnapshot, Thumbnail, UiEvent, HISTORY_DB_FILE,
+    MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, MENU_FEEDBACK_DURATION, MODIFIER_POLL_INTERVAL,
+    PANEL_BOTTOM_MARGIN, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, RETENTION_MAX_DAYS,
+    RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SNAPSHOT_LIMIT,
+    STATUS_TRANSIENT_DURATION,
 };
 use crate::macos::{
     defaults, hotkey, image, keychain, keys, login, ocr, pasteboard, screen, system, text_input,
@@ -942,6 +943,8 @@ pub struct App {
     sequence: RefCell<Option<Sequence>>,
     pause_until: Cell<Option<i64>>,
     pause_status: RefCell<Option<String>>,
+    storage_failure: Cell<Option<StorageFailure>>,
+    injected_history: Option<Arc<History>>,
     auto_check_updates: Cell<bool>,
     update_check_in_flight: Cell<bool>,
     next_update_check_ms: Cell<Option<i64>>,
@@ -1059,9 +1062,9 @@ impl App {
             ui_tx.clone(),
             initial_count,
         ));
-        if let Some(history) = history {
-            if install_history(&runtime, history).is_err() {
-                fail_storage(&runtime);
+        if let Some(history) = &history {
+            if let Err(error) = install_history(&runtime, Arc::clone(history)) {
+                fail_storage(&runtime, error);
             }
         }
 
@@ -1076,6 +1079,8 @@ impl App {
                 sequence: RefCell::default(),
                 pause_until: Cell::new(None),
                 pause_status: RefCell::default(),
+                storage_failure: Cell::new(None),
+                injected_history: history,
                 auto_check_updates: Cell::new(false),
                 update_check_in_flight: Cell::new(false),
                 next_update_check_ms: Cell::new(None),
@@ -1182,7 +1187,7 @@ impl App {
 
         *self.observers.borrow_mut() = Some(system::install_observers(Arc::clone(&self.runtime)));
         clipboard::start(Arc::clone(&self.runtime));
-        if self.runtime.history.get().is_none() {
+        if self.injected_history.is_none() {
             self.start_storage();
         }
         self.start_ui();
@@ -1202,7 +1207,7 @@ impl App {
     /// daily storage, keychain, clipboard observation or hotkey is started.
     pub fn start_ui(self: &Rc<Self>) {
         MAIN_APP.with(|slot| slot.replace(self.weak.clone()));
-        if self.runtime.history.get().is_some() {
+        if self.injected_history.is_some() && self.runtime.history.get().is_some() {
             self.runtime.storage_ready.store(true, Ordering::SeqCst);
             self.ensure_workers();
             let _ = self.ui_tx.send(UiEvent::StorageReady);
@@ -1497,6 +1502,9 @@ impl App {
             UiEvent::TableChecked { token, valid } => self.table_checked(token, valid),
             UiEvent::StorageReady => {
                 self.runtime.storage_failed.store(false, Ordering::SeqCst);
+                self.storage_failure.set(None);
+                self.resolve_error(Recovery::Storage);
+                self.update_storage_settings();
                 self.snapshot_ready.set(false);
                 self.snapshot_dirty.set(true);
                 self.summary_failed.set(false);
@@ -1507,14 +1515,16 @@ impl App {
                 self.update_empty_label();
                 self.refresh_status();
             }
-            UiEvent::StorageFailed => {
+            UiEvent::StorageFailed(failure) => {
                 self.runtime.storage_ready.store(false, Ordering::SeqCst);
                 self.runtime.storage_failed.store(true, Ordering::SeqCst);
+                self.storage_failure.set(Some(failure));
+                self.update_storage_settings();
                 self.snapshot.borrow_mut().clear();
                 self.snapshot_ready.set(false);
                 self.snapshot_dirty.set(true);
                 self.update_empty_label();
-                self.show_error(Recovery::Storage, self.ui.strings.storage_unavailable());
+                self.show_storage_error();
             }
             UiEvent::SummariesLoaded { token, rows } => {
                 let request = self.summary_request.get();
@@ -1565,7 +1575,10 @@ impl App {
                     }
                 }
             }
-            UiEvent::CaptureSaved(Ok(())) => self.refresh_history(),
+            UiEvent::CaptureSaved(Ok(())) => {
+                self.resolve_error(Recovery::Save);
+                self.refresh_history();
+            }
             UiEvent::CaptureSaved(Err(())) => self.show_error(
                 Recovery::Save,
                 self.ui.strings.t(
@@ -1707,8 +1720,8 @@ impl App {
                 self.refresh_status();
             }
             UiEvent::CaptureProblem(problem) => {
-                let (_, text) = problem.feedback(self.ui.strings);
-                self.show_error(Recovery::Save, text);
+                let (kind, text) = problem.feedback(self.ui.strings);
+                self.show_feedback(kind, text);
             }
             UiEvent::PasteOutcome(serial, outcome) => {
                 // Cancellation can advance the global serial before the worker replies.
@@ -1762,7 +1775,7 @@ impl App {
         {
             true
         } else {
-            self.show_error(Recovery::Storage, self.ui.strings.storage_unavailable());
+            self.show_storage_error();
             false
         }
     }
@@ -2397,8 +2410,18 @@ impl App {
         }
     }
 
+    fn panel_owns_key_window(&self, key_window: Option<&NSWindow>) -> bool {
+        self.panel_visible()
+            && key_window.is_some_and(|window| self.panel().owns_window(window))
+    }
+
+    fn panel_has_focus(&self) -> bool {
+        let key_window = NSApplication::sharedApplication(self.mtm).keyWindow();
+        self.panel_owns_key_window(key_window.as_deref())
+    }
+
     fn close_panel(&self) {
-        let target = if self.panel_visible() && self.panel().window.isKeyWindow() {
+        let target = if self.panel_has_focus() {
             self.current_target()
         } else {
             None
@@ -2432,9 +2455,7 @@ impl App {
         self.commands.selection.borrow_mut().take();
         self.filters.replace(Filters::default());
         let panel = self.ui.panel.borrow().clone();
-        let was_key = panel
-            .as_ref()
-            .is_some_and(|panel| panel.window.isKeyWindow());
+        let was_key = self.panel_has_focus();
         let return_window = self.panel_return_window.take();
         if let Some(panel) = panel {
             panel.window.orderOut(None);
@@ -2622,7 +2643,7 @@ impl App {
             self.handle_paste_outcome(PasteOutcome::Failed);
             return;
         };
-        let target = if self.panel_visible() && self.panel().window.isKeyWindow() {
+        let target = if self.panel_has_focus() {
             self.current_target()
         } else {
             system::frontmost_app()
@@ -2777,7 +2798,7 @@ impl App {
             return;
         }
         if self.runtime.history().is_none() || !self.runtime.storage_ready.load(Ordering::SeqCst) {
-            self.show_error(Recovery::Storage, self.ui.strings.storage_unavailable());
+            self.show_storage_error();
             return;
         }
         let id = row.summary.id;
@@ -2966,7 +2987,7 @@ impl App {
             panel.close_preview();
         }
         if !self.runtime.storage_ready.load(Ordering::SeqCst) || self.runtime.history().is_none() {
-            self.show_error(Recovery::Storage, self.ui.strings.storage_unavailable());
+            self.show_storage_error();
             return;
         }
         let alert = NSAlert::new(self.mtm);
@@ -3140,10 +3161,10 @@ impl App {
             .as_ref()
             .is_some_and(|ocr| std::ptr::eq(&*window, &***ocr.window));
         // These two panels have no standard close button.
-        if panel.as_ref().is_some_and(|panel| {
-            let panel_window: &NSWindow = &panel.window;
-            std::ptr::eq(&*window, panel_window) || panel.owns_find_window(&window)
-        }) {
+        if panel
+            .as_ref()
+            .is_some_and(|panel| panel.owns_window(&window))
+        {
             if self.panel().expanded() {
                 self.panel().close_preview();
             } else {
@@ -3199,6 +3220,13 @@ impl App {
         let settings_window = self.ui.settings.borrow();
         let window = settings_window.as_ref().expect("settings initialized");
         window.update_auto_check_updates(self.auto_check_updates.get());
+        if first_open {
+            window.set_storage_failure(
+                self.storage_failure.get(),
+                self.runtime.storage_ready.load(Ordering::SeqCst),
+                self.ui.strings,
+            );
+        }
         if let Some(releases) = self.latest_releases.borrow().as_ref() {
             if !self.has_error(Recovery::Update) && !self.has_error(Recovery::CheckUpdate) {
                 window.about().apply_releases(releases);
@@ -3890,6 +3918,9 @@ impl App {
     }
 
     fn refresh_status(&self) {
+        self.ui
+            .menu
+            .set_capture_restriction(self.capture_restriction());
         let Some(panel) = self.ui.panel.borrow().clone() else {
             return;
         };
@@ -3920,7 +3951,12 @@ impl App {
                 return Some(label);
             }
         }
-        if let Some((_, message)) = self.errors.borrow().last() {
+        if let Some((action, message)) = self.errors.borrow().last() {
+            if matches!(*action, Recovery::Save | Recovery::CheckUpdate) {
+                if let Some(status) = self.privacy_status() {
+                    return Some(status);
+                }
+            }
             return Some(message.clone());
         }
         if self.runtime.storage_failed.load(Ordering::SeqCst) {
@@ -3929,30 +3965,34 @@ impl App {
         if !self.runtime.storage_ready.load(Ordering::SeqCst) {
             return Some(self.ui.strings.loading_history().to_owned());
         }
-        if self.runtime.paused.load(Ordering::SeqCst) {
-            return self.pause_status.borrow().clone();
-        }
-        if self.runtime.locked.load(Ordering::SeqCst) {
-            return Some(self.ui.strings.locked().to_owned());
-        }
-        if !self.runtime.session_active.load(Ordering::SeqCst) {
-            return Some(self.ui.strings.session_inactive().to_owned());
-        }
-        if self.runtime.secure_input.load(Ordering::SeqCst) {
-            return Some(self.ui.strings.secure_input().to_owned());
-        }
-        if !self.runtime.access().allows_automatic_capture() {
-            return Some(
-                self.ui
-                    .strings
-                    .clipboard_access_label(self.runtime.access())
-                    .to_owned(),
-            );
+        if let Some(status) = self.privacy_status() {
+            return Some(status);
         }
         if self.slow_shown.get() {
             return Some(self.ui.strings.reading_slow().to_owned());
         }
         self.filter_label()
+    }
+
+    fn privacy_status(&self) -> Option<String> {
+        if self.runtime.paused.load(Ordering::SeqCst) {
+            return self.pause_status.borrow().clone();
+        }
+        self.capture_restriction().map(str::to_owned)
+    }
+
+    fn capture_restriction(&self) -> Option<&'static str> {
+        if self.runtime.locked.load(Ordering::SeqCst) {
+            return Some(self.ui.strings.locked());
+        }
+        if !self.runtime.session_active.load(Ordering::SeqCst) {
+            return Some(self.ui.strings.session_inactive());
+        }
+        if self.runtime.secure_input.load(Ordering::SeqCst) {
+            return Some(self.ui.strings.secure_input());
+        }
+        let access = self.runtime.access();
+        (!access.allows_automatic_capture()).then(|| self.ui.strings.clipboard_access_label(access))
     }
 
     fn show_feedback(&self, kind: FeedbackKind, text: &str) {
@@ -4074,14 +4114,37 @@ impl App {
         }
     }
 
+    fn update_storage_settings(&self) {
+        if let Some(window) = self.ui.settings.borrow().as_ref() {
+            window.set_storage_failure(
+                self.storage_failure.get(),
+                self.runtime.storage_ready.load(Ordering::SeqCst),
+                self.ui.strings,
+            );
+        }
+    }
+
+    pub(crate) fn retry_storage(&self) {
+        // Consume the failure on the main thread before starting another writer.
+        if self.storage_failure.take().is_none() {
+            return;
+        }
+        self.runtime.storage_failed.store(false, Ordering::SeqCst);
+        self.resolve_error(Recovery::Storage);
+        self.update_storage_settings();
+        self.update_empty_label();
+        self.refresh_status();
+        self.start_storage();
+    }
+
     fn start_storage(&self) {
         let runtime = Arc::clone(&self.runtime);
+        let injected = self.injected_history.clone();
         let result = thread::Builder::new()
             .name("clipmini-storage".into())
-            .spawn(move || storage_thread(runtime));
-        if result.is_err() {
-            self.runtime.storage_failed.store(true, Ordering::SeqCst);
-            let _ = self.ui_tx.send(UiEvent::StorageFailed);
+            .spawn(move || storage_thread(runtime, injected));
+        if let Err(error) = result {
+            fail_storage(&self.runtime, StorageFailure::Worker(error.kind()));
         }
     }
 
@@ -4222,7 +4285,7 @@ impl App {
                 return true;
             }
             if command && !shift && !control && !option {
-                if key_code == 51 && !editing_query {
+                if key_code == 51 && (multi || !editing_query) {
                     if !event.isARepeat() {
                         self.delete_selected();
                     }
@@ -4242,8 +4305,8 @@ impl App {
                     }
                 }
             }
-            if multi && !command && !control && !option && key_code == 49 && !editing_query {
-                if !event.isARepeat() {
+            if multi && !command && !control && !option && key_code == 49 {
+                if !event.isARepeat() && self.rows_current() {
                     if let Some(row) = panel.selected() {
                         self.toggle_multi(row.summary.id, shift)
                     }
@@ -4296,6 +4359,23 @@ impl App {
             return true;
         }
 
+        // Find-field events go directly to QuickPanel. Other keys (including
+        // Command/Control editing chords like ⌘V/⌘X/⌘Z/⌘⌫ and ⌃H/⌃D/⌃K) would
+        // edit the obscured history search and dismiss QuickLook. Allow only
+        // app-level shortcuts (⌘Q/⌘H/⌘M) and non-editing function keys through.
+        let allow_while_expanded = if command && !control && !option {
+            event
+                .charactersIgnoringModifiers()
+                .is_some_and(|s| {
+                    matches!(s.to_string().to_ascii_lowercase().as_str(), "q" | "h" | "m")
+                })
+        } else {
+            !command
+                && !control
+                && flags.contains(NSEventModifierFlags::Function)
+                && key_code != 117
+        };
+        let block_typing = expanded && !allow_while_expanded;
         if plain {
             match key_code {
                 126 => {
@@ -4323,10 +4403,10 @@ impl App {
                     }
                     true
                 }
-                _ => false,
+                _ => block_typing,
             }
         } else {
-            false
+            block_typing
         }
     }
 
@@ -4385,59 +4465,86 @@ fn database_file_bytes(path: &std::path::Path) -> Option<u64> {
     Some(total)
 }
 
-fn storage_thread(runtime: Arc<Runtime>) {
-    let Some(home) = std::env::var_os("HOME") else {
-        fail_storage(&runtime);
-        return;
-    };
-    let mut directory = PathBuf::from(home);
-    directory.push("Library/Application Support/Clipmini");
-    if std::fs::create_dir_all(&directory).is_err() {
-        fail_storage(&runtime);
-        return;
+fn sqlite_code(error: &clipmini::Error) -> Option<i32> {
+    match error {
+        clipmini::Error::Sqlite(error) => error.sqlite_error().map(|error| error.extended_code),
+        _ => None,
     }
-    let path = directory.join(HISTORY_DB_FILE);
-    let Ok(database_exists) = path.try_exists() else {
-        fail_storage(&runtime);
-        return;
-    };
-    let Ok(key) = keychain::load_or_create_history_key(&directory, database_exists) else {
-        fail_storage(&runtime);
-        return;
-    };
+}
 
-    let history = match History::open(&path, key) {
-        Ok(history) => Arc::new(history),
-        Err(_) => {
-            fail_storage(&runtime);
-            return;
-        }
-    };
+fn open_failure(error: clipmini::Error) -> StorageFailure {
+    use clipmini::Error;
+    use rusqlite::ErrorCode;
+
+    match &error {
+        Error::Io(error) => StorageFailure::Location(error.kind()),
+        Error::Decryption => StorageFailure::Decryption,
+        Error::UnsupportedSchemaVersion { found } => StorageFailure::UnsupportedSchema(*found),
+        Error::Corrupt(_) | Error::ForeignDatabase => StorageFailure::InvalidDatabase,
+        Error::Sqlite(sqlite) => match sqlite.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                StorageFailure::DatabaseBusy
+            }
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
+                StorageFailure::InvalidDatabase
+            }
+            _ => StorageFailure::Open(sqlite_code(&error)),
+        },
+        _ => StorageFailure::Open(None),
+    }
+}
+
+fn open_storage(runtime: &Arc<Runtime>) -> Result<(), StorageFailure> {
+    let home =
+        std::env::var_os("HOME").ok_or(StorageFailure::Location(std::io::ErrorKind::NotFound))?;
+    let directory = PathBuf::from(home).join("Library/Application Support/Clipmini");
+    std::fs::create_dir_all(&directory).map_err(|error| StorageFailure::Location(error.kind()))?;
+    let path = directory.join(HISTORY_DB_FILE);
+    let database_exists = path
+        .try_exists()
+        .map_err(|error| StorageFailure::Location(error.kind()))?;
+    let key = keychain::load_or_create_history_key(&directory, database_exists)
+        .map_err(StorageFailure::Key)?;
+    let history = History::open(&path, key).map_err(open_failure)?;
+    install_history(runtime, Arc::new(history))?;
     let _ = runtime.database_path.set(path);
-    if install_history(&runtime, history).is_err() {
-        fail_storage(&runtime);
+    Ok(())
+}
+
+fn storage_thread(runtime: Arc<Runtime>, injected: Option<Arc<History>>) {
+    let result = match injected {
+        Some(history) => install_history(&runtime, history),
+        None => open_storage(&runtime),
+    };
+    if let Err(error) = result {
+        fail_storage(&runtime, error);
         return;
     }
     runtime.storage_ready.store(true, Ordering::SeqCst);
     runtime.storage_failed.store(false, Ordering::SeqCst);
     runtime.reset_clipboard_baseline_current();
     let _ = runtime.ui.send(UiEvent::StorageReady);
+    on_main(&runtime, App::tick);
 }
 
-fn fail_storage(runtime: &Runtime) {
+fn fail_storage(runtime: &Arc<Runtime>, error: StorageFailure) {
     runtime.storage_ready.store(false, Ordering::SeqCst);
     runtime.storage_failed.store(true, Ordering::SeqCst);
-    let _ = runtime.ui.send(UiEvent::StorageFailed);
+    let _ = runtime.ui.send(UiEvent::StorageFailed(error));
+    on_main(runtime, App::tick);
 }
 
-fn install_history(runtime: &Arc<Runtime>, history: Arc<History>) -> clipmini::Result<()> {
-    history.prune(&runtime.retention())?;
+fn install_history(runtime: &Arc<Runtime>, history: Arc<History>) -> Result<(), StorageFailure> {
+    history
+        .prune(&runtime.retention())
+        .map_err(|error| StorageFailure::Prune(sqlite_code(&error)))?;
     let (writer, receiver) = mpsc::channel();
     let worker = Arc::clone(runtime);
     let store = Arc::clone(&history);
     thread::Builder::new()
         .name("clipmini-history-writer".into())
-        .spawn(move || run_writer(receiver, &worker, &store))?;
+        .spawn(move || run_writer(receiver, &worker, &store))
+        .map_err(|error| StorageFailure::Worker(error.kind()))?;
     let _ = runtime.history.set(history);
     let _ = runtime.writer.set(writer);
     Ok(())
@@ -4523,6 +4630,37 @@ mod tests {
     };
     use clipmini::{EntryKind, EntrySummary, SaveMode};
     use std::collections::HashSet;
+
+    #[test]
+    fn storage_diagnostics_exclude_raw_database_errors() {
+        use super::{open_failure, StorageFailure, Strings};
+        use crate::macos::keychain::KeychainError;
+        let failure = |code| {
+            open_failure(clipmini::Error::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("private content".into()),
+            )))
+        };
+        assert!(matches!(
+            failure(rusqlite::ffi::SQLITE_BUSY),
+            StorageFailure::DatabaseBusy
+        ));
+        assert!(matches!(
+            failure(rusqlite::ffi::SQLITE_CORRUPT),
+            StorageFailure::InvalidDatabase
+        ));
+        for strings in [Strings::new(true), Strings::new(false)] {
+            let message = strings.storage_failure(failure(rusqlite::ffi::SQLITE_FULL));
+            assert!(!message.contains("private content"));
+            assert!(message.contains("SQLite 13"));
+            let key_error = |kind| strings.storage_failure(StorageFailure::Key(kind));
+            assert_ne!(
+                key_error(KeychainError::Missing),
+                key_error(KeychainError::InvalidData)
+            );
+            assert!(key_error(KeychainError::Status(-25293)).contains("-25293"));
+        }
+    }
 
     #[test]
     fn feedback_is_independent_of_language() {
@@ -4930,6 +5068,7 @@ mod settings_tests {
                 }
                 "ocr_transfer" => check_ocr_transfer(mtm),
                 "panel_actions" => check_panel_actions(mtm),
+                "storage_retry" => check_storage_retry(mtm),
                 "undo" => undo::tests::check_undo(mtm),
                 "edits" => check_settings_edits(mtm),
                 "menus" => {
@@ -4983,6 +5122,59 @@ mod settings_tests {
     }
 
     #[test]
+    fn storage_retry_recovers_after_startup_cleanup_fails() {
+        run_native("storage_retry");
+    }
+
+    fn check_storage_retry(mtm: MainThreadMarker) {
+        let path = std::env::temp_dir().join(format!("clipmini-retry-{}.db", std::process::id()));
+        let history = Arc::new(History::open(&path, [1; 32]).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("ALTER TABLE entries RENAME TO unavailable")
+            .unwrap();
+        let app = App::new_with(
+            mtm,
+            Settings::default(),
+            ClipboardAccess::AlwaysDeny,
+            Some(history.clone()),
+            Some(NSPasteboard::pasteboardWithUniqueName()),
+        );
+        app.ui.settings.replace(Some(SettingsWindow::new(mtm, &app.actions, app.ui.strings)));
+        let receive = || {
+            let event = app
+                .ui_rx
+                .borrow()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            app.handle_ui_event(event);
+        };
+        receive();
+        assert!(matches!(
+            app.storage_failure.get(),
+            Some(StorageFailure::Prune(_))
+        ));
+        assert!(app.has_error(Recovery::Storage));
+        assert!(app.runtime.writer.get().is_none());
+        app.retry_storage();
+        app.retry_storage();
+        assert!(app.storage_failure.get().is_none());
+        receive();
+        assert!(app.has_error(Recovery::Storage));
+        db.execute_batch("ALTER TABLE unavailable RENAME TO entries")
+            .unwrap();
+        settings::tests::click_storage_retry(app.ui.settings.borrow().as_ref().unwrap());
+        receive();
+        assert!(!app.has_error(Recovery::Storage));
+        assert!(!app.runtime.storage_failed.load(Ordering::SeqCst));
+        assert!(app.runtime.storage_ready.load(Ordering::SeqCst));
+        assert!(Arc::ptr_eq(&history, &app.runtime.history().unwrap()));
+        assert!(app.runtime.writer.get().is_some());
+        app.runtime.stop_writer();
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn empty_selection_and_stale_results_cannot_act_on_the_highlight() {
         run_native("panel_actions");
     }
@@ -5005,14 +5197,42 @@ mod settings_tests {
         app.fixed_history
             .replace(vec![tests::summary(11), tests::summary(12)]);
         panel.set_rows(app.row_models());
-        let press = |code, key: &str| {
+        let key_down = |code, key: &str, flags| {
             let chars = NSString::from_str(key);
             let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                NSEventType::KeyDown, objc2_foundation::NSPoint::ZERO, NSEventModifierFlags::Command,
+                NSEventType::KeyDown, objc2_foundation::NSPoint::ZERO, flags,
                 0.0, 0, None, &chars, &chars, false, code,
             ).unwrap();
-            assert!(app.handle_key(&event));
+            app.handle_key(&event)
         };
+        let press = |code, key: &str| assert!(key_down(code, key, NSEventModifierFlags::Command));
+        let plain = |code, key: &str| key_down(code, key, NSEventModifierFlags::empty());
+        panel.window.orderFront(None);
+        panel.focus_search();
+        panel.search.setStringValue(&NSString::from_str("1"));
+        app.search_query.replace("1".into());
+        assert!(panel.search_has_focus());
+        assert!(!plain(49, " "));
+        press(16, "y");
+        assert!(panel.expanded());
+        let preview = panel.window.childWindows().unwrap().iter().find(|window| panel.owns_window(window)).unwrap();
+        assert!(panel.owns_window(&panel.window));
+        assert!(plain(0, "a"));
+        assert!(key_down(0, "A", NSEventModifierFlags::Shift));
+        assert!(plain(51, "\u{7f}"));
+        assert!(key_down(9, "v", NSEventModifierFlags::Command));
+        assert!(key_down(51, "\u{7f}", NSEventModifierFlags::Command));
+        assert!(key_down(4, "h", NSEventModifierFlags::Control));
+        assert!(!key_down(12, "q", NSEventModifierFlags::Command));
+        assert!(plain(125, "\u{f701}"));
+        assert_eq!(panel.expanded_id(), Some(12));
+        assert!(plain(126, "\u{f700}"));
+        assert_eq!(panel.expanded_id(), Some(11));
+        assert!(panel.expanded());
+        assert!(plain(49, " "));
+        assert!(!panel.expanded());
+        assert!(!panel.owns_window(&preview));
+        assert_eq!(panel.search.stringValue().to_string(), "1");
         for id in [11, 12, 11, 12] {
             app.toggle_multi(id, false);
         }
@@ -5020,12 +5240,22 @@ mod settings_tests {
         press(51, "\u{7f}");
         app.delete_selected();
         assert!(requests.try_recv().is_err());
+        assert!(plain(49, " "));
+        assert_eq!(
+            app.commands.selection.borrow().as_deref(),
+            Some([11].as_slice())
+        );
+        assert!(plain(49, " "));
         app.toggle_multi(12, false);
-        app.delete_selected();
+        press(51, "\u{7f}");
         assert!(
             matches!(requests.try_recv(), Ok(WriterMsg::Apply(HistoryAction::DeleteRange { ids, .. })) if ids == [12])
         );
         app.cancel_multi();
+        assert!(!key_down(51, "\u{7f}", NSEventModifierFlags::Command));
+        assert!(requests.try_recv().is_err());
+        panel.reset_search();
+        app.search_query.replace(String::new());
         press(51, "\u{7f}");
         assert!(matches!(
             requests.try_recv(),
@@ -5048,6 +5278,8 @@ mod settings_tests {
         let version = app.runtime.search_version.load(Ordering::SeqCst);
         app.handle_search_result(token, version, "old", Ok(Vec::new()));
         assert!(app.search_pending.get());
+        assert!(!key_down(51, "\u{7f}", NSEventModifierFlags::Command));
+        assert!(requests.try_recv().is_err());
         press(19, "2");
         app.handle_search_result(token, version, "p", Ok(vec![result.clone()]));
         assert!(!app.search_pending.get());
@@ -5077,6 +5309,40 @@ mod settings_tests {
         assert_eq!(shown[0].hit.as_ref().unwrap().snippet, "private");
         assert_eq!(shown[0].summary.summary, "12");
 
+        app.handle_ui_event(UiEvent::CaptureProblem(CaptureProblem::TooLarge));
+        assert!(!app.has_error(Recovery::Save));
+        assert_eq!(
+            app.status_text().as_deref(),
+            Some(app.ui.strings.capture_too_large())
+        );
+        app.handle_ui_event(UiEvent::CaptureProblem(CaptureProblem::ReadFailed));
+        assert!(!app.has_error(Recovery::Save));
+        assert_eq!(
+            app.status_text().as_deref(),
+            Some(app.ui.strings.capture_read_failed())
+        );
+        app.transient.take();
+        app.handle_ui_event(UiEvent::CaptureSaved(Err(())));
+        assert!(app.has_error(Recovery::Save));
+        app.runtime.secure_input.store(false, Ordering::SeqCst);
+        assert_eq!(
+            app.status_text().as_deref(),
+            Some(
+                app.ui
+                    .strings
+                    .clipboard_access_label(ClipboardAccess::AlwaysDeny)
+            )
+        );
+        app.runtime.locked.store(true, Ordering::SeqCst);
+        assert_eq!(app.status_text().as_deref(), Some(app.ui.strings.locked()));
+        app.runtime.locked.store(false, Ordering::SeqCst);
+        app.runtime.paused.store(true, Ordering::SeqCst);
+        app.refresh_pause_menu();
+        assert_eq!(app.status_text().as_deref(), Some(app.ui.strings.paused()));
+        app.runtime.paused.store(false, Ordering::SeqCst);
+        app.refresh_pause_menu();
+        app.handle_ui_event(UiEvent::CaptureSaved(Ok(())));
+        assert!(!app.has_error(Recovery::Save));
         app.handle_ui_event(UiEvent::CaptureSaved(Err(())));
         app.handle_paste_outcome(PasteOutcome::Failed);
         app.show_feedback(FeedbackKind::Success, "done");
@@ -5091,7 +5357,27 @@ mod settings_tests {
         assert_eq!(app.status_text().as_deref(), Some("download"));
         app.update_prepared();
         assert!(app.has_error(Recovery::Save));
-        app.hide_panel_only();
+        app.handle_ui_event(UiEvent::CaptureSaved(Ok(())));
+        assert!(!app.has_error(Recovery::Save));
+        let queue = Arc::new(ThumbnailQueue::new());
+        app.thumbnail_queue.replace(Some(queue.clone()));
+        press(16, "y");
+        assert!(panel.expanded());
+        let active_preview = panel
+            .window
+            .childWindows()
+            .unwrap()
+            .iter()
+            .find(|window| panel.owns_window(window))
+            .unwrap();
+        let (job, request) = queue.pending.lock().unwrap().preview.take().unwrap();
+        panel.set_preview(job.id, request.request, Some(PreviewBody::Text(Arc::new("preview".into()))));
+        press(3, "f");
+        assert!(app.panel_owns_key_window(Some(&panel.window)));
+        assert!(app.panel_owns_key_window(Some(&active_preview)));
+        assert!(!app.panel_owns_key_window(None));
+        app.toggle_panel();
+        assert!(!panel.expanded());
         assert!(app.fixed_history.borrow().is_empty());
         assert!(Rc::ptr_eq(&app.panel(), &panel));
         app.release_panel_at.set(Some(Instant::now()));

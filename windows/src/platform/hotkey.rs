@@ -108,6 +108,14 @@ impl Hotkeys {
         }
     }
 
+    pub fn inactive(&self, settings: &ShortcutSettings) -> [bool; Shortcut::ALL.len()] {
+        Shortcut::ALL.map(|action| {
+            settings
+                .get(action)
+                .is_some_and(|key| self.registered[action as usize] != Some(key))
+        })
+    }
+
     pub fn bindings(&self) -> ShortcutSettings {
         let mut bindings = ShortcutSettings::default();
         for action in Shortcut::ALL {

@@ -187,6 +187,7 @@ impl Component for HoverWindow {
                     .image_display
                     .unwrap_or((input.width - HOVER_PADDING * 2.0 * s, max_body));
                 let image_view: View = Image::new()
+                    .automation_name(strings.hover_image_note())
                     .source_data(image.clone())
                     .width(display_width)
                     .height(display_height)

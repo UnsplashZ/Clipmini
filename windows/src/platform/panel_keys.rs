@@ -64,7 +64,14 @@ pub fn can_use_rows() -> bool {
 }
 
 pub fn composing(hwnd: isize) -> bool {
-    COMPOSING.load(Ordering::SeqCst) || crate::platform::process::ime_composing(hwnd)
+    // Only the panel subclass reports WM_IME_START/ENDCOMPOSITION.
+    (hwnd != 0 && hwnd == PANEL_HWND.load(Ordering::SeqCst) && COMPOSING.load(Ordering::SeqCst))
+        || crate::platform::process::ime_composing(hwnd)
+}
+
+pub fn ime_owns_key(hwnd: isize, event: windows_reactor::KeyEventInfo) -> bool {
+    const VK_PROCESSKEY: windows_reactor::VirtualKey = windows_reactor::VirtualKey(0xE5);
+    event.key == VK_PROCESSKEY || event.original_key == VK_PROCESSKEY || composing(hwnd)
 }
 
 pub fn set_details(open: bool) {
@@ -382,6 +389,24 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_key_is_reserved_before_and_after_translation() {
+        use windows_reactor::{KeyEventInfo, VirtualKey};
+
+        let mut event = KeyEventInfo {
+            key: VirtualKey::ESCAPE,
+            original_key: VirtualKey::ESCAPE,
+            status: Default::default(),
+            modifiers: Default::default(),
+        };
+        assert!(!ime_owns_key(0, event));
+        event.original_key = VirtualKey(0xE5);
+        assert!(ime_owns_key(0, event));
+        event.original_key = VirtualKey::ESCAPE;
+        event.key = VirtualKey(0xE5);
+        assert!(ime_owns_key(0, event));
+    }
 
     #[test]
     fn late_detach_cannot_clear_reopened_panel() {

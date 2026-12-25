@@ -117,13 +117,15 @@ impl Formats {
         }
     }
 
-    fn text_format(&self, available: &[u32], settings: &Settings) -> Option<u32> {
-        if settings.excludes_format("text") {
-            return None;
-        }
-        [self.unicode, self.ole_text]
+    fn text_format(&self, available: &[u32], settings: &Settings) -> Result<u32, PasteOutcome> {
+        let format = [self.unicode, self.ole_text]
             .into_iter()
             .find(|format| available.contains(format))
+            .ok_or(PasteOutcome::NoClipboardText)?;
+        if settings.excludes_format("text") {
+            return Err(PasteOutcome::ClipboardProtected);
+        }
+        Ok(format)
     }
 
     fn read_text(&self, format: u32, budget: u64) -> Result<Option<Representation>, ReadError> {
@@ -962,9 +964,13 @@ fn is_own_owner_window(owner: Option<HWND>) -> bool {
     owner.0 as isize == raw
 }
 
-/// True when the current clipboard owner is Clipmini's persistent owner window.
-pub fn persistent_owner_owns_clipboard() -> bool {
-    is_own_owner_window(owner_window())
+/// Sample the PID and persistent-owner flag from the same clipboard window.
+pub fn notification_owner() -> (Option<u32>, bool) {
+    let owner = owner_window();
+    let pid = owner
+        .map(|hwnd| process::window_pid(hwnd.0 as isize))
+        .filter(|&pid| pid != 0);
+    (pid, is_own_owner_window(owner))
 }
 
 // A null owner is valid for data published without an owner window.
@@ -978,7 +984,7 @@ fn owner_window() -> Option<HWND> {
     (!hwnd.0.is_null()).then_some(hwnd)
 }
 
-pub fn owner_pid() -> Option<u32> {
+fn owner_pid() -> Option<u32> {
     let hwnd = owner_window()?;
     Some(process::window_pid(hwnd.0 as isize))
 }
@@ -1026,8 +1032,7 @@ fn allowed_formats_under_board(
     let Some(available) = list_formats() else {
         return Err(());
     };
-    if available.is_empty()
-        || opt_out_with_own(&available, own, own_owner, sequence())
+    if opt_out_with_own(&available, own, own_owner, sequence())
         || (available.contains(&formats.hdrop) && hdrop_excluded(formats.hdrop, settings))
     {
         return Ok(None);
@@ -1039,7 +1044,7 @@ fn allowed_formats_under_board(
 pub fn read_current_plain_text(
     settings: &Settings,
     expected_sequence: u32,
-) -> Result<Option<(Representation, u32)>, PasteOutcome> {
+) -> Result<(Representation, u32), PasteOutcome> {
     let _section = SectionGuard::lock();
     let board = Board::open(None).ok_or(PasteOutcome::Failed)?;
     if !sequence_matches(expected_sequence) {
@@ -1049,17 +1054,13 @@ pub fn read_current_plain_text(
     let formats = Formats::register();
     let own_owner = is_own_owner_window(owner_window());
     if !owner_allowed(settings, clipboard_owner().as_ref(), own_owner) {
-        return Ok(None);
+        return Err(PasteOutcome::ClipboardProtected);
     }
     let own = last_write();
-    let Ok(Some(available)) =
-        allowed_formats_under_board(settings, &formats, own_owner, own.as_ref())
-    else {
-        return Ok(None);
-    };
-    let Some(format) = formats.text_format(&available, settings) else {
-        return Ok(None);
-    };
+    let available = allowed_formats_under_board(settings, &formats, own_owner, own.as_ref())
+        .map_err(|()| PasteOutcome::Failed)?
+        .ok_or(PasteOutcome::ClipboardProtected)?;
+    let format = formats.text_format(&available, settings)?;
     let text = formats
         .read_text(format, settings.max_entry_bytes())
         .map_err(|_| PasteOutcome::Failed)?;
@@ -1069,7 +1070,7 @@ pub fn read_current_plain_text(
         HeldSequence::Unavailable => return Err(PasteOutcome::CancelClipboardChanged),
     };
     drop(board);
-    Ok(text.map(|representation| (representation, final_sequence)))
+    Ok((text.ok_or(PasteOutcome::NoClipboardText)?, final_sequence))
 }
 
 pub enum CaptureResult {
@@ -1305,7 +1306,7 @@ fn capture_locked(
         available = filter_own_content(available, own, &formats, budget);
     }
     let has = |format: u32| available.contains(&format);
-    let text_format = formats.text_format(&available, settings);
+    let text_format = formats.text_format(&available, settings).ok();
     let rtf = has(formats.rtf) && !settings.excludes_format("rtf");
     let html = has(formats.html) && !settings.excludes_format("html");
     let png = has(formats.png) && !settings.excludes_format("png");
@@ -1818,11 +1819,21 @@ mod tests {
             excluded_file_types: vec!["HTML Format".into(), "Rich Text Format".into()],
             ..Settings::default()
         };
-        assert_eq!(formats.text_format(&[100, 101], &settings), None);
-        assert_eq!(formats.text_format(&[100, 101, 1, 13], &settings), Some(13));
-        assert_eq!(formats.text_format(&[100, 1], &settings), Some(1));
+        assert_eq!(
+            formats.text_format(&[], &settings),
+            Err(PasteOutcome::NoClipboardText)
+        );
+        assert_eq!(
+            formats.text_format(&[100, 101], &settings),
+            Err(PasteOutcome::NoClipboardText)
+        );
+        assert_eq!(formats.text_format(&[100, 101, 1, 13], &settings), Ok(13));
+        assert_eq!(formats.text_format(&[100, 1], &settings), Ok(1));
         settings.excluded_file_types = vec!["CF_UNICODETEXT".into()];
-        assert_eq!(formats.text_format(&[1, 13, 100], &settings), None);
+        assert_eq!(
+            formats.text_format(&[1, 13, 100], &settings),
+            Err(PasteOutcome::ClipboardProtected)
+        );
         assert!(!settings.excludes_format("html"));
         assert!(!settings.excludes_format("rtf"));
     }

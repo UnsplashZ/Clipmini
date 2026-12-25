@@ -28,6 +28,8 @@ pub struct ComposeInput {
     pub separator: Separator,
     pub transform: Option<Transform>,
     pub strings: Strings,
+    pub error: Option<String>,
+    pub submitting: bool,
     pub on_order: Callback<MergeOrder>,
     pub on_separator: Callback<Separator>,
     pub on_transform: Callback<Option<Transform>>,
@@ -45,6 +47,8 @@ impl PartialEq for ComposeInput {
             && self.separator == other.separator
             && self.transform == other.transform
             && self.strings == other.strings
+            && self.error == other.error
+            && self.submitting == other.submitting
             && Rc::ptr_eq(&self.entries, &other.entries)
             && Arc::ptr_eq(&self.history, &other.history)
             && self.skipped_images == other.skipped_images
@@ -59,6 +63,7 @@ impl PartialEq for ComposeInput {
 }
 
 pub struct ComposeWindow {
+    hwnd: isize,
     custom: String,
     request: ComposeRequest,
     task: Option<ComponentTask>,
@@ -67,6 +72,7 @@ pub struct ComposeWindow {
 
 #[derive(Clone)]
 pub enum ComposeMessage {
+    WindowReady(isize),
     Order(MergeOrder),
     Separator(Separator),
     Transform(Option<Transform>),
@@ -129,7 +135,9 @@ impl Component for ComposeWindow {
     type Message = ComposeMessage;
 
     fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
+        let _ = context.run_window(|handle| ComposeMessage::WindowReady(handle.as_raw() as isize));
         let mut window = Self {
+            hwnd: 0,
             custom: match &input.separator {
                 Separator::Custom(text) => text.clone(),
                 _ => String::new(),
@@ -157,6 +165,7 @@ impl Component for ComposeWindow {
     fn update(&mut self, message: ComposeMessage, context: &ComponentContext<Self>) {
         let input = context.input();
         match message {
+            ComposeMessage::WindowReady(hwnd) => self.hwnd = hwnd,
             ComposeMessage::Order(order) => input.on_order.call(order),
             ComposeMessage::Separator(separator) => input.on_separator.call(separator),
             ComposeMessage::Transform(transform) => input.on_transform.call(transform),
@@ -164,8 +173,12 @@ impl Component for ComposeWindow {
                 self.custom.clone_from(&text);
                 input.on_separator.call(Separator::Custom(text));
             }
-            ComposeMessage::Copy if self.can_submit() => self.start(ComposeAction::Copy, context),
-            ComposeMessage::Paste if self.can_submit() => self.start(ComposeAction::Paste, context),
+            ComposeMessage::Copy if self.can_submit() && !input.submitting => {
+                self.start(ComposeAction::Copy, context)
+            }
+            ComposeMessage::Paste if self.can_submit() && !input.submitting => {
+                self.start(ComposeAction::Paste, context)
+            }
             ComposeMessage::Ready(action, result) => {
                 self.task = None;
                 match (action, result) {
@@ -194,12 +207,15 @@ impl Component for ComposeWindow {
                 .theme(crate::ui::theme::window()),
         ));
 
-        let can_submit = self.can_submit();
+        let can_submit = self.can_submit() && !input.submitting;
         let preview_text = match &self.preview {
             Some(Ok(preview)) => preview.text.as_str(),
             _ => "",
         };
         let status = match &self.preview {
+            Some(Err(ComposeError::Transform(clipmini::transform::INVALID_TABLE))) => {
+                strings.invalid_table().to_owned()
+            }
             Some(Err(error)) => error.message(zh).to_owned(),
             Some(Ok(preview)) if self.task.is_none() => status_text(strings, preview),
             Some(Ok(_)) => strings
@@ -288,6 +304,7 @@ impl Component for ComposeWindow {
 
         let custom_row: View = if !single_entry && matches!(input.separator, Separator::Custom(_)) {
             TextBox::new()
+                .automation_name(strings.t("自定义分隔符", "Custom separator"))
                 .placeholder_text(strings.t("自定义分隔符", "Custom separator"))
                 .text(self.custom.clone())
                 .on_text_changed(
@@ -299,6 +316,7 @@ impl Component for ComposeWindow {
         };
 
         let preview_box = TextBox::new()
+            .automation_name(strings.t("结果预览", "Result preview"))
             .text(preview_text)
             .is_read_only(true)
             .accepts_return(true)
@@ -322,10 +340,12 @@ impl Component for ComposeWindow {
             .horizontal_alignment(HorizontalAlignment::Right)
             .children((copy, paste, cancel));
 
+        let error = input.error.as_deref().filter(|_| can_submit);
         let status_text = TextBlock::new()
-            .text(status)
+            .text(error.unwrap_or(&status))
+            .text_wrapping(TextWrapping::Wrap)
             .font_size(12.0)
-            .foreground(if matches!(self.preview, Some(Err(_))) {
+            .foreground(if error.is_some() || matches!(self.preview, Some(Err(_))) {
                 ThemeBrush::SystemCritical
             } else {
                 ThemeBrush::PrimaryText
@@ -359,9 +379,13 @@ impl Component for ComposeWindow {
             ));
 
         let on_cancel = context.message(ComposeMessage::Cancel);
+        let hwnd = self.hwnd;
         Border::new()
             .content(content.margin(20.0))
             .on_preview_key_down(RoutedCallback::new(move |event: KeyEventInfo| {
+                if crate::platform::panel_keys::ime_owns_key(hwnd, event) {
+                    return false;
+                }
                 if event.key == VirtualKey::ESCAPE {
                     on_cancel.call(());
                     true

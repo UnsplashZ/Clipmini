@@ -228,6 +228,13 @@ define_class!(
             }
         }
 
+        #[unsafe(method(retryStorage:))]
+        fn retry_storage(&self, _sender: Option<&AnyObject>) {
+            if let Some(app) = self.ivars().app.upgrade() {
+                app.retry_storage();
+            }
+        }
+
         #[unsafe(method(clearFromSettings:))]
         fn clear_from_settings(&self, _sender: Option<&AnyObject>) {
             if let Some(app) = self.ivars().app.upgrade() {

@@ -49,7 +49,7 @@ pub enum UiEvent {
         token: u64,
         text: Option<String>,
     },
-    StorageError,
+    StorageError(String),
     Captured,
     CaptureProblem(CaptureProblem),
     CaptureSlow,
@@ -71,7 +71,6 @@ pub enum UiEvent {
         id: i64,
         image: Option<Thumbnail>,
     },
-    NoPlainText(u64),
     PasteOutcome {
         task: u64,
         outcome: PasteOutcome,

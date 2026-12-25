@@ -774,6 +774,28 @@ impl WinUiAdapter {
                     },
                 );
             }
+            ImperativeRequest::ScrollSelectedIntoView {
+                object,
+                index,
+                completion,
+            } => {
+                let Some(Handle::Generated(GeneratedHandle::ListView(list))) =
+                    self.handles.get(&object)
+                else {
+                    completion.call(Err(IntegrationError::Unavailable));
+                    return Ok(());
+                };
+                let scroll = || -> windows_core::Result<()> {
+                    let selector = list.value.cast::<native::ISelector>()?;
+                    if usize::try_from(selector.SelectedIndex()?).ok() != Some(index) {
+                        return Ok(());
+                    }
+                    list.value
+                        .cast::<native::IListViewBase>()?
+                        .ScrollIntoView(&selector.SelectedItem()?)
+                };
+                completion.call(scroll().map_err(integration_error));
+            }
             ImperativeRequest::ScrollTo {
                 object,
                 horizontal_offset,

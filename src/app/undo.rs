@@ -69,7 +69,7 @@ impl App {
                 .is_ok()
         }) {
             self.discard_undo();
-            self.show_error(Recovery::Storage, self.ui.strings.storage_unavailable());
+            self.show_storage_error();
         }
     }
 

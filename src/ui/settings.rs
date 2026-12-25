@@ -26,10 +26,10 @@ use clipmini::Retention;
 use global_hotkey::hotkey::HotKey;
 
 use crate::config::{
-    format_excluded_file_types, ClipboardAccess, Shortcut, TableMode, MAX_ENTRY_MAX_MIB,
-    MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS,
-    RETENTION_MIN_ENTRIES, SCALE_MAX, SCALE_MIN, SCALE_STEP, SETTINGS_HEIGHT, SETTINGS_WIDTH,
-    VISIBLE_ROWS,
+    format_excluded_file_types, ClipboardAccess, Shortcut, StorageFailure, TableMode,
+    MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES,
+    RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SCALE_MAX, SCALE_MIN, SCALE_STEP, SETTINGS_HEIGHT,
+    SETTINGS_WIDTH, VISIBLE_ROWS,
 };
 use crate::macos::login::LoginStatus;
 use crate::macos::system;
@@ -575,6 +575,9 @@ pub struct SettingsWindow {
     font_popup: Retained<NSPopUpButton>,
     history: Retained<HistoryEditor>,
     usage_label: Retained<NSTextField>,
+    clear_history: Retained<NSButton>,
+    retry_storage: Retained<NSButton>,
+    storage_error: Retained<NSTextField>,
     exclusions_table: Retained<NSTableView>,
     exclusions_list: Retained<ExclusionsList>,
     remove_button: Retained<NSButton>,
@@ -835,6 +838,18 @@ impl SettingsWindow {
             history.leading(second + 2.0 * row + 6.0, 130.0, 28.0),
         );
         history.view.addSubview(&clear_button);
+        let retry_storage = button(
+            mtm,
+            strings.retry_storage(),
+            objc2::sel!(retryStorage:),
+            actions,
+            history.leading(second + 2.0 * row + 6.0, 190.0, 28.0),
+        );
+        retry_storage.setHidden(true);
+        history.view.addSubview(&retry_storage);
+        let storage_error = history.note("", second + 3.0 * row);
+        storage_error.setTextColor(Some(&NSColor::systemRedColor()));
+        storage_error.setHidden(true);
 
         let privacy_second = 322.0;
         let privacy = Page::new(
@@ -1102,6 +1117,9 @@ impl SettingsWindow {
             about,
             history: editor,
             usage_label,
+            clear_history: clear_button,
+            retry_storage,
+            storage_error,
             exclusions_table,
             exclusions_list,
             remove_button,
@@ -1248,6 +1266,26 @@ impl SettingsWindow {
             .set(Some((retention, max_entry_mib, mode)));
         self.history.display(retention, max_entry_mib, mode);
         self.update_usage(usage, strings);
+    }
+
+    pub fn set_storage_failure(
+        &self,
+        failure: Option<StorageFailure>,
+        ready: bool,
+        strings: Strings,
+    ) {
+        self.usage_label.setHidden(failure.is_some());
+        self.clear_history.setHidden(failure.is_some() || !ready);
+        self.retry_storage.setHidden(failure.is_none());
+        self.storage_error.setHidden(failure.is_none());
+        if let Some(failure) = failure {
+            let message = strings.storage_failure(failure);
+            self.storage_error
+                .setStringValue(&NSString::from_str(&message));
+        } else if !ready {
+            self.usage_label
+                .setStringValue(&NSString::from_str(strings.loading_history()));
+        }
     }
 
     pub fn update_usage(&self, usage: Option<(usize, u64, Option<u64>)>, strings: Strings) {
@@ -1586,6 +1624,12 @@ pub(crate) mod tests {
         assert_eq!(status(), "");
     }
 
+    pub fn click_storage_retry(settings: &SettingsWindow) {
+        assert!(!settings.retry_storage.isHidden());
+        unsafe { settings.retry_storage.performClick(None) };
+        assert!(settings.retry_storage.isHidden());
+    }
+
     pub fn check_tabs(mtm: MainThreadMarker, actions: &Actions, strings: Strings) {
         let settings = SettingsWindow::new(mtm, actions, strings);
         let tabs = &settings.tab_view;
@@ -1680,6 +1724,17 @@ pub(crate) mod tests {
             )
         );
         settings.update_auto_check_updates(true);
+        settings.set_storage_failure(Some(StorageFailure::DatabaseBusy), false, strings);
+        assert!(!settings.retry_storage.isHidden());
+        assert_eq!(
+            settings.retry_storage.action(),
+            Some(objc2::sel!(retryStorage:))
+        );
+        assert!(settings.clear_history.isHidden());
+        assert_eq!(
+            settings.storage_error.stringValue().to_string(),
+            strings.storage_failure(StorageFailure::DatabaseBusy)
+        );
         for action in Shortcut::ALL {
             let key = crate::macos::hotkey::default_hotkey(action);
             settings.update_shortcut(action, key, false, strings);
@@ -1723,6 +1778,16 @@ pub(crate) mod tests {
             }
         }
         tabs.selectTabViewItemAtIndex(0);
+        settings.set_storage_failure(None, false, strings);
+        assert!(settings.retry_storage.isHidden());
+        assert!(settings.clear_history.isHidden());
+        assert_eq!(
+            settings.usage_label.stringValue().to_string(),
+            strings.loading_history()
+        );
+        settings.set_storage_failure(None, true, strings);
+        assert!(settings.retry_storage.isHidden());
+        assert!(!settings.clear_history.isHidden());
         settings.select_about_tab();
         assert_eq!(
             tabs.selectedTabViewItem().unwrap().view(mtm).as_deref(),

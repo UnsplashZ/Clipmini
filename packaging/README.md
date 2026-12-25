@@ -54,7 +54,7 @@ packaging/build-app.sh --output-dir "$clipmini_out"
 
 ### 版本与构建身份
 
-当前默认值为 **0.5.10（构建 18）**。应用版本和默认构建号来自 `packaging/Info.plist`。
+当前默认值为 **0.5.11（构建 19）**。应用版本和默认构建号来自 `packaging/Info.plist`。
 脚本要求 `CFBundleShortVersionString` 与 `Cargo.toml` 中的版本一致。
 `CLIPMINI_BUILD_NUMBER` 可为当次包覆盖 `CFBundleVersion`。源码修订取本地 Git 提交的
 12 位短哈希，工作区有改动时追加 `-dirty`。无法读取提交时省略修订显示。
@@ -87,7 +87,7 @@ Apple Development 签名包用于本机开发，不作为面向普通用户的�
 
 ## 检查更新与升级
 
-“设置 → 关于”支持默认每 24 小时自动检查新正式版（可在该页关闭），也可随时点击“立即检查”通过 HTTPS 向 `api.github.com` 请求公开发行信息，离线或查询失败时提示无法确认。
+“设置 → 关于”支持默认每 24 小时自动检查新正式版（可在该页关闭），也可随时点击“立即检查”通过 HTTPS 向 `api.github.com` 请求公开发行信息，离线或查询失败时提示无法确认。macOS 检查仅选择包含可下载 macOS 安装包的公开正式版，跳过仅含 Windows 制品的发行版。
 用户从关于页发起下载和安装。当前源码要求同一发行下的 `SHA256SUMS.txt` 恰好有一条与 ZIP 文件名完全一致且摘要匹配的记录，ad hoc 版也执行这项检查。更新器再检查应用标识、签名、目标目录和版本。新包版本须与所选发行一致且高于已安装版本。取消或校验失败时保留原应用，替换或启动命令失败时尝试回滚。
 请求及访问 IP 对 GitHub 可见，历史、搜索词和设备标识留在本机。详见 [隐私与权限](../docs/PRIVACY.md)。
 构建期间 Cargo 获取依赖、Developer ID 时间戳和 Apple 公证属于开发或发布流程。
@@ -125,6 +125,8 @@ packaging/artifacts.py combine dist/macos dist/windows dist/release
 - `Clipmini-<version>-windows-x64.zip`
 - `Clipmini-<version>-windows-x64-setup.exe`
 - `SHA256SUMS.txt`，按上述顺序列出三个最终文件的 SHA-256 和文件名。
+
+仅发布 Windows 热修复版（如 v0.5.9、v0.5.10）时，不运行上述 macOS 构建与 `combine` 汇总，只分发 `Clipmini-<version>-windows-x64.zip`、`Clipmini-<version>-windows-x64-setup.exe` 以及仅包含这两条摘要的 `SHA256SUMS.txt`。macOS 仍使用上一双端或 macOS 发行版及其对应的校验文件。
 
 可用 `python3 -B packaging/test_artifacts.py` 在临时目录验证汇总和拒绝混用制品的行为。
 

@@ -17,7 +17,6 @@ use crate::platform::{clipboard, process, storage};
 
 const LISTENER_WATCHDOG: Duration = Duration::from_millis(250);
 const CAPTURE_RETRY_MS: [u64; 4] = [40, 80, 160, 320];
-const SKIP_SETTLE_MS: u64 = 50;
 
 #[derive(Default)]
 pub struct Coord {
@@ -33,6 +32,7 @@ pub struct Coord {
 #[derive(Debug, PartialEq, Eq)]
 enum Observation {
     Ignore,
+    Skipped,
     Capture,
 }
 
@@ -41,13 +41,6 @@ enum NotificationClass {
     Own,
     External,
     Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SkipDecision {
-    Save,
-    Skipped,
-    Superseded,
 }
 
 impl Coord {
@@ -75,18 +68,19 @@ impl Coord {
         }
     }
 
-    fn adopt_sequence(&mut self, old: u32, new: u32, generation: u64) {
-        if generation != self.baseline_generation {
-            return;
+    fn adopt_sequence(&mut self, old: u32, new: u32, generation: u64) -> bool {
+        if generation != self.baseline_generation || !self.in_flight.contains(&old) {
+            return false;
         }
-        if old == new {
-            return;
+        self.forget_in_flight(old);
+        // A delayed read must not requeue a sequence already skipped or ignored.
+        if self.last_seen == new {
+            return false;
         }
-        let had_old = self.in_flight.contains(&old);
-        self.in_flight.retain(|pending| *pending != old);
-        if had_old && !self.in_flight.contains(&new) {
+        if !self.in_flight.contains(&new) {
             self.in_flight.push(new);
         }
+        true
     }
 
     fn forget_in_flight(&mut self, sequence: u32) {
@@ -131,6 +125,11 @@ impl Coord {
             NotificationClass::Unknown => return Observation::Ignore,
             NotificationClass::External => {}
         }
+        // Consume the first external change before filtering or coalescing jobs.
+        if std::mem::take(&mut self.skip_once) {
+            self.advance_seen(sequence);
+            return Observation::Skipped;
+        }
         self.in_flight.push(sequence);
         Observation::Capture
     }
@@ -155,7 +154,7 @@ impl CheckpointState {
 pub struct Runtime {
     pub settings: RwLock<Settings>,
     pub ui: UiSender,
-    pub history: OnceLock<Arc<History>>,
+    history: RwLock<Option<Arc<History>>>,
     pub coord: Mutex<Coord>,
     pub capture_epoch: AtomicU64,
     pub paste_epoch: AtomicU64,
@@ -183,7 +182,6 @@ struct CaptureJob {
     epoch: u64,
     source: Option<FrontmostApp>,
     generation: u64,
-    skip: bool,
 }
 
 impl CaptureJob {
@@ -193,7 +191,6 @@ impl CaptureJob {
             epoch,
             source: target.map(FrontmostApp::from),
             generation: 0,
-            skip: false,
         }
     }
 
@@ -259,7 +256,7 @@ impl Runtime {
         Arc::new(Self {
             settings: RwLock::new(settings),
             ui,
-            history: OnceLock::new(),
+            history: RwLock::new(None),
             coord: Mutex::new(Coord {
                 last_seen: initial.unwrap_or(0),
                 baseline_ready,
@@ -287,11 +284,14 @@ impl Runtime {
     }
 
     pub fn history(&self) -> Option<Arc<History>> {
-        self.history.get().cloned()
+        self.history
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    pub fn install_history(&self, history: Arc<History>) -> bool {
-        self.history.set(history).is_ok()
+    pub fn install_history(&self, history: History) {
+        *self.history.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(history));
     }
 
     pub fn settings(&self) -> Settings {
@@ -314,7 +314,7 @@ impl Runtime {
             && !self.paused.load(Ordering::SeqCst)
             && !self.locked.load(Ordering::SeqCst)
             && self.session_active.load(Ordering::SeqCst)
-            && self.history.get().is_some()
+            && self.history().is_some()
     }
 
     pub fn reset_baseline(&self) {
@@ -373,16 +373,22 @@ impl Runtime {
             return;
         };
         match coord.observe(sequence, || {
+            let (owner, persistent) = clipboard::notification_owner();
+            let last_write = clipboard::last_write_sequence();
             classify_notification(
                 sequence,
                 clipboard::sequence(),
-                clipboard::owner_pid(),
+                owner,
                 self.own_pid,
-                clipboard::last_write_sequence(),
-                clipboard::persistent_owner_owns_clipboard(),
+                last_write,
+                persistent,
             )
         }) {
             Observation::Ignore => return,
+            Observation::Skipped => {
+                self.ui.send(UiEvent::SkippedCopy);
+                return;
+            }
             Observation::Capture => {}
         }
         let mut capture_job = job(sequence, self.capture_epoch.load(Ordering::SeqCst));
@@ -505,9 +511,9 @@ impl Runtime {
             .contains(&sequence)
     }
 
-    fn adopt_sequence(&self, old: u32, new: u32, generation: u64) {
+    fn adopt_sequence(&self, old: u32, new: u32, generation: u64) -> bool {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
-        coord.adopt_sequence(old, new, generation);
+        coord.adopt_sequence(old, new, generation)
     }
 
     fn request_checkpoint(&self) {
@@ -539,82 +545,29 @@ fn classify_notification(
     if owner_pid.is_some_and(|pid| pid != own_pid) {
         return NotificationClass::External;
     }
-    if owner_pid.is_some() && persistent_owner {
-        return if last_write == Some(sequence) {
-            // Our persistent owner window still holds the exact write we made.
-            NotificationClass::Own
-        } else {
-            // An external add-only update advanced the sequence while our
-            // persistent owner window kept ownership.
+    if owner_pid == Some(own_pid) {
+        // In-app controls own separate windows. Only our persistent owner
+        // can also represent an external add-only format update.
+        return if persistent_owner && last_write != Some(sequence) {
             NotificationClass::External
+        } else {
+            NotificationClass::Own
         };
     }
     if last_write == Some(sequence) {
         // A recorded self write whose owner window was replaced is still ours.
         return NotificationClass::Own;
     }
-    // Another process wrote the clipboard, a window in our process owns it, or
-    // the clipboard legally has no owner (its owner exited). All of these are
-    // captured as external content.
+    // A null owner is legal when the original owner has exited.
     NotificationClass::External
 }
 
-fn enqueue_capture(coord: &mut Coord, queue: &CaptureQueue, mut job: CaptureJob) {
-    // Defer the skip request to the worker so intermediate or empty sequences
-    // cannot consume it before the final copy settles.
-    job.skip = coord.skip_once;
+fn enqueue_capture(coord: &mut Coord, queue: &CaptureQueue, job: CaptureJob) {
     let sequence = job.sequence;
     if let Some(replaced) = queue.push(job)
         && replaced.sequence != sequence
     {
         coord.forget_in_flight(replaced.sequence);
-    }
-}
-
-fn deferred_skip_decision(
-    job_skip: bool,
-    coord: &mut Coord,
-    job_current: impl FnOnce() -> bool,
-) -> SkipDecision {
-    if !job_skip {
-        return SkipDecision::Save;
-    }
-    if !job_current() {
-        return SkipDecision::Superseded;
-    }
-    if !coord.skip_once {
-        // The user disarmed skip while the capture was settling.
-        return SkipDecision::Save;
-    }
-    coord.skip_once = false;
-    SkipDecision::Skipped
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum TooLargeAction {
-    Complete(bool),
-    Superseded,
-    Skipped,
-    Report,
-}
-
-fn too_large_action(
-    still_valid: bool,
-    current: bool,
-    job_skip: bool,
-    coord: &mut Coord,
-    settled_current: impl FnOnce() -> bool,
-) -> TooLargeAction {
-    if !still_valid {
-        return TooLargeAction::Complete(true);
-    }
-    if !current {
-        return TooLargeAction::Complete(false);
-    }
-    match deferred_skip_decision(job_skip, coord, settled_current) {
-        SkipDecision::Skipped => TooLargeAction::Skipped,
-        SkipDecision::Superseded => TooLargeAction::Superseded,
-        SkipDecision::Save => TooLargeAction::Report,
     }
 }
 
@@ -692,26 +645,6 @@ fn capture_with_retry(
     Some(result)
 }
 
-fn skip_armed(runtime: &Runtime) -> bool {
-    runtime
-        .coord
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .skip_once
-}
-
-fn settle_skip(runtime: &Runtime, job: &CaptureJob) -> SkipDecision {
-    if !job.skip || !skip_armed(runtime) {
-        return SkipDecision::Save;
-    }
-    // A replay or app copy can publish intermediate or empty sequences. Give
-    // the final copy a short bounded settle before consuming the user's skip
-    // request.
-    let settled = wait_retry(runtime, job, SKIP_SETTLE_MS);
-    let mut coord = runtime.coord.lock().unwrap_or_else(|e| e.into_inner());
-    deferred_skip_decision(job.skip, &mut coord, || settled && job.current(runtime))
-}
-
 fn wait_retry(runtime: &Runtime, job: &CaptureJob, delay_ms: u64) -> bool {
     let mut remaining = delay_ms;
     while remaining > 0 {
@@ -786,7 +719,9 @@ fn worker(runtime: Arc<Runtime>) {
             && sequence != job.sequence
             && job.still_valid(&runtime)
         {
-            runtime.adopt_sequence(job.sequence, sequence, job.generation);
+            if !runtime.adopt_sequence(job.sequence, sequence, job.generation) {
+                continue;
+            }
             job.sequence = sequence;
         }
         match result {
@@ -802,22 +737,6 @@ fn worker(runtime: Arc<Runtime>) {
                         !job.still_valid(&runtime),
                     );
                     continue;
-                }
-                match settle_skip(&runtime, &job) {
-                    SkipDecision::Skipped => {
-                        let _ = runtime.ui.send(UiEvent::SkippedCopy);
-                        runtime.complete_capture(job.sequence, job.generation, true);
-                        continue;
-                    }
-                    SkipDecision::Superseded => {
-                        runtime.complete_capture(
-                            job.sequence,
-                            job.generation,
-                            !job.still_valid(&runtime),
-                        );
-                        continue;
-                    }
-                    SkipDecision::Save => {}
                 }
                 let Some(history) = runtime.history() else {
                     let _ = runtime
@@ -843,10 +762,10 @@ fn worker(runtime: Arc<Runtime>) {
                         runtime.complete_capture(job.sequence, job.generation, true);
                     }
                     Err(_) => {
-                        if job.current(&runtime) {
+                        if job.still_valid(&runtime) {
                             let _ = runtime
                                 .ui
-                                .send(UiEvent::CaptureProblem(CaptureProblem::ReadFailed));
+                                .send(UiEvent::CaptureProblem(CaptureProblem::SaveFailed));
                         }
                         runtime.complete_capture(job.sequence, job.generation, true);
                     }
@@ -864,44 +783,17 @@ fn worker(runtime: Arc<Runtime>) {
                 runtime.complete_capture(job.sequence, job.generation, true);
             }
             clipboard::CaptureResult::TooLarge { .. } => {
-                let still_valid = job.still_valid(&runtime);
-                let current = still_valid && job.current(&runtime);
-                let armed = still_valid && current && job.skip && skip_armed(&runtime);
-                let settled = if armed {
-                    wait_retry(&runtime, &job, SKIP_SETTLE_MS)
-                } else {
-                    false
-                };
-                let action = {
-                    let mut coord = runtime.coord.lock().unwrap_or_else(|e| e.into_inner());
-                    too_large_action(still_valid, current, job.skip, &mut coord, || {
-                        !armed || (settled && job.current(&runtime))
-                    })
-                };
-                match action {
-                    TooLargeAction::Complete(terminal) => {
-                        runtime.complete_capture(job.sequence, job.generation, terminal);
-                    }
-                    TooLargeAction::Superseded => {
-                        runtime.complete_capture(
-                            job.sequence,
-                            job.generation,
-                            !job.still_valid(&runtime),
-                        );
-                    }
-                    TooLargeAction::Skipped => {
-                        let _ = runtime.ui.send(UiEvent::SkippedCopy);
-                        runtime.complete_capture(job.sequence, job.generation, true);
-                    }
-                    TooLargeAction::Report => {
-                        if job.current(&runtime) {
-                            let _ = runtime
-                                .ui
-                                .send(UiEvent::CaptureProblem(CaptureProblem::TooLarge));
-                        }
-                        runtime.complete_capture(job.sequence, job.generation, true);
-                    }
+                let current = job.current(&runtime);
+                if current {
+                    let _ = runtime
+                        .ui
+                        .send(UiEvent::CaptureProblem(CaptureProblem::TooLarge));
                 }
+                runtime.complete_capture(
+                    job.sequence,
+                    job.generation,
+                    current || !job.still_valid(&runtime),
+                );
             }
         }
     }
@@ -948,40 +840,18 @@ mod tests {
         assert!(coord.skip_once);
         assert_eq!(
             coord.observe(14, || NotificationClass::External),
-            Observation::Capture
+            Observation::Skipped
         );
-        // observe only queues the sequence; skip stays armed until the worker
-        // settles the captured sequence.
-        assert!(coord.skip_once);
+        assert!(!coord.skip_once);
+        assert_eq!(coord.last_seen, 14);
         assert_eq!(
             coord.observe(14, || NotificationClass::External),
             Observation::Ignore
         );
-        let queue = CaptureQueue::new();
-        let mut job = CaptureJob::new(14, 0, None);
-        job.generation = coord.baseline_generation;
-        enqueue_capture(&mut coord, &queue, job);
-        let queued = queue.pop(&AtomicBool::new(false)).unwrap();
-        assert!(queued.skip);
-        assert!(coord.skip_once);
-        assert_eq!(
-            deferred_skip_decision(queued.skip, &mut coord, || true),
-            SkipDecision::Skipped
-        );
-        assert!(!coord.skip_once);
-        let generation = coord.baseline_generation;
-        coord.complete_capture(14, generation, true);
-        assert_eq!(coord.last_seen, 14);
         assert_eq!(
             coord.observe(15, || NotificationClass::External),
             Observation::Capture
         );
-        // A later job queued after the skip was consumed does not skip.
-        let queue = CaptureQueue::new();
-        let mut job = CaptureJob::new(15, 0, None);
-        job.generation = coord.baseline_generation;
-        enqueue_capture(&mut coord, &queue, job);
-        assert!(!queue.pop(&AtomicBool::new(false)).unwrap().skip);
     }
 
     #[test]
@@ -1258,7 +1128,7 @@ mod tests {
             coord.observe(101, || NotificationClass::External),
             Observation::Capture
         );
-        coord.adopt_sequence(100, 101, 3);
+        assert!(coord.adopt_sequence(100, 101, 3));
         assert_eq!(coord.in_flight, vec![101]);
         coord.complete_capture(101, 3, true);
         assert_eq!(coord.last_seen, 101);
@@ -1284,7 +1154,6 @@ mod tests {
             epoch: 0,
             source: None,
             generation: 0,
-            skip: false,
         };
         assert!(job.sequence_matches(Some(0)));
         assert!(!job.sequence_matches(Some(1)));
@@ -1365,15 +1234,14 @@ mod tests {
             classify_notification(11, Some(11), Some(pid), pid, Some(10), true),
             NotificationClass::External
         );
-        // Without a recorded self write matching the sequence, ownership alone
-        // is not enough.
+        // Only a persistent owner can carry external add-only updates.
         assert_eq!(
             classify_notification(10, Some(10), Some(pid), pid, None, true),
             NotificationClass::External
         );
         assert_eq!(
             classify_notification(10, Some(10), Some(pid), pid, None, false),
-            NotificationClass::External
+            NotificationClass::Own
         );
         // Another process wrote the clipboard.
         assert_eq!(
@@ -1427,13 +1295,13 @@ mod tests {
         assert_eq!(coord.last_seen, 20);
         assert!(coord.skip_once);
         assert!(coord.in_flight.is_empty());
-        // Once the owner becomes readable the same sequence is captured.
+        // Consume the skip only when the owner can be classified.
         assert_eq!(
             coord.observe(21, || NotificationClass::External),
-            Observation::Capture
+            Observation::Skipped
         );
-        assert_eq!(coord.in_flight, vec![21]);
-        assert!(coord.skip_once);
+        assert!(coord.in_flight.is_empty());
+        assert!(!coord.skip_once);
     }
 
     #[test]
@@ -1461,107 +1329,111 @@ mod tests {
     }
 
     #[test]
-    fn deferred_skip_waits_for_a_stable_sequence_and_consumes_once() {
-        let mut coord = Coord {
-            skip_once: true,
-            ..Coord::default()
-        };
-        assert_eq!(
-            deferred_skip_decision(true, &mut coord, || true),
-            SkipDecision::Skipped
-        );
-        assert!(!coord.skip_once);
-
-        // A sequence that advanced during the settle keeps the skip armed so
-        // the new final copy is the one skipped.
-        let mut coord = Coord {
-            skip_once: true,
-            ..Coord::default()
-        };
-        assert_eq!(
-            deferred_skip_decision(true, &mut coord, || false),
-            SkipDecision::Superseded
-        );
-        assert!(coord.skip_once);
-
-        // The user disarming skip during the settle saves the copy normally.
-        let mut coord = Coord {
-            skip_once: false,
-            ..Coord::default()
-        };
-        assert_eq!(
-            deferred_skip_decision(true, &mut coord, || true),
-            SkipDecision::Save
-        );
-        assert!(!coord.skip_once);
-
-        // A job queued before skip was armed never skips.
-        let mut coord = Coord {
-            skip_once: true,
-            ..Coord::default()
-        };
-        assert_eq!(
-            deferred_skip_decision(false, &mut coord, || true),
-            SkipDecision::Save
-        );
-        assert!(coord.skip_once);
+    fn excluded_private_and_empty_external_copies_consume_skip_before_reading() {
+        // Owner, format and privacy filters run in the worker. No job should
+        // reach it for a skipped change, even when the clipboard has no owner.
+        for owner in [Some(42), None] {
+            let mut coord = Coord::default();
+            coord.baseline(Some(10));
+            coord.skip_once = true;
+            assert_eq!(
+                coord.observe(11, || classify_notification(
+                    11,
+                    Some(11),
+                    owner,
+                    9,
+                    None,
+                    false
+                )),
+                Observation::Skipped
+            );
+            assert!(coord.in_flight.is_empty());
+            assert!(!coord.skip_once);
+            assert_eq!(
+                coord.observe(12, || NotificationClass::External),
+                Observation::Capture
+            );
+        }
     }
 
     #[test]
-    fn too_large_skip_consumes_once_and_expired_or_stale_too_large_leave_it_armed() {
-        let mut coord = Coord {
-            skip_once: true,
-            ..Coord::default()
-        };
-        // Empty/read-failed/stale outcomes never consume the skip request.
+    fn control_copy_and_stale_notification_preserve_skip_for_external_add_only_update() {
+        let mut coord = Coord::default();
+        coord.baseline(Some(10));
+        coord.skip_once = true;
         assert_eq!(
-            deferred_skip_decision(false, &mut coord, || true),
-            SkipDecision::Save
+            coord.observe(11, || classify_notification(
+                11,
+                Some(11),
+                Some(9),
+                9,
+                None,
+                false
+            )),
+            Observation::Ignore
+        );
+        assert_eq!(
+            coord.observe(12, || classify_notification(
+                12,
+                Some(13),
+                Some(42),
+                9,
+                None,
+                false
+            )),
+            Observation::Ignore
         );
         assert!(coord.skip_once);
-
-        // An expired job completes without consuming the armed skip request.
         assert_eq!(
-            too_large_action(false, false, true, &mut coord, || true),
-            TooLargeAction::Complete(true)
-        );
-        assert!(coord.skip_once);
-        // A stale sequence completes transiently without consuming it either.
-        assert_eq!(
-            too_large_action(true, false, true, &mut coord, || true),
-            TooLargeAction::Complete(false)
-        );
-        assert!(coord.skip_once);
-
-        // A settled current TooLarge capture consumes the armed request once.
-        assert_eq!(
-            too_large_action(true, true, true, &mut coord, || true),
-            TooLargeAction::Skipped
+            coord.observe(13, || classify_notification(
+                13,
+                Some(13),
+                Some(9),
+                9,
+                Some(11),
+                true
+            )),
+            Observation::Skipped
         );
         assert!(!coord.skip_once);
-        // A second terminal outcome cannot consume it again.
-        assert_eq!(
-            too_large_action(true, true, true, &mut coord, || true),
-            TooLargeAction::Report
-        );
-        assert!(!coord.skip_once);
+    }
 
-        // A sequence that changed during the settle leaves skip armed for the
-        // newer final copy.
-        let mut coord = Coord {
-            skip_once: true,
-            ..Coord::default()
-        };
+    #[test]
+    fn delayed_read_cannot_adopt_a_skipped_sequence() {
+        let mut coord = Coord::default();
+        coord.baseline(Some(10));
         assert_eq!(
-            too_large_action(true, true, true, &mut coord, || false),
-            TooLargeAction::Superseded
+            coord.observe(11, || NotificationClass::External),
+            Observation::Capture
         );
+        coord.skip_once = true;
+        assert_eq!(
+            coord.observe(12, || NotificationClass::External),
+            Observation::Skipped
+        );
+        assert!(!coord.adopt_sequence(11, 12, 0));
+        assert!(coord.in_flight.is_empty());
+    }
+
+    #[test]
+    fn earlier_terminal_jobs_cannot_consume_a_later_skip() {
+        let mut coord = Coord::default();
+        coord.baseline(Some(10));
+        assert_eq!(
+            coord.observe(11, || NotificationClass::External),
+            Observation::Capture
+        );
+        coord.skip_once = true;
+        coord.complete_capture(11, 0, true);
         assert!(coord.skip_once);
-
-        // A job queued before skip was armed reports TooLarge without consuming it.
         assert_eq!(
-            too_large_action(true, true, false, &mut coord, || true),
-            TooLargeAction::Report
+            coord.observe(12, || NotificationClass::External),
+            Observation::Skipped
+        );
+        coord.skip_once = true;
+        assert_eq!(
+            coord.observe(12, || NotificationClass::External),
+            Observation::Ignore
         );
         assert!(coord.skip_once);
     }

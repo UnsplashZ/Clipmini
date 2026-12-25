@@ -4,7 +4,7 @@
 use clipmini::{EntryKind, SaveMode};
 
 use crate::config::{
-    ClipboardAccess, MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS,
+    ClipboardAccess, StorageFailure, MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS,
     RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES,
 };
 
@@ -146,9 +146,84 @@ impl Strings {
 
     pub fn storage_unavailable(&self) -> &'static str {
         self.t(
-            "历史库无法打开，请重启 Clipmini",
-            "History unavailable. Restart Clipmini",
+            "历史库暂不可用，请查看历史设置",
+            "History unavailable. Check History settings.",
         )
+    }
+
+    pub fn retry_storage(&self) -> &'static str {
+        self.t("重试打开历史库", "Retry Opening History")
+    }
+
+    pub fn storage_failure(&self, failure: StorageFailure) -> String {
+        use crate::macos::keychain::KeychainError;
+        use StorageFailure::*;
+
+        let message = match failure {
+            Location(_) => self.t(
+                "无法访问历史库，请检查目录权限后重试",
+                "Can't access history. Check folder permissions and retry.",
+            ),
+            Key(KeychainError::Missing) => self.t(
+                "找不到历史密钥，请恢复原密钥后重试",
+                "History key missing. Restore the original key and retry.",
+            ),
+            Key(KeychainError::InvalidData) => self.t(
+                "历史密钥无效，请恢复原密钥后重试",
+                "Invalid history key. Restore the original key and retry.",
+            ),
+            Key(KeychainError::SigningInfoUnavailable) => self.t(
+                "无法读取应用签名，请检查 Clipmini 安装",
+                "Can't read the app signature. Check your Clipmini installation.",
+            ),
+            Key(KeychainError::File(_)) => self.t(
+                "无法访问密钥文件，请检查文件权限后重试",
+                "Can't access the key file. Check permissions and retry.",
+            ),
+            Key(KeychainError::Status(_)) => self.t(
+                "无法访问历史密钥，请解锁钥匙串并允许访问后重试",
+                "Unlock Keychain and allow access, then retry.",
+            ),
+            Key(KeychainError::Duplicate) => self.t(
+                "钥匙串中已存在历史密钥，请重试",
+                "History key already exists in Keychain. Retry opening history.",
+            ),
+            Decryption => self.t(
+                "无法解密历史，请检查原密钥和数据库备份",
+                "Can't decrypt history. Check the original key and database backup.",
+            ),
+            UnsupportedSchema(_) => self.t(
+                "历史库版本不兼容，请使用支持该版本的 Clipmini",
+                "Unsupported history format. Use a compatible Clipmini version.",
+            ),
+            InvalidDatabase => self.t(
+                "历史库校验失败，请检查数据库文件和备份",
+                "History validation failed. Check the database file and backup.",
+            ),
+            DatabaseBusy => self.t(
+                "历史库被占用，请关闭占用它的程序后重试",
+                "History is locked. Close other apps using it and retry.",
+            ),
+            Open(_) => self.t(
+                "无法打开或升级历史库，请检查磁盘空间和权限后重试",
+                "Can't open or upgrade history. Check disk space and permissions.",
+            ),
+            Prune(_) => self.t(
+                "启动时清理历史失败，请检查磁盘空间和权限后重试",
+                "Startup cleanup failed. Check disk space and permissions.",
+            ),
+            Worker(_) => self.t(
+                "无法启动历史服务，请释放系统资源后重试",
+                "Can't start history. Free system resources and retry.",
+            ),
+        };
+        match failure {
+            Location(kind) | Worker(kind) | Key(KeychainError::File(kind)) => format!("{message} ({kind:?})"),
+            Key(KeychainError::Status(code)) => format!("{message} ({code})"),
+            UnsupportedSchema(version) => format!("{message} ({version})"),
+            Open(Some(code)) | Prune(Some(code)) => format!("{message} (SQLite {code})"),
+            _ => message.to_owned(),
+        }
     }
 
     pub fn history_error(&self) -> &'static str {

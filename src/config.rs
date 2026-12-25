@@ -333,10 +333,23 @@ pub enum HistoryAction {
     DeleteSource(String),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum StorageFailure {
+    Location(std::io::ErrorKind),
+    Key(crate::macos::keychain::KeychainError),
+    Decryption,
+    UnsupportedSchema(i64),
+    InvalidDatabase,
+    DatabaseBusy,
+    Open(Option<i32>),
+    Prune(Option<i32>),
+    Worker(std::io::ErrorKind),
+}
+
 #[derive(Clone, Debug)]
 pub enum UiEvent {
     StorageReady,
-    StorageFailed,
+    StorageFailed(StorageFailure),
     SummariesLoaded {
         token: u64,
         rows: Result<Vec<EntrySummary>, String>,

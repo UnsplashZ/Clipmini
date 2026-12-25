@@ -471,6 +471,7 @@ impl RowModel {
 pub enum CaptureProblem {
     TooLarge,
     ReadFailed,
+    SaveFailed,
     StorageUnavailable,
 }
 
@@ -479,6 +480,9 @@ pub enum PasteOutcome {
     Pasted,
     Copied,
     CopiedElevation,
+    NoClipboardText,
+    TargetExcluded,
+    ClipboardProtected,
     Failed,
     CancelStale,
     CancelClipboardChanged,

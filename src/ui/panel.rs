@@ -1461,8 +1461,10 @@ impl Panel {
         self.controller.ivars().preview.expanded_id()
     }
 
-    pub fn owns_find_window(&self, window: &NSWindow) -> bool {
-        self.controller.ivars().preview.owns_find_window(window)
+    pub fn owns_window(&self, window: &NSWindow) -> bool {
+        let panel_window: &NSWindow = &self.window;
+        std::ptr::eq(window, panel_window)
+            || self.controller.ivars().preview.owns_find_window(window)
     }
 
     pub fn preview_key(&self, event: &NSEvent) -> bool {

@@ -18,7 +18,9 @@ use crate::ui::strings::Strings;
 pub enum PanelEvent {
     Viewport(usize),
     Query(String),
+    RetrySearch,
     Select(usize),
+    Navigate(usize),
     Paste(usize, bool),
     Escape,
     Settings,
@@ -45,6 +47,7 @@ pub enum PanelEvent {
 pub struct PanelInput {
     pub generation: u64,
     pub rows: Rc<Vec<RowModel>>,
+    pub sources: Rc<Vec<String>>,
     pub thumbnails: Rc<std::collections::HashMap<i64, Rc<Thumbnail>>>,
     pub numbered_ids: Vec<i64>,
     pub checked: Rc<std::collections::HashSet<i64>>,
@@ -56,10 +59,12 @@ pub struct PanelInput {
     pub selected: Option<usize>,
     pub query: String,
     pub status: Option<String>,
+    pub search_failed: bool,
     pub height: f64,
     pub width: f64,
     pub scale: f64,
     pub focus_serial: u64,
+    pub navigation_serial: u64,
     pub actions_serial: u64,
     pub visual_epoch: u64,
     pub hover_epoch: u64,
@@ -74,6 +79,7 @@ impl PartialEq for PanelInput {
     fn eq(&self, other: &Self) -> bool {
         self.generation == other.generation
             && Rc::ptr_eq(&self.rows, &other.rows)
+            && Rc::ptr_eq(&self.sources, &other.sources)
             && self.numbered_ids == other.numbered_ids
             && self.checked == other.checked
             && self.filters_open == other.filters_open
@@ -84,10 +90,12 @@ impl PartialEq for PanelInput {
             && self.selected == other.selected
             && self.query == other.query
             && self.status == other.status
+            && self.search_failed == other.search_failed
             && self.height == other.height
             && self.width == other.width
             && self.scale == other.scale
             && self.focus_serial == other.focus_serial
+            && self.navigation_serial == other.navigation_serial
             && self.actions_serial == other.actions_serial
             && self.visual_epoch == other.visual_epoch
             && Rc::ptr_eq(&self.thumbnails, &other.thumbnails)
@@ -150,6 +158,7 @@ fn first_press(event: KeyEventInfo) -> bool {
 
 pub struct Panel {
     search_ref: ElementRef<TextBox>,
+    list_ref: ElementRef<ListView>,
     actions_ref: ElementRef<Button>,
     hwnd: Rc<std::cell::Cell<isize>>,
     focus_attempts: u8,
@@ -193,6 +202,7 @@ impl Component for Panel {
         Self::bind_window(input.generation, context);
         Self {
             search_ref: ElementRef::new(),
+            list_ref: ElementRef::new(),
             actions_ref: ElementRef::new(),
             hwnd,
             focus_attempts: 0,
@@ -320,6 +330,20 @@ impl Component for Panel {
             None
         });
         let selected = input.selected;
+        let list_ref = self.list_ref.clone();
+        let navigation = input.navigation_serial;
+        context.use_effect("panel-reveal-selection", navigation, move || {
+            if navigation != 0
+                && let Some(index) = selected
+            {
+                let _ = list_ref.request_scroll_selected_into_view(index, |result| {
+                    if let Err(IntegrationError::Native(code)) = result {
+                        eprintln!("ListView.ScrollIntoView failed: {code:#x}");
+                    }
+                });
+            }
+            None
+        });
         let checked = input.checked.clone();
         let row_count = rows.len();
         let panel_hwnd = Rc::clone(&self.hwnd);
@@ -336,8 +360,7 @@ impl Component for Panel {
                 }
                 let ctrl = event.modifiers.contains(InputModifiers::CONTROL);
                 let shift = event.modifiers.contains(InputModifiers::SHIFT);
-                const VK_PROCESSKEY: VirtualKey = VirtualKey(0xE5);
-                if event.original_key == VK_PROCESSKEY || panel_keys::composing(panel_hwnd.get()) {
+                if panel_keys::ime_owns_key(panel_hwnd.get(), event) {
                     return false;
                 }
                 let focused = focus.get();
@@ -395,7 +418,7 @@ impl Component for Panel {
                         } else {
                             (current + 1).min(row_count - 1)
                         };
-                        on_event.call(PanelEvent::Select(next));
+                        on_event.call(PanelEvent::Navigate(next));
                     }
                     return true;
                 }
@@ -465,6 +488,7 @@ impl Component for Panel {
         let query_event = input.on_event.clone();
         let generation = input.generation;
         let search = TextBox::new()
+            .automation_name(strings.search_placeholder())
             .placeholder_text(strings.search_placeholder())
             .text(input.query.clone())
             .font_size(14.0 * s)
@@ -564,9 +588,23 @@ impl Component for Panel {
                     }),
             ));
         let filters_row: View = if input.filters_open {
+            let sources = input.sources.iter().map(|name| {
+                MenuItem::item(crate::core::filters::source_token(name), name.as_str())
+            });
+            let source_filter = filter_control(strings.t("来源 ▾", "Source ▾"), s)
+                .automation_name(strings.t("筛选来源", "Filter by source"))
+                .is_enabled(!input.sources.is_empty())
+                .menu(Menu::new(
+                    sources,
+                    context.callback(|key: Key| {
+                        key.as_str().map_or(PanelMessage::Noop, |token| {
+                            PanelMessage::SetFilter(token.to_owned())
+                        })
+                    }),
+                ));
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
-                .spacing(8.0 * s)
+                .spacing(2.0 * s)
                 .height(40.0 * s)
                 .margin(Thickness {
                     left: 12.0 * s,
@@ -576,6 +614,7 @@ impl Component for Panel {
                 })
                 .children(vec![
                     filter_button(strings.t("全部", "All"), "", s, context).into(),
+                    source_filter,
                     filter_button(
                         strings.t("#今天", "#Today"),
                         strings.t("#今天", "#today"),
@@ -666,6 +705,7 @@ impl Component for Panel {
             })
             .collect();
         let list = ListView::new()
+            .element_ref(&self.list_ref)
             .items(items)
             .on_viewport(Callback::new(move |index| {
                 on_hover.call(PanelEvent::Viewport(index));
@@ -685,6 +725,7 @@ impl Component for Panel {
                 .to_string()
         });
         let footer_text = TextBlock::new()
+            .automation_live_setting(AutomationLiveSetting::Polite)
             .text(footer_text)
             .font_size(12.0 * s)
             .foreground(ThemeBrush::PrimaryText)
@@ -826,7 +867,25 @@ impl Component for Panel {
         } else {
             strings.no_search_matches()
         };
-        let body: View = if rows.is_empty() {
+        let body: View = if rows.is_empty() && input.search_failed {
+            let retry = input.on_event.clone();
+            let failure = StackPanel::new()
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .spacing(8.0 * s)
+                .children((
+                    TextBlock::new()
+                        .text(strings.search_failed())
+                        .font_size(13.0 * s)
+                        .foreground(ThemeBrush::SystemCritical)
+                        .ui_font(),
+                    Button::new()
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .content(font::label(strings.retry()))
+                        .on_click(Callback::new(move |()| retry.call(PanelEvent::RetrySearch))),
+                ));
+            focus_region(failure, &self.focus, PanelFocus::Button).into()
+        } else if rows.is_empty() {
             StackPanel::new()
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .vertical_alignment(VerticalAlignment::Center)
@@ -1165,12 +1224,12 @@ fn build_actions_menu(
 }
 
 fn entry_actions(row: &RowModel, index: usize, checked: bool, strings: Strings) -> Vec<MenuItem> {
+    // Compose validates transposition against the full text loaded by ID.
+    let enabled = row.has_text();
     let mut transforms = Vec::new();
     for (transform_index, transform) in Transform::ALL.iter().enumerate() {
         let key = format!("a:{index}:transform:{transform_index}");
         let label = transform.label(strings.zh());
-        let enabled = row.has_text()
-            && (*transform != Transform::Transpose || row.kind == crate::config::RowKind::Table);
         transforms.push(if enabled {
             MenuItem::item(key, label)
         } else {
@@ -1194,6 +1253,7 @@ fn entry_actions(row: &RowModel, index: usize, checked: bool, strings: Strings) 
         },
         MenuItem::separator("a:sep2"),
     ];
+    items.extend(ocr_action(row, index, strings));
     if row.summary.source_app.is_some() {
         items.push(MenuItem::item(
             format!("a:{index}:exclude"),
@@ -1207,6 +1267,15 @@ fn entry_actions(row: &RowModel, index: usize, checked: bool, strings: Strings) 
     items
 }
 
+fn ocr_action(row: &RowModel, index: usize, strings: Strings) -> Option<MenuItem> {
+    (row.kind == crate::config::RowKind::Image).then(|| {
+        MenuItem::item(
+            format!("c:{index}:ocr"),
+            strings.t("识别文字…", "Recognize Text…"),
+        )
+    })
+}
+
 fn build_row_menu(row: &RowModel, index: usize, strings: Strings, on_click: Callback<Key>) -> Menu {
     let mut items = vec![
         MenuItem::item(format!("c:{index}:paste"), strings.paste()),
@@ -1217,12 +1286,7 @@ fn build_row_menu(row: &RowModel, index: usize, strings: Strings, on_click: Call
         },
         MenuItem::item(format!("c:{index}:copy"), strings.copy()),
     ];
-    if row.kind == crate::config::RowKind::Image {
-        items.push(MenuItem::item(
-            format!("c:{index}:ocr"),
-            strings.t("识别文字…", "Recognize Text…"),
-        ));
-    }
+    items.extend(ocr_action(row, index, strings));
     items.push(MenuItem::separator("c:sep1"));
     items.push(MenuItem::item(
         format!("c:{index}:delete"),
@@ -1317,13 +1381,17 @@ fn row_view(
     let size_suffix = thumbnail
         .map(|thumb| format!(" · {} × {}", thumb.width, thumb.height))
         .unwrap_or_default();
+    let mode = row.mode_label(strings);
     let meta = format!(
-        "{} · {} · {}{}",
-        row.source_label,
-        row.time_label,
-        strings.mode_label(row.summary.mode, row.summary.kind),
-        size_suffix,
+        "{} · {} · {mode}{size_suffix}",
+        row.source_label, row.time_label
     );
+    let description = if hide_previews {
+        format!("{mode} · {}", row.source_label)
+    } else {
+        title
+    };
+    let selection_name = strings.select_entry(index + 1, &description);
     let shortcut_label = if multi_active {
         String::new()
     } else {
@@ -1351,6 +1419,7 @@ fn row_view(
     ));
     let leading: View = if let Some(thumbnail) = thumbnail {
         Image::new()
+            .automation_name(strings.t("图片缩略图", "Image thumbnail"))
             .source_data(EncodedImage::new(thumbnail.png.as_slice()))
             .stretch(Stretch::Uniform)
             .into()
@@ -1358,7 +1427,7 @@ fn row_view(
         icon
     };
     let checkbox = CheckBox::new()
-        .automation_name(strings.t("选择条目", "Select entry"))
+        .automation_name(selection_name)
         .is_checked(checked)
         .on_click(context.message(PanelMessage::Toggle(index)))
         .min_width(0.0)
@@ -1441,30 +1510,28 @@ fn row_view(
         .menu(row_menu)
 }
 
+fn filter_control(label: &str, s: f64) -> Button {
+    Button::new()
+        .style(ButtonStyle::Subtle)
+        .min_width(0.0)
+        .min_height(0.0)
+        .height(32.0 * s)
+        .padding(Thickness {
+            left: 4.0 * s,
+            top: 0.0,
+            right: 4.0 * s,
+            bottom: 0.0,
+        })
+        .content(panel_label(label, 13.0 * s))
+}
+
 fn filter_button(
     label: &str,
     token: &'static str,
     s: f64,
     context: &mut ViewContext<Panel>,
 ) -> Button {
-    Button::new()
-        .style(ButtonStyle::Subtle)
-        .min_height(0.0)
-        .height(32.0 * s)
-        .padding(Thickness {
-            left: 12.0 * s,
-            top: 0.0,
-            right: 12.0 * s,
-            bottom: 0.0,
-        })
-        .content(panel_label(label, 14.0 * s))
-        .on_click(context.callback(move |_| {
-            if token.is_empty() {
-                PanelMessage::SetFilter(String::new())
-            } else {
-                PanelMessage::SetFilter(token.to_string())
-            }
-        }))
+    filter_control(label, s).on_click(context.message(PanelMessage::SetFilter(token.to_owned())))
 }
 
 fn panel_label(text: impl AsRef<str>, size: f64) -> TextBlock {
@@ -1479,6 +1546,7 @@ mod tests {
         PanelInput {
             generation: 1,
             rows: Rc::new(Vec::new()),
+            sources: Rc::default(),
             thumbnails: Rc::default(),
             numbered_ids: Vec::new(),
             checked: Rc::default(),
@@ -1490,10 +1558,12 @@ mod tests {
             selected: None,
             query: String::new(),
             status: None,
+            search_failed: false,
             height: 1.0,
             width: 1.0,
             scale: 1.0,
             focus_serial: 0,
+            navigation_serial: 0,
             actions_serial: 0,
             visual_epoch: 0,
             hover_epoch: 0,
@@ -1515,6 +1585,12 @@ mod tests {
         let mut rows = input.clone();
         rows.rows = Rc::new(Vec::new());
         assert!(!(input == rows));
+        let mut navigated = input.clone();
+        navigated.navigation_serial = 1;
+        assert!(!(input == navigated));
+        let mut sources = input.clone();
+        sources.sources = Rc::new(vec!["Google Chrome".into()]);
+        assert!(!(input == sources));
         let mut thumbnails = input.clone();
         thumbnails.thumbnails = Rc::default();
         assert!(!(input == thumbnails));
@@ -1567,10 +1643,8 @@ mod tests {
         assert!(!first_press(event));
     }
 
-    #[test]
-    fn hidden_title_replaces_both_search_hits_and_summaries() {
-        let strings = Strings::new(false);
-        let mut row = RowModel {
+    fn text_row() -> RowModel {
+        RowModel {
             summary: clipmini::EntrySummary {
                 id: 1,
                 created_at: 0,
@@ -1589,7 +1663,25 @@ mod tests {
             source_label: String::new(),
             time_label: String::new(),
             kind: crate::config::RowKind::Text,
-        };
+        }
+    }
+
+    #[test]
+    fn actions_offer_ocr_only_for_images_with_the_row_menu_key() {
+        let strings = Strings::new(false);
+        let mut row = text_row();
+        let action = MenuItem::item("c:3:ocr", "Recognize Text…");
+        assert!(!entry_actions(&row, 3, false, strings).contains(&action));
+        row.kind = crate::config::RowKind::Image;
+        row.summary.kind = clipmini::EntryKind::Image;
+        row.summary.has_text = false;
+        assert!(entry_actions(&row, 3, false, strings).contains(&action));
+    }
+
+    #[test]
+    fn hidden_title_replaces_both_search_hits_and_summaries() {
+        let strings = Strings::new(false);
+        let mut row = text_row();
         assert_eq!(
             row_title(&row, strings, false),
             ("match".into(), Some(0..5))

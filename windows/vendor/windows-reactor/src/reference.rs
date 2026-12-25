@@ -364,6 +364,24 @@ impl ElementRef<Image> {
     }
 }
 
+impl ElementRef<ListView> {
+    /// Reveals the selected item if the selection still matches the requested index.
+    #[must_use]
+    pub fn request_scroll_selected_into_view(
+        &self,
+        index: usize,
+        completion: impl Fn(Result<(), IntegrationError>) + 'static,
+    ) -> bool {
+        self.enqueue(
+            move |object, binding, target| ImperativeRequest::ScrollSelectedIntoView {
+                object,
+                index,
+                completion: current_completion(target, binding, completion),
+            },
+        )
+    }
+}
+
 impl ElementRef<ScrollView> {
     /// Observes the scroll offsets, viewport, and extent.
     ///
@@ -879,6 +897,11 @@ pub(crate) enum ImperativeRequest {
         visual: Option<windows_core::IUnknown>,
         completion: Callback<Result<(), IntegrationError>>,
     },
+    ScrollSelectedIntoView {
+        object: ObjectId,
+        index: usize,
+        completion: Callback<Result<(), IntegrationError>>,
+    },
     ScrollTo {
         object: ObjectId,
         horizontal_offset: f64,
@@ -932,6 +955,7 @@ impl ImperativeRequest {
             }
 
             Self::RequestSwapChainPanelFrame { completion, .. }
+            | Self::ScrollSelectedIntoView { completion, .. }
             | Self::Notify { completion, .. }
             | Self::SetSwapChain { completion, .. }
             | Self::SetNativeImageSource { completion, .. }

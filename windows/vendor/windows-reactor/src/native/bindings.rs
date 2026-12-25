@@ -12326,6 +12326,18 @@ windows_core::imp::define_winrt_interface!(
     0x775c57ac_abce_5beb_8e34_3b8158aedd80
 );
 impl IListViewBase {
+    pub(crate) fn ScrollIntoView(
+        &self,
+        item: &windows_core::IInspectable,
+    ) -> windows_core::Result<()> {
+        unsafe {
+            (windows_core::Interface::vtable(self).ScrollIntoView)(
+                windows_core::Interface::as_raw(self),
+                windows_core::Interface::as_raw(item),
+            )
+            .ok()
+        }
+    }
     pub(crate) fn DragItemsCompleted<F>(
         &self,
         handler: F,
@@ -12402,6 +12414,17 @@ pub struct IListViewBase_Vtbl {
     ) -> windows_core::HRESULT,
     pub RemoveDragItemsCompleted:
         unsafe extern "system" fn(*mut core::ffi::c_void, i64) -> windows_core::HRESULT,
+    ContainerContentChanging: usize,
+    RemoveContainerContentChanging: usize,
+    ChoosingItemContainer: usize,
+    RemoveChoosingItemContainer: usize,
+    ChoosingGroupHeaderContainer: usize,
+    RemoveChoosingGroupHeaderContainer: usize,
+    // Microsoft.UI.Xaml.winmd (WinUI 2.6.4), slot 44, ScrollIntoView(Object).
+    pub ScrollIntoView: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+    ) -> windows_core::HRESULT,
 }
 windows_core::imp::define_winrt_interface!(
     IListViewBaseStatics,

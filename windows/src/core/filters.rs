@@ -4,11 +4,9 @@
 //! text. Parsing is pure: it never touches storage, so the same parser runs
 //! for panel input and for tests.
 
-use std::path::Path;
-
 use clipmini::{EntryKind, EntrySummary, SaveMode};
 
-use crate::platform::process::app_name;
+use crate::platform::process::{app_names, known_app_names};
 use crate::platform::time::start_of_day;
 
 /// Entry kinds exposed as filters.
@@ -110,9 +108,24 @@ impl Filters {
     /// Empty tokens (`@`, `#`) and unrecognised `#name` tokens are left in the
     /// text so the user can still see what they typed.
     pub fn parse_query(query: &str) -> (String, Self) {
+        Self::parse_query_with_sources(query, &[])
+    }
+
+    pub fn parse_query_with_sources(query: &str, sources: &[String]) -> (String, Self) {
         let mut filters = Self::default();
         let mut text = Vec::new();
-        for token in query.split_whitespace() {
+        let mut rest = query.trim_start();
+        while !rest.is_empty() {
+            if let Some(input) = rest.strip_prefix('@')
+                && let Some((name, tail)) = source_prefix(input, sources)
+            {
+                filters.source = Some(name.to_owned());
+                rest = tail.trim_start();
+                continue;
+            }
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let token = &rest[..end];
+            rest = rest[end..].trim_start();
             if let Some(name) = token.strip_prefix('#') {
                 match named_filter(name) {
                     Some(Filter::Kind(kind)) => filters.kind = Some(kind),
@@ -120,12 +133,6 @@ impl Filters {
                     #[cfg(test)]
                     Some(Filter::Source(source)) => filters.source = Some(source),
                     None => text.push(token),
-                }
-            } else if let Some(name) = token.strip_prefix('@') {
-                if name.is_empty() {
-                    text.push(token);
-                } else {
-                    filters.source = Some(name.to_owned());
                 }
             } else {
                 text.push(token);
@@ -162,39 +169,56 @@ impl Filters {
     }
 }
 
-/// Matches a source token against the stored application identifier.
-///
-/// Comparison is exact and case-insensitive on the executable name, the
-/// executable stem, the full stored path and the friendly application name.
-/// Substring matching is deliberately not used: `@code` must not grab both
-/// `code.exe` and `xcode.exe`.
+/// Quotes delimit arbitrary display names and paths. Without quotes, consume
+/// only a complete known multi-word name so trailing keywords remain searchable.
+fn source_prefix<'a>(input: &'a str, sources: &[String]) -> Option<(&'a str, &'a str)> {
+    if let Some(quoted) = input.strip_prefix('"') {
+        let (name, tail) = quoted.split_once('"')?;
+        return (!name.trim().is_empty()
+            && (tail.is_empty() || tail.starts_with(char::is_whitespace)))
+        .then_some((name, tail));
+    }
+    let first = input.find(char::is_whitespace).unwrap_or(input.len());
+    if first == 0 {
+        return None;
+    }
+    let matching_length = |name: &str| {
+        let (prefix, tail) = input.split_at_checked(name.len())?;
+        (name.len() > first
+            && prefix.eq_ignore_ascii_case(name)
+            && (tail.is_empty() || tail.starts_with(char::is_whitespace)))
+        .then_some(name.len())
+    };
+    let end = known_app_names()
+        .filter_map(matching_length)
+        .chain(sources.iter().filter_map(|name| matching_length(name)))
+        .max()
+        .unwrap_or(first);
+    Some(input.split_at(end))
+}
+
+pub fn source_token(name: &str) -> String {
+    if name.contains(char::is_whitespace) {
+        format!(r#"@"{name}""#)
+    } else {
+        format!("@{name}")
+    }
+}
+
 pub fn source_matches(stored: Option<&str>, needle: &str) -> bool {
     let Some(stored) = stored else {
         return false;
     };
-    let needle = needle.trim();
+    let needle = needle.trim().to_lowercase();
     if needle.is_empty() {
         return false;
     }
-    if stored.eq_ignore_ascii_case(needle) {
-        return true;
-    }
-    let path = Path::new(stored);
-    if path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case(needle))
-    {
-        return true;
-    }
-    if path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem.eq_ignore_ascii_case(needle))
-    {
-        return true;
-    }
-    app_name(path).is_some_and(|name| name.eq_ignore_ascii_case(needle))
+    // The full path already includes both the executable name and its stem.
+    let file = stored.rsplit(['\\', '/']).next().unwrap_or(stored);
+    stored.to_lowercase().contains(&needle)
+        || app_names(file)
+            .iter()
+            .any(|name| name.to_lowercase().contains(&needle))
 }
 
 #[cfg(test)]
@@ -264,14 +288,82 @@ mod tests {
     }
 
     #[test]
-    fn source_matching_rejects_ambiguous_substrings() {
-        assert!(source_matches(Some(r"C:\Apps\chrome.exe"), "chrome"));
-        assert!(source_matches(Some(r"C:\Apps\chrome.exe"), "CHROME.EXE"));
-        assert!(source_matches(Some(r"C:\Apps\chrome.exe"), "Google Chrome"));
-        assert!(!source_matches(Some(r"C:\Apps\xcode.exe"), "code"));
-        assert!(!source_matches(Some("WPS 表格"), "表格"));
+    fn source_matches_paths_stems_and_localized_names_by_substring() {
+        for query in ["wps", "WPS 表格", "表格", "SpReAdShEeTs", "et.exe"] {
+            assert!(source_matches(Some(r"C:\Apps\ET.EXE"), query), "{query}");
+        }
+        assert!(source_matches(Some("wps.exe"), "wps"));
+        for query in [
+            "chrome",
+            "CHROME.EXE",
+            "Google Chrome",
+            "oogle",
+            r"apps\chr",
+        ] {
+            assert!(
+                source_matches(Some(r"C:\Apps\chrome.exe"), query),
+                "{query}"
+            );
+        }
+        assert!(source_matches(Some("notepad.exe"), "记事本"));
+        assert!(source_matches(Some("WPS 表格"), "表格"));
+        assert!(source_matches(Some("xcode.exe"), "code"));
+        assert!(!source_matches(Some("chrome.exe"), "wps"));
         assert!(!source_matches(None, "chrome"));
-        assert!(!source_matches(Some(r"C:\Apps\chrome.exe"), ""));
+        assert!(!source_matches(Some("chrome.exe"), " "));
+    }
+
+    #[test]
+    fn quoted_and_known_sources_preserve_keywords_and_filters() {
+        for (token, name, file) in [
+            (r#"@"Google Chrome""#, "Google Chrome", "chrome.exe"),
+            ("@Google Chrome", "Google Chrome", "chrome.exe"),
+            ("@chrome", "chrome", "chrome.exe"),
+            (r#"@"WPS 表格""#, "WPS 表格", "et.exe"),
+            ("@wps spreadsheets", "wps spreadsheets", "et.exe"),
+            ("@wps", "wps", "et.exe"),
+            ("@Visual Studio Code", "Visual Studio Code", "code.exe"),
+        ] {
+            let (text, filters) = Filters::parse_query(&format!("one #text {token} two #today"));
+            assert_eq!(text, "one two", "{token}");
+            assert_eq!(filters.source.as_deref(), Some(name));
+            assert_eq!(filters.kind, Some(Kind::Text));
+            assert_eq!(filters.day, Some(Day::Today));
+            assert!(source_matches(
+                Some(file),
+                filters.source.as_deref().unwrap()
+            ));
+        }
+    }
+
+    #[test]
+    fn source_menu_tokens_round_trip_and_last_source_wins() {
+        for name in [
+            "WPS 表格",
+            "Google Chrome",
+            "Editor",
+            "My  Editor",
+            r"C:\My Apps\Tool.exe",
+        ] {
+            let token = source_token(name);
+            let (text, filters) = Filters::parse_query(&format!("@old report {token} #图片"));
+            assert_eq!(text, "report");
+            assert_eq!(filters.source.as_deref(), Some(name));
+            assert_eq!(filters.kind, Some(Kind::Image));
+        }
+        let sources = ["My Editor".into(), "My Editor Pro".into()];
+        let (text, filters) = Filters::parse_query_with_sources("@my Editor Pro notes", &sources);
+        assert_eq!(text, "notes");
+        assert_eq!(filters.source.as_deref(), Some("my Editor Pro"));
+        let (text, filters) = Filters::parse_query("@Google Chromebooks");
+        assert_eq!(text, "Chromebooks");
+        assert_eq!(filters.source.as_deref(), Some("Google"));
+        for query in ["@", r#"@"""#, r#"@"unfinished name"#] {
+            assert_eq!(
+                Filters::parse_query(query),
+                (query.to_owned(), Filters::default())
+            );
+        }
     }
 
     #[test]

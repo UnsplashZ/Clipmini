@@ -7,7 +7,6 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::LazyLock;
 
 use getrandom::fill;
 use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFRetained, CFString, CFType};
@@ -69,15 +68,11 @@ fn has_team_identifier(codesign_output: &str) -> bool {
     has_team
 }
 
-static TEAM_SIGNED: LazyLock<Option<bool>> = LazyLock::new(|| {
+fn running_app_has_team_identifier() -> Option<bool> {
     std::env::current_exe()
         .ok()
         .and_then(|exe| super::system::codesign(&["-dv", "--verbose=4"], &exe))
         .map(|details| has_team_identifier(&details))
-});
-
-pub fn running_app_has_team_identifier() -> bool {
-    *TEAM_SIGNED == Some(true)
 }
 
 pub fn load_or_create_history_key(
@@ -85,13 +80,12 @@ pub fn load_or_create_history_key(
     database_exists: bool,
 ) -> Result<[u8; KEY_LEN], KeychainError> {
     // A failed signature query must never export a signed app's Keychain key.
-    if TEAM_SIGNED.is_none() {
-        return Err(KeychainError::SigningInfoUnavailable);
-    }
+    let team_signed =
+        running_app_has_team_identifier().ok_or(KeychainError::SigningInfoUnavailable)?;
     load_or_create_with(
         app_dir,
         database_exists,
-        running_app_has_team_identifier(),
+        team_signed,
         load_history_key,
         create_history_key,
     )

@@ -147,6 +147,7 @@ impl Component for OcrWindow {
             .children((copy, paste, close));
 
         let text = TextBox::new()
+            .automation_name(strings.t("识别结果", "Recognized text"))
             .text(&self.edited)
             .is_read_only(input.busy)
             .accepts_return(true)
@@ -154,7 +155,11 @@ impl Component for OcrWindow {
             .on_text_changed(context.callback(OcrMessage::Edit));
 
         let on_close = input.on_close.clone();
+        let hwnd = Rc::clone(&input.hwnd);
         let key_handler = RoutedCallback::new(move |event: KeyEventInfo| {
+            if crate::platform::panel_keys::ime_owns_key(hwnd.get(), event) {
+                return false;
+            }
             if event.key == VirtualKey::ESCAPE {
                 on_close.call(());
                 true

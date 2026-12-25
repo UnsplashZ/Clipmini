@@ -53,6 +53,7 @@ enum RootMsg {
     SettingsChanged(Box<Settings>),
     OnboardingDone(bool),
     RetrySettings,
+    RetryHistory,
     QuickLookNavigate(i32),
     CloseQuickLook,
     QuickLookCopy((i64, Option<String>)),
@@ -186,6 +187,7 @@ struct RootApp {
     panel_hwnd: Rc<Cell<isize>>,
     quicklook_hwnd: Rc<Cell<isize>>,
     panel_focus_serial: u64,
+    navigation_serial: u64,
     panel_generation: u64,
     panel_focus_seen: bool,
     actions_serial: u64,
@@ -201,6 +203,7 @@ struct RootApp {
     ocr_hwnd: Rc<Cell<isize>>,
     ocr_target: Option<config::TargetSnapshot>,
     rows: Rc<Vec<RowModel>>,
+    sources: Rc<Vec<String>>,
     // Captures must not move shortcuts while the panel is open.
     panel_max_id: i64,
     numbered_ids: Vec<i64>,
@@ -211,6 +214,7 @@ struct RootApp {
     status: Option<String>,
     status_until: Option<i64>,
     history_ready: bool,
+    storage_error: Option<String>,
     settings_error: Option<String>,
     settings_unsaved: bool,
     cleanup_failed: bool,
@@ -221,11 +225,12 @@ struct RootApp {
     sequence: Option<SequenceState>,
     quicklook: Option<QuickLookState>,
     compose_task: Option<u64>,
-    compose_copy_task: Option<u64>,
+    compose_error: Option<String>,
     search_token: Arc<AtomicU64>,
     searches: Option<LatestWorker>,
     hover_images: Option<LatestWorker>,
     searching: bool,
+    search_failed: bool,
     update_status: String,
     update_release: Option<platform::update::ReleaseInfo>,
     update_busy: bool,
@@ -236,8 +241,12 @@ struct RootApp {
     ocr_id: i64,
     ocr_paste_task: Option<u64>,
     ocr_copy_task: Option<u64>,
+    ocr_copied_until: Option<i64>,
     ocr_generation: Arc<AtomicU64>,
     quicklook_token: Arc<AtomicU64>,
+    quicklook_copy_task: Option<u64>,
+    quicklook_copied_until: Option<i64>,
+    quicklook_error: Option<String>,
     thumbnails: Option<Arc<core::thumbnail::ThumbnailQueue>>,
     thumbnail_token: Arc<AtomicU64>,
     row_thumbnails: Rc<std::collections::HashMap<i64, Rc<config::Thumbnail>>>,
@@ -269,6 +278,7 @@ impl RootApp {
     }
 
     fn start_search(&mut self) {
+        self.search_failed = false;
         platform::panel_keys::rows_ready(false);
         self.checked.clear();
         self.thumbnail_anchor = 0;
@@ -282,14 +292,17 @@ impl RootApp {
         }
         let Some(history) = self.runtime.history() else {
             self.searching = false;
+            self.search_failed = true;
             self.rows = Rc::default();
+            self.sources = Rc::default();
             self.row_thumbnails = Rc::default();
             self.selected = None;
             self.request_thumbnails();
             self.assign_numbers();
             return;
         };
-        let (text, filters) = core::filters::Filters::parse_query(&query);
+        let (text, filters) =
+            core::filters::Filters::parse_query_with_sources(&query, &self.sources);
         let text = text.trim().to_string();
         let now = now_millis();
         self.searching = true;
@@ -357,7 +370,7 @@ impl RootApp {
             self.rows = Rc::default();
             self.row_thumbnails = Rc::default();
             self.selected = None;
-            self.action_error = Some(self.strings.history_error().to_owned());
+            self.search_failed = true;
             self.assign_numbers();
         }
     }
@@ -427,7 +440,10 @@ impl RootApp {
     }
 
     fn reload_rows(&mut self) {
+        self.search_failed = false;
+        self.sources = Rc::default();
         let Some(history) = self.runtime.history() else {
+            self.search_failed = self.panel_open;
             self.rows = Rc::default();
             self.row_thumbnails = Rc::default();
             self.selected = None;
@@ -436,7 +452,7 @@ impl RootApp {
             return;
         };
         let Ok(summaries) = history.summaries(SNAPSHOT_LIMIT, 0) else {
-            self.action_error = Some(self.strings.history_error().to_owned());
+            self.search_failed = true;
             self.rows = Rc::default();
             self.row_thumbnails = Rc::default();
             self.selected = None;
@@ -462,6 +478,17 @@ impl RootApp {
             })
             .collect::<Vec<_>>()
             .into();
+        // Keep the unfiltered snapshot in recency order while searches replace the rows.
+        let mut seen = std::collections::HashSet::new();
+        self.sources = Rc::new(
+            self.rows
+                .iter()
+                .filter(|row| row.summary.source_app.is_some())
+                .map(|row| row.source_label.trim())
+                .filter(|name| !name.is_empty() && seen.insert(name.to_lowercase()))
+                .map(str::to_owned)
+                .collect(),
+        );
         if self.rows.is_empty() {
             self.selected = None;
         } else {
@@ -521,6 +548,7 @@ impl RootApp {
         self.status = None;
         self.status_until = None;
         self.filters_open = false;
+        self.navigation_serial = 0;
         self.actions_serial = 0;
         platform::panel_keys::set_details(false);
         self.details = None;
@@ -541,6 +569,9 @@ impl RootApp {
             platform::process::hide_window(hwnd);
         }
         self.quicklook = None;
+        self.quicklook_copy_task = None;
+        self.quicklook_copied_until = None;
+        self.quicklook_error = None;
         self.quicklook_token.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -563,10 +594,12 @@ impl RootApp {
             platform::process::hide_window(panel_hwnd);
         }
         self.panel_open = false;
+        self.sources = Rc::default();
         self.panel_max_id = i64::MAX;
         self.numbered_ids.clear();
         self.search_token.fetch_add(1, Ordering::SeqCst);
         self.searching = false;
+        self.search_failed = false;
         // Sequential paste still needs the selected summaries for its menu.
         if self.sequence.is_none() {
             self.rows = Rc::default();
@@ -875,7 +908,8 @@ impl RootApp {
 
     fn apply_filter(&mut self, filter: &str) {
         self.close_hover();
-        let (text, mut filters) = core::filters::Filters::parse_query(&self.query);
+        let (text, mut filters) =
+            core::filters::Filters::parse_query_with_sources(&self.query, &self.sources);
         let token = filter.trim();
         if token.is_empty() {
             filters = core::filters::Filters::default();
@@ -896,7 +930,11 @@ impl RootApp {
                 };
             }
             if let Some(source) = parsed.source {
-                filters.source = if filters.source.as_deref() == Some(source.as_str()) {
+                filters.source = if filters
+                    .source
+                    .as_deref()
+                    .is_some_and(|active| active.eq_ignore_ascii_case(&source))
+                {
                     None
                 } else {
                     Some(source)
@@ -934,7 +972,7 @@ impl RootApp {
             );
         }
         if let Some(source) = filters.source {
-            parts.push(format!("@{source}"));
+            parts.push(core::filters::source_token(&source));
         }
         self.query = parts.join(" ");
         self.start_search();
@@ -1000,9 +1038,13 @@ impl RootApp {
                     "plain" => self.paste(index, true, false, context),
                     "copy" => self.copy(index, context),
                     "ocr" => {
-                        if let Some(id) = self.rows.get(index).map(|row| row.summary.id) {
+                        if let Some(row) = self
+                            .rows
+                            .get(index)
+                            .filter(|row| row.kind == RowKind::Image)
+                        {
                             self.selected = Some(index);
-                            self.start_ocr(id, None, context);
+                            self.start_ocr(row.summary.id, None, context);
                         }
                     }
                     "delete" => self.delete(index),
@@ -1039,10 +1081,7 @@ impl RootApp {
         self.compose_order = MergeOrder::Selection;
         self.compose_separator = Separator::Newline;
         self.compose_transform = Some(transform);
-        self.compose_task = None;
-        if let Some(task) = self.compose_copy_task.take() {
-            self.cancel_text_paste(task);
-        }
+        self.reset_compose_submission();
         self.compose_open = true;
         self.compose_target = self.panel_target.take();
         self.close_panel(false);
@@ -1105,7 +1144,7 @@ impl RootApp {
         context: &ApplicationContext<Self>,
     ) {
         if self.ocr_open {
-            self.close_ocr();
+            self.close_ocr(false);
         }
         if let Some(task) = self.ocr_copy_task.take() {
             self.cancel_text_paste(task);
@@ -1333,6 +1372,50 @@ impl RootApp {
         }
     }
 
+    fn open_history(&mut self) {
+        let runtime = Arc::clone(&self.runtime);
+        let strings = self.strings;
+        let worker = std::thread::Builder::new()
+            .name("clipmini-storage".into())
+            .spawn(move || {
+                let event = match platform::storage::load_or_create_history() {
+                    Ok(history) => {
+                        runtime.install_history(history);
+                        UiEvent::StorageReady
+                    }
+                    Err(error) => UiEvent::StorageError(strings.storage_error(error)),
+                };
+                runtime.ui.send(event);
+            });
+        if worker.is_err() {
+            self.storage_error =
+                Some(strings.storage_error(platform::storage::HistoryOpenError::Worker));
+        }
+    }
+
+    fn retry_history(&mut self) {
+        // Taking the error disables both retry entry points until this attempt finishes.
+        if self.storage_error.take().is_some() {
+            self.runtime.reset_baseline();
+            self.open_history();
+        }
+    }
+
+    fn history_for_edit(&mut self) -> Option<Arc<clipmini::History>> {
+        let history = self.runtime.history();
+        if history.is_none() {
+            self.action_error = Some(self.strings.storage_unavailable().to_owned());
+        }
+        history
+    }
+
+    fn has_capture_error(&self) -> bool {
+        self.action_error.as_deref().is_some_and(|error| {
+            error == self.strings.capture_save_failed()
+                || error == self.strings.storage_unavailable()
+        })
+    }
+
     fn pending_error(&self) -> Option<String> {
         if self.settings_unsaved {
             return Some(
@@ -1466,19 +1549,29 @@ impl RootApp {
             .skip_once
     }
 
-    fn save_settings(&mut self, settings: Settings) {
+    fn save_settings(&mut self, mut settings: Settings) {
         let previous = self.settings();
+        if self.settings_error.is_some() {
+            settings.capture_enabled = self.runtime.capture_enabled.load(Ordering::SeqCst);
+        }
         if !self.confirm_capacity(&settings, &previous) {
             return;
         }
-        self.action_error = None;
+        let inactive = self.hotkeys.inactive(&settings.shortcuts);
+        let mut recovered_inactive = false;
         // Register changed shortcuts first before committing state, so a
         // conflict leaves every setting and runtime flag untouched.
         for action in Shortcut::ALL {
             let next_key = settings.shortcut(action);
-            if next_key != previous.shortcut(action)
-                && self.hotkeys.register(action, next_key).is_err()
-            {
+            if next_key == previous.shortcut(action) {
+                // Re-recording a previously unavailable shortcut retries it. A
+                // continuing conflict must not block unrelated settings edits.
+                if inactive[action as usize] && self.hotkeys.register(action, next_key).is_ok() {
+                    recovered_inactive = true;
+                }
+                continue;
+            }
+            if self.hotkeys.register(action, next_key).is_err() {
                 for rollback in Shortcut::ALL {
                     let _ = self.hotkeys.register(rollback, previous.shortcut(rollback));
                 }
@@ -1488,6 +1581,14 @@ impl RootApp {
                 );
                 return;
             }
+        }
+        if (settings.shortcuts != previous.shortcuts || recovered_inactive)
+            && self
+                .action_error
+                .as_deref()
+                .is_some_and(|error| is_hotkey_unavailable_message(self.strings, error))
+        {
+            self.action_error = None;
         }
         self.runtime.update_settings(settings.clone());
         if self.settings_error.is_none() && settings.capture_enabled != previous.capture_enabled {
@@ -1654,6 +1755,9 @@ impl RootApp {
             return;
         };
         self.close_hover();
+        self.quicklook_copy_task = None;
+        self.quicklook_copied_until = None;
+        self.quicklook_error = None;
         let token = self.quicklook_token.fetch_add(1, Ordering::SeqCst) + 1;
         let preview = Rc::new(ui::quicklook::Preview::Text(row.summary.summary.clone()));
         let (size, position) = self.quicklook_geometry(row.kind == RowKind::Image);
@@ -1790,10 +1894,7 @@ impl RootApp {
         self.compose_order = MergeOrder::Selection;
         self.compose_separator = Separator::Newline;
         self.compose_transform = None;
-        self.compose_task = None;
-        if let Some(task) = self.compose_copy_task.take() {
-            self.cancel_text_paste(task);
-        }
+        self.reset_compose_submission();
         self.compose_open = true;
         self.compose_target = self.panel_target.take();
         self.close_panel(false);
@@ -1809,30 +1910,39 @@ impl RootApp {
         );
     }
 
-    fn cancel_compose(&mut self) {
+    fn reset_compose_submission(&mut self) {
+        if self.compose_error.is_some() && self.compose_error == self.action_error {
+            self.clear_paste_error();
+        }
+        self.compose_error = None;
         if let Some(task) = self.compose_task.take() {
             self.cancel_text_paste(task);
         }
-        if let Some(task) = self.compose_copy_task.take() {
-            self.cancel_text_paste(task);
-        }
+    }
+
+    fn cancel_compose(&mut self) {
+        self.reset_compose_submission();
         self.compose_entries = Rc::new(Vec::new());
         self.compose_open = false;
         self.compose_target = None;
     }
 
-    fn close_ocr(&mut self) {
+    fn close_ocr(&mut self, reset_hwnd: bool) {
         if let Some(task) = self.ocr_paste_task.take() {
             self.cancel_text_paste(task);
         }
         if let Some(task) = self.ocr_copy_task.take() {
             self.cancel_text_paste(task);
         }
+        if reset_hwnd {
+            self.ocr_hwnd.set(0);
+        }
         self.ocr_generation.fetch_add(1, Ordering::SeqCst);
         self.ocr_text = Rc::from("");
         self.ocr_target = None;
         self.ocr_open = false;
         self.ocr_busy = false;
+        self.ocr_copied_until = None;
     }
 
     fn paste_current_text(&mut self) {
@@ -1851,14 +1961,8 @@ impl RootApp {
         let worker = std::thread::Builder::new()
             .name("clipmini-plain-text".into())
             .spawn(move || {
-                let outcome =
-                    match platform::paste::paste_current_plain_text(&runtime, &target, task) {
-                        Ok(None) => {
-                            runtime.ui.send(UiEvent::NoPlainText(task.serial));
-                            return;
-                        }
-                        Ok(Some((outcome, _))) | Err(outcome) => outcome,
-                    };
+                let outcome = platform::paste::paste_current_plain_text(&runtime, &target, task)
+                    .map_or_else(|error| error, |(outcome, _)| outcome);
                 runtime.ui.send(UiEvent::PasteOutcome {
                     task: task.serial,
                     outcome,
@@ -1873,7 +1977,7 @@ impl RootApp {
     fn copy_text(&mut self, text: &str) -> Option<u64> {
         self.clear_paste_error();
         let Some(task) = PasteTask::new(&self.runtime) else {
-            self.action_error = Some(self.strings.paste_failed().to_owned());
+            self.action_error = Some(self.strings.copy_failed().to_owned());
             return None;
         };
         let serial = task.serial;
@@ -1892,7 +1996,7 @@ impl RootApp {
                 });
             });
         if spawned.is_err() {
-            self.action_error = Some(self.strings.paste_failed().to_owned());
+            self.action_error = Some(self.strings.copy_failed().to_owned());
             None
         } else {
             Some(serial)
@@ -2218,7 +2322,7 @@ impl RootApp {
             self.close_hover();
         }
         if self.ocr_open && removed.contains(&self.ocr_id) {
-            self.close_ocr();
+            self.close_ocr(true);
         }
         if self.compose_open
             && self
@@ -2231,15 +2335,15 @@ impl RootApp {
     }
 
     fn delete(&mut self, index: usize) {
+        let Some(history) = self.history_for_edit() else {
+            return;
+        };
         let Some(row) = self.rows.get(index).cloned() else {
             return;
         };
         self.close_hover();
         platform::panel_keys::set_details(false);
         self.details = None;
-        let Some(history) = self.runtime.history() else {
-            return;
-        };
         if history.delete_with_undo(row.summary.id).is_ok() {
             if !self.session_active() {
                 history.discard_undo();
@@ -2273,7 +2377,7 @@ impl RootApp {
     }
 
     fn undo_delete(&mut self) {
-        let Some(history) = self.runtime.history() else {
+        let Some(history) = self.history_for_edit() else {
             return;
         };
         if !self.session_active() {
@@ -2317,7 +2421,8 @@ impl RootApp {
             Some("undo_delete") => self.undo_delete(),
             Some("previews") => self.toggle_previews(),
             Some("recover") => self.retry_settings(),
-            Some("settings") => {
+            Some("retryHistory") => self.retry_history(),
+            Some("settings" | "hotkeySettings") => {
                 self.settings_open = true;
                 context.show_window("settings");
             }
@@ -2341,7 +2446,7 @@ impl RootApp {
 
     fn clear_since(&mut self, start: i64, last_hour: bool) {
         let now = now_millis();
-        let Some(history) = self.runtime.history() else {
+        let Some(history) = self.history_for_edit() else {
             return;
         };
         let Ok(summaries) = history.summaries(SNAPSHOT_LIMIT, 0) else {
@@ -2381,7 +2486,7 @@ impl RootApp {
     }
 
     fn delete_confirmed(&mut self, ids: &[i64], start: i64, end: i64) {
-        let Some(history) = self.runtime.history() else {
+        let Some(history) = self.history_for_edit() else {
             return;
         };
         match self
@@ -2399,7 +2504,7 @@ impl RootApp {
     }
 
     fn clear_all(&mut self) {
-        let Some(history) = self.runtime.history() else {
+        let Some(history) = self.history_for_edit() else {
             return;
         };
         if self.runtime.with_history_clear(|| history.clear()).is_ok() {
@@ -2412,14 +2517,16 @@ impl RootApp {
             self.close_quicklook();
             self.close_hover();
             self.cancel_compose();
-            self.close_ocr();
+            self.close_ocr(true);
             self.details = None;
             platform::panel_keys::set_details(false);
             self.details_token.fetch_add(1, Ordering::SeqCst);
             self.search_token.fetch_add(1, Ordering::SeqCst);
             self.refresh_usage();
             self.searching = false;
+            self.search_failed = false;
             self.rows = Rc::default();
+            self.sources = Rc::default();
             self.checked.clear();
             self.selected = None;
             self.assign_numbers();
@@ -2466,6 +2573,10 @@ impl RootApp {
             }
             UiEvent::StorageReady => {
                 self.history_ready = true;
+                self.storage_error = None;
+                if self.action_error.as_deref() == Some(self.strings.storage_unavailable()) {
+                    self.action_error = None;
+                }
                 if let Some(history) = self.runtime.history() {
                     if self.settings_error.is_none() {
                         self.prune_history();
@@ -2480,18 +2591,25 @@ impl RootApp {
                 }
                 self.runtime.start_capture();
             }
-            UiEvent::StorageError => {
-                self.action_error = Some(self.strings.storage_error().to_owned());
-            }
+            UiEvent::StorageError(error) => self.storage_error = Some(error),
             UiEvent::Captured => {
+                if self.has_capture_error() {
+                    self.action_error = None;
+                }
                 self.refresh_usage();
                 self.reconcile_history();
             }
             UiEvent::CaptureProblem(CaptureProblem::TooLarge) => {
                 self.set_transient_status(self.strings.capture_too_large());
             }
-            UiEvent::CaptureProblem(_) => {
+            UiEvent::CaptureProblem(CaptureProblem::ReadFailed) => {
                 self.set_transient_status(self.strings.capture_read_failed());
+            }
+            UiEvent::CaptureProblem(CaptureProblem::SaveFailed) => {
+                self.action_error = Some(self.strings.capture_save_failed().to_owned());
+            }
+            UiEvent::CaptureProblem(CaptureProblem::StorageUnavailable) => {
+                self.action_error = Some(self.strings.storage_unavailable().to_owned());
             }
             UiEvent::CaptureSlow => {
                 self.set_transient_status(self.strings.reading_slow());
@@ -2527,20 +2645,8 @@ impl RootApp {
                         false
                     }
                     other => {
-                        let message = match other {
-                            PasteOutcome::CancelStale => self.strings.paste_stale(),
-                            PasteOutcome::CancelClipboardChanged => {
-                                self.strings.paste_clipboard_changed()
-                            }
-                            PasteOutcome::CancelTargetChanged => {
-                                self.strings.paste_target_changed()
-                            }
-                            PasteOutcome::CancelTargetExited => self.strings.paste_target_exited(),
-                            PasteOutcome::Pasted
-                            | PasteOutcome::Copied
-                            | PasteOutcome::CopiedElevation => unreachable!(),
-                            PasteOutcome::Failed => self.strings.paste_failed(),
-                        };
+                        let message = paste_failure_message(self.strings, other)
+                            .expect("successful sequence outcomes handled above");
                         self.sequence = None;
                         self.set_transient_status(message);
                         return;
@@ -2558,8 +2664,9 @@ impl RootApp {
                     self.set_transient_status(self.strings.paste_copied());
                 } else if let Some(sequence) = self.sequence.as_ref() {
                     let binding = self
-                        .settings()
-                        .shortcut(Shortcut::Panel)
+                        .hotkeys
+                        .bindings()
+                        .get(Shortcut::Panel)
                         .map(display_hotkey)
                         .unwrap_or_default();
                     let item = sequence.item + 1;
@@ -2574,11 +2681,6 @@ impl RootApp {
                     self.set_transient_status(text);
                 }
             }
-            UiEvent::NoPlainText(task) => {
-                if task == self.runtime.paste_serial.load(Ordering::SeqCst) {
-                    self.set_transient_status(self.strings.paste_no_text());
-                }
-            }
             UiEvent::PasteOutcome {
                 task,
                 outcome,
@@ -2591,7 +2693,7 @@ impl RootApp {
                     self.ocr_paste_task = None;
                     self.ocr_busy = false;
                     if delivered {
-                        self.close_ocr();
+                        self.close_ocr(true);
                     } else {
                         self.ocr_error = Some(
                             self.strings
@@ -2604,63 +2706,66 @@ impl RootApp {
                         context.show_window("ocr");
                     }
                 }
+                let failure = if explicit_copy && outcome == PasteOutcome::Failed {
+                    Some(self.strings.copy_failed())
+                } else {
+                    paste_failure_message(self.strings, outcome)
+                };
                 if self.compose_task == Some(task) {
                     self.compose_task = None;
                     if delivered {
                         self.cancel_compose();
+                    } else if self.compose_open {
+                        self.compose_error =
+                            Some(failure.unwrap_or(self.strings.paste_stale()).to_owned());
+                        context.show_window("compose");
                     }
                 }
-                if explicit_copy {
-                    if self.compose_copy_task == Some(task) {
-                        self.compose_copy_task = None;
-                        if succeeded {
-                            if self.compose_open {
-                                self.cancel_compose();
-                            }
-                        } else if self.compose_open
-                            && let Some(message) = paste_failure_message(self.strings, outcome)
-                        {
-                            self.action_error = Some(message.to_owned());
-                        }
+                if self.ocr_copy_task == Some(task) {
+                    self.ocr_copy_task = None;
+                    if delivered {
+                        self.ocr_error = None;
+                        self.ocr_copied_until =
+                            Some(now_millis() + STATUS_TRANSIENT_DURATION.as_millis() as i64);
+                    } else if self.ocr_open {
+                        self.ocr_error = Some(self.strings.copy_failed().to_owned());
+                        context.show_window("ocr");
                     }
-                    if self.ocr_copy_task == Some(task) {
-                        self.ocr_copy_task = None;
-                        if succeeded {
-                            self.ocr_error = None;
-                        } else {
-                            self.ocr_error = Some(
-                                self.strings
-                                    .t("复制失败，请重试。", "Could not copy. Try again.")
-                                    .to_owned(),
-                            );
-                            if self.ocr_open {
-                                context.show_window("ocr");
-                            }
-                        }
+                }
+                if self.quicklook_copy_task == Some(task) {
+                    self.quicklook_copy_task = None;
+                    if delivered {
+                        self.quicklook_error = None;
+                        self.quicklook_copied_until =
+                            Some(now_millis() + STATUS_TRANSIENT_DURATION.as_millis() as i64);
+                    } else if self.quicklook.is_some() {
+                        self.quicklook_error =
+                            Some(failure.unwrap_or(self.strings.copy_failed()).to_owned());
                     }
                 }
                 if !current {
                     return;
                 }
                 clear_paste_error_for_outcome(self.strings, &mut self.action_error, outcome);
-                // Successful automatic paste and an explicit "copy" command
-                // need no extra window; keep feedback only for failures and
-                // the automatic-paste fallback to manual Ctrl+V.
-                let text = match outcome {
-                    PasteOutcome::Pasted => return,
-                    PasteOutcome::Copied if explicit_copy => return,
-                    PasteOutcome::Copied => self.strings.paste_copied(),
-                    PasteOutcome::CopiedElevation => self.strings.paste_requires_elevation(),
-                    PasteOutcome::CancelStale => self.strings.paste_stale(),
-                    PasteOutcome::CancelClipboardChanged => self.strings.paste_clipboard_changed(),
-                    PasteOutcome::CancelTargetChanged => self.strings.paste_target_changed(),
-                    PasteOutcome::CancelTargetExited => self.strings.paste_target_exited(),
-                    PasteOutcome::Failed => self.strings.paste_failed(),
-                };
-                if delivered {
-                    self.set_transient_status(text);
-                } else {
-                    self.action_error = Some(text.to_owned());
+                if let Some(message) = failure {
+                    if matches!(
+                        outcome,
+                        PasteOutcome::NoClipboardText
+                            | PasteOutcome::TargetExcluded
+                            | PasteOutcome::ClipboardProtected
+                    ) {
+                        self.set_transient_status(message);
+                    } else {
+                        self.action_error = Some(message.to_owned());
+                    }
+                } else if outcome == PasteOutcome::Copied {
+                    self.set_transient_status(if explicit_copy {
+                        self.strings.copied()
+                    } else {
+                        self.strings.paste_copied()
+                    });
+                } else if outcome == PasteOutcome::CopiedElevation {
+                    self.set_transient_status(self.strings.paste_requires_elevation());
                 }
             }
             UiEvent::SearchReady {
@@ -2676,6 +2781,7 @@ impl RootApp {
                     return;
                 }
                 self.searching = false;
+                self.search_failed = false;
                 let strings = self.strings;
                 self.rows = rows
                     .into_iter()
@@ -2707,7 +2813,7 @@ impl RootApp {
                 self.searching = false;
                 self.rows = Rc::default();
                 self.selected = None;
-                self.action_error = Some(self.strings.history_error().to_owned());
+                self.search_failed = true;
                 self.assign_numbers();
             }
             UiEvent::QuickLookReady { id, token, preview } => {
@@ -2920,6 +3026,7 @@ impl RootApp {
         };
         PanelInput {
             rows,
+            sources: Rc::clone(&self.sources),
             thumbnails: Rc::clone(&self.row_thumbnails),
             numbered_ids: self.numbered_ids.clone(),
             hide_previews: settings.hide_previews,
@@ -2930,12 +3037,13 @@ impl RootApp {
             quicklook_open: self.quicklook.is_some(),
             selected: self.selected,
             query: self.query.clone(),
+            search_failed: self.search_failed,
             status: if self.searching && self.rows.is_empty() {
                 Some(self.strings.searching().to_string())
-            } else if let Some(error) = self.pending_error() {
-                Some(error)
             } else if self.status.is_some() {
                 self.status.clone()
+            } else if let Some(error) = self.pending_error() {
+                Some(error)
             } else if settings.paused {
                 Some(self.strings.paused().to_string())
             } else if self.skip_armed() {
@@ -2953,6 +3061,7 @@ impl RootApp {
             width: width * scale,
             scale,
             focus_serial: self.panel_focus_serial,
+            navigation_serial: self.navigation_serial,
             actions_serial: self.actions_serial,
             visual_epoch: self.visual_epoch,
             hover_epoch: self.hover_epoch,
@@ -3015,6 +3124,7 @@ impl Application for RootApp {
             panel_hwnd: Rc::new(Cell::new(0)),
             quicklook_hwnd: Rc::new(Cell::new(0)),
             panel_focus_serial: 0,
+            navigation_serial: 0,
             panel_generation: 0,
             panel_focus_seen: false,
             actions_serial: 0,
@@ -3030,6 +3140,7 @@ impl Application for RootApp {
             ocr_hwnd: Rc::new(Cell::new(0)),
             ocr_target: None,
             rows: Rc::default(),
+            sources: Rc::default(),
             panel_max_id: i64::MAX,
             numbered_ids: Vec::new(),
             checked: Vec::new(),
@@ -3039,6 +3150,7 @@ impl Application for RootApp {
             status: None,
             status_until: None,
             history_ready: false,
+            storage_error: None,
             settings_error,
             settings_unsaved: false,
             cleanup_failed: false,
@@ -3049,11 +3161,12 @@ impl Application for RootApp {
             sequence: None,
             quicklook: None,
             compose_task: None,
-            compose_copy_task: None,
+            compose_error: None,
             search_token: Arc::new(AtomicU64::new(0)),
             searches: None,
             hover_images: None,
             searching: false,
+            search_failed: false,
             update_status: String::new(),
             update_release: None,
             update_busy: false,
@@ -3064,8 +3177,12 @@ impl Application for RootApp {
             ocr_id: 0,
             ocr_paste_task: None,
             ocr_copy_task: None,
+            ocr_copied_until: None,
             ocr_generation: Arc::new(AtomicU64::new(0)),
             quicklook_token: Arc::new(AtomicU64::new(0)),
+            quicklook_copy_task: None,
+            quicklook_copied_until: None,
+            quicklook_error: None,
             thumbnails: None,
             thumbnail_token: Arc::new(AtomicU64::new(0)),
             row_thumbnails: Rc::default(),
@@ -3084,13 +3201,8 @@ impl Application for RootApp {
             strings,
         };
         for action in Shortcut::ALL {
-            let key = settings.shortcut(action);
-            if app.hotkeys.register(action, key).is_err() {
-                app.set_transient_status(
-                    app.strings
-                        .hotkey_unavailable(&key.map(display_hotkey).unwrap_or_default()),
-                );
-            }
+            // Inactive configured bindings remain visible in the tray and Settings.
+            let _ = app.hotkeys.register(action, settings.shortcut(action));
         }
         platform::session::start(Arc::clone(&runtime));
         platform::panel_keys::install(tx.clone());
@@ -3113,20 +3225,7 @@ impl Application for RootApp {
             app.onboarding_open = true;
             context.show_window("onboarding");
         }
-        let init_runtime = Arc::clone(&runtime);
-        let init_tx = tx.clone();
-        std::thread::Builder::new()
-            .name("clipmini-storage".into())
-            .spawn(move || match platform::storage::load_or_create_history() {
-                Ok(history) => {
-                    init_runtime.install_history(Arc::new(history));
-                    let _ = init_tx.send(UiEvent::StorageReady);
-                }
-                Err(_) => {
-                    let _ = init_tx.send(UiEvent::StorageError);
-                }
-            })
-            .ok();
+        app.open_history();
         app
     }
 
@@ -3156,6 +3255,18 @@ impl Application for RootApp {
                 {
                     self.status_until = None;
                     self.status = None;
+                }
+                if self
+                    .ocr_copied_until
+                    .is_some_and(|until| now_millis() >= until)
+                {
+                    self.ocr_copied_until = None;
+                }
+                if self
+                    .quicklook_copied_until
+                    .is_some_and(|until| now_millis() >= until)
+                {
+                    self.quicklook_copied_until = None;
                 }
                 if self.settings_error.is_none()
                     && self
@@ -3229,8 +3340,12 @@ impl Application for RootApp {
                         self.request_thumbnails();
                     }
                 }
+                PanelEvent::RetrySearch => {
+                    self.start_search();
+                    self.panel_focus_serial = self.panel_focus_serial.wrapping_add(1);
+                }
                 PanelEvent::Query(query) => {
-                    if query != self.query {
+                    if query != self.query || self.search_failed {
                         self.query = query;
                         self.close_hover();
                         if self.quicklook.is_some() {
@@ -3239,7 +3354,10 @@ impl Application for RootApp {
                         self.start_search();
                     }
                 }
-                PanelEvent::Select(index) => {
+                PanelEvent::Select(index) | PanelEvent::Navigate(index) => {
+                    if matches!(event, PanelEvent::Navigate(_)) {
+                        self.navigation_serial = self.navigation_serial.wrapping_add(1);
+                    }
                     self.selected = Some(index);
                     self.close_hover();
                     if self.quicklook.is_some() {
@@ -3272,7 +3390,12 @@ impl Application for RootApp {
                 PanelEvent::OpenActions => self.open_actions(context),
                 PanelEvent::Action(key) => {
                     self.handle_action_key(&key, context);
-                    if self.panel_open && self.details.is_none() && !key.ends_with(":actions") {
+                    if self.panel_open
+                        && self.details.is_none()
+                        && !self.ocr_open
+                        && !key.ends_with(":actions")
+                        && !key.ends_with(":ocr")
+                    {
                         self.panel_focus_serial = self.panel_focus_serial.wrapping_add(1);
                     }
                 }
@@ -3314,6 +3437,7 @@ impl Application for RootApp {
             RootMsg::Tray(key) => self.tray(key, context),
             RootMsg::OpenDataDir => platform::storage::open_data_dir(),
             RootMsg::RetrySettings => self.retry_settings(),
+            RootMsg::RetryHistory => self.retry_history(),
             RootMsg::SaveRecoveredSettings => {
                 let settings = self.settings();
                 self.settings_error = runtime::save_settings_file(&settings).err();
@@ -3335,6 +3459,7 @@ impl Application for RootApp {
                 if self.quicklook.is_some() && !self.rows.is_empty() {
                     let current = self.selected.unwrap_or(0) as i32;
                     let next = (current + delta).clamp(0, (self.rows.len() - 1) as i32) as usize;
+                    self.navigation_serial = self.navigation_serial.wrapping_add(1);
                     self.selected = Some(next);
                     self.open_quicklook(next, context, false);
                 }
@@ -3352,7 +3477,14 @@ impl Application for RootApp {
                 }
                 if let Some(text) = text {
                     if loaded {
-                        let _ = self.copy_text(&text);
+                        self.quicklook_error = None;
+                        self.quicklook_copied_until = None;
+                        match self.copy_text(&text) {
+                            Some(serial) => self.quicklook_copy_task = Some(serial),
+                            None => {
+                                self.quicklook_error = Some(self.strings.copy_failed().to_owned());
+                            }
+                        }
                     }
                 } else {
                     self.replay_entry(id, false, true);
@@ -3370,14 +3502,21 @@ impl Application for RootApp {
                     return;
                 }
                 self.clear_paste_error();
+                self.quicklook_error = None;
+                self.quicklook_copied_until = None;
                 let Some(history) = self.runtime.history() else {
-                    self.set_transient_status(self.strings.storage_unavailable());
+                    let message = self.strings.storage_unavailable();
+                    self.set_transient_status(message);
+                    self.quicklook_error = Some(message.to_owned());
                     return;
                 };
                 let Some(task) = PasteTask::new(&self.runtime) else {
-                    self.action_error = Some(self.strings.paste_failed().to_owned());
+                    let message = self.strings.copy_failed().to_owned();
+                    self.action_error = Some(message.clone());
+                    self.quicklook_error = Some(message);
                     return;
                 };
+                let serial = task.serial;
                 let runtime = Arc::clone(&self.runtime);
                 let spawned = std::thread::Builder::new()
                     .name("clipmini-copy-crop".into())
@@ -3416,8 +3555,12 @@ impl Application for RootApp {
                             explicit_copy: true,
                         });
                     });
-                if spawned.is_err() {
-                    self.action_error = Some(self.strings.paste_failed().to_owned());
+                if spawned.is_ok() {
+                    self.quicklook_copy_task = Some(serial);
+                } else {
+                    let message = self.strings.copy_failed().to_owned();
+                    self.action_error = Some(message.clone());
+                    self.quicklook_error = Some(message);
                 }
             }
             RootMsg::QuickLookPaste(id) => {
@@ -3446,26 +3589,49 @@ impl Application for RootApp {
                 }
                 self.start_ocr(id, selection, context);
             }
-            RootMsg::ComposeOrder(order) => self.compose_order = order,
-            RootMsg::ComposeSeparator(separator) => self.compose_separator = separator,
-            RootMsg::ComposeTransform(transform) => self.compose_transform = transform,
+            RootMsg::ComposeOrder(order) => {
+                if self.compose_order != order {
+                    self.reset_compose_submission();
+                    self.compose_order = order;
+                }
+            }
+            RootMsg::ComposeSeparator(separator) => {
+                if self.compose_separator != separator {
+                    self.reset_compose_submission();
+                    self.compose_separator = separator;
+                }
+            }
+            RootMsg::ComposeTransform(transform) => {
+                if self.compose_transform != transform {
+                    self.reset_compose_submission();
+                    self.compose_transform = transform;
+                }
+            }
             RootMsg::ComposeCopy(text) => {
-                if self.compose_open && self.compose_copy_task.is_none() {
-                    self.compose_copy_task = self.copy_text(&text);
+                if self.compose_open && self.compose_task.is_none() {
+                    self.compose_error = None;
+                    self.compose_task = self.copy_text(&text);
+                    if self.compose_task.is_none() {
+                        self.compose_error = Some(self.strings.copy_failed().to_owned());
+                    }
                 }
             }
             RootMsg::ComposePaste(text) => {
-                if self.compose_open {
+                if self.compose_open && self.compose_task.is_none() {
+                    self.compose_error = None;
                     self.paste_plain_text_to(
                         text,
                         self.compose_target.clone(),
                         TextSource::Compose,
                     );
+                    if self.compose_task.is_none() {
+                        self.compose_error = Some(self.strings.paste_failed().to_owned());
+                    }
                 }
             }
             RootMsg::CloseCompose => self.cancel_compose(),
             RootMsg::CloseOcr => {
-                self.close_ocr();
+                self.close_ocr(true);
                 if self.panel_open {
                     platform::process::activate_window(self.panel_hwnd.get());
                     self.panel_focus_serial = self.panel_focus_serial.wrapping_add(1);
@@ -3474,14 +3640,11 @@ impl Application for RootApp {
             RootMsg::OcrCopy(text) => {
                 if self.ocr_open && !self.ocr_busy && self.ocr_copy_task.is_none() {
                     self.ocr_error = None;
+                    self.ocr_copied_until = None;
                     match self.copy_text(&text) {
                         Some(serial) => self.ocr_copy_task = Some(serial),
                         None => {
-                            self.ocr_error = Some(
-                                self.strings
-                                    .t("复制失败，请重试。", "Could not copy. Try again.")
-                                    .to_owned(),
-                            );
+                            self.ocr_error = Some(self.strings.copy_failed().to_owned());
                         }
                     }
                 }
@@ -3492,6 +3655,7 @@ impl Application for RootApp {
                 }
                 self.close_panel(false);
                 self.ocr_error = None;
+                self.ocr_copied_until = None;
                 self.ocr_text = Rc::from(text.as_str());
                 self.paste_plain_text_to(text, self.ocr_target.clone(), TextSource::Ocr);
                 if self.ocr_paste_task.is_none() {
@@ -3546,7 +3710,11 @@ impl Application for RootApp {
             idle_interval(
                 now,
                 [
-                    self.status_until,
+                    self.status_until
+                        .into_iter()
+                        .chain(self.ocr_copied_until)
+                        .chain(self.quicklook_copied_until)
+                        .min(),
                     self.next_expiration
                         .filter(|_| self.settings_error.is_none()),
                     settings.pause_until_ms.filter(|_| settings.paused),
@@ -3581,6 +3749,17 @@ impl Application for RootApp {
             .unwrap_or_else(|| strings.settings().to_owned());
         let skip_armed = self.skip_armed();
         let error = self.pending_error();
+        let inactive_shortcuts = self.hotkeys.inactive(&settings.shortcuts);
+        let hotkey_warning = Shortcut::ALL
+            .into_iter()
+            .find(|action| inactive_shortcuts[*action as usize])
+            .map(|action| {
+                format!(
+                    "{} · {}",
+                    strings.shortcut_value(&settings.shortcuts, action),
+                    strings.hotkey_inactive()
+                )
+            });
         let mut items = vec![
             MenuItem::item("open", strings.open_history()),
             MenuItem::item(
@@ -3613,9 +3792,27 @@ impl Application for RootApp {
             MenuItem::separator("sep4"),
             MenuItem::item("quit", strings.quit()),
         ];
+        if let Some(warning) = &hotkey_warning {
+            items.insert(
+                0,
+                MenuItem::item(
+                    "hotkeySettings",
+                    format!("{warning} · {}", strings.settings()),
+                ),
+            );
+        }
+        if let Some(detail) = &self.storage_error {
+            items.insert(
+                0,
+                MenuItem::item(
+                    "retryHistory",
+                    format!("{detail} · {}", strings.retry_history()),
+                ),
+            );
+        }
         if let Some(text) = &error {
             let label = if self.settings_unsaved || self.cleanup_failed {
-                strings.t("重试", "Retry")
+                strings.retry()
             } else {
                 strings.t("知道了", "Dismiss")
             };
@@ -3628,10 +3825,12 @@ impl Application for RootApp {
             );
         }
         let menu = Menu::new(items, context.callback(RootMsg::Tray));
-        let tooltip = if let Some(text) = error.as_ref() {
+        let tooltip = if let Some(text) = self.status.as_deref().filter(|_| !self.panel_open) {
             format!("Clipmini — {text}")
-        } else if let Some(text) = self.status.as_deref().filter(|_| !self.panel_open) {
+        } else if let Some(text) = self.storage_error.as_ref().or(error.as_ref()) {
             format!("Clipmini — {text}")
+        } else if let Some(warning) = &hotkey_warning {
+            format!("Clipmini — {warning}")
         } else if paused {
             format!("Clipmini — {}", strings.paused())
         } else if skip_armed {
@@ -3652,6 +3851,9 @@ impl Application for RootApp {
                 "settings",
                 ui::settings::SettingsInput {
                     load_error: self.settings_error.clone(),
+                    storage_error: self.storage_error.clone(),
+                    on_retry_history: context.callback(|_| RootMsg::RetryHistory),
+                    inactive_shortcuts,
                     action_error: self.pending_error(),
                     retryable: self.settings_unsaved || self.cleanup_failed,
                     on_retry: context.callback(|_| RootMsg::RetrySettings),
@@ -3672,7 +3874,9 @@ impl Application for RootApp {
                     update_busy: self.update_busy,
                     can_cancel_install: platform::update::can_cancel_install(),
                     update_status: self.update_status.clone(),
-                    usage: if self.usage_text.is_empty() {
+                    usage: if self.storage_error.is_some() {
+                        strings.storage_unavailable().to_owned()
+                    } else if self.usage_text.is_empty() {
                         self.strings.t("正在统计…", "Calculating…").to_string()
                     } else {
                         self.usage_text.clone()
@@ -3702,6 +3906,8 @@ impl Application for RootApp {
                     order: self.compose_order,
                     separator: self.compose_separator.clone(),
                     transform: self.compose_transform,
+                    error: self.compose_error.clone(),
+                    submitting: self.compose_task.is_some(),
                     strings,
                     on_order: context.callback(RootMsg::ComposeOrder),
                     on_separator: context.callback(RootMsg::ComposeSeparator),
@@ -3718,7 +3924,11 @@ impl Application for RootApp {
                 "ocr",
                 ui::ocr::OcrInput {
                     text: Rc::clone(&self.ocr_text),
-                    status: self.ocr_status.clone(),
+                    status: if self.ocr_copied_until.is_some() {
+                        strings.copied().to_owned()
+                    } else {
+                        self.ocr_status.clone()
+                    },
                     busy: self.ocr_busy,
                     error: self.ocr_error.clone(),
                     position: self.ocr_geometry(),
@@ -3773,6 +3983,13 @@ impl Application for RootApp {
                     on_paste_text: context.callback(RootMsg::QuickLookPasteText),
                     on_ocr: context.callback(RootMsg::QuickLookOcr),
                     on_navigate: context.callback(RootMsg::QuickLookNavigate),
+                    feedback: if let Some(error) = &self.quicklook_error {
+                        Some((error.clone(), true))
+                    } else if self.quicklook_copied_until.is_some() {
+                        Some((strings.copied().to_owned(), false))
+                    } else {
+                        None
+                    },
                     visual_epoch: self.visual_epoch,
                 },
             );
@@ -4021,9 +4238,7 @@ fn details_text(
                     "characters"
                 };
                 lines.push(format!("{count} {unit}"));
-                if capture.mode == clipmini::SaveMode::TableText
-                    && let Some(table) = clipmini::table::Table::parse(&text)
-                {
+                if let Some(table) = clipmini::table::Table::parse(&text) {
                     let rows = table.rows();
                     let cols = table.cols();
                     lines.push(if strings.zh() {
@@ -4063,9 +4278,14 @@ fn digit_row(
     visible_ids.position(|id| id == target)
 }
 
+fn is_hotkey_unavailable_message(strings: Strings, text: &str) -> bool {
+    text.ends_with(&strings.hotkey_unavailable(""))
+}
+
 fn is_paste_message(strings: Strings, text: &str) -> bool {
     [
         strings.paste_failed(),
+        strings.copy_failed(),
         strings.paste_copied(),
         strings.paste_requires_elevation(),
         strings.paste_stale(),
@@ -4091,6 +4311,9 @@ fn paste_failure_message(strings: Strings, outcome: PasteOutcome) -> Option<&'st
         PasteOutcome::CancelClipboardChanged => Some(strings.paste_clipboard_changed()),
         PasteOutcome::CancelTargetChanged => Some(strings.paste_target_changed()),
         PasteOutcome::CancelTargetExited => Some(strings.paste_target_exited()),
+        PasteOutcome::NoClipboardText => Some(strings.clipboard_no_text()),
+        PasteOutcome::TargetExcluded => Some(strings.target_excluded()),
+        PasteOutcome::ClipboardProtected => Some(strings.clipboard_protected()),
         PasteOutcome::Failed => Some(strings.paste_failed()),
     }
 }
@@ -4348,6 +4571,22 @@ mod tests {
         ] {
             assert!(!paste_outcome_succeeded(outcome));
             assert!(paste_failure_message(strings, outcome).is_some());
+        }
+    }
+
+    #[test]
+    fn clipboard_paste_reasons_are_distinct_from_entry_errors_in_both_languages() {
+        use super::{PasteOutcome, Strings, paste_failure_message};
+        for zh in [true, false] {
+            let strings = Strings::new(zh);
+            let messages = [
+                PasteOutcome::NoClipboardText,
+                PasteOutcome::TargetExcluded,
+                PasteOutcome::ClipboardProtected,
+            ]
+            .map(|outcome| paste_failure_message(strings, outcome).unwrap());
+            assert!(!messages.contains(&strings.paste_no_text()));
+            assert_eq!(std::collections::HashSet::from(messages).len(), 3);
         }
     }
 

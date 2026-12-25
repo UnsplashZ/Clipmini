@@ -39,6 +39,14 @@ impl Strings {
         self.t("未知来源", "Unknown source")
     }
 
+    pub fn select_entry(&self, number: usize, description: &str) -> String {
+        if self.zh {
+            format!("选择第 {number} 条：{description}")
+        } else {
+            format!("Select entry {number}: {description}")
+        }
+    }
+
     pub fn now(&self) -> &'static str {
         self.t("刚刚", "just now")
     }
@@ -71,6 +79,14 @@ impl Strings {
         self.t("正在搜索…", "Searching…")
     }
 
+    pub fn search_failed(&self) -> &'static str {
+        self.t("搜索历史失败", "Couldn't search history")
+    }
+
+    pub fn retry(&self) -> &'static str {
+        self.t("重试", "Retry")
+    }
+
     pub fn no_search_matches(&self) -> &'static str {
         self.t("没有匹配结果", "No matches")
     }
@@ -99,10 +115,63 @@ impl Strings {
         self.t("历史存储不可用", "History storage is unavailable")
     }
 
-    pub fn storage_error(&self) -> &'static str {
-        self.t(
-            "无法打开历史库，原文件已保留",
-            "Can't open history. The original file was kept",
+    pub fn retry_history(&self) -> &'static str {
+        self.t("重试打开历史库", "Retry opening history")
+    }
+
+    pub fn storage_error(&self, error: crate::platform::storage::HistoryOpenError) -> String {
+        use crate::platform::storage::HistoryOpenError::*;
+        // Database diagnostics may include paths or data. Show only known
+        // categories and numeric codes in the tray and settings.
+        let detail = match error {
+            Worker => self.t("无法启动加载任务", "Could not start the loader"),
+            DataDirectory => self.t("无法创建数据目录", "Data directory unavailable"),
+            KeyMissing => self.t("缺少历史密钥文件", "History key file missing"),
+            KeyInvalid => self.t("历史密钥文件损坏", "Invalid history key file"),
+            KeyAccess(kind) => {
+                return format!(
+                    "{} · {kind:?}",
+                    self.t("无法访问历史密钥文件", "Cannot access history key file")
+                );
+            }
+            KeyCreation => self.t("无法创建历史密钥", "Cannot create history key"),
+            KeyDecryption => self.t(
+                "当前用户无法解密历史密钥",
+                "This user cannot decrypt the history key",
+            ),
+            Database(clipmini::Error::Io(err)) => {
+                return format!("{} · {:?}", self.storage_unavailable(), err.kind());
+            }
+            Database(clipmini::Error::Sqlite(err)) => {
+                if let Some(code) = err.sqlite_error() {
+                    return format!(
+                        "{} · SQLite {}",
+                        self.storage_unavailable(),
+                        code.extended_code
+                    );
+                }
+                self.t("数据库读取失败", "Database read failed")
+            }
+            Database(clipmini::Error::UnsupportedSchemaVersion { found }) => {
+                return format!(
+                    "{} · {found}",
+                    self.t("不支持的历史库版本", "Unsupported history version")
+                );
+            }
+            Database(clipmini::Error::Decryption) => {
+                self.t("密钥不匹配或数据损坏", "Wrong key or damaged history")
+            }
+            Database(clipmini::Error::ForeignDatabase) => {
+                self.t("历史库格式不正确", "Invalid history database format")
+            }
+            Database(clipmini::Error::Corrupt(_)) => {
+                self.t("历史库损坏", "History database damaged")
+            }
+            Database(_) => self.t("数据库初始化失败", "Database initialization failed"),
+        };
+        format!(
+            "{} · {detail}",
+            self.t("无法打开历史库", "Cannot open history")
         )
     }
 
@@ -112,8 +181,8 @@ impl Strings {
 
     pub fn capture_too_large(&self) -> &'static str {
         self.t(
-            "内容过大，未保存到历史；仍可直接粘贴",
-            "Too large to save; you can still paste directly",
+            "剪贴板内容超过大小限制，未保存到历史",
+            "Clipboard item exceeds the size limit and was not saved",
         )
     }
 
@@ -121,8 +190,38 @@ impl Strings {
         self.t("读取剪贴板失败，未保存", "Couldn't read the clipboard")
     }
 
+    pub fn capture_save_failed(&self) -> &'static str {
+        self.t("保存剪贴板记录失败", "Couldn't save the clipboard item")
+    }
+
     pub fn reading_slow(&self) -> &'static str {
         self.t("正在读取…", "Reading…")
+    }
+
+    pub fn copied(&self) -> &'static str {
+        self.t("已复制", "Copied")
+    }
+
+    pub fn copy_failed(&self) -> &'static str {
+        self.t("复制失败，请重试。", "Could not copy. Try again.")
+    }
+
+    pub fn clipboard_no_text(&self) -> &'static str {
+        self.t("剪贴板中没有可用的纯文本", "Clipboard has no plain text")
+    }
+
+    pub fn target_excluded(&self) -> &'static str {
+        self.t(
+            "目标应用已排除，未粘贴",
+            "Target app is excluded. Nothing pasted.",
+        )
+    }
+
+    pub fn clipboard_protected(&self) -> &'static str {
+        self.t(
+            "剪贴板内容受隐私保护或已排除，未粘贴",
+            "Clipboard content is protected or excluded. Nothing pasted.",
+        )
     }
 
     pub fn paste_copied(&self) -> &'static str {
@@ -158,6 +257,10 @@ impl Strings {
             "已复制。目标窗口以管理员权限运行，请按 Ctrl+V 粘贴",
             "Copied. The target runs elevated; press Ctrl+V to paste",
         )
+    }
+
+    pub fn hotkey_inactive(&self) -> &'static str {
+        self.t("注册失败，未生效", "Registration failed, not active")
     }
 
     pub fn hotkey_unavailable(&self, display: &str) -> String {
@@ -389,6 +492,13 @@ impl Strings {
 
     pub fn transform_text(&self) -> &'static str {
         self.t("转换文本", "Transform Text")
+    }
+
+    pub fn invalid_table(&self) -> &'static str {
+        self.t(
+            "请使用每行列数相同的 CSV 或 TSV 表格",
+            "Use CSV or TSV with the same number of columns in every row",
+        )
     }
 
     pub fn no_transform_text(&self) -> &'static str {

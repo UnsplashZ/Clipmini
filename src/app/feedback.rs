@@ -16,6 +16,18 @@ pub(super) enum Recovery {
 }
 
 impl App {
+    pub(super) fn show_storage_error(&self) {
+        let strings = self.ui.strings;
+        let message = self
+            .storage_failure
+            .get()
+            .map(|failure| strings.storage_failure(failure));
+        self.show_error(
+            Recovery::Storage,
+            message.as_deref().unwrap_or(strings.storage_unavailable()),
+        );
+    }
+
     pub(super) fn show_error(&self, recovery: Recovery, message: &str) {
         // Keep one message per action. A repeated failure must not hide other actions.
         let mut errors = self.errors.borrow_mut();
@@ -62,7 +74,9 @@ impl App {
             return;
         };
         let strings = self.ui.strings;
+        let retry_storage = action == Recovery::Storage && self.storage_failure.get().is_some();
         let title = match action {
+            Recovery::Storage if retry_storage => strings.retry_storage(),
             Recovery::Storage | Recovery::Save | Recovery::HistorySettings => {
                 strings.t("打开历史设置", "History Settings")
             }
@@ -96,6 +110,7 @@ impl App {
             return;
         }
         match action {
+            Recovery::Storage if retry_storage => self.retry_storage(),
             Recovery::Prune => {
                 self.submit_history(HistoryAction::Prune);
             }

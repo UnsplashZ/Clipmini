@@ -148,33 +148,47 @@ fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
     value.encode_wide().chain(Some(0)).collect()
 }
 
-pub fn load_or_create_history() -> Result<History, String> {
-    let dir = ensure_data_dir()
-        .ok_or_else(|| "Cannot create the Clipmini data directory.".to_string())?;
-    let path = dir.join(HISTORY_DB_FILE);
-    let key = load_or_create_key(&dir.join("history.key"), path.exists())?;
-    History::open(&path, key).map_err(|error| error.to_string())
+pub enum HistoryOpenError {
+    Worker,
+    DataDirectory,
+    KeyMissing,
+    KeyInvalid,
+    KeyAccess(std::io::ErrorKind),
+    KeyCreation,
+    KeyDecryption,
+    Database(clipmini::Error),
 }
 
-fn load_or_create_key(path: &Path, db_exists: bool) -> Result<[u8; KEY_LEN], String> {
-    if path.exists() {
+pub fn load_or_create_history() -> Result<History, HistoryOpenError> {
+    let dir = ensure_data_dir().ok_or(HistoryOpenError::DataDirectory)?;
+    let path = dir.join(HISTORY_DB_FILE);
+    let exists = path
+        .try_exists()
+        .map_err(clipmini::Error::Io)
+        .map_err(HistoryOpenError::Database)?;
+    let key = load_or_create_key(&dir.join("history.key"), exists)?;
+    History::open(&path, key).map_err(HistoryOpenError::Database)
+}
+
+fn load_or_create_key(path: &Path, db_exists: bool) -> Result<[u8; KEY_LEN], HistoryOpenError> {
+    if path
+        .try_exists()
+        .map_err(|err| HistoryOpenError::KeyAccess(err.kind()))?
+    {
         return read_key(path);
     }
     if db_exists {
-        return Err(
-            "The Clipmini history key file is missing; keeping the existing history database."
-                .into(),
-        );
+        return Err(HistoryOpenError::KeyMissing);
     }
     let mut key = [0u8; KEY_LEN];
-    getrandom::fill(&mut key).map_err(|error| error.to_string())?;
+    getrandom::fill(&mut key).map_err(|_| HistoryOpenError::KeyCreation)?;
     let sealed = protect(&key)?;
     let mut file = Vec::with_capacity(KEY_MAGIC.len() + 4 + sealed.len());
     file.extend_from_slice(KEY_MAGIC);
     file.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
     file.extend_from_slice(&sealed);
     let temp = path.with_extension("key.tmp");
-    fs::write(&temp, file).map_err(|error| error.to_string())?;
+    fs::write(&temp, file).map_err(|err| HistoryOpenError::KeyAccess(err.kind()))?;
     let existing = wide(temp.as_os_str());
     let replacement = wide(path.as_os_str());
     unsafe {
@@ -183,27 +197,25 @@ fn load_or_create_key(path: &Path, db_exists: bool) -> Result<[u8; KEY_LEN], Str
             PCWSTR(replacement.as_ptr()),
             MOVEFILE_REPLACE_EXISTING,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| HistoryOpenError::KeyCreation)?;
     }
     Ok(key)
 }
 
-fn read_key(path: &Path) -> Result<[u8; KEY_LEN], String> {
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+fn read_key(path: &Path) -> Result<[u8; KEY_LEN], HistoryOpenError> {
+    let bytes = fs::read(path).map_err(|err| HistoryOpenError::KeyAccess(err.kind()))?;
     if bytes.len() < 12 || &bytes[..8] != KEY_MAGIC {
-        return Err("The Clipmini history key file is invalid.".into());
+        return Err(HistoryOpenError::KeyInvalid);
     }
     let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     if bytes.len() != 12 + len {
-        return Err("The Clipmini history key file is truncated.".into());
+        return Err(HistoryOpenError::KeyInvalid);
     }
     let plain = unprotect(&bytes[12..])?;
-    plain
-        .try_into()
-        .map_err(|_| "The Clipmini history key has an invalid length.".to_string())
+    plain.try_into().map_err(|_| HistoryOpenError::KeyInvalid)
 }
 
-fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+fn protect(data: &[u8]) -> Result<Vec<u8>, HistoryOpenError> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
         pbData: data.as_ptr() as *mut u8,
@@ -219,14 +231,14 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| HistoryOpenError::KeyCreation)?;
         let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
         Ok(bytes)
     }
 }
 
-fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+fn unprotect(data: &[u8]) -> Result<Vec<u8>, HistoryOpenError> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
         pbData: data.as_ptr() as *mut u8,
@@ -242,7 +254,7 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
         )
-        .map_err(|_| "The Clipmini history key cannot be decrypted for this user.".to_string())?;
+        .map_err(|_| HistoryOpenError::KeyDecryption)?;
         let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
         Ok(bytes)

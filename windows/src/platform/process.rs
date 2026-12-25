@@ -375,44 +375,44 @@ pub fn process_path(pid: u32) -> Option<String> {
     }
 }
 
+// English first, with the Chinese display name where it differs.
+const APP_NAMES: &[(&str, &[&str])] = &[
+    ("excel.exe", &["Excel"]),
+    ("winword.exe", &["Word"]),
+    ("et.exe", &["WPS Spreadsheets", "WPS 表格"]),
+    ("wps.exe", &["WPS"]),
+    ("notepad.exe", &["Notepad", "记事本"]),
+    ("chrome.exe", &["Google Chrome"]),
+    ("msedge.exe", &["Microsoft Edge"]),
+    ("firefox.exe", &["Firefox"]),
+    ("code.exe", &["Visual Studio Code"]),
+    ("windowsterminal.exe", &["Windows Terminal"]),
+    ("wt.exe", &["Windows Terminal"]),
+    ("explorer.exe", &["File Explorer", "文件资源管理器"]),
+    ("1password.exe", &["1Password"]),
+    ("bitwarden.exe", &["Bitwarden"]),
+];
+
+pub fn known_app_names() -> impl Iterator<Item = &'static str> {
+    APP_NAMES
+        .iter()
+        .flat_map(|(_, names)| names.iter().copied())
+}
+
+pub fn app_names(file: &str) -> &'static [&'static str] {
+    APP_NAMES
+        .iter()
+        .find(|(exe, _)| exe.eq_ignore_ascii_case(file))
+        .map_or(&[], |(_, names)| *names)
+}
+
 pub fn app_name(path: &Path) -> Option<String> {
-    let zh = crate::platform::time::preferred_chinese();
-    let file = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-    let friendly = match file.as_str() {
-        "excel.exe" => "Excel",
-        "winword.exe" => "Word",
-        "et.exe" => {
-            if zh {
-                "WPS 表格"
-            } else {
-                "WPS Spreadsheets"
-            }
-        }
-        "wps.exe" => "WPS",
-        "notepad.exe" => {
-            if zh {
-                "记事本"
-            } else {
-                "Notepad"
-            }
-        }
-        "chrome.exe" => "Google Chrome",
-        "msedge.exe" => "Microsoft Edge",
-        "firefox.exe" => "Firefox",
-        "code.exe" => "Visual Studio Code",
-        "windowsterminal.exe" | "wt.exe" => "Windows Terminal",
-        "explorer.exe" => {
-            if zh {
-                "文件资源管理器"
-            } else {
-                "File Explorer"
-            }
-        }
-        "1password.exe" => "1Password",
-        "bitwarden.exe" => "Bitwarden",
-        _ => return Some(path.file_stem()?.to_string_lossy().to_string()),
-    };
-    Some(friendly.to_string())
+    let names = app_names(&path.file_name()?.to_string_lossy());
+    match names {
+        [] => Some(path.file_stem()?.to_string_lossy().into_owned()),
+        [_, zh] if crate::platform::time::preferred_chinese() => Some((*zh).to_owned()),
+        [name, ..] => Some((*name).to_owned()),
+    }
 }
 
 pub fn confirm_dialog(title: &str, message: &str) -> bool {
