@@ -789,27 +789,30 @@ impl ComposePanel {
 
     fn end(&self, order_out: bool, notify: impl FnOnce(&App)) {
         let _window = self.retain();
-        if self.close_session(order_out) {
+        if self.close_session() {
             if let Some(app) = self.ivars().app.upgrade() {
                 notify(&app);
+            }
+            // The callback yields activation while the panel still owns focus.
+            if order_out {
+                self.orderOut(None);
             }
         }
     }
 
-    fn hide(&self) -> bool {
-        self.close_session(true)
+    fn hide(&self) {
+        if self.close_session() {
+            self.orderOut(None);
+        }
     }
 
-    fn close_session(&self, order_out: bool) -> bool {
+    fn close_session(&self) -> bool {
         let ivars = self.ivars();
         if ivars.closed.replace(true) {
             return false;
         }
         self.stop_job();
         ivars.session.borrow_mut().take();
-        if order_out {
-            self.orderOut(None);
-        }
         ivars.preview.setString(ns_string!(""));
         if let Some(controls) = &ivars.merge {
             controls.sources.setString(ns_string!(""));
@@ -992,8 +995,33 @@ fn error_message(strings: Strings, error: &'static str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn check_key_notifications(app: &std::rc::Rc<App>, mtm: MainThreadMarker) {
+        use objc2_app_kit::{NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification};
+        use objc2_foundation::NSNotificationCenter;
+        let compose = Compose::new(
+            mtm,
+            std::rc::Rc::downgrade(app),
+            Strings::new(false),
+            vec![(1, "one".into()), (2, "two".into())],
+            None,
+        );
+        let window = &compose.window;
+        // Synthesize key changes in this isolated process even on headless CI.
+        let center = NSNotificationCenter::defaultCenter();
+        unsafe {
+            center.postNotificationName_object(NSWindowDidBecomeKeyNotification, Some(window));
+        }
+        assert!(app.runtime.coord.lock().nonactivating_panel_key);
+        unsafe {
+            center.postNotificationName_object(NSWindowDidResignKeyNotification, Some(window));
+        }
+        assert!(!app.runtime.coord.lock().nonactivating_panel_key);
+        window.end(true, |_| assert!(window.isVisible()));
+        assert!(!window.isVisible());
+    }
 
     #[test]
     fn invalid_conversion_preserves_original_preview_and_disables_confirmation() {

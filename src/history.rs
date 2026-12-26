@@ -442,6 +442,9 @@ impl History {
             }
         }
         tx.commit()?;
+        if !deleted.is_empty() {
+            truncate_wal(&writer);
+        }
         Ok(deleted)
     }
 
@@ -463,7 +466,7 @@ impl History {
                 conn.query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))?;
             return usize::try_from(count).map_err(|_| Error::Corrupt("invalid entry count"));
         }
-        Ok(prune_ids(&conn, retention, model::now_millis())?.len())
+        Ok(prune_plan(&conn, retention, model::now_millis())?.ids.len())
     }
 
     pub fn prune(&self, retention: &Retention) -> Result<()> {
@@ -472,10 +475,13 @@ impl History {
             self.discard_undo();
         }
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        prune_tx(&tx, retention, model::now_millis())?;
+        let deleted = prune_tx(&tx, retention, model::now_millis())?;
         tx.commit()?;
         self.max_age_days
             .store(retention.max_age_days, Ordering::Relaxed);
+        if deleted {
+            truncate_wal(&writer);
+        }
         Ok(())
     }
 
@@ -620,7 +626,10 @@ fn inspect_existing_file(path: &Path) -> Result<()> {
                 return Err(Error::UnsupportedSchemaVersion { found: version });
             }
             let version = read_existing_version(path)?;
-            if version > SCHEMA_VERSION {
+            // SQLite exposes user_version as a signed 32-bit integer, including
+            // when page one exists only in the WAL. Reject before a writer can
+            // checkpoint the original on close.
+            if !(0..=SCHEMA_VERSION).contains(&version) {
                 return Err(Error::UnsupportedSchemaVersion { found: version });
             }
             Ok(())
@@ -659,10 +668,21 @@ fn read_existing_version(path: &Path) -> Result<i64> {
             &mut File::open(path)?.take(64 * constants::KIB),
             &mut File::create(&probe)?,
         )?;
-        fs::copy(wal, dir.join("probe.db-wal"))?;
+        // Only a disappearing source WAL means another connection may have
+        // finished checkpointing. Propagate failures creating the private copy.
+        let mut source = match File::open(&wal) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return read(path),
+            Err(error) => return Err(error.into()),
+        };
+        std::io::copy(&mut source, &mut File::create(dir.join("probe.db-wal"))?)?;
         read(&probe)
     })();
-    fs::remove_dir_all(dir)?;
+    // Temp cleanup can fail transiently (e.g. AV scanner lock on Windows); do
+    // not block opening a valid database or mask a real schema version error.
+    if let Err(error) = fs::remove_dir_all(&dir) {
+        eprintln!("Could not remove history version probe: {error}");
+    }
     version
 }
 
@@ -969,25 +989,32 @@ fn delete_entries(tx: &Transaction<'_>, ids: impl Iterator<Item = i64>) -> Resul
     Ok(())
 }
 
-fn delete_all(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute("DELETE FROM representations", [])?;
-    tx.execute("DELETE FROM entries", [])?;
-    Ok(())
+fn delete_all(tx: &Transaction<'_>) -> Result<bool> {
+    let reps = tx.execute("DELETE FROM representations", [])?;
+    let entries = tx.execute("DELETE FROM entries", [])?;
+    Ok(reps > 0 || entries > 0)
 }
 
-fn prune_tx(tx: &Transaction<'_>, retention: &Retention, now_ms: i64) -> Result<()> {
+fn prune_tx(tx: &Transaction<'_>, retention: &Retention, now_ms: i64) -> Result<bool> {
     if retention.keeps_nothing() {
         return delete_all(tx);
     }
 
-    let ids = prune_ids(tx, retention, now_ms)?;
+    let ids = prune_plan(tx, retention, now_ms)?.ids;
     if !ids.is_empty() {
         delete_entries(tx, ids.into_iter())?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
-fn prune_ids(conn: &Connection, retention: &Retention, now_ms: i64) -> Result<Vec<i64>> {
+#[derive(Default)]
+struct PrunePlan {
+    ids: Vec<i64>,
+    evicts_active: bool,
+}
+
+fn prune_plan(conn: &Connection, retention: &Retention, now_ms: i64) -> Result<PrunePlan> {
     let cutoff = age_cutoff(now_ms, retention.max_age_days);
     let mut slots = if retention.max_entries == 0 {
         usize::MAX
@@ -995,13 +1022,15 @@ fn prune_ids(conn: &Connection, retention: &Retention, now_ms: i64) -> Result<Ve
         retention.max_entries
     };
     let mut remaining = retention.max_bytes.unwrap_or(u64::MAX);
-    let mut ids = Vec::new();
+    let mut plan = PrunePlan::default();
     let mut stmt =
         conn.prepare("SELECT id, created_at, size_bytes FROM entries ORDER BY id DESC")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        if slots == 0 || row.get::<_, i64>(1)? < cutoff {
-            ids.push(row.get(0)?);
+        let expired = row.get::<_, i64>(1)? < cutoff;
+        if expired || slots == 0 {
+            plan.evicts_active |= !expired;
+            plan.ids.push(row.get(0)?);
             continue;
         }
         if let Some(limit) = retention.max_bytes {
@@ -1010,20 +1039,22 @@ fn prune_ids(conn: &Connection, retention: &Retention, now_ms: i64) -> Result<Ve
             // A lowered limit can make a single existing entry impossible to
             // retain. Skip it just as save would, without evicting older entries.
             if size > limit {
-                ids.push(row.get(0)?);
+                plan.evicts_active = true;
+                plan.ids.push(row.get(0)?);
                 continue;
             }
             // Otherwise keep a contiguous newest-first prefix of eligible entries.
             if size > remaining {
                 slots = 0;
-                ids.push(row.get(0)?);
+                plan.evicts_active = true;
+                plan.ids.push(row.get(0)?);
                 continue;
             }
             remaining -= size;
         }
         slots -= 1;
     }
-    Ok(ids)
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -2262,6 +2293,71 @@ mod tests {
         save_search_text(&history, None, "d");
         history.clear().unwrap();
         assert_eq!(wal_len(), 0);
+    }
+
+    #[test]
+    fn confirmed_deletions_and_explicit_pruning_truncate_only_after_removing_rows() {
+        let db = TempDb::new();
+        let history = db.open();
+        let wal_len = || fs::metadata(db.dir.join("history.db-wal")).unwrap().len();
+        let remove = save_search_text(&history, None, "remove");
+        let keep = save_search_text(&history, None, "keep");
+        history.delete_ids(&[remove], 0, 0).unwrap();
+        history.prune(&Retention::default()).unwrap();
+        assert!(wal_len() > 0);
+        assert_eq!(
+            history.delete_ids(&[remove], 0, i64::MAX).unwrap(),
+            [remove]
+        );
+        assert_eq!(wal_len(), 0);
+        let latest = save_search_text(&history, None, "latest");
+        assert!(wal_len() > 0);
+        history
+            .prune(&Retention {
+                max_entries: 1,
+                ..Retention::default()
+            })
+            .unwrap();
+        assert_eq!(wal_len(), 0);
+        assert!(!history.exists(keep).unwrap());
+        assert!(history.exists(latest).unwrap());
+        save_search_text(&history, None, "clear all");
+        history
+            .prune(&Retention {
+                max_bytes: Some(0),
+                ..Retention::default()
+            })
+            .unwrap();
+        assert_eq!(wal_len(), 0);
+        assert_eq!(history.usage().unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn unsupported_signed_wal_version_is_rejected_before_opening_the_original() {
+        let live = TempDb::new();
+        let writer = live.raw();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+             PRAGMA user_version = 2;
+             PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA user_version = -1;",
+            )
+            .unwrap();
+        let copy = TempDb::new();
+        for name in ["history.db", "history.db-wal"] {
+            fs::copy(live.dir.join(name), copy.dir.join(name)).unwrap();
+        }
+        let wal = copy.dir.join("history.db-wal");
+        let before = fs::read(&wal).unwrap();
+        let main = fs::read(&copy.path).unwrap();
+        assert!(matches!(
+            History::open(&copy.path, [0x5a; 32]),
+            Err(Error::UnsupportedSchemaVersion { found: -1 })
+        ));
+        assert!(fs::read(wal).unwrap() == before);
+        assert!(fs::read(&copy.path).unwrap() == main);
+        assert!(!copy.dir.join("history.db-shm").exists());
     }
 
     #[test]

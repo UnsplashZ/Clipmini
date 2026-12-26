@@ -89,7 +89,7 @@ fn read_value() -> Option<Vec<u16>> {
     let mut size = 0u32;
     unsafe {
         // A null buffer asks for the required byte count.
-        let _ = RegGetValueW(
+        let result = RegGetValueW(
             HKEY_CURRENT_USER,
             &key,
             &value,
@@ -98,7 +98,7 @@ fn read_value() -> Option<Vec<u16>> {
             None,
             Some(&mut size),
         );
-        if size < 2 {
+        if result != ERROR_SUCCESS || size < 2 || !size.is_multiple_of(2) {
             return None;
         }
         let mut buffer = vec![0u16; size.div_ceil(2) as usize];
@@ -111,6 +111,7 @@ fn read_value() -> Option<Vec<u16>> {
             Some(buffer.as_mut_ptr().cast()),
             Some(&mut size),
         ) != ERROR_SUCCESS
+            || !size.is_multiple_of(2)
         {
             return None;
         }

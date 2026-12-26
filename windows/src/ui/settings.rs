@@ -118,10 +118,12 @@ pub struct SettingsWindow {
     picker_error: Option<String>,
     file_types_input: String,
     clear_dialog_open: bool,
+    on_close: crate::WindowClose,
 }
 
 #[derive(Clone)]
 pub enum SettingsMessage {
+    Close,
     SelectPage(Option<Rc<str>>),
     ToggleAutostart(bool),
     Record(Shortcut),
@@ -153,12 +155,18 @@ impl Component for SettingsWindow {
             picker_error: None,
             file_types_input: format_excluded_file_types(&input.settings.excluded_file_types),
             clear_dialog_open: false,
+            on_close: crate::WindowClose::new(&input.on_close),
         }
+    }
+
+    fn input_changed(&mut self, input: &Self::Input, _: &ComponentContext<Self>) {
+        self.on_close.update(&input.on_close);
     }
 
     fn update(&mut self, message: SettingsMessage, context: &ComponentContext<Self>) {
         let input = context.input().clone();
         match message {
+            SettingsMessage::Close => self.on_close.notify(),
             SettingsMessage::SelectPage(tag) => {
                 let Some(tag) = tag else { return };
                 self.recording = None;
@@ -368,7 +376,7 @@ impl Component for SettingsWindow {
             .margin(Thickness::new(0.0, 0.0, 24.0, 16.0))
             .children((Button::new()
                 .content(font::label(strings.t("关闭", "Close")))
-                .on_click(input.on_close.clone()),));
+                .on_click(context.message(SettingsMessage::Close)),));
 
         let mut banner_items: Vec<View> = Vec::new();
         if let Some(error) = &input.load_error {

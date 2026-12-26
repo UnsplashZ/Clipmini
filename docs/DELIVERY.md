@@ -1,5 +1,11 @@
 # 验收方法与记录
 
+## 2026-12-26 版本 0.5.13 双端焦点恢复与稳定性加固
+
+macOS 端通过全量 `cargo test --locked`（核心库 69 项与 macOS 应用 157 项全部通过）、`cargo test --lib --features bundled-sqlite`（69 项通过）及 `cargo clippy --all-targets -- -D warnings`，覆盖 WAL 隐私删除/清理截断、WAL 负版本保护、无关过期记录不阻断撤销、协作焦点交接与延迟弹窗/菜单守卫、浮动合并窗自复制归属、暂停态权限刷新以及更新下载 `Accept-Encoding: identity` 与压缩响应校验。
+
+Windows 11 x64（`rustc 1.96.0`）实机通过 `cargo test --locked`（客户端 179 项通过、1 项发行 ZIP 专测忽略；共享核心 69 项通过）、`cargo clippy --all-targets -- -D warnings` 及 `cargo build --release` 完整链接，覆盖子输入框焦点恢复与 UWP/控制台宿主兼容、按键释放兜底、DPAPI 并发密钥创建与冲突保护、独占临时文件原子写入、锁屏/断连/休眠独立状态机、高色深 DIB 与 HTML 实体解析、窗口一次性关闭回调及带空格与特殊字符路径的更新助手自删除。
+
 ## 2026-12-25 版本 0.5.12 按编号纯文本粘贴与不限保留设置
 
 macOS 端通过全量 `cargo test --locked`（核心库 65 项与 macOS 应用 154 项全部通过），覆盖 `⌘⌥1–0` 物理键位纯文本粘贴、`Retention` 条数/天数/单条上限填 `0` 不限、`NSUserDefaults` 缺失值与显式 `0` 区分及设置页自动保存。

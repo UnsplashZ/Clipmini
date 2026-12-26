@@ -1,5 +1,7 @@
 //! Hidden message-only window driving the UI event pump.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Once;
 use std::time::Duration;
 
@@ -14,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-type TickCallback = Box<dyn FnMut()>;
+type TickCallback = Rc<RefCell<dyn FnMut()>>;
 
 static REGISTER: Once = Once::new();
 static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -44,6 +46,8 @@ pub fn wake() {
 
 pub struct Ticker {
     hwnd: HWND,
+    // Stable address for GWLP_USERDATA even as the ticker itself moves.
+    _callback: Box<TickCallback>,
     interval: Duration,
 }
 
@@ -79,15 +83,16 @@ impl Ticker {
             if hwnd.0.is_null() {
                 return None;
             }
-            let boxed: Box<TickCallback> = Box::new(Box::new(callback) as TickCallback);
-            let callback: *mut TickCallback = Box::into_raw(boxed);
-            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                callback as isize,
-            );
+            let callback: Box<TickCallback> = Box::new(Rc::new(RefCell::new(callback)));
+            let ptr = callback.as_ref() as *const TickCallback as isize;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
+            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr {
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
             let mut ticker = Self {
                 hwnd,
+                _callback: callback,
                 interval: Duration::ZERO,
             };
             ticker.set_interval(interval);
@@ -113,15 +118,14 @@ impl Ticker {
 impl Drop for Ticker {
     fn drop(&mut self) {
         unsafe {
-            if WAKE_HWND.swap(0, Ordering::SeqCst) == self.hwnd.0 as isize {
+            if WAKE_HWND
+                .compare_exchange(self.hwnd.0 as isize, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
                 WAKE_PENDING.store(false, Ordering::SeqCst);
             }
             let _ = KillTimer(Some(self.hwnd), 1);
-            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut TickCallback;
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-            if !ptr.is_null() {
-                drop(Box::from_raw(ptr));
-            }
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -137,9 +141,13 @@ unsafe extern "system" fn wnd_proc(
         if message == WM_WAKE {
             WAKE_PENDING.store(false, Ordering::SeqCst);
         }
-        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TickCallback;
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TickCallback;
         if !ptr.is_null() {
-            unsafe { (*ptr)() };
+            // A modal message pump can dispatch another tick or drop the ticker.
+            let callback = unsafe { Rc::clone(&*ptr) };
+            if let Ok(mut tick) = callback.try_borrow_mut() {
+                tick();
+            }
         }
         return LRESULT(0);
     }

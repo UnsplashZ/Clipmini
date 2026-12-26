@@ -176,8 +176,8 @@ impl History {
         Ok(())
     }
 
-    /// Restores the original encrypted rows only if every entry can be retained.
-    /// Returns false if undo expired, was discarded, or would require pruning.
+    /// Restores the original encrypted rows only if every unexpired entry fits.
+    /// Returns false if undo expired, was discarded, or would evict an active entry.
     pub fn undo_delete(&self, retention: &Retention) -> Result<bool> {
         // Do not pin the ciphertext or pick up a newer deletion while waiting for a writer.
         let Some(request) = self
@@ -196,12 +196,20 @@ impl History {
         let Some(entry) = request.upgrade() else {
             return Ok(false);
         };
-        if !self.undo_available() || retention.keeps_nothing() || entry_exists(&tx, entry.id)? {
+        let now = model::now_millis();
+        let cutoff = age_cutoff(now, retention.max_age_days);
+        if !self.undo_available()
+            || retention.keeps_nothing()
+            || entry.created_at < cutoff
+            || entry_exists(&tx, entry.id)?
+        {
             self.undo_state().pending = None;
             return Ok(false);
         }
         entry.insert_entry(&tx)?;
-        if !prune_ids(&tx, retention, model::now_millis())?.is_empty() {
+        // Unrelated already-expired rows awaiting the next scheduled prune must
+        // not block restoring a freshly deleted entry.
+        if prune_plan(&tx, retention, now)?.evicts_active {
             self.undo_state().pending = None;
             return Ok(false);
         }
@@ -461,5 +469,73 @@ mod tests {
             .unwrap();
         assert!(history.undo_delete(&policy).unwrap());
         assert!(history.load(id).unwrap().is_some());
+    }
+
+    #[test]
+    fn expired_row_does_not_mask_eviction_of_an_active_entry() {
+        for policy in [
+            Retention {
+                max_entries: 1,
+                ..Retention::default()
+            },
+            Retention {
+                max_bytes: Some(12),
+                ..Retention::default()
+            },
+        ] {
+            let db = TempDb::new();
+            let history = db.open();
+            let active = save_search_text(&history, None, "active");
+            let expired = save_search_text(&history, None, "expired");
+            let deleted = save_search_text(&history, None, "fresh");
+            db.raw()
+                .execute("UPDATE entries SET created_at = 0 WHERE id = ?1", [expired])
+                .unwrap();
+            history.delete_with_undo(deleted).unwrap();
+            assert!(!history
+                .undo_delete(&Retention {
+                    max_age_days: 7,
+                    ..policy
+                })
+                .unwrap());
+            assert!(!history.undo_available());
+            assert!(history.exists(active).unwrap());
+            assert!(!history.exists(deleted).unwrap());
+            assert_eq!(
+                history
+                    .prune_count(&Retention {
+                        max_age_days: 7,
+                        ..policy
+                    })
+                    .unwrap(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_expired_entries_do_not_block_undo_of_fresh_entry() {
+        let db = TempDb::new();
+        let history = db.open();
+        let expired_id = save_search_text(&history, None, "old expired entry");
+        let fresh_id = save_search_text(&history, None, "fresh entry");
+        let policy = Retention {
+            max_entries: 1,
+            max_age_days: 7,
+            max_bytes: None,
+        };
+        // Age the older row past cutoff without pruning it yet.
+        let expired_at = model::now_millis() - 10 * MILLIS_PER_DAY;
+        history
+            .lock_writer()
+            .unwrap()
+            .execute(
+                "UPDATE entries SET created_at = ?1 WHERE id = ?2",
+                params![expired_at, expired_id],
+            )
+            .unwrap();
+        history.delete_with_undo(fresh_id).unwrap();
+        assert!(history.undo_delete(&policy).unwrap());
+        assert!(history.load(fresh_id).unwrap().is_some());
     }
 }

@@ -27,7 +27,9 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Networking::WinHttp::{
     INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
@@ -189,11 +191,13 @@ pub fn installed_version() -> Version {
 /// returns the newest stable release newer than [`installed_version`], or
 /// `None` when already up to date. The error string is user-facing and never
 /// contains clipboard or history data.
-pub fn check(runtime: Arc<Runtime>) -> Result<Option<ReleaseInfo>, String> {
+fn check(runtime: Arc<Runtime>, running: &AtomicBool) -> Result<Option<ReleaseInfo>, String> {
     let _ = runtime
         .ui
         .send(UiEvent::UpdateStatus("Checking for updates…".into()));
     let result = fetch_newest_release(&installed_version());
+    // A terminal event lets the UI immediately submit another request.
+    running.store(false, Ordering::SeqCst);
     let status = match &result {
         Ok(Some(release)) => format!("Clipmini {} is available.", release.version),
         Ok(None) => "Clipmini is up to date.".to_string(),
@@ -219,8 +223,7 @@ pub fn spawn_check(runtime: Arc<Runtime>) {
     let spawned = thread::Builder::new()
         .name("clipmini-update-check".into())
         .spawn(move || {
-            let _ = check(runtime);
-            RUNNING.store(false, Ordering::SeqCst);
+            let _ = check(runtime, &RUNNING);
         });
     if spawned.is_err() {
         check_spawn_failed(&RUNNING, &ui);
@@ -282,12 +285,17 @@ pub fn spawn_install(runtime: Arc<Runtime>, release: ReleaseInfo) {
         .name("clipmini-update-install".into())
         .spawn(move || {
             let result = install(Arc::clone(&worker_runtime), release);
-            INSTALL_STATE.store(IDLE, Ordering::SeqCst);
             match result {
                 Ok(()) => {
                     let _ = worker_runtime.ui.send(UiEvent::UpdateInstalled);
                 }
                 Err(message) => {
+                    let previous = INSTALL_STATE.swap(IDLE, Ordering::SeqCst);
+                    let message = if previous == CANCELLED {
+                        "Update cancelled.".into()
+                    } else {
+                        message
+                    };
                     worker_runtime.ui.send(UiEvent::UpdateFailed(message));
                 }
             }
@@ -651,7 +659,13 @@ fn launch_helper(staged_app_dir: &Path, staging_dir: &Path) -> Result<(), String
         std::process::id(),
         helper_nonce()
     ));
-    fs::copy(&current_exe, &helper_path).map_err(|error| {
+    let mut source =
+        fs::File::open(&current_exe).map_err(|error| format!("Cannot read Clipmini: {error}"))?;
+    let mut helper = fs::File::create_new(&helper_path)
+        .map_err(|error| format!("Cannot create the update helper: {error}"))?;
+    let copied = std::io::copy(&mut source, &mut helper);
+    drop(helper);
+    copied.map_err(|error| {
         let _ = fs::remove_file(&helper_path);
         format!("Cannot prepare the update helper: {error}")
     })?;
@@ -1009,14 +1023,16 @@ pub fn run_helper_if_requested() -> Option<i32> {
     }
     let result = apply_update(&helper);
     remove_path_best_effort(&helper.staging_dir, CLEANUP_RETRY_ATTEMPTS);
-    schedule_self_delete(&helper.helper_exe_path);
-    match result {
-        Ok(()) => Some(0),
+    let code = match result {
+        Ok(()) => 0,
         Err(message) => {
             show_helper_error(&format!("Clipmini update failed: {message}"));
-            Some(1)
+            1
         }
-    }
+    };
+    // The failure dialog can outlive the cleanup delay while the executable is locked.
+    schedule_self_delete(&helper.helper_exe_path);
+    Some(code)
 }
 
 struct HelperArgs {
@@ -1137,9 +1153,10 @@ fn apply_update(helper: &HelperArgs) -> Result<(), String> {
 
 fn wait_for_process_exit(pid: u32) -> Result<(), String> {
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
-            // The parent already exited (or cannot be opened), so proceed.
-            return Ok(());
+        let handle = match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(handle) => handle,
+            Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
+            Err(error) => return Err(error_text("Cannot wait for Clipmini to exit", &error)),
         };
         let wait = WaitForSingleObject(handle, PARENT_WAIT_TIMEOUT_MS);
         let _ = CloseHandle(handle);
@@ -1237,6 +1254,24 @@ fn remove_path_best_effort(path: &Path, attempts: usize) {
     }
 }
 
+fn cleanup_command(path: &Path) -> Command {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
+    let system = PathBuf::from(root).join("System32");
+    let mut command = Command::new(system.join("cmd.exe"));
+    // cmd.exe uses its own quoting rules. Keep the command literal and expand
+    // the path only once, inside quotes, with delayed expansion disabled.
+    command
+        .current_dir(system)
+        .args(["/D", "/V:OFF", "/C"])
+        .raw_arg(r#"ping.exe 127.0.0.1 -n 3 >NUL & del /F /Q "%CLIPMINI_HELPER_PATH%""#)
+        .env("CLIPMINI_HELPER_PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0);
+    command
+}
+
 fn schedule_self_delete(path: &Path) {
     if path.as_os_str().is_empty() {
         return;
@@ -1244,18 +1279,7 @@ fn schedule_self_delete(path: &Path) {
     // `MOVEFILE_DELAY_UNTIL_REBOOT` requires elevation and fails silently for
     // standard users; spawn a short detached cmd cleanup so the helper binary
     // does not accumulate in %TEMP%.
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
-    let cmd = PathBuf::from(root).join("System32").join("cmd.exe");
-    let _ = Command::new(cmd)
-        .arg("/C")
-        .arg("ping 127.0.0.1 -n 3 >NUL & del /F /Q \"%~1\"")
-        .arg("clipmini-cleanup")
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn();
+    let _ = cleanup_command(path).spawn();
     let wide_path = wide_os(path.as_os_str());
     unsafe {
         let _ = MoveFileExW(
@@ -1786,6 +1810,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn cleanup_handles_spaces_and_shell_metacharacters() {
+        let dir = TestDir::new("a & b !test! %TEMP% (helper)");
+        let path = dir.path().join("clipmini-updater-test.exe");
+        let other = dir.path().join("other.exe");
+        fs::write(&path, b"helper").unwrap();
+        fs::write(&other, b"keep").unwrap();
+        assert!(cleanup_command(&path).status().unwrap().success());
+        assert!(!path.exists());
+        assert_eq!(fs::read(other).unwrap(), b"keep");
     }
 
     #[test]

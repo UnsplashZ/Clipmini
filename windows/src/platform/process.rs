@@ -5,7 +5,9 @@ use std::sync::{Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
@@ -26,9 +28,9 @@ use windows::Win32::UI::Input::Ime::{
     GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, SendInput, SetActiveWindow, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
-    VK_SHIFT, VK_V,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, IsWindowEnabled, KEYBD_EVENT_FLAGS,
+    KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::Shell::ITaskbarList;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -36,11 +38,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDYES, IsIconic,
     IsWindow, IsWindowVisible, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG,
-    MessageBoxW, PM_NOREMOVE, PeekMessageW, SW_HIDE,
+    MessageBoxW, PM_NOREMOVE, PeekMessageW, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_HIDE,
     SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SwitchToThisWindow, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ShowWindowAsync, WM_CANCELMODE, WM_NULL, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows_reactor::ScreenPoint;
@@ -215,15 +218,41 @@ fn valid_rect(rect: RECT) -> Option<[i32; 4]> {
     (width > 0 && height > 0).then_some([rect.left, rect.top, rect.right, rect.bottom])
 }
 
+fn focused_child(hwnd: HWND, pid: u32) -> isize {
+    let mut owner_pid = 0u32;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
+    if thread == 0 || owner_pid != pid {
+        return 0;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err() {
+        return 0;
+    }
+    let focus = info.hwndFocus;
+    if focus.0.is_null() {
+        return 0;
+    }
+    if unsafe { GetAncestor(focus, GA_ROOT) } == hwnd {
+        focus.0 as isize
+    } else {
+        0
+    }
+}
+
 fn snapshot(hwnd: HWND, pid: u32, exe: Option<String>) -> TargetSnapshot {
     let mut rect = RECT::default();
     let rect = unsafe { GetWindowRect(hwnd, &mut rect) }
         .ok()
         .and_then(|()| valid_rect(rect));
     let name = exe.as_deref().and_then(|path| app_name(Path::new(path)));
+    let focus_hwnd = focused_child(hwnd, pid);
     TargetSnapshot {
         pid,
         hwnd: hwnd.0 as isize,
+        focus_hwnd,
         identity: exe.clone(),
         exe,
         name,
@@ -304,6 +333,18 @@ pub fn remember_external_foreground() -> Option<TargetSnapshot> {
 /// preserve the remembered slot and return `None`, and desktop/shell surfaces
 /// clear it.
 pub fn panel_target() -> Option<TargetSnapshot> {
+    panel_target_with_own_fallback(false)
+}
+
+/// Target for a panel opened from the system tray icon or tray menu.
+/// When no standalone Clipmini window is open, a residual own foreground
+/// window (such as the closed tray menu host) still falls back to the last
+/// remembered external application.
+pub fn panel_target_from_tray(allow_own_fallback: bool) -> Option<TargetSnapshot> {
+    panel_target_with_own_fallback(allow_own_fallback)
+}
+
+fn panel_target_with_own_fallback(allow_own_fallback: bool) -> Option<TargetSnapshot> {
     start_foreground_watch();
     let mut slot = lock_remembered();
     let hwnd = unsafe { GetForegroundWindow() };
@@ -321,7 +362,7 @@ pub fn panel_target() -> Option<TargetSnapshot> {
         }
         WindowKind::Tray => take_valid_remembered(&mut slot),
         WindowKind::Own => {
-            if menu_active() {
+            if menu_active() || allow_own_fallback {
                 take_valid_remembered(&mut slot)
             } else {
                 None
@@ -452,84 +493,240 @@ pub fn visible(hwnd: isize) -> bool {
 const FOREGROUND_RESTORE_ATTEMPTS: usize = 3;
 const FOREGROUND_RESTORE_DELAY: Duration = Duration::from_millis(15);
 
-pub fn restore_foreground(target: &TargetSnapshot) -> bool {
-    let own = own_pid();
-    if target.pid == own || !is_alive(target) {
+const TARGET_FOCUS_SETTLE: Duration = Duration::from_millis(45);
+const CHILD_FOCUS_SETTLE: Duration = Duration::from_millis(25);
+const MOUSE_BUTTON_RELEASE_TIMEOUT: Duration = Duration::from_millis(150);
+const MENU_MASK_VK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+
+fn send_target_message(hwnd: HWND, message: u32, timeout_ms: u32) -> bool {
+    unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            message,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            timeout_ms,
+            None,
+        )
+        .0 != 0
+    }
+}
+
+fn needs_child_focus_restore(current_focus: isize, top_hwnd: isize, saved_focus: isize) -> bool {
+    if saved_focus == 0 || current_focus == saved_focus {
         return false;
     }
+    current_focus == 0 || (current_focus == top_hwnd && saved_focus != top_hwnd)
+}
+
+fn restore_child_focus_if_lost(target: &TargetSnapshot) -> bool {
+    let own = own_pid();
+    if target.pid == own || !is_foreground(target) {
+        return false;
+    }
+    let top_hwnd = HWND(target.hwnd as *mut _);
+    let mut pid = 0u32;
+    let target_tid = unsafe { GetWindowThreadProcessId(top_hwnd, Some(&mut pid)) };
+    if target_tid == 0 || pid != target.pid || pid == own {
+        return false;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(target_tid, &mut info) }.is_err() {
+        return false;
+    }
+    let mut adjusted = false;
+    if info.flags.0 & GUI_INMENUMODE.0 != 0 {
+        if !is_foreground(target) || !send_target_message(top_hwnd, WM_CANCELMODE, 100) {
+            return false;
+        }
+        adjusted = true;
+        if unsafe { GetGUIThreadInfo(target_tid, &mut info) }.is_err()
+            || info.flags.0 & GUI_INMENUMODE.0 != 0
+        {
+            return adjusted;
+        }
+    }
+    if !needs_child_focus_restore(info.hwndFocus.0 as isize, target.hwnd, target.focus_hwnd) {
+        return adjusted;
+    }
+    let saved = HWND(target.focus_hwnd as *mut _);
+    let valid_child = unsafe {
+        let mut child_pid = 0u32;
+        let child_tid = GetWindowThreadProcessId(saved, Some(&mut child_pid));
+        IsWindow(Some(saved)).as_bool()
+            && IsWindowVisible(saved).as_bool()
+            && IsWindowEnabled(saved).as_bool()
+            && child_pid == target.pid
+            && child_tid == target_tid
+            && GetAncestor(saved, GA_ROOT) == top_hwnd
+    };
+    if !valid_child {
+        return adjusted;
+    }
     unsafe {
-        // AttachThreadInput requires the calling thread to own a message queue;
-        // paste workers have not touched the Win32 UI queue yet.
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        let current = GetCurrentThreadId();
+        if current != target_tid && AttachThreadInput(current, target_tid, true).as_bool() {
+            if is_foreground(target) && GetAncestor(saved, GA_ROOT) == top_hwnd {
+                let _ = SetFocus(Some(saved));
+                adjusted = true;
+            }
+            let _ = AttachThreadInput(current, target_tid, false);
+        }
+    }
+    adjusted
+}
+
+fn target_focus_ready(
+    in_menu_mode: bool,
+    current_active: isize,
+    current_focus: isize,
+    focus_root: isize,
+    top_hwnd: isize,
+    saved_focus: isize,
+) -> bool {
+    if in_menu_mode {
+        return false;
+    }
+    // For apps where we captured a Win32 focus HWND inside the top-level window
+    // (Win32, Chromium, Electron, Office, WPS, etc.), require focus to remain
+    // inside that window before sending Ctrl+V.
+    if saved_focus != 0 {
+        return current_active == top_hwnd && current_focus != 0 && focus_root == top_hwnd;
+    }
+    // For hosts without a same-thread Win32 focus HWND (e.g. UWP /
+    // ApplicationFrameWindow such as Windows 11 Notepad, or legacy consoles),
+    // foreground ownership without menu mode is sufficient.
+    true
+}
+
+/// Waits for the target window's UI thread to process activation, clears any
+/// stray menu mode, and restores child input focus if the target lost it.
+pub fn wait_target_ready_for_paste(target: &TargetSnapshot) -> bool {
+    if !is_foreground(target) {
+        return false;
+    }
+    let started = Instant::now();
+    loop {
+        let left_down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000 != 0 };
+        if !left_down {
+            break;
+        }
+        if started.elapsed() >= MOUSE_BUTTON_RELEASE_TIMEOUT || !is_foreground(target) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let top_hwnd = HWND(target.hwnd as *mut _);
+    if !send_target_message(top_hwnd, WM_NULL, 120) {
+        return false;
+    }
+    thread::sleep(TARGET_FOCUS_SETTLE);
+    if !is_foreground(target) {
+        return false;
+    }
+    if restore_child_focus_if_lost(target) {
+        if !send_target_message(top_hwnd, WM_NULL, 80) {
+            return false;
+        }
+        thread::sleep(CHILD_FOCUS_SETTLE);
+    }
+    if !is_foreground(target) {
+        return false;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetGUIThreadInfo(0, &mut info).is_err() {
+            return target.focus_hwnd == 0;
+        }
+        let focus_root = if info.hwndFocus.0.is_null() {
+            0
+        } else {
+            GetAncestor(info.hwndFocus, GA_ROOT).0 as isize
+        };
+        target_focus_ready(
+            info.flags.0 & GUI_INMENUMODE.0 != 0,
+            info.hwndActive.0 as isize,
+            info.hwndFocus.0 as isize,
+            focus_root,
+            target.hwnd,
+            target.focus_hwnd,
+        ) && is_foreground(target)
+    }
+}
+
+/// Sends a harmless unassigned virtual key while Alt or Win is held on global
+/// hotkey activation so releasing Alt/Win cannot trigger the target app's menu
+/// bar or Start Menu and steal focus from the active input box.
+pub fn mask_hotkey_modifiers() {
+    unsafe {
+        let alt_or_win = GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000 != 0
+            || GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000 != 0
+            || GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000 != 0;
+        if !alt_or_win {
+            return;
+        }
+        let inputs = [
+            key_input(MENU_MASK_VK, KEYBD_EVENT_FLAGS(0)),
+            key_input(MENU_MASK_VK, KEYEVENTF_KEYUP),
+        ];
+        let size = std::mem::size_of::<INPUT>() as i32;
+        if SendInput(&inputs, size) == 1 {
+            let _ = SendInput(&inputs[1..], size);
+        }
+    }
+}
+
+/// Transfers OS foreground ownership to `target` without blocking on the target
+/// thread's message queue. Call this *before* hiding our own foreground window
+/// so Clipmini hands off its foreground lock cleanly, then call
+/// [`settle_restored_focus`] after hiding.
+pub fn hand_off_foreground(target: &TargetSnapshot) -> bool {
+    if target.pid == own_pid() {
+        return false;
     }
     let hwnd = HWND(target.hwnd as *mut _);
     for attempt in 0..FOREGROUND_RESTORE_ATTEMPTS {
         if attempt > 0 {
             thread::sleep(FOREGROUND_RESTORE_DELAY);
         }
-        if !is_alive(target) || window_pid(target.hwnd) == own {
+        if !is_alive(target) {
+            return false;
+        }
+        let foreground = foreground_hwnd();
+        if foreground == target.hwnd {
+            return true;
+        }
+        // Never borrow the foreground queue of an app the user switched to.
+        if !hwnd_is_own(foreground) {
             return false;
         }
         unsafe {
             if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
             }
+            let _ = SetForegroundWindow(hwnd);
         }
-        if unsafe { try_restore_foreground(target, own) } {
+        if is_foreground(target) {
             return true;
         }
     }
     false
 }
 
-unsafe fn try_restore_foreground(target: &TargetSnapshot, own: u32) -> bool {
-    unsafe {
-        let hwnd = HWND(target.hwnd as *mut _);
-        if !is_alive(target) {
-            return false;
-        }
-        if foreground_hwnd() == target.hwnd {
-            return true;
-        }
-        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
-            return true;
-        }
-        let current = GetCurrentThreadId();
-        // Lend foreground rights by attaching to the thread that currently owns
-        // the foreground queue; attaching to the target's thread does not grant
-        // the foreground process permission to call SetForegroundWindow.
-        let foreground = GetForegroundWindow();
-        let foreground_thread = if foreground.0.is_null() {
-            0
-        } else {
-            GetWindowThreadProcessId(foreground, None)
-        };
-        if foreground_thread != 0
-            && foreground_thread != current
-            && AttachThreadInput(current, foreground_thread, true).as_bool()
-        {
-            let ok = SetForegroundWindow(hwnd).as_bool();
-            let _ = AttachThreadInput(current, foreground_thread, false);
-            if ok && GetForegroundWindow() == hwnd {
-                return true;
-            }
-        }
-        // Last resort: attach to the target window's thread.
-        let mut pid = 0u32;
-        let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if tid != 0
-            && tid != current
-            && tid != foreground_thread
-            && pid == target.pid
-            && pid != own
-            && AttachThreadInput(current, tid, true).as_bool()
-        {
-            let ok = SetForegroundWindow(hwnd).as_bool();
-            let _ = AttachThreadInput(current, tid, false);
-            return ok && GetForegroundWindow() == hwnd;
-        }
-        GetForegroundWindow() == hwnd
+/// Synchronizes with the restored target window and re-focuses its saved child
+/// input control if activation left focus missing or on the outer frame.
+pub fn settle_restored_focus(target: &TargetSnapshot) {
+    if is_foreground(target) && send_target_message(HWND(target.hwnd as *mut _), WM_NULL, 60) {
+        let _ = restore_child_focus_if_lost(target);
     }
 }
 
@@ -574,18 +771,22 @@ pub fn activate_window(hwnd: isize) -> bool {
     let hwnd = root_hwnd(hwnd);
     unsafe {
         let hwnd = HWND(hwnd as *mut _);
-        if hwnd.0.is_null() {
+        if !hwnd_is_own(hwnd.0 as isize) {
             return false;
         }
         make_tool_window(hwnd.0 as isize, true);
-        let foreground = GetForegroundWindow();
-        let foreground_thread = GetWindowThreadProcessId(foreground, None);
-        let current_thread = GetCurrentThreadId();
-        // A clipboard panel opened from a global hotkey does not own the foreground
-        // queue; attach to it so Windows permits the activation and focus change.
-        let attached = foreground_thread != 0
-            && foreground_thread != current_thread
-            && AttachThreadInput(current_thread, foreground_thread, true).as_bool();
+        if GetForegroundWindow() == hwnd {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            return true;
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(
             hwnd,
@@ -597,22 +798,35 @@ pub fn activate_window(hwnd: isize) -> bool {
             SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
         );
         let _ = BringWindowToTop(hwnd);
-        SwitchToThisWindow(hwnd, true);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = SetActiveWindow(hwnd);
-        let _ = SetFocus(Some(hwnd));
-        let activated = GetForegroundWindow() == hwnd;
-        if attached {
+        // Try normal activation first without attaching to the target thread so
+        // the target app receives a standard WM_ACTIVATE(WA_INACTIVE) and keeps
+        // its saved focused input control intact.
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return true;
+        }
+        let foreground = GetForegroundWindow();
+        let foreground_thread = if foreground.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, None)
+        };
+        let current_thread = GetCurrentThreadId();
+        // Only borrow foreground rights via AttachThreadInput when Windows'
+        // foreground lock blocks direct activation, and never call SetFocus
+        // while attached to the foreign thread (which clears its hwndFocus).
+        if foreground_thread != 0
+            && foreground_thread != current_thread
+            && AttachThreadInput(current_thread, foreground_thread, true).as_bool()
+        {
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
             let _ = AttachThreadInput(current_thread, foreground_thread, false);
         }
-        activated
+        GetForegroundWindow() == hwnd
     }
 }
 
-/// Styles the floating Quick Look preview: a borderless, rounded tool window
-/// owned by the clipboard panel so it stays above it and out of the taskbar.
-/// It remains click-activatable (for find), but is initially shown without
-/// stealing focus from the panel.
+/// Keep the hover preview out of the taskbar and prevent click activation.
 pub fn make_preview_window(hwnd: isize) {
     make_tool_window(hwnd, true);
     let hwnd = root_hwnd(hwnd);
@@ -671,6 +885,12 @@ pub fn hwnd_is_own(hwnd: isize) -> bool {
 /// OCR, settings or a WinUI popup owned by the app).
 pub fn foreground_is_own() -> bool {
     hwnd_is_own(foreground_hwnd())
+}
+
+/// True when the foreground window is a system tray or taskbar popup surface.
+pub fn foreground_is_tray() -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    !hwnd.0.is_null() && window_class(hwnd).as_deref().is_some_and(tray_class)
 }
 
 struct PopupSearch {
@@ -743,7 +963,7 @@ pub fn point_in_window(hwnd: isize, x: i32, y: i32) -> bool {
 
 pub fn hide_window(hwnd: isize) {
     let hwnd = root_hwnd(hwnd);
-    if hwnd == 0 {
+    if !hwnd_is_own(hwnd) {
         return;
     }
     unsafe {
@@ -922,9 +1142,17 @@ pub fn work_area(target: Option<&TargetSnapshot>) -> ([i32; 4], u32) {
             ..Default::default()
         };
         if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            let dpi = target
-                .map(|target| GetDpiForWindow(HWND(target.hwnd as *mut _)))
-                .unwrap_or(96);
+            let mut dpi_x = 96u32;
+            let mut dpi_y = 96u32;
+            let dpi =
+                if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() {
+                    dpi_x.max(96)
+                } else {
+                    target
+                        .map(|target| GetDpiForWindow(HWND(target.hwnd as *mut _)))
+                        .unwrap_or(96)
+                        .max(96)
+                };
             return (
                 [
                     info.rcWork.left,
@@ -932,7 +1160,7 @@ pub fn work_area(target: Option<&TargetSnapshot>) -> ([i32; 4], u32) {
                     info.rcWork.right - info.rcWork.left,
                     info.rcWork.bottom - info.rcWork.top,
                 ],
-                dpi.max(96),
+                dpi,
             );
         }
     }
@@ -973,17 +1201,16 @@ pub fn monitor_work_at(x: i32, y: i32) -> Option<([i32; 4], u32)> {
     }
 }
 
+fn modifier_down() -> bool {
+    [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(|key| unsafe { GetAsyncKeyState(key.0 as i32) < 0 })
+}
+
 pub fn wait_modifiers_released() -> bool {
     let started = Instant::now();
     while started.elapsed() < crate::config::MODIFIER_RELEASE_TIMEOUT {
-        let down = unsafe {
-            GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000 != 0
-                || GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000 != 0
-                || GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000 != 0
-                || GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000 != 0
-                || GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000 != 0
-        };
-        if !down {
+        if !modifier_down() {
             return true;
         }
         thread::sleep(crate::config::MODIFIER_POLL_INTERVAL);
@@ -998,79 +1225,90 @@ pub fn own_elevated() -> bool {
     }
 }
 
-/// Returns `Some(true)` for an elevated target, `Some(false)` for a normal
-/// one, or `None` when the token cannot be queried (for example a protected
-/// or higher-integrity process), so callers can let `SendInput` decide.
+/// Returns `Some(true)` for an elevated (or higher-integrity inaccessible)
+/// target, `Some(false)` for a normal one, or `None` when the target could not
+/// be queried for another reason.
 pub fn target_elevated(target: &TargetSnapshot) -> Option<bool> {
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target.pid).ok()?;
-        let elevated = token_elevated(process);
-        let _ = CloseHandle(process);
-        elevated
+    let result = unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target.pid).and_then(|process| {
+            let result = token_elevated(process);
+            let _ = CloseHandle(process);
+            result
+        })
+    };
+    match result {
+        Ok(elevated) => Some(elevated),
+        Err(error)
+            if error.code() == ERROR_ACCESS_DENIED.into()
+                && !own_elevated()
+                && is_alive(target) =>
+        {
+            Some(true)
+        }
+        Err(_) => None,
     }
 }
 
-unsafe fn token_elevated(process: HANDLE) -> Option<bool> {
+unsafe fn token_elevated(process: HANDLE) -> windows::core::Result<bool> {
     unsafe {
         let mut token = HANDLE::default();
-        if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_err() {
-            return None;
-        }
+        OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
         let mut elevation = TOKEN_ELEVATION::default();
         let mut size = 0u32;
-        let ok = GetTokenInformation(
+        let result = GetTokenInformation(
             token,
             TokenElevation,
             Some(&mut elevation as *mut _ as *mut _),
             std::mem::size_of::<TOKEN_ELEVATION>() as u32,
             &mut size,
-        )
-        .is_ok();
+        );
         let _ = CloseHandle(token);
-        if !ok {
-            return None;
-        }
-        Some(elevation.TokenIsElevated != 0)
+        result.map(|()| elevation.TokenIsElevated != 0)
+    }
+}
+
+fn key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+// Complete only the releases for key-down events Windows accepted. Never
+// retry a V down, which could paste the same clipboard contents twice.
+fn pending_keyups(sent: usize) -> std::ops::Range<usize> {
+    match sent {
+        1 | 3 => 3..4,
+        2 => 2..4,
+        _ => 4..4,
     }
 }
 
 pub fn send_paste() -> bool {
-    unsafe {
-        let mut inputs = [INPUT::default(); 4];
-        inputs[0].r#type = INPUT_KEYBOARD;
-        inputs[0].Anonymous = INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VK_CONTROL,
-                dwFlags: KEYBD_EVENT_FLAGS(0),
-                ..Default::default()
-            },
-        };
-        inputs[1].r#type = INPUT_KEYBOARD;
-        inputs[1].Anonymous = INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VK_V,
-                dwFlags: KEYBD_EVENT_FLAGS(0),
-                ..Default::default()
-            },
-        };
-        inputs[2].r#type = INPUT_KEYBOARD;
-        inputs[2].Anonymous = INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VK_V,
-                dwFlags: KEYEVENTF_KEYUP,
-                ..Default::default()
-            },
-        };
-        inputs[3].r#type = INPUT_KEYBOARD;
-        inputs[3].Anonymous = INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VK_CONTROL,
-                dwFlags: KEYEVENTF_KEYUP,
-                ..Default::default()
-            },
-        };
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32
+    if modifier_down() || unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 } {
+        return false;
     }
+    let inputs = [
+        key_input(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+        key_input(VK_V, KEYBD_EVENT_FLAGS(0)),
+        key_input(VK_V, KEYEVENTF_KEYUP),
+        key_input(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
+    let size = std::mem::size_of::<INPUT>() as i32;
+    // One batch prevents physical input from interleaving with Ctrl+V.
+    let sent = unsafe { SendInput(&inputs, size) } as usize;
+    let releases = &inputs[pending_keyups(sent)];
+    if releases.is_empty() {
+        return sent == inputs.len();
+    }
+    let released = unsafe { SendInput(releases, size) } as usize;
+    sent >= 2 && released == releases.len()
 }
 
 #[cfg(test)]
@@ -1202,6 +1440,7 @@ mod tests {
         TargetSnapshot {
             pid,
             hwnd,
+            focus_hwnd: 0,
             exe: Some(r"C:\Windows\explorer.exe".into()),
             name: None,
             window_rect: None,
@@ -1210,14 +1449,49 @@ mod tests {
     }
 
     #[test]
-    fn restore_foreground_rejects_own_and_destroyed_windows() {
-        assert!(!restore_foreground(&test_target(1234, own_pid())));
+    fn partial_paste_releases_only_keys_still_down() {
+        assert!(pending_keyups(0).is_empty());
+        assert_eq!(pending_keyups(1), 3..4);
+        assert_eq!(pending_keyups(2), 2..4);
+        assert_eq!(pending_keyups(3), 3..4);
+        assert!(pending_keyups(4).is_empty());
+    }
+
+    #[test]
+    fn child_focus_restore_only_triggers_when_focus_is_missing_or_on_top_frame() {
+        assert!(!needs_child_focus_restore(0, 100, 0));
+        assert!(!needs_child_focus_restore(200, 100, 200));
+        assert!(needs_child_focus_restore(0, 100, 200));
+        assert!(needs_child_focus_restore(0, 100, 100));
+        assert!(needs_child_focus_restore(100, 100, 200));
+        assert!(!needs_child_focus_restore(100, 100, 100));
+        assert!(!needs_child_focus_restore(300, 100, 200));
+    }
+
+    #[test]
+    fn target_focus_ready_allows_uwp_or_console_hosts_without_saved_child_focus() {
+        // Menu mode always blocks Ctrl+V.
+        assert!(!target_focus_ready(true, 100, 200, 100, 100, 200));
+        assert!(!target_focus_ready(true, 0, 0, 0, 100, 0));
+        // Standard Win32/Electron app with saved focus requires focus inside top_hwnd.
+        assert!(target_focus_ready(false, 100, 200, 100, 100, 200));
+        assert!(!target_focus_ready(false, 100, 0, 0, 100, 200));
+        assert!(!target_focus_ready(false, 999, 200, 100, 100, 200));
+        assert!(!target_focus_ready(false, 100, 200, 999, 100, 200));
+        // UWP / ApplicationFrameWindow / console without same-thread focus HWND.
+        assert!(target_focus_ready(false, 555, 0, 0, 100, 0));
+        assert!(target_focus_ready(false, 555, 666, 555, 100, 0));
+    }
+
+    #[test]
+    fn handoff_rejects_own_and_destroyed_windows() {
+        assert!(!hand_off_foreground(&test_target(1234, own_pid())));
         let destroyed = TargetSnapshot {
             pid: own_pid().wrapping_add(1),
             hwnd: 0,
             ..test_target(0, 0)
         };
-        assert!(!restore_foreground(&destroyed));
+        assert!(!hand_off_foreground(&destroyed));
     }
 
     #[test]

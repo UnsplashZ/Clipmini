@@ -124,6 +124,7 @@ impl CaptureQueue {
         coord.last_seen = job.count;
         // Native text editors copy directly through AppKit, without a self_write count.
         if coord.self_write.take() == Some(job.count)
+            || coord.nonactivating_panel_key
             || job.source.as_ref().is_some_and(|app| app.pid == own_pid)
         {
             return;
@@ -169,15 +170,35 @@ pub fn start(runtime: Arc<Runtime>) {
 pub fn observe_before_activation(runtime: &Runtime, source: Option<FrontmostApp>) {
     let board = runtime.board();
     let mut coord = runtime.coord.lock();
-    if !runtime.capture_gate_open_for(pasteboard::access_behavior(&board))
+    observe_current(runtime, &board, &mut coord, source);
+}
+
+// Floating editors can receive Cmd+C without NSWorkspace ever switching apps.
+// Observe the last count on each side of the key-window transition, including
+// a native copy immediately followed by a click back into the target app.
+pub fn panel_key_changed(runtime: &Runtime, key: bool) {
+    let source = runtime.frontmost.read().ok().and_then(|slot| slot.clone());
+    let board = runtime.board();
+    let mut coord = runtime.coord.lock();
+    observe_current(runtime, &board, &mut coord, source);
+    coord.nonactivating_panel_key = key;
+}
+
+fn observe_current(
+    runtime: &Runtime,
+    board: &NSPasteboard,
+    coord: &mut CoordInner,
+    source: Option<FrontmostApp>,
+) {
+    if !runtime.capture_gate_open_for(pasteboard::access_behavior(board))
         || system::secure_input_enabled()
     {
         return;
     }
-    if let Some(count) = pasteboard::change_count(&board) {
+    if let Some(count) = pasteboard::change_count(board) {
         let epoch = runtime.epoch.load(Ordering::SeqCst);
         runtime.capture_queue.observe(
-            &mut coord,
+            coord,
             runtime.own_pid,
             CaptureJob {
                 count,
@@ -1420,6 +1441,7 @@ mod tests {
         let (notify, skipped) = mpsc::channel();
         let mut coord = CoordInner {
             last_seen: 0,
+            nonactivating_panel_key: false,
             self_write: None,
             skip_once: Some(notify),
             baseline_generation: 0,
@@ -1436,12 +1458,19 @@ mod tests {
             assert!(coord.skip_once.is_some());
             assert_eq!(coord.last_seen, count);
         }
+        coord.nonactivating_panel_key = true;
         let mut external = test_job(3);
         external.source = Some(FrontmostApp {
             pid: 7,
             bundle_id: None,
             name: None,
         });
+        queue.observe(&mut coord, 42, external.clone());
+        assert!(coord.skip_once.is_some());
+        coord.nonactivating_panel_key = false;
+        queue.observe(&mut coord, 42, external.clone());
+        assert!(coord.skip_once.is_some());
+        external.count += 1;
         queue.observe(&mut coord, 42, external);
         assert!(matches!(skipped.try_recv(), Ok(UiEvent::SkippedCopy)));
         assert!(coord.skip_once.is_none());
@@ -1453,6 +1482,7 @@ mod tests {
         let queue = CaptureQueue::new();
         let mut coord = CoordInner {
             last_seen: 0,
+            nonactivating_panel_key: false,
             self_write: None,
             skip_once: None,
             baseline_generation: 0,

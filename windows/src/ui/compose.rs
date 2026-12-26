@@ -34,7 +34,7 @@ pub struct ComposeInput {
     pub on_separator: Callback<Separator>,
     pub on_transform: Callback<Option<Transform>>,
     pub on_copy: Callback<String>,
-    pub on_paste: Callback<String>,
+    pub on_paste: Callback<(isize, String)>,
     pub on_cancel: Callback<()>,
     pub visual_epoch: u64,
 }
@@ -68,6 +68,13 @@ pub struct ComposeWindow {
     request: ComposeRequest,
     task: Option<ComponentTask>,
     preview: Option<Result<ComposePreview, ComposeError>>,
+    on_cancel: crate::WindowClose,
+}
+
+impl Drop for ComposeWindow {
+    fn drop(&mut self) {
+        self.cancel_task();
+    }
 }
 
 #[derive(Clone)]
@@ -145,12 +152,14 @@ impl Component for ComposeWindow {
             request: input.request(),
             task: None,
             preview: None,
+            on_cancel: crate::WindowClose::new(&input.on_cancel),
         };
         window.start(ComposeAction::Preview, context);
         window
     }
 
     fn input_changed(&mut self, input: &Self::Input, context: &ComponentContext<Self>) {
+        self.on_cancel.update(&input.on_cancel);
         if let Separator::Custom(text) = &input.separator {
             self.custom.clone_from(text);
         }
@@ -183,14 +192,16 @@ impl Component for ComposeWindow {
                 self.task = None;
                 match (action, result) {
                     (ComposeAction::Copy, Ok(output)) => input.on_copy.call(output.text),
-                    (ComposeAction::Paste, Ok(output)) => input.on_paste.call(output.text),
+                    (ComposeAction::Paste, Ok(output)) => {
+                        input.on_paste.call((self.hwnd, output.text))
+                    }
                     (_, result) => self.preview = Some(result),
                 }
             }
             ComposeMessage::Cancel => {
                 self.cancel_task();
                 self.preview = None;
-                input.on_cancel.call(());
+                self.on_cancel.notify();
             }
             ComposeMessage::Copy | ComposeMessage::Paste | ComposeMessage::Noop => {}
         }

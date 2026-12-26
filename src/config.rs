@@ -409,7 +409,7 @@ pub enum UiEvent {
         database_bytes: Option<u64>,
     },
     PermissionChanged,
-    AuthorizationFinished(ClipboardAccess),
+    AuthorizationFinished,
     LeftSystemSettings(i32),
     SystemSettingsTerminated,
     SystemChanged,

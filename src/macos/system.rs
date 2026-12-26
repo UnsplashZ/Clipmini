@@ -11,8 +11,9 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSApplicationDidChangeScreenParametersNotification,
-    NSApplicationWillTerminateNotification, NSRunningApplication, NSWorkspace,
-    NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
+    NSApplicationWillTerminateNotification, NSRunningApplication, NSWindow,
+    NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification, NSWindowStyleMask,
+    NSWorkspace, NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
     NSWorkspaceDidDeactivateApplicationNotification,
     NSWorkspaceDidTerminateApplicationNotification, NSWorkspaceSessionDidBecomeActiveNotification,
     NSWorkspaceSessionDidResignActiveNotification,
@@ -89,10 +90,14 @@ pub fn running_app(pid: i32) -> Option<Retained<NSRunningApplication>> {
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
 }
 
-pub fn activate_pid(pid: i32) -> bool {
+pub fn activate_pid(mtm: MainThreadMarker, pid: i32) -> bool {
     match running_app(pid) {
         Some(app) if !app.isTerminated() => {
-            app.activateWithOptions(NSApplicationActivationOptions::empty())
+            objc2_app_kit::NSApplication::sharedApplication(mtm).yieldActivationToApplication(&app);
+            app.activateFromApplication_options(
+                &NSRunningApplication::currentApplication(),
+                NSApplicationActivationOptions::empty(),
+            )
         }
         _ => false,
     }
@@ -236,16 +241,34 @@ define_class!(
             let runtime = &self.ivars().runtime;
             let frontmost = frontmost_app();
             let front_pid = frontmost.as_ref().map(|app| app.pid);
-            let previous = runtime.frontmost.write().ok()
-                .and_then(|mut slot| std::mem::replace(&mut *slot, frontmost));
+            // Publish the new PID only after attributing a pending change to the
+            // old one. The monitor keeps the first observation for each count.
+            let previous = runtime.frontmost.read().ok().and_then(|slot| slot.clone());
             if let (Some(previous), Some(front_pid)) = (previous, front_pid) {
+                if (front_pid == runtime.own_pid) != (previous.pid == runtime.own_pid) {
+                    crate::clipboard::observe_before_activation(runtime, Some(previous.clone()));
+                }
                 if previous.bundle_id.as_deref() == Some(SYSTEM_SETTINGS_ID)
                     && previous.pid != front_pid
                 {
                     let _ = runtime.ui.send(UiEvent::LeftSystemSettings(previous.pid));
                 }
             }
+            if let Ok(mut slot) = runtime.frontmost.write() {
+                *slot = frontmost;
+            }
             let _ = runtime.ui.send(UiEvent::SystemChanged);
+        }
+
+        #[unsafe(method(panelKeyChanged:))]
+        fn panel_key_changed(&self, notification: &NSNotification) {
+            let Some(window) = notification.object().and_then(|obj| obj.downcast::<NSWindow>().ok()) else {
+                return;
+            };
+            if window.styleMask().contains(NSWindowStyleMask::NonactivatingPanel) {
+                let key = &*notification.name() == unsafe { NSWindowDidBecomeKeyNotification };
+                crate::clipboard::panel_key_changed(&self.ivars().runtime, key);
+            }
         }
 
         #[unsafe(method(workspaceTerminated:))]
@@ -362,6 +385,17 @@ impl SystemObserver {
         }
         let local = NSNotificationCenter::defaultCenter();
         unsafe {
+            for name in [
+                NSWindowDidBecomeKeyNotification,
+                NSWindowDidResignKeyNotification,
+            ] {
+                local.addObserver_selector_name_object(
+                    observer_object,
+                    objc2::sel!(panelKeyChanged:),
+                    Some(name),
+                    None,
+                );
+            }
             local.addObserver_selector_name_object(
                 observer_object,
                 objc2::sel!(screenParametersChanged:),

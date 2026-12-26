@@ -13,7 +13,7 @@ use crate::config::{
     TargetSnapshot,
 };
 use crate::events::{UiEvent, UiSender};
-use crate::platform::{clipboard, process, storage};
+use crate::platform::{clipboard, process, session, storage};
 
 const LISTENER_WATCHDOG: Duration = Duration::from_millis(250);
 const CAPTURE_RETRY_MS: [u64; 4] = [40, 80, 160, 320];
@@ -26,6 +26,8 @@ pub struct Coord {
     pub baseline_generation: u64,
     pub skip_once: bool,
     pub self_write_active: bool,
+    disconnected: bool,
+    suspended: bool,
     in_flight: Vec<u32>,
 }
 
@@ -172,6 +174,7 @@ pub struct Runtime {
     pub own_pid: u32,
     pub capture_queue: Arc<CaptureQueue>,
     pub clipboard_listener: AtomicBool,
+    pub session_thread: Mutex<session::Listener>,
     monitor: OnceLock<thread::Thread>,
     checkpoint: CheckpointState,
 }
@@ -229,20 +232,35 @@ impl CaptureQueue {
         replaced
     }
 
-    fn pop(&self, stopped: &AtomicBool) -> Option<CaptureJob> {
+    fn pop(&self, runtime: &Runtime) -> Option<CaptureJob> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if stopped.load(Ordering::SeqCst) {
+            if runtime.stopped.load(Ordering::SeqCst) {
                 return None;
             }
             if let Some(job) = pending.take() {
                 return Some(job);
             }
-            pending = self.ready.wait(pending).unwrap_or_else(|e| e.into_inner());
+            if runtime.monitor.get().is_some() {
+                pending = self.ready.wait(pending).unwrap_or_else(|e| e.into_inner());
+            } else {
+                // Poll on this worker if the separate monitor could not start.
+                let (guard, timeout) = self
+                    .ready
+                    .wait_timeout(pending, POLL_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner());
+                drop(guard);
+                if timeout.timed_out() && runtime.monitor.get().is_none() {
+                    runtime.observe_foreground();
+                }
+                pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            }
         }
     }
 
     fn wake(&self) {
+        // Pair with pop's predicate check so shutdown cannot miss a waiter.
+        let _pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         self.ready.notify_all();
     }
 }
@@ -278,6 +296,7 @@ impl Runtime {
             own_pid: process::own_pid(),
             capture_queue: Arc::new(CaptureQueue::new()),
             clipboard_listener: AtomicBool::new(false),
+            session_thread: Mutex::default(),
             monitor: OnceLock::new(),
             checkpoint: CheckpointState::new(),
         })
@@ -360,8 +379,46 @@ impl Runtime {
         self.capture_enabled.store(enabled, Ordering::SeqCst);
     }
 
+    pub fn set_session_state(&self, locked: Option<bool>, connected: Option<bool>) {
+        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(connected) = connected {
+            coord.disconnected = !connected;
+        }
+        let locked = locked.unwrap_or_else(|| self.locked.load(Ordering::SeqCst));
+        self.update_session(&mut coord, locked);
+    }
+
+    pub fn set_power_active(&self, active: bool) {
+        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+        coord.suspended = !active;
+        self.update_session(&mut coord, self.locked.load(Ordering::SeqCst));
+    }
+
+    fn update_session(&self, coord: &mut Coord, locked: bool) {
+        let active = !locked && !coord.disconnected && !coord.suspended;
+        // Duplicate resume notifications must not swallow a copy made after wake.
+        if active == self.session_active.load(Ordering::SeqCst) {
+            self.locked.store(locked, Ordering::SeqCst);
+            return;
+        }
+        // Close before invalidating work, and sample the new baseline before reopening.
+        self.session_active.store(false, Ordering::SeqCst);
+        self.reset_locked(coord);
+        self.locked.store(locked, Ordering::SeqCst);
+        self.session_active.store(active, Ordering::SeqCst);
+        if !active && let Some(history) = self.history() {
+            history.discard_undo();
+        }
+    }
+
     pub fn capture_before_panel(&self, target: Option<&TargetSnapshot>) {
         self.observe_clipboard(|sequence, epoch| CaptureJob::new(sequence, epoch, target));
+    }
+
+    fn observe_foreground(&self) {
+        self.observe_clipboard(|sequence, epoch| {
+            CaptureJob::new(sequence, epoch, process::foreground_target().as_ref())
+        });
     }
 
     fn observe_clipboard(&self, job: impl FnOnce(u32, u64) -> CaptureJob) {
@@ -447,6 +504,7 @@ impl Runtime {
 
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        session::stop(self);
         self.capture_queue.wake();
         self.wake_monitor();
         {
@@ -457,13 +515,13 @@ impl Runtime {
                 .unwrap_or_else(|e| e.into_inner());
         }
         self.checkpoint.ready.notify_all();
-        if let Some(handle) = self
+        let worker = self
             .checkpoint
             .thread
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(handle) = worker {
             let _ = handle.join();
         }
     }
@@ -476,15 +534,22 @@ impl Runtime {
 
     pub fn start_capture(self: &Arc<Self>) {
         let runtime = Arc::clone(self);
-        thread::Builder::new()
-            .name("clipmini-clipboard-monitor".into())
-            .spawn(move || monitor(runtime))
-            .ok();
-        let runtime = Arc::clone(self);
-        thread::Builder::new()
+        if let Err(error) = thread::Builder::new()
             .name("clipmini-capture".into())
             .spawn(move || worker(runtime))
-            .ok();
+        {
+            eprintln!("Failed to start clipboard capture: {error}");
+            self.ui
+                .send(UiEvent::CaptureProblem(CaptureProblem::ReadFailed));
+            return;
+        }
+        let runtime = Arc::clone(self);
+        if let Err(error) = thread::Builder::new()
+            .name("clipmini-clipboard-monitor".into())
+            .spawn(move || monitor(runtime))
+        {
+            eprintln!("Failed to start clipboard monitor: {error}");
+        }
         let runtime = Arc::clone(self);
         if let Ok(handle) = thread::Builder::new()
             .name("clipmini-checkpoint".into())
@@ -522,6 +587,20 @@ impl Runtime {
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if self.stopped.load(Ordering::SeqCst)
+            || self
+                .checkpoint
+                .thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        {
+            drop(pending);
+            if let Some(history) = self.history() {
+                history.checkpoint_if_needed();
+            }
+            return;
+        }
         *pending = true;
         self.checkpoint.ready.notify_one();
     }
@@ -583,9 +662,7 @@ fn monitor(runtime: Arc<Runtime>) {
                 let _ = runtime.ui.send(UiEvent::CaptureSlow);
             }
         }
-        runtime.observe_clipboard(|sequence, epoch| {
-            CaptureJob::new(sequence, epoch, process::foreground_target().as_ref())
-        });
+        runtime.observe_foreground();
         // Keep a watchdog for missed notifications and delayed clipboard rendering.
         // unpark also retains a notification received during observe_clipboard.
         let timeout = if runtime.clipboard_listener.load(Ordering::Acquire)
@@ -613,7 +690,7 @@ fn checkpoint_worker(runtime: Arc<Runtime>) {
                 .wait(pending)
                 .unwrap_or_else(|e| e.into_inner());
         }
-        if runtime.stopped.load(Ordering::SeqCst) {
+        if !*pending {
             return;
         }
         *pending = false;
@@ -659,7 +736,7 @@ fn wait_retry(runtime: &Runtime, job: &CaptureJob, delay_ms: u64) -> bool {
 }
 
 fn worker(runtime: Arc<Runtime>) {
-    while let Some(job) = runtime.capture_queue.pop(&runtime.stopped) {
+    while let Some(job) = runtime.capture_queue.pop(&runtime) {
         if runtime.stopped.load(Ordering::SeqCst) {
             return;
         }
@@ -701,11 +778,7 @@ fn worker(runtime: Arc<Runtime>) {
         runtime.capture_busy.store(false, Ordering::SeqCst);
         let _ = runtime.ui.send(UiEvent::CaptureFinished);
         let Some(result) = result else {
-            runtime.complete_capture(
-                job.sequence,
-                job.generation,
-                !job.still_valid(&runtime),
-            );
+            runtime.complete_capture(job.sequence, job.generation, !job.still_valid(&runtime));
             continue;
         };
         let result_sequence = match &result {
@@ -775,12 +848,17 @@ fn worker(runtime: Arc<Runtime>) {
                 runtime.complete_capture(job.sequence, job.generation, true);
             }
             clipboard::CaptureResult::Stale | clipboard::CaptureResult::ReadFailed { .. } => {
-                if job.current(&runtime) {
+                let current = job.current(&runtime);
+                if current {
                     let _ = runtime
                         .ui
                         .send(UiEvent::CaptureProblem(CaptureProblem::ReadFailed));
                 }
-                runtime.complete_capture(job.sequence, job.generation, true);
+                runtime.complete_capture(
+                    job.sequence,
+                    job.generation,
+                    current || !job.still_valid(&runtime),
+                );
             }
             clipboard::CaptureResult::TooLarge { .. } => {
                 let current = job.current(&runtime);
@@ -811,6 +889,18 @@ mod tests {
     fn test_runtime() -> Arc<Runtime> {
         let (tx, _rx) = std::sync::mpsc::channel();
         Runtime::new(Settings::default(), UiSender::new(tx))
+    }
+
+    #[test]
+    fn shutdown_drains_a_pending_checkpoint_and_stops_idle_capture() {
+        let runtime = test_runtime();
+        *runtime.checkpoint.pending.lock().unwrap() = true;
+        let capture = Arc::clone(&runtime);
+        let worker = thread::spawn(move || capture.capture_queue.pop(&capture));
+        runtime.shutdown();
+        assert!(worker.join().unwrap().is_none());
+        checkpoint_worker(Arc::clone(&runtime));
+        assert!(!*runtime.checkpoint.pending.lock().unwrap());
     }
 
     #[test]
@@ -861,6 +951,7 @@ mod tests {
         let target = TargetSnapshot {
             pid: 8,
             hwnd: 9,
+            focus_hwnd: 0,
             exe: Some("editor.exe".into()),
             identity: Some("editor.exe".into()),
             name: Some("editor".into()),

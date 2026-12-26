@@ -4,12 +4,13 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, IsWindow, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassW,
-    SetForegroundWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
-    TrackPopupMenuEx, WINDOW_EX_STYLE, WM_NULL, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    GetCursorPos, GetForegroundWindow, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW,
+    RegisterClassW, SetForegroundWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
+    TrackPopupMenuEx, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
+
+use crate::config::TargetSnapshot;
 
 pub struct Entry {
     pub label: String,
@@ -40,7 +41,7 @@ fn create_menu_owner(x: i32, y: i32) -> Option<HWND> {
         };
         let _ = RegisterClassW(&wc);
         CreateWindowExW(
-            WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0),
+            WS_EX_TOOLWINDOW,
             PCWSTR(class_name.as_ptr()),
             PCWSTR::null(),
             WS_POPUP,
@@ -57,28 +58,15 @@ fn create_menu_owner(x: i32, y: i32) -> Option<HWND> {
     }
 }
 
-pub fn show(hwnd: isize, entries: &[Entry]) -> Option<u32> {
+pub fn show(entries: &[Entry], target: &TargetSnapshot) -> Option<u32> {
     unsafe {
         let mut point = POINT::default();
         let _ = GetCursorPos(&mut point);
-        let existing = if hwnd != 0 {
-            let candidate = HWND(hwnd as *mut core::ffi::c_void);
-            IsWindow(Some(candidate)).as_bool().then_some(candidate)
-        } else {
-            None
-        };
-        let owned = if existing.is_none() {
-            create_menu_owner(point.x, point.y)
-        } else {
-            None
-        };
-        let owner = existing.or(owned)?;
+        let owner = create_menu_owner(point.x, point.y)?;
         let menu = match CreatePopupMenu() {
             Ok(menu) => menu,
             Err(_) => {
-                if let Some(temp) = owned {
-                    let _ = DestroyWindow(temp);
-                }
+                let _ = DestroyWindow(owner);
                 return None;
             }
         };
@@ -110,8 +98,13 @@ pub fn show(hwnd: isize, entries: &[Entry]) -> Option<u32> {
         );
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
-        if let Some(temp) = owned {
-            let _ = DestroyWindow(temp);
+        // A click outside the menu can activate another app. Only the menu
+        // owner may return foreground to the saved target on dismissal.
+        let restored =
+            GetForegroundWindow() == owner && crate::platform::process::hand_off_foreground(target);
+        let _ = DestroyWindow(owner);
+        if restored {
+            crate::platform::process::settle_restored_focus(target);
         }
         let command = selected.0 as u32;
         (command != 0).then_some(command)

@@ -70,7 +70,7 @@ mod undo;
 use feedback::Recovery;
 
 use clipmini::history::SearchResult;
-use commands::Commands;
+use commands::{Commands, Presentation};
 use filters::Filters;
 use sequence::Sequence;
 
@@ -82,6 +82,7 @@ pub struct ClipboardCoord {
 
 pub struct CoordInner {
     pub last_seen: i64,
+    pub nonactivating_panel_key: bool,
     pub self_write: Option<i64>,
     pub skip_once: Option<Sender<UiEvent>>,
     pub baseline_generation: u64,
@@ -102,6 +103,7 @@ impl ClipboardCoord {
         Self {
             inner: Mutex::new(CoordInner {
                 last_seen: initial_count,
+                nonactivating_panel_key: false,
                 self_write: None,
                 skip_once: None,
                 baseline_generation: 0,
@@ -1351,12 +1353,7 @@ impl App {
             return;
         }
         let _tick = ActivityGuard::enter(&self.ticking);
-        let tracking = self.modal_or_menu_active.get()
-            || NSApplication::sharedApplication(self.mtm)
-                .modalWindow()
-                .is_some()
-            || NSRunLoop::mainRunLoop().currentMode().as_deref()
-                == Some(unsafe { NSEventTrackingRunLoopMode });
+        let tracking = self.is_modal_or_tracking();
         if self
             .pause_until
             .get()
@@ -1390,9 +1387,7 @@ impl App {
         {
             self.request_update_check(true);
         }
-        if !tracking {
-            self.drain_hotkeys();
-        }
+        self.drain_hotkeys();
 
         if !tracking && !self.command_held.get() && self.panel_visible() {
             self.publish_pending_search_view();
@@ -1482,6 +1477,9 @@ impl App {
                 IDLE_POLL_INTERVAL
             });
         }
+        if !tracking {
+            self.schedule_presentation();
+        }
     }
 
     fn drain_hotkeys(&self) {
@@ -1506,7 +1504,9 @@ impl App {
         };
         let binding = &self.bindings[action as usize];
         let pressed = event.state == HotKeyState::Pressed;
-        if binding.down.replace(pressed) || !pressed {
+        // Track key releases while a menu is open, but never replay its
+        // keystrokes as new commands once tracking ends.
+        if binding.down.replace(pressed) || !pressed || self.is_modal_or_tracking() {
             return;
         }
         // Registered chords are delivered by Carbon instead of the local key monitor.
@@ -1673,19 +1673,15 @@ impl App {
                 }
             }
             UiEvent::PermissionChanged => {
-                if self.runtime.access().allows_automatic_capture() {
+                if self.update_permission_windows().allows_automatic_capture() {
                     self.resolve_error(Recovery::Clipboard);
                 }
-                self.update_permission_windows();
                 self.refresh_status();
             }
-            UiEvent::AuthorizationFinished(access) => {
+            UiEvent::AuthorizationFinished => {
                 self.authorizing.set(false);
-                self.runtime
-                    .access
-                    .store(access.atomic_value(), Ordering::SeqCst);
                 self.mark_onboarding_seen();
-                self.update_permission_windows();
+                let access = self.update_permission_windows();
                 self.refresh_status();
                 if access == ClipboardAccess::AlwaysAllow {
                     self.resolve_error(Recovery::Clipboard);
@@ -2457,17 +2453,19 @@ impl App {
             .as_ref()
             .and_then(|_| system::frontmost_app())
             .map(|app| app.pid);
-        self.hide_panel_only();
-        if let Some(target) = target {
-            self.restore_target_focus_to(&target, front_pid);
+        // Yield and reactivate the target BEFORE ordering out the panel so
+        // macOS cooperative activation transfers focus cleanly.
+        if let Some(target) = target.as_ref() {
+            self.restore_target_focus_to(target, front_pid);
         }
+        self.hide_panel_only();
     }
 
     fn restore_target_focus_to(&self, target: &TargetSnapshot, front_pid: Option<i32>) -> bool {
         if front_pid == Some(target.pid) {
             return true;
         }
-        front_pid == Some(self.runtime.own_pid) && system::activate_pid(target.pid)
+        front_pid == Some(self.runtime.own_pid) && system::activate_pid(self.mtm, target.pid)
     }
 
     fn current_target(&self) -> Option<TargetSnapshot> {
@@ -2756,30 +2754,30 @@ impl App {
         }
 
         let capture_epoch = self.runtime.epoch.load(Ordering::SeqCst);
-        let front_pid = if force_copy {
-            None
-        } else {
-            system::frontmost_app().map(|app| app.pid)
-        };
-        if front_pid.is_some_and(|pid| {
-            pid != self.runtime.own_pid && target.as_ref().is_none_or(|target| pid != target.pid)
-        }) {
+        let front_pid = system::frontmost_app().map(|app| app.pid);
+        if !force_copy
+            && front_pid.is_some_and(|pid| {
+                pid != self.runtime.own_pid
+                    && target.as_ref().is_none_or(|target| pid != target.pid)
+            })
+        {
             self.hide_panel_only();
             self.report_paste_failure(from_ocr, self.ui.strings.paste_target_changed());
             return None;
         }
 
+        let target_available = target.as_ref().is_some_and(|target| {
+            front_pid.is_none() || self.restore_target_focus_to(target, front_pid)
+        });
+        let focus_restored = target_available && front_pid == Some(self.runtime.own_pid);
         if from_ocr && !force_copy {
             if let Some(window) = self.ui.ocr.borrow().as_ref() {
                 window.hide_for_paste();
             }
         }
         self.hide_panel_only();
-        let target_available = !force_copy
-            && target.as_ref().is_some_and(|target| {
-                front_pid.is_none() || self.restore_target_focus_to(target, front_pid)
-            });
-        let auto_paste = target_available && system::ax_trusted() && keys::can_send_keys();
+        let auto_paste =
+            !force_copy && target_available && system::ax_trusted() && keys::can_send_keys();
         let task_generation = self.runtime.next_paste_serial();
         let request = PasteRequest {
             source,
@@ -2789,6 +2787,7 @@ impl App {
             text_only,
             copy_only: !auto_paste,
             auto_paste: auto_paste && self.runtime.allows_auto_paste(),
+            focus_restored,
             target,
         };
         if paste::start(Arc::clone(&self.runtime), request).is_err() {
@@ -2972,11 +2971,11 @@ impl App {
 
         self.discard_ocr_transfer();
         self.ocr_source.set(None);
-        if let Some(window) = self.ui.ocr.borrow().as_ref() {
-            window.hide_and_clear();
-        }
         if let Some(target) = target.filter(|_| restore_focus) {
             self.restore_target_focus_to(&target, system::frontmost_app().map(|app| app.pid));
+        }
+        if let Some(window) = self.ui.ocr.borrow().as_ref() {
+            window.hide_and_clear();
         }
     }
 
@@ -3271,7 +3270,11 @@ impl App {
             return;
         }
         window.set_exclusions_status(None);
-        window.update_permissions(self.runtime.access(), system::ax_trusted(), self.ui.strings);
+        window.update_permissions(
+            self.live_clipboard_access(),
+            system::ax_trusted(),
+            self.ui.strings,
+        );
         let settings = self
             .runtime
             .settings
@@ -3294,8 +3297,16 @@ impl App {
         self.request_usage();
     }
 
-    fn update_permission_windows(&self) {
-        let access = self.runtime.access();
+    fn live_clipboard_access(&self) -> ClipboardAccess {
+        let access = pasteboard::access_behavior(&self.runtime.board());
+        self.runtime
+            .access
+            .store(access.atomic_value(), Ordering::SeqCst);
+        access
+    }
+
+    fn update_permission_windows(&self) -> ClipboardAccess {
+        let access = self.live_clipboard_access();
         if let Some(settings) = self.ui.settings.borrow().as_ref() {
             if settings.window.isVisible() {
                 settings.update_permissions(access, system::ax_trusted(), self.ui.strings);
@@ -3307,6 +3318,7 @@ impl App {
                 onboarding.update(access, system::ax_trusted(), self.ui.strings);
             }
         }
+        access
     }
 
     pub(crate) fn open_system_settings(&self, open: fn()) {
@@ -3679,23 +3691,19 @@ impl App {
     }
 
     fn refresh_permissions(&self) {
-        let access = pasteboard::access_behavior(&self.runtime.board());
         let old = self.runtime.access();
-        self.runtime
-            .access
-            .store(access.atomic_value(), Ordering::SeqCst);
+        let access = self.update_permission_windows();
         if old != access {
             self.runtime.reset_clipboard_baseline_current();
         }
         if access == ClipboardAccess::AlwaysAllow {
             self.mark_onboarding_seen();
         }
-        self.update_permission_windows();
         self.refresh_status();
     }
 
     pub fn enable_recording(&self) {
-        let access = self.runtime.access();
+        let access = self.live_clipboard_access();
         match access {
             ClipboardAccess::Default => {
                 if self.authorizing.replace(true) {
@@ -3708,14 +3716,10 @@ impl App {
                         crate::macos::bridge::pool(|| {
                             let board = runtime.board();
                             let probe = pasteboard::authorization_probe_detailed(&board);
-                            let access = pasteboard::access_behavior(&board);
-                            runtime
-                                .access
-                                .store(access.atomic_value(), Ordering::SeqCst);
                             runtime.reset_clipboard_baseline_current();
                             runtime.capture_queue.wake_monitor();
                             on_main(&runtime, move |app| {
-                                app.handle_ui_event(UiEvent::AuthorizationFinished(access));
+                                app.handle_ui_event(UiEvent::AuthorizationFinished);
                                 if probe == pasteboard::AuthorizationProbe::Empty {
                                     app.show_feedback(
                                         FeedbackKind::Warning,
@@ -3933,7 +3937,11 @@ impl App {
         }
         let slot = self.ui.onboarding.borrow();
         let window = slot.as_ref().expect("onboarding initialized");
-        window.update(self.runtime.access(), system::ax_trusted(), self.ui.strings);
+        window.update(
+            self.live_clipboard_access(),
+            system::ax_trusted(),
+            self.ui.strings,
+        );
         window.show(self.mtm);
     }
 
@@ -4183,7 +4191,19 @@ impl App {
 
     // --- Keyboard, context menu and IME ----------------------------------
 
+    fn is_modal_or_tracking(&self) -> bool {
+        self.modal_or_menu_active.get()
+            || NSApplication::sharedApplication(self.mtm)
+                .modalWindow()
+                .is_some()
+            || NSRunLoop::mainRunLoop().currentMode().as_deref()
+                == Some(unsafe { NSEventTrackingRunLoopMode })
+    }
+
     fn handle_local_event(&self, event: &NSEvent) -> bool {
+        if self.is_modal_or_tracking() {
+            return false;
+        }
         let event_type = event.r#type();
         if event_type == NSEventType::LeftMouseDown {
             let panel = self.ui.panel.borrow().clone();
@@ -5105,6 +5125,7 @@ mod settings_tests {
                     }
                 }
                 "ocr_transfer" => check_ocr_transfer(mtm),
+                "deferred_windows" => check_deferred_windows(mtm),
                 "panel_actions" => check_panel_actions(mtm),
                 "storage_retry" => check_storage_retry(mtm),
                 "undo" => undo::tests::check_undo(mtm),
@@ -5213,6 +5234,45 @@ mod settings_tests {
     }
 
     #[test]
+    fn native_windows_guard_modal_hotkeys_deferred_presentations_and_paused_permissions() {
+        run_native("deferred_windows");
+    }
+
+    fn check_deferred_windows(mtm: MainThreadMarker) {
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        let app = App::new_with(
+            mtm,
+            Settings::default(),
+            ClipboardAccess::Unknown,
+            None,
+            Some(board.clone()),
+        );
+        app.runtime.paused.store(true, Ordering::SeqCst);
+        app.update_permission_windows();
+        assert_eq!(app.runtime.access(), pasteboard::access_behavior(&board));
+        assert!(app.runtime.paused.load(Ordering::SeqCst));
+        let binding = &app.bindings[Shortcut::Panel as usize];
+        binding.registered.set(true);
+        {
+            let _menu = app.modal_guard();
+            for state in [HotKeyState::Pressed, HotKeyState::Released] {
+                app.hotkeys.borrow_mut().push_back(GlobalHotKeyEvent {
+                    id: binding.key.get().unwrap().id(),
+                    state,
+                });
+                app.tick();
+                assert!(app.hotkeys.borrow().is_empty());
+                assert_eq!(binding.down.get(), state == HotKeyState::Pressed);
+                assert!(!app.panel_visible());
+            }
+        }
+        commands::tests::check_deferred_presentations(&app);
+        let _observers = system::install_observers(app.runtime.clone());
+        crate::ui::compose::tests::check_key_notifications(&app, mtm);
+        let _: () = unsafe { objc2::msg_send![&*board, releaseGlobally] };
+    }
+
+    #[test]
     fn empty_selection_and_stale_results_cannot_act_on_the_highlight() {
         run_native("panel_actions");
     }
@@ -5251,7 +5311,17 @@ mod settings_tests {
         app.search_query.replace("1".into());
         assert!(panel.search_has_focus());
         assert!(!plain(49, " "));
-        press(16, "y");
+        let chars = NSString::from_str("y");
+        let preview_key = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown, objc2_foundation::NSPoint::ZERO, NSEventModifierFlags::Command,
+            0.0, panel.window.windowNumber(), None, &chars, &chars, false, 16,
+        ).unwrap();
+        {
+            let _modal = app.modal_guard();
+            assert!(!app.handle_local_event(&preview_key));
+            assert!(!panel.expanded());
+        }
+        assert!(app.handle_local_event(&preview_key));
         assert!(panel.expanded());
         let preview = panel.window.childWindows().unwrap().iter().find(|window| panel.owns_window(window)).unwrap();
         assert!(panel.owns_window(&panel.window));

@@ -1,14 +1,17 @@
 //! Windows data directory, settings persistence and DPAPI key storage.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clipmini::History;
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
-use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
@@ -45,10 +48,11 @@ pub fn ensure_data_dir() -> Option<PathBuf> {
 
 pub fn database_size() -> Option<u64> {
     let dir = data_dir()?;
-    let mut bytes = 0;
+    let mut bytes = 0u64;
     for suffix in ["", "-wal", "-shm"] {
         match fs::metadata(dir.join(format!("{HISTORY_DB_FILE}{suffix}"))) {
-            Ok(metadata) => bytes += metadata.len(),
+            Ok(metadata) if metadata.is_file() => bytes = bytes.checked_add(metadata.len())?,
+            Ok(_) => return None,
             Err(error) if !suffix.is_empty() && error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,
         }
@@ -124,23 +128,49 @@ pub fn save_settings(settings: &Settings) -> Result<(), String> {
     save_settings_to(&path, settings)
 }
 
+fn write_temp_file(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("clipmini");
+    let token = getrandom::u64().map_err(std::io::Error::other)?;
+    let temp = parent.join(format!(".{stem}.{token:016x}.tmp"));
+    write_new_file(&temp, bytes)?;
+    Ok(temp)
+}
+
+fn write_new_file(temp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // Only clean up files we created, never another writer's file.
+    let mut file = fs::File::create_new(temp)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
 fn save_settings_to(path: &Path, settings: &Settings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let bytes = serde_json::to_vec_pretty(settings).map_err(|error| error.to_string())?;
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, bytes).map_err(|error| error.to_string())?;
+    let temp = write_temp_file(path, &bytes).map_err(|error| error.to_string())?;
     let existing = wide(temp.as_os_str());
     let replacement = wide(path.as_os_str());
-    unsafe {
+    let moved = unsafe {
         MoveFileExW(
             PCWSTR(existing.as_ptr()),
             PCWSTR(replacement.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
-        .map_err(|error| error.to_string())
+    };
+    if let Err(error) = moved {
+        let _ = fs::remove_file(&temp);
+        return Err(error.to_string());
     }
+    Ok(())
 }
 
 fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
@@ -187,17 +217,26 @@ fn load_or_create_key(path: &Path, db_exists: bool) -> Result<[u8; KEY_LEN], His
     file.extend_from_slice(KEY_MAGIC);
     file.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
     file.extend_from_slice(&sealed);
-    let temp = path.with_extension("key.tmp");
-    fs::write(&temp, file).map_err(|err| HistoryOpenError::KeyAccess(err.kind()))?;
+    let temp =
+        write_temp_file(path, &file).map_err(|err| HistoryOpenError::KeyAccess(err.kind()))?;
     let existing = wide(temp.as_os_str());
     let replacement = wide(path.as_os_str());
-    unsafe {
+    // Never overwrite an existing key file created concurrently.
+    let moved = unsafe {
         MoveFileExW(
             PCWSTR(existing.as_ptr()),
             PCWSTR(replacement.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING,
+            MOVEFILE_WRITE_THROUGH,
         )
-        .map_err(|_| HistoryOpenError::KeyCreation)?;
+    };
+    if let Err(error) = moved {
+        let _ = fs::remove_file(&temp);
+        if error.code() == ERROR_ALREADY_EXISTS.to_hresult()
+            || error.code() == ERROR_FILE_EXISTS.to_hresult()
+        {
+            return read_key(path);
+        }
+        return Err(HistoryOpenError::KeyCreation);
     }
     Ok(key)
 }
@@ -208,11 +247,10 @@ fn read_key(path: &Path) -> Result<[u8; KEY_LEN], HistoryOpenError> {
         return Err(HistoryOpenError::KeyInvalid);
     }
     let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    if bytes.len() != 12 + len {
+    if len == 0 || len != bytes.len() - 12 {
         return Err(HistoryOpenError::KeyInvalid);
     }
-    let plain = unprotect(&bytes[12..])?;
-    plain.try_into().map_err(|_| HistoryOpenError::KeyInvalid)
+    unprotect(&bytes[12..])
 }
 
 fn protect(data: &[u8]) -> Result<Vec<u8>, HistoryOpenError> {
@@ -232,13 +270,19 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, HistoryOpenError> {
             &mut output,
         )
         .map_err(|_| HistoryOpenError::KeyCreation)?;
+        if output.pbData.is_null() {
+            return Err(HistoryOpenError::KeyCreation);
+        }
         let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
+        if bytes.is_empty() {
+            return Err(HistoryOpenError::KeyCreation);
+        }
         Ok(bytes)
     }
 }
 
-fn unprotect(data: &[u8]) -> Result<Vec<u8>, HistoryOpenError> {
+fn unprotect(data: &[u8]) -> Result<[u8; KEY_LEN], HistoryOpenError> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
         pbData: data.as_ptr() as *mut u8,
@@ -255,9 +299,17 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, HistoryOpenError> {
             &mut output,
         )
         .map_err(|_| HistoryOpenError::KeyDecryption)?;
-        let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        if output.pbData.is_null() {
+            return Err(HistoryOpenError::KeyDecryption);
+        }
+        let slice = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+        // Copy directly into the key and wipe DPAPI memory even for a bad length.
+        let key = <[u8; KEY_LEN]>::try_from(&*slice).map_err(|_| HistoryOpenError::KeyInvalid);
+        for byte in slice.iter_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
         let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
-        Ok(bytes)
+        key
     }
 }
 
@@ -270,6 +322,57 @@ pub fn open_data_dir() {
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn temp_collision_preserves_the_existing_file() {
+        let path = std::env::temp_dir().join(format!("clipmini-{}.tmp", getrandom::u64().unwrap()));
+        write_new_file(&path, b"first").unwrap();
+        assert_eq!(
+            write_new_file(&path, b"second").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn missing_or_corrupt_key_is_never_replaced() {
+        let path = std::env::temp_dir().join(format!("clipmini-{}.key", getrandom::u64().unwrap()));
+        assert!(matches!(
+            load_or_create_key(&path, true),
+            Err(HistoryOpenError::KeyMissing)
+        ));
+        for length in [0, 1, u32::MAX] {
+            let bytes = [KEY_MAGIC.as_slice(), &length.to_le_bytes()].concat();
+            fs::write(&path, &bytes).unwrap();
+            assert!(matches!(
+                load_or_create_key(&path, false),
+                Err(HistoryOpenError::KeyInvalid)
+            ));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn concurrent_creators_use_the_same_dpapi_key() {
+        let path = std::env::temp_dir().join(format!("clipmini-{}.key", getrandom::u64().unwrap()));
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        load_or_create_key(&path, false).ok().unwrap()
+                    })
+                })
+                .collect();
+            for worker in workers {
+                assert_eq!(worker.join().unwrap(), read_key(&path).ok().unwrap());
+            }
+        });
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn old_preferences_preserve_recording_and_invalid_capacity_fails_closed() {

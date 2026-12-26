@@ -23,6 +23,7 @@ fn field(data: &[u8], name: &str) -> Option<usize> {
 /// CF_HTML header (some applications put raw HTML on the clipboard), it is
 /// returned unchanged.
 pub fn fragment(data: &[u8]) -> Option<&[u8]> {
+    let data = data.split(|byte| *byte == 0).next()?;
     let start = if data.starts_with(b"Version:") {
         field(data, "StartFragment")
     } else {
@@ -114,6 +115,10 @@ pub fn plain_text(data: &[u8]) -> String {
     let mut in_tag = false;
     let mut in_entity = String::new();
     for ch in html.chars() {
+        if !in_entity.is_empty() && !ch.is_ascii_alphanumeric() && !matches!(ch, '#' | ';') {
+            text.push_str(&in_entity);
+            in_entity.clear();
+        }
         if in_tag {
             if ch == '>' {
                 in_tag = false;
@@ -212,6 +217,12 @@ mod tests {
             broken[index..index + 10].fill(b'9');
             assert_eq!(replay_html(&broken), payload);
         }
+    }
+
+    #[test]
+    fn plain_text_keeps_literal_ampersands_and_ignores_clipboard_padding() {
+        assert_eq!(plain_text(b"AT&T &amp; A&B\0ignored"), "AT&T & A&B");
+        assert_eq!(plain_text(b"<b>One & two</b>"), "One & two");
     }
 
     #[test]

@@ -164,6 +164,13 @@ impl App {
         if self.sequence.borrow().is_none() {
             return false;
         }
+        if self.ticking.get()
+            || self.is_modal_or_tracking()
+            || self.commands.pending.borrow().is_some()
+        {
+            self.commands.pending.replace(Some(Presentation::Sequence));
+            return true;
+        }
         self.check_sequence_state(true);
         let slot = self.sequence.borrow();
         let Some(sequence) = slot.as_ref() else {
@@ -352,6 +359,12 @@ impl App {
         let Some(sequence) = self.sequence.take() else {
             return;
         };
+        if matches!(
+            *self.commands.pending.borrow(),
+            Some(Presentation::Sequence)
+        ) {
+            self.commands.pending.take();
+        }
         if !self.panel_visible() {
             self.fixed_history.take();
         }
@@ -363,9 +376,9 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    fn fixture() -> Sequence {
+    pub(in crate::app) fn fixture() -> Sequence {
         Sequence {
             ids: vec![8, 2, 6],
             item: 0,

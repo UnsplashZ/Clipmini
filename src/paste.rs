@@ -11,7 +11,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clipmini::{
     is_plain_text_uti, now_millis, Capture, Representation, SaveMode, UTI_HTML, UTI_RTF,
@@ -63,6 +63,7 @@ pub struct PasteRequest {
     pub text_only: bool,
     pub copy_only: bool,
     pub auto_paste: bool,
+    pub focus_restored: bool,
     pub target: Option<TargetSnapshot>,
 }
 
@@ -424,6 +425,8 @@ fn app_is_alive(pid: i32) -> bool {
     bridge::pool(|| bridge::guard(|| system::app_is_alive(pid)).unwrap_or(false))
 }
 
+const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(35);
+
 fn wait_until_target_ready(
     runtime: &Runtime,
     request: &PasteRequest,
@@ -434,6 +437,7 @@ fn wait_until_target_ready(
     let deadline = Instant::now() + MODIFIER_RELEASE_TIMEOUT;
     let own_pid = runtime.own_pid;
     let exact_window = request.source.requires_exact_window();
+    let mut settling = wants_keys && request.focus_restored;
     loop {
         if !base_state_current(runtime, request) {
             return Err(PasteOutcome::CancelStale);
@@ -443,15 +447,19 @@ fn wait_until_target_ready(
         }
         let front = frontmost_pid();
         let ready = front == Some(target.pid);
-        if ready {
+        if ready && !settling {
             validate_target(target, exact_window)?;
-        } else if !app_is_alive(target.pid) {
-            return Err(PasteOutcome::CancelTargetExited);
-        } else if front.is_some_and(|pid| pid != own_pid) {
-            return Err(PasteOutcome::CancelTargetChanged);
+        } else if !ready {
+            if !app_is_alive(target.pid) {
+                return Err(PasteOutcome::CancelTargetExited);
+            }
+            if front.is_some_and(|pid| pid != own_pid) {
+                return Err(PasteOutcome::CancelTargetChanged);
+            }
+            settling = wants_keys;
         }
         let modifiers = wants_keys && keys::modifiers_held();
-        if ready && !modifiers {
+        if ready && !settling && !modifiers {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -460,7 +468,14 @@ fn wait_until_target_ready(
             }
             return Err(PasteOutcome::CancelTargetChanged);
         }
-        thread::sleep(MODIFIER_POLL_INTERVAL);
+        if ready && settling {
+            // The process can become frontmost before its original window and
+            // first responder are restored. Recheck everything after the delay.
+            thread::sleep(FOCUS_SETTLE_DELAY);
+            settling = false;
+        } else {
+            thread::sleep(MODIFIER_POLL_INTERVAL);
+        }
     }
 }
 
@@ -687,6 +702,7 @@ mod tests {
             text_only: false,
             copy_only: true,
             auto_paste: false,
+            focus_restored: false,
             target: None,
         };
         assert!(matches!(
@@ -768,6 +784,7 @@ mod tests {
     fn partial_write_suppresses_only_its_prepared_count() {
         let mut coord = crate::app::CoordInner {
             last_seen: 4,
+            nonactivating_panel_key: false,
             self_write: None,
             skip_once: None,
             baseline_generation: 0,

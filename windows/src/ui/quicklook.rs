@@ -232,6 +232,7 @@ pub struct QuickLookWindow {
     find_ref: ElementRef<TextBox>,
     scroll_ref: ElementRef<ScrollView>,
     root_ref: ElementRef<Border>,
+    on_close: crate::WindowClose,
 }
 
 #[derive(Clone)]
@@ -325,12 +326,14 @@ impl Component for QuickLookWindow {
             find_ref: ElementRef::new(),
             scroll_ref: ElementRef::new(),
             root_ref: ElementRef::new(),
+            on_close: crate::WindowClose::new(&input.on_close),
         };
         window.load(input);
         window
     }
 
     fn input_changed(&mut self, input: &Self::Input, _: &ComponentContext<Self>) {
+        self.on_close.update(&input.on_close);
         // The worker replaces the summary with the full payload for the same id.
         if input.id != self.entry_id
             || self.loaded != input.loaded
@@ -387,7 +390,7 @@ impl Component for QuickLookWindow {
                         self.reset_button_focus();
                     }
                 } else {
-                    input.on_close.call(());
+                    self.on_close.notify();
                 }
             }
             QuickLookMessage::ZoomIn => {
@@ -555,7 +558,7 @@ impl Component for QuickLookWindow {
                 ViewportUpdate::Grid(metrics) => self.grid_scroll = Some(metrics),
                 ViewportUpdate::ImageZoom(zoom) => self.zoom = zoom,
             },
-            QuickLookMessage::Close => input.on_close.call(()),
+            QuickLookMessage::Close => self.on_close.notify(),
         }
     }
 

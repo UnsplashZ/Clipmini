@@ -68,7 +68,7 @@ enum RootMsg {
     ComposeSeparator(Separator),
     ComposeTransform(Option<Transform>),
     ComposeCopy(String),
-    ComposePaste(String),
+    ComposePaste((isize, String)),
     CloseCompose,
     ClearHistory,
     CheckUpdates,
@@ -78,8 +78,36 @@ enum RootMsg {
 #[derive(PartialEq)]
 enum TextSource {
     QuickLook,
-    Compose,
+    Compose(isize),
     Ocr,
+}
+
+// Native close drops the component without a button message. Explicit close
+// consumes the same callback so teardown cannot notify the root twice.
+struct WindowClose(Option<Callback<()>>);
+
+impl WindowClose {
+    fn new(callback: &Callback<()>) -> Self {
+        Self(Some(callback.clone()))
+    }
+
+    fn update(&mut self, callback: &Callback<()>) {
+        if let Some(current) = &mut self.0 {
+            current.clone_from(callback);
+        }
+    }
+
+    fn notify(&mut self) {
+        if let Some(callback) = self.0.take() {
+            callback.call(());
+        }
+    }
+}
+
+impl Drop for WindowClose {
+    fn drop(&mut self) {
+        self.notify();
+    }
 }
 
 struct QuickLookState {
@@ -436,7 +464,7 @@ impl RootApp {
             .take(10)
             .map(|row| row.summary.id)
             .collect();
-        platform::panel_keys::rows_ready(true);
+        platform::panel_keys::rows_ready(self.panel_open);
     }
 
     fn reload_rows(&mut self) {
@@ -523,7 +551,11 @@ impl RootApp {
         Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| keep.contains(id));
     }
 
-    fn open_panel(&mut self, context: &ApplicationContext<Self>) {
+    fn standalone_window_open(&self) -> bool {
+        self.settings_open || self.onboarding_open || self.compose_open || self.ocr_open
+    }
+
+    fn open_panel(&mut self, context: &ApplicationContext<Self>, from_tray: bool) {
         if self.panel_open {
             return;
         }
@@ -531,7 +563,11 @@ impl RootApp {
             self.set_transient_status(self.strings.storage_unavailable());
             return;
         }
-        self.panel_target = platform::process::panel_target();
+        self.panel_target = if from_tray {
+            platform::process::panel_target_from_tray(!self.standalone_window_open())
+        } else {
+            platform::process::panel_target()
+        };
         self.runtime
             .capture_before_panel(self.panel_target.as_ref());
         self.panel_open = true;
@@ -586,12 +622,31 @@ impl RootApp {
         if !self.panel_open {
             return;
         }
-        // Hide the HWND synchronously before Reactor tears down the WinUI tree
-        // so the window never flashes a blank white frame during dismissal.
         let panel_hwnd = self.panel_hwnd.replace(0);
         platform::panel_keys::detach(self.panel_generation);
+        // Close the non-activating hover preview first so it cannot interfere.
+        self.close_hover();
+        // Hand foreground back to the target BEFORE hiding our own active
+        // window so Clipmini yields its foreground lock directly instead of
+        // letting Windows activate an arbitrary Z-order window, then hide
+        // synchronously before waiting on the target queue to avoid an
+        // inactive Acrylic frame.
+        let restored_target = if restore_focus {
+            self.panel_target
+                .take()
+                .filter(platform::process::hand_off_foreground)
+        } else {
+            self.panel_target = None;
+            None
+        };
+        self.close_quicklook();
+        // Hide the HWND synchronously before Reactor tears down the WinUI tree
+        // so the window never flashes a blank white frame during dismissal.
         if platform::process::visible(panel_hwnd) {
             platform::process::hide_window(panel_hwnd);
+        }
+        if let Some(target) = restored_target.as_ref() {
+            platform::process::settle_restored_focus(target);
         }
         self.panel_open = false;
         self.sources = Rc::default();
@@ -605,19 +660,10 @@ impl RootApp {
             self.rows = Rc::default();
         }
         self.request_thumbnails();
-        self.close_quicklook();
-        self.close_hover();
         self.actions_serial = 0;
         platform::panel_keys::set_details(false);
         self.details = None;
         self.details_token.fetch_add(1, Ordering::SeqCst);
-        if restore_focus {
-            if let Some(target) = self.panel_target.take() {
-                let _ = platform::process::restore_foreground(&target);
-            }
-        } else {
-            self.panel_target = None;
-        }
     }
 
     fn close_hover(&mut self) {
@@ -1286,7 +1332,7 @@ impl RootApp {
         platform::process::centered_top_position(OCR_WIDTH, OCR_HEIGHT, work, dpi)
     }
 
-    fn toggle_panel(&mut self, context: &ApplicationContext<Self>) {
+    fn toggle_panel(&mut self, context: &ApplicationContext<Self>, from_tray: bool) {
         if self.sequence.is_some() {
             if self.panel_open {
                 self.close_panel(true);
@@ -1297,7 +1343,7 @@ impl RootApp {
         if self.panel_open {
             self.close_panel(true);
         } else {
-            self.open_panel(context);
+            self.open_panel(context, from_tray);
         }
     }
 
@@ -2010,10 +2056,48 @@ impl RootApp {
         source: TextSource,
     ) {
         self.clear_paste_error();
+        // Hand off while the initiating window still owns the foreground.
+        // Editors stay mounted with their draft until delivery is confirmed.
+        let origin = match source {
+            TextSource::Compose(hwnd) => hwnd,
+            TextSource::Ocr => self.ocr_hwnd.get(),
+            TextSource::QuickLook => self.quicklook_hwnd.get(),
+        };
+        if let Some(target) = target.as_ref()
+            && !platform::process::is_foreground(target)
+            && (origin == 0
+                || platform::process::root_hwnd(origin) != platform::process::foreground_hwnd())
+        {
+            self.action_error = Some(self.strings.paste_target_changed().to_owned());
+            return;
+        }
         let Some(task) = PasteTask::new(&self.runtime) else {
             self.action_error = Some(self.strings.paste_failed().to_owned());
             return;
         };
+        if source == TextSource::QuickLook {
+            self.close_panel(true);
+        } else {
+            if let Some(target) = target.as_ref()
+                && !platform::process::hand_off_foreground(target)
+            {
+                self.action_error = Some(
+                    if platform::process::is_alive(target) {
+                        self.strings.paste_target_changed()
+                    } else {
+                        self.strings.paste_target_exited()
+                    }
+                    .to_owned(),
+                );
+                return;
+            }
+            if source == TextSource::Ocr {
+                self.close_panel(false);
+            }
+            if let Some(target) = target.as_ref() {
+                platform::process::settle_restored_focus(target);
+            }
+        }
         let runtime = Arc::clone(&self.runtime);
         let tx = self.tx.clone();
         let spawned = std::thread::Builder::new()
@@ -2029,7 +2113,7 @@ impl RootApp {
             });
         if spawned.is_err() {
             self.action_error = Some(self.strings.paste_failed().to_owned());
-        } else if source == TextSource::Compose {
+        } else if matches!(source, TextSource::Compose(_)) {
             self.compose_task = Some(task.serial);
         } else if source == TextSource::Ocr {
             self.ocr_paste_task = Some(task.serial);
@@ -2085,8 +2169,13 @@ impl RootApp {
             if sequence.sending_item.is_some() {
                 false
             } else {
+                let foreground_allowed = platform::process::is_foreground(&sequence.target)
+                    || (platform::process::is_alive(&sequence.target)
+                        && (platform::process::foreground_is_tray()
+                            || (platform::process::foreground_is_own()
+                                && !self.standalone_window_open())));
                 !sequence.task.current(&self.runtime)
-                    || !platform::process::is_foreground(&sequence.target)
+                    || !foreground_allowed
                     || platform::clipboard::sequence() != Some(sequence.task.expected)
             }
         } else {
@@ -2167,8 +2256,8 @@ impl RootApp {
     }
 
     fn show_sequence_menu(&mut self) {
-        self.check_sequence();
         loop {
+            self.check_sequence();
             let Some(sequence) = self.sequence.as_ref() else {
                 return;
             };
@@ -2227,12 +2316,7 @@ impl RootApp {
                 enabled: true,
                 command: Some(SEQ_STOP),
             });
-            let hwnd = if self.panel_open {
-                self.panel_hwnd.get()
-            } else {
-                0
-            };
-            match platform::sequence_menu::show(hwnd, &entries) {
+            match platform::sequence_menu::show(&entries, &sequence.target) {
                 Some(SEQ_COPY_NEXT) => {
                     let force_copy = if let Some(sequence) = self.sequence.as_mut() {
                         if !sequence.can_copy_next() {
@@ -2412,7 +2496,7 @@ impl RootApp {
 
     fn tray(&mut self, key: Key, context: &ApplicationContext<Self>) {
         match key.as_str() {
-            Some("open") => self.toggle_panel(context),
+            Some("open") => self.toggle_panel(context, true),
             Some("pause") => self.pause_resume(),
             Some("pause5") => self.pause_minutes(5),
             Some("pause15") => self.pause_minutes(15),
@@ -2540,7 +2624,7 @@ impl RootApp {
 
     fn handle_event(&mut self, event: UiEvent, context: &ApplicationContext<Self>) {
         match event {
-            UiEvent::OpenRequested => self.toggle_panel(context),
+            UiEvent::OpenRequested => self.toggle_panel(context, false),
             UiEvent::PanelMoved { x, y } => {
                 self.close_hover();
                 let position = PanelPosition { x, y };
@@ -2694,7 +2778,7 @@ impl RootApp {
                     self.ocr_busy = false;
                     if delivered {
                         self.close_ocr(true);
-                    } else {
+                    } else if self.ocr_open {
                         self.ocr_error = Some(
                             self.strings
                                 .t(
@@ -2703,7 +2787,14 @@ impl RootApp {
                                 )
                                 .to_owned(),
                         );
-                        context.show_window("ocr");
+                        if current
+                            && self
+                                .ocr_target
+                                .as_ref()
+                                .is_some_and(platform::process::is_foreground)
+                        {
+                            context.show_window("ocr");
+                        }
                     }
                 }
                 let failure = if explicit_copy && outcome == PasteOutcome::Failed {
@@ -2718,7 +2809,14 @@ impl RootApp {
                     } else if self.compose_open {
                         self.compose_error =
                             Some(failure.unwrap_or(self.strings.paste_stale()).to_owned());
-                        context.show_window("compose");
+                        if current
+                            && self
+                                .compose_target
+                                .as_ref()
+                                .is_some_and(platform::process::is_foreground)
+                        {
+                            context.show_window("compose");
+                        }
                     }
                 }
                 if self.ocr_copy_task == Some(task) {
@@ -2729,7 +2827,6 @@ impl RootApp {
                             Some(now_millis() + STATUS_TRANSIENT_DURATION.as_millis() as i64);
                     } else if self.ocr_open {
                         self.ocr_error = Some(self.strings.copy_failed().to_owned());
-                        context.show_window("ocr");
                     }
                 }
                 if self.quicklook_copy_task == Some(task) {
@@ -2916,7 +3013,7 @@ impl RootApp {
                 }
             }
             UiEvent::Hotkey(action) => match action {
-                HotkeyAction::Panel => self.toggle_panel(context),
+                HotkeyAction::Panel => self.toggle_panel(context, false),
                 HotkeyAction::Pause => self.pause_resume(),
                 HotkeyAction::PastePlain => self.paste_current_text(),
             },
@@ -2970,7 +3067,7 @@ impl RootApp {
                     .strings
                     .t("更新已就绪，正在重启…", "Update ready, restarting…")
                     .to_string();
-                context.exit();
+                self.shutdown_and_exit(context);
             }
         }
     }
@@ -3294,7 +3391,12 @@ impl Application for RootApp {
                         self.dismiss_panel();
                     }
                 }
-                if self.panel_open && self.quicklook.is_none() {
+                let foreground = platform::process::foreground_hwnd();
+                if self.panel_open
+                    && self.quicklook.is_none()
+                    && foreground != 0
+                    && (foreground == self.panel_hwnd.get() || foreground == self.hover_hwnd.get())
+                {
                     self.poll_hover();
                     let hover_hwnd = self.hover_hwnd.get();
                     if self.hover.is_some()
@@ -3330,7 +3432,8 @@ impl Application for RootApp {
                     self.close_hover();
                 }
             }
-            RootMsg::TogglePanel => self.toggle_panel(context),
+            RootMsg::TogglePanel => self.toggle_panel(context, true),
+            RootMsg::Panel(_) if !self.panel_open => return,
             RootMsg::Panel(event) => match event {
                 PanelEvent::Viewport(first) => {
                     // The saved row position is stale even after a sub-row scroll.
@@ -3352,6 +3455,8 @@ impl Application for RootApp {
                             self.close_quicklook();
                         }
                         self.start_search();
+                    } else if !self.searching {
+                        platform::panel_keys::rows_ready(true);
                     }
                 }
                 PanelEvent::Select(index) | PanelEvent::Navigate(index) => {
@@ -3449,8 +3554,13 @@ impl Application for RootApp {
             }
             RootMsg::CloseSettings => self.settings_open = false,
             RootMsg::CloseQuickLook => {
+                if self.quicklook.is_none() {
+                    return;
+                }
+                let refocus = self.quicklook_hwnd.get() != 0
+                    && platform::process::foreground_hwnd() == self.quicklook_hwnd.get();
                 self.close_quicklook();
-                if self.panel_open {
+                if refocus && self.panel_open {
                     platform::process::activate_window(self.panel_hwnd.get());
                     self.panel_focus_serial = self.panel_focus_serial.wrapping_add(1);
                 }
@@ -3564,27 +3674,24 @@ impl Application for RootApp {
                 }
             }
             RootMsg::QuickLookPaste(id) => {
-                if !self.quicklook.as_ref().is_some_and(|state| state.id == id) {
+                if self.quicklook.as_ref().is_none_or(|state| state.id != id) {
                     return;
                 }
                 if let Some(index) = self.rows.iter().position(|row| row.summary.id == id) {
-                    self.close_quicklook();
+                    // Let close_panel(true) restore target focus before hiding
+                    // Quick Look and the panel so foreground is handed off cleanly.
                     self.paste(index, false, false, context);
                 }
             }
             RootMsg::QuickLookPasteText((id, text)) => {
-                if !self.quicklook.as_ref().is_some_and(|state| state.id == id) {
+                if self.quicklook.as_ref().is_none_or(|state| state.id != id) {
                     return;
                 }
                 let target = self.panel_target.clone();
-                self.close_quicklook();
-                if self.panel_open {
-                    self.close_panel(false);
-                }
                 self.paste_plain_text_to(text, target, TextSource::QuickLook);
             }
             RootMsg::QuickLookOcr((id, selection)) => {
-                if !self.quicklook.as_ref().is_some_and(|state| state.id == id) {
+                if self.quicklook.as_ref().is_none_or(|state| state.id != id) {
                     return;
                 }
                 self.start_ocr(id, selection, context);
@@ -3616,23 +3723,34 @@ impl Application for RootApp {
                     }
                 }
             }
-            RootMsg::ComposePaste(text) => {
+            RootMsg::ComposePaste((hwnd, text)) => {
                 if self.compose_open && self.compose_task.is_none() {
                     self.compose_error = None;
                     self.paste_plain_text_to(
                         text,
                         self.compose_target.clone(),
-                        TextSource::Compose,
+                        TextSource::Compose(hwnd),
                     );
                     if self.compose_task.is_none() {
-                        self.compose_error = Some(self.strings.paste_failed().to_owned());
+                        self.compose_error.clone_from(&self.action_error);
                     }
                 }
             }
-            RootMsg::CloseCompose => self.cancel_compose(),
+            RootMsg::CloseCompose => {
+                if self.compose_open {
+                    self.cancel_compose();
+                }
+            }
             RootMsg::CloseOcr => {
+                if !self.ocr_open {
+                    return;
+                }
+                let refocus = self.ocr_hwnd.get() != 0
+                    && platform::process::foreground_hwnd() == self.ocr_hwnd.get();
                 self.close_ocr(true);
-                if self.panel_open {
+                if refocus && self.quicklook.is_some() {
+                    platform::process::activate_window(self.quicklook_hwnd.get());
+                } else if refocus && self.panel_open {
                     platform::process::activate_window(self.panel_hwnd.get());
                     self.panel_focus_serial = self.panel_focus_serial.wrapping_add(1);
                 }
@@ -3653,13 +3771,15 @@ impl Application for RootApp {
                 if !self.ocr_open || self.ocr_busy {
                     return;
                 }
-                self.close_panel(false);
+                if let Some(task) = self.ocr_copy_task.take() {
+                    self.cancel_text_paste(task);
+                }
                 self.ocr_error = None;
                 self.ocr_copied_until = None;
                 self.ocr_text = Rc::from(text.as_str());
                 self.paste_plain_text_to(text, self.ocr_target.clone(), TextSource::Ocr);
                 if self.ocr_paste_task.is_none() {
-                    self.ocr_error = Some(self.strings.paste_failed().to_owned());
+                    self.ocr_error.clone_from(&self.action_error);
                 }
             }
             RootMsg::SettingsChanged(settings) => self.save_settings(*settings),
@@ -4427,6 +4547,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn window_close_uses_latest_callback_once_even_after_input_refresh() {
+        use super::{Callback, Cell, Rc, WindowClose};
+        let calls = Rc::new(Cell::new(0));
+        let count = Rc::clone(&calls);
+        let latest = Callback::new(move |()| count.set(count.get() + 1));
+        let mut close = WindowClose::new(&Callback::new(|()| panic!("stale callback")));
+        close.update(&latest);
+        close.notify();
+        close.update(&latest);
+        close.notify();
+        drop(close);
+        assert_eq!(calls.get(), 1);
+        drop(WindowClose::new(&latest));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
     fn search_worker_keeps_only_the_latest_pending_query() {
         use std::sync::mpsc;
         let worker = super::LatestWorker::start("clipmini-search").unwrap();
@@ -4643,6 +4780,7 @@ mod tests {
             target: crate::config::TargetSnapshot {
                 pid: 1,
                 hwnd: 1,
+                focus_hwnd: 0,
                 exe: None,
                 name: None,
                 window_rect: None,

@@ -593,11 +593,23 @@ impl Transfer {
         {
             return Err(DownloadError::Network);
         }
-        let length = u64::try_from(response.expectedContentLength()).ok();
-        if length.is_some_and(|size| size > self.limit()) {
-            return Err(DownloadError::TooLarge);
+        // NSURLSession transparently decompresses gzip/deflate/br bodies while
+        // expectedContentLength reports the compressed wire size. Only compare
+        // against expectedContentLength when the response is not encoded.
+        let encoded = response
+            .valueForHTTPHeaderField(ns_string!("Content-Encoding"))
+            .is_some_and(|value| {
+                let value = value.to_string();
+                let value = value.trim();
+                !value.is_empty() && !value.eq_ignore_ascii_case("identity")
+            });
+        if !encoded {
+            let length = u64::try_from(response.expectedContentLength()).ok();
+            if length.is_some_and(|size| size > self.limit()) {
+                return Err(DownloadError::TooLarge);
+            }
+            self.expected = self.expected.or(length);
         }
-        self.expected = self.expected.or(length);
         Ok(())
     }
 
@@ -678,12 +690,14 @@ define_class!(
             request: &NSURLRequest,
             completion: &DynBlock<dyn Fn(*mut NSURLRequest)>,
         ) {
-            let allowed = request.URL().is_some_and(|url| trusted_download_url(&url));
-            completion.call((if allowed {
-                ptr::from_ref(request).cast_mut()
-            } else {
-                ptr::null_mut()
-            },));
+            // A cross-host redirect can discard the original request headers.
+            let redirected = request
+                .URL()
+                .filter(|url| trusted_download_url(url))
+                .map(|url| download_request(&url));
+            completion.call((redirected.as_deref().map_or(ptr::null_mut(), |request| {
+                ptr::from_ref::<NSURLRequest>(request).cast_mut()
+            }),));
         }
 
         #[unsafe(method(URLSession:task:didReceiveChallenge:completionHandler:))]
@@ -724,7 +738,8 @@ define_class!(
                     transfer.received = 0;
                     transfer.expected = None;
                     *self.ivars().transfer.lock().unwrap() = Some(transfer);
-                    session.dataTaskWithURL(&url).resume();
+                    let request = download_request(&url);
+                    session.dataTaskWithRequest(&request).resume();
                     return;
                 }
             }
@@ -862,11 +877,20 @@ pub(crate) fn download_release(
     };
     let cancelled = Arc::new(Mutex::new(false));
     let session = download_session(transfer, progress, Arc::clone(&cancelled));
-    session.dataTaskWithURL(&url).resume();
+    let request = download_request(&url);
+    session.dataTaskWithRequest(&request).resume();
     DownloadHandle {
         session: Some(session),
         cancelled,
     }
+}
+
+fn download_request(url: &NSURL) -> Retained<NSMutableURLRequest> {
+    let request = NSMutableURLRequest::requestWithURL(url);
+    request.setHTTPShouldHandleCookies(false);
+    request
+        .setValue_forHTTPHeaderField(Some(ns_string!("identity")), ns_string!("Accept-Encoding"));
+    request
 }
 
 fn download_session(
@@ -896,8 +920,7 @@ fn download_session(
 mod tests {
     use super::*;
 
-    #[test]
-    fn streaming_limits_truncation_and_cancelled_session_cleanup() {
+    fn test_transfer() -> (Transfer, std::sync::mpsc::Receiver<Option<DownloadError>>) {
         let temp_dir = TempDir::new(&std::env::temp_dir()).unwrap();
         let root = temp_dir.path().to_owned();
         let zip_path = root.join("test.zip");
@@ -910,7 +933,7 @@ mod tests {
             checksums: None,
         };
         let (sender, receiver) = std::sync::mpsc::channel();
-        let mut transfer = Transfer {
+        let transfer = Transfer {
             download,
             zip,
             manifest_url: None,
@@ -919,6 +942,67 @@ mod tests {
             expected: Some(4),
             complete: Box::new(move |result| sender.send(result.err()).unwrap()),
         };
+        (transfer, receiver)
+    }
+
+    #[test]
+    fn identity_downloads_check_wire_length_and_encoded_downloads_check_decoded_size() {
+        let url = asset_url(&format!("{DOWNLOAD_PREFIX}v1.0.0/test.zip")).unwrap();
+        let request = download_request(&url);
+        assert!(!request.HTTPShouldHandleCookies());
+        assert_eq!(
+            request
+                .valueForHTTPHeaderField(ns_string!("Accept-Encoding"))
+                .as_deref(),
+            Some(ns_string!("identity"))
+        );
+        let response = |encoding: &NSString| {
+            let headers = NSDictionary::from_slices(
+                &[ns_string!("Content-Encoding"), ns_string!("Content-Length")],
+                &[encoding, ns_string!("3")],
+            );
+            NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
+                NSHTTPURLResponse::alloc(),
+                &url,
+                200,
+                None,
+                Some(&headers),
+            )
+            .unwrap()
+        };
+        let (mut transfer, _receiver) = test_transfer();
+        transfer.response(&response(ns_string!("gzip"))).unwrap();
+        assert_eq!(transfer.expected, Some(4));
+        transfer.receive(&NSData::with_bytes(b"abcd")).unwrap();
+        transfer.finish().unwrap();
+        transfer.manifest = Some(Vec::new());
+        transfer.received = 0;
+        transfer.expected = None;
+        transfer.response(&response(ns_string!("br"))).unwrap();
+        assert_eq!(transfer.expected, None);
+        transfer.receive(&NSData::with_bytes(b"decoded")).unwrap();
+        transfer.finish().unwrap();
+        assert_eq!(transfer.download.checksums.as_deref(), Some("decoded"));
+
+        let (mut plain, receiver) = test_transfer();
+        let root = plain.download.temp_dir.path().to_owned();
+        plain.expected = None;
+        plain.response(&response(ns_string!("Identity"))).unwrap();
+        assert_eq!(plain.expected, Some(3));
+        plain.receive(&NSData::with_bytes(b"ab")).unwrap();
+        let error = plain.finish().unwrap_err();
+        plain.fail(error);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Some(DownloadError::Network))
+        ));
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn streaming_limits_truncation_and_cancelled_session_cleanup() {
+        let (mut transfer, receiver) = test_transfer();
+        let root = transfer.download.temp_dir.path().to_owned();
         let chunk = NSData::with_bytes(b"ab");
         transfer.receive(&chunk).unwrap();
         assert!(matches!(transfer.finish(), Err(DownloadError::Network)));

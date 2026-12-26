@@ -98,6 +98,11 @@ impl Hotkeys {
                 .get(&event.id)
                 .copied();
             if let Some(action) = action {
+                // Global hotkeys involving Alt/Win swallow the main key so the
+                // target window only sees Alt down and later Alt up, which can
+                // trigger menu-bar focus and blur its input box before the
+                // panel activates. Mask Alt/Win immediately on press.
+                crate::platform::process::mask_hotkey_modifiers();
                 let _ = tx.send(UiEvent::Hotkey(action));
             }
         }));

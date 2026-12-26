@@ -513,6 +513,7 @@ pub struct FrontmostApp {
 pub struct TargetSnapshot {
     pub pid: u32,
     pub hwnd: isize,
+    pub focus_hwnd: isize,
     pub exe: Option<String>,
     pub name: Option<String>,
     pub window_rect: Option<[i32; 4]>,

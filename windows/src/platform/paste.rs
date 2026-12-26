@@ -1,8 +1,6 @@
 //! One clipboard replay task.
 
 use std::sync::atomic::Ordering;
-use std::thread;
-use std::time::Duration;
 
 use clipmini::{Capture, Representation, UTI_UTF16_PLAIN_TEXT};
 
@@ -108,10 +106,7 @@ fn replay(
             return Err(PasteOutcome::CancelTargetExited);
         }
         if !process::is_foreground(target) {
-            if !process::foreground_is_own() || !process::restore_foreground(target) {
-                return Err(PasteOutcome::CancelTargetChanged);
-            }
-            thread::sleep(Duration::from_millis(30));
+            return Err(PasteOutcome::CancelTargetChanged);
         }
     } else if !copy_only {
         return Err(PasteOutcome::CancelTargetExited);
@@ -132,7 +127,6 @@ fn replay(
         return Ok((PasteOutcome::CopiedElevation, written));
     }
     task.expected = written;
-    thread::sleep(Duration::from_millis(20));
     let released = process::wait_modifiers_released();
     task.validate(runtime)?;
     if !process::is_foreground(target) {
@@ -141,7 +135,14 @@ fn replay(
     if !released {
         return Ok((PasteOutcome::Copied, written));
     }
-    let outcome = if process::send_paste() {
+    // Wait for the target UI queue to process WM_ACTIVATE / WM_SETFOCUS and
+    // restore its focused input control (if lost) before injecting Ctrl+V.
+    let ready = process::wait_target_ready_for_paste(target);
+    task.validate(runtime)?;
+    if !process::is_foreground(target) {
+        return Err(PasteOutcome::CancelTargetChanged);
+    }
+    let outcome = if ready && process::send_paste() {
         PasteOutcome::Pasted
     } else {
         PasteOutcome::Copied

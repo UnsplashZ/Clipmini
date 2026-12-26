@@ -1,6 +1,6 @@
 [package]
 name = "clipmini"
-version = "0.5.12"
+version = "0.5.13"
 authors = ["UnsplashZ"]
 edition = "2021"
 license = "MIT"

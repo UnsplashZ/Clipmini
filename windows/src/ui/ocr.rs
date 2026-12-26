@@ -46,6 +46,7 @@ impl PartialEq for OcrInput {
 pub struct OcrWindow {
     edited: String,
     source: Rc<str>,
+    on_close: crate::WindowClose,
 }
 
 #[derive(Clone)]
@@ -70,10 +71,12 @@ impl Component for OcrWindow {
         Self {
             edited: input.text.to_string(),
             source: Rc::clone(&input.text),
+            on_close: crate::WindowClose::new(&input.on_close),
         }
     }
 
     fn input_changed(&mut self, input: &Self::Input, _: &ComponentContext<Self>) {
+        self.on_close.update(&input.on_close);
         if !Rc::ptr_eq(&self.source, &input.text) {
             self.source = Rc::clone(&input.text);
             self.edited = input.text.to_string();
@@ -86,7 +89,7 @@ impl Component for OcrWindow {
             OcrMessage::Edit(text) => self.edited = text.to_string(),
             OcrMessage::Copy => input.on_copy.call(self.edited.clone()),
             OcrMessage::Paste => input.on_paste.call(self.edited.clone()),
-            OcrMessage::Close => input.on_close.call(()),
+            OcrMessage::Close => self.on_close.notify(),
             OcrMessage::Noop => {}
         }
     }
@@ -154,7 +157,7 @@ impl Component for OcrWindow {
             .text_wrapping(TextWrapping::Wrap)
             .on_text_changed(context.callback(OcrMessage::Edit));
 
-        let on_close = input.on_close.clone();
+        let on_close = context.message(OcrMessage::Close);
         let hwnd = Rc::clone(&input.hwnd);
         let key_handler = RoutedCallback::new(move |event: KeyEventInfo| {
             if crate::platform::panel_keys::ime_owns_key(hwnd.get(), event) {

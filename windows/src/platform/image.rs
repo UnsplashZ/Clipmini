@@ -153,6 +153,16 @@ pub fn tiff_to_png(data: &[u8]) -> Option<Vec<u8>> {
     with_decoded(data, ImageFormat::Tiff, |image| encode_png(&image))
 }
 
+pub fn dib_palette_bytes(bit_count: u16, colors: u32) -> Option<usize> {
+    // High-color DIBs can still have an explicit optimization palette.
+    let entries = if bit_count <= 8 && colors == 0 {
+        1u32 << bit_count
+    } else {
+        colors
+    };
+    (entries as usize).checked_mul(4)
+}
+
 pub fn dib_to_png(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 40 {
         return None;
@@ -166,22 +176,13 @@ pub fn dib_to_png(data: &[u8]) -> Option<Vec<u8>> {
     if !fits_budget(width, height, data.len() as u64) {
         return None;
     }
-    let bit_count = u16::from_le_bytes(data[14..16].try_into().ok()?) as u32;
+    let bit_count = u16::from_le_bytes(data[14..16].try_into().ok()?);
     let compression = u32::from_le_bytes(data[16..20].try_into().ok()?);
     if compression != 0 && compression != 3 {
         return None;
     }
     let colors = u32::from_le_bytes(data[32..36].try_into().ok()?);
-    let palette_entries = if bit_count <= 8 {
-        if colors == 0 {
-            1u32 << bit_count
-        } else {
-            colors
-        }
-    } else {
-        0
-    };
-    let palette_bytes = palette_entries.saturating_mul(4) as usize;
+    let palette_bytes = dib_palette_bytes(bit_count, colors)?;
     // A 40-byte BITMAPINFOHEADER with BI_BITFIELDS stores its three DWORD
     // colour masks between the header and the palette/pixels. The decoder
     // seeks to bfOffBits for pixels, so the file header has to include them.
@@ -239,6 +240,23 @@ pub fn default_thumbnail_edge() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_color_dib_pixels_follow_the_explicit_palette() {
+        assert_eq!(dib_palette_bytes(8, 0), Some(1024));
+        assert_eq!(dib_palette_bytes(32, 0), Some(0));
+        let mut dib = vec![0u8; 40];
+        dib[..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[32..36].copy_from_slice(&1u32.to_le_bytes());
+        dib.extend_from_slice(&[255, 0, 0, 0, 0, 0, 255, 255]);
+        let png = dib_to_png(&dib).unwrap();
+        let rgb = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!(rgb.get_pixel(0, 0).0, [255, 0, 0]);
+    }
 
     #[test]
     fn bi_bitfields_dib_includes_its_masks_in_the_pixel_offset() {

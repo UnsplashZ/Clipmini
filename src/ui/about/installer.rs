@@ -427,8 +427,8 @@ rollback() {
     /usr/bin/open "$2"
     exit 1
 }
-if [ -L "$2" ] || [ -L "$4" ] || [ -e "$3" ] || [ -L "$3" ]; then exit 1; fi
-if ! /usr/bin/codesign --verify --strict -R "=cdhash H\"$CLIPMINI_ORIGINAL_HASH\"" "$2"; then
+if [ -e "$3" ] || [ -L "$3" ]; then exit 1; fi
+if [ -L "$2" ] || [ -L "$4" ] || ! /usr/bin/codesign --verify --strict -R "=cdhash H\"$CLIPMINI_ORIGINAL_HASH\"" "$2"; then
     /bin/rm -rf "$5"
     exit 1
 fi
@@ -535,6 +535,30 @@ mod tests {
             assert_eq!(result.err(), Some(expected));
             assert!(!zip_path.exists());
         }
+    }
+
+    #[test]
+    fn helper_cleans_staging_when_the_target_becomes_a_symlink() {
+        let dir = TempDir::new(&std::env::temp_dir()).unwrap();
+        let target = dir.path().join("Clipmini.app");
+        let original = dir.path().join("original.app");
+        fs::create_dir(&original).unwrap();
+        std::os::unix::fs::symlink(&original, &target).unwrap();
+        let staging = TempDir::new(dir.path()).unwrap();
+        let root = staging.path().to_owned();
+        let result = Command::new("/bin/sh")
+            .args(["-c", REPLACE, "test", "2147483647"])
+            .arg(&target)
+            .arg(root.join("previous.app"))
+            .arg(root.join("Clipmini.app"))
+            .arg(&root)
+            .output()
+            .unwrap();
+        staging.keep();
+        assert!(!result.status.success());
+        assert_eq!(fs::read_link(&target).unwrap(), original);
+        assert!(original.exists());
+        assert!(!root.exists());
     }
 
     #[test]

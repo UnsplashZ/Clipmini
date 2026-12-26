@@ -20,7 +20,7 @@ use windows::Win32::System::DataExchange::{
     SetClipboardData,
 };
 use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_TIFF, CF_UNICODETEXT};
 use windows::Win32::UI::Shell::DragQueryFileW;
@@ -254,15 +254,13 @@ fn normalized_content<'a>(formats: &Formats, format: u32, bytes: &'a [u8]) -> &'
             .map(|units| units * 2)
             .unwrap_or(bytes.len());
         &bytes[..end]
-    } else if format == formats.ole_text && formats.ole_text != 0 {
+    } else if format != 0 && (format == formats.ole_text || format == formats.html) {
         let end = bytes
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(bytes.len());
         &bytes[..end]
-    } else if (format == formats.rtf && formats.rtf != 0)
-        || (format == formats.html && formats.html != 0)
-    {
+    } else if format == formats.rtf && formats.rtf != 0 {
         let end = bytes
             .iter()
             .rposition(|byte| *byte != 0)
@@ -508,11 +506,11 @@ fn marker_matches_own(marker: &MarkerEvidence, own: &WrittenBoard) -> bool {
     }
 }
 
-fn own_add_only_evidence<'a>(
-    own: Option<&'a WrittenBoard>,
+fn own_add_only_evidence(
+    own: Option<&WrittenBoard>,
     own_owner: bool,
     current_sequence: Option<u32>,
-) -> Option<&'a WrittenBoard> {
+) -> Option<&WrittenBoard> {
     own.filter(|own| own_owner && own.owner != 0 && current_sequence != Some(own.sequence))
 }
 
@@ -622,16 +620,7 @@ fn dib_pixel_evidence(bytes: &[u8]) -> Option<[u8; 32]> {
         return None;
     }
     let colors = u32::from_le_bytes(bytes.get(32..36)?.try_into().ok()?);
-    let palette_entries = if bit_count <= 8 {
-        if colors == 0 {
-            1u32.checked_shl(u32::from(bit_count))?
-        } else {
-            colors
-        }
-    } else {
-        0
-    };
-    let palette_bytes = usize::try_from(palette_entries).ok()?.checked_mul(4)?;
+    let palette_bytes = crate::platform::image::dib_palette_bytes(bit_count, colors)?;
     // A 40-byte BITMAPINFOHEADER with BI_BITFIELDS stores its masks after the
     // header; a V5 header stores them inside the header.
     let mask_bytes = usize::from(header_size == 40 && compression == 3) * 12;
@@ -804,7 +793,7 @@ fn text_from_ansi(data: &[u8]) -> Option<Vec<u8>> {
         .position(|byte| *byte == 0)
         .unwrap_or(data.len());
     let ansi = &data[..end];
-    if ansi.is_empty() {
+    if ansi.is_empty() || ansi.len() > i32::MAX as usize {
         return None;
     }
     let len = unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), ansi, None) };
@@ -889,7 +878,7 @@ pub fn excluded_source(settings: &Settings, app: &FrontmostApp) -> bool {
 static CLIPBOARD_OWNER: Mutex<Option<isize>> = Mutex::new(None);
 
 fn create_clipboard_owner_window() -> Option<isize> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(0);
     std::thread::Builder::new()
         .name("clipmini-clipboard-owner".into())
         .spawn(move || unsafe {
@@ -1258,8 +1247,11 @@ fn capture_locked(
 ) -> LockedCapture {
     let _section = SectionGuard::lock();
     let Some(board) = Board::open(None) else {
+        if !sequence_matches(expected_sequence) {
+            return LockedCapture::Done(CaptureResult::Stale);
+        }
         return LockedCapture::Done(CaptureResult::ReadFailed {
-            sequence: sequence().unwrap_or(expected_sequence),
+            sequence: expected_sequence,
         });
     };
     if !sequence_matches(expected_sequence) {
@@ -1510,27 +1502,9 @@ fn capture_locked(
     ))
 }
 
-fn set_bytes_hashed(
-    format: u32,
-    bytes: &[u8],
-    formats: &Formats,
-    hashes: &mut Vec<WrittenContent>,
-) -> bool {
-    let written = set_bytes(format, bytes);
-    if written {
-        let normalized = normalized_content(formats, format, bytes);
-        hashes.push(WrittenContent {
-            format,
-            len: normalized.len(),
-            hash: hash_bytes(normalized),
-        });
-    }
-    written
-}
-
 fn set_bytes(format: u32, bytes: &[u8]) -> bool {
     unsafe {
-        let Ok(handle) = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) else {
+        let Ok(handle) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1)) else {
             return false;
         };
         let pointer = GlobalLock(handle);
@@ -1596,12 +1570,131 @@ pub struct WriteReceipt {
     pub published: bool,
 }
 
+struct PreparedWrite {
+    entries: Vec<(WrittenContent, Vec<u8>)>,
+    dib_image_hash: Option<[u8; 32]>,
+}
+
+fn prepare_content(formats: &Formats, representations: &[Representation]) -> PreparedWrite {
+    // Publish rich/image formats before plain text so receivers pick the
+    // highest-fidelity representation first, matching macOS replay ordering.
+    // Perform all encoding/decoding (especially png_to_dib) BEFORE opening the
+    // global clipboard lock so other apps never stall on large images.
+    let ordered = representations
+        .iter()
+        .filter(|rep| !clipmini::is_plain_text_uti(&rep.uti))
+        .chain(
+            representations
+                .iter()
+                .filter(|rep| clipmini::is_plain_text_uti(&rep.uti)),
+        );
+    let mut entries: Vec<(WrittenContent, Vec<u8>)> = Vec::new();
+    let mut dib_image_hash = None;
+    let mut wrote_text = false;
+    let mut wrote_image = false;
+    let mut push = |format: u32, bytes: Vec<u8>| {
+        if format == 0 || entries.iter().any(|(entry, _)| entry.format == format) {
+            return;
+        }
+        let normalized = normalized_content(formats, format, &bytes);
+        if normalized.is_empty() {
+            return;
+        }
+        if format == formats.dib {
+            dib_image_hash = dib_pixel_evidence(&bytes);
+        }
+        let content = WrittenContent {
+            format,
+            len: normalized.len(),
+            hash: hash_bytes(normalized),
+        };
+        entries.push((content, bytes));
+    };
+    for rep in ordered {
+        if rep.data.is_empty() {
+            continue;
+        }
+        if clipmini::is_plain_text_uti(&rep.uti) {
+            if wrote_text {
+                continue;
+            }
+            let text = clipmini::model::decode_plain_text(Representation {
+                uti: rep.uti.clone(),
+                data: rep.data.clone(),
+            });
+            let units: Vec<u16> = text.encode_utf16().take_while(|&unit| unit != 0).collect();
+            if units.is_empty() {
+                continue;
+            }
+            let bytes = units
+                .iter()
+                .copied()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            push(formats.unicode, bytes);
+            wrote_text = true;
+            if units.len() > i32::MAX as usize {
+                continue;
+            }
+            let len = unsafe { WideCharToMultiByte(CP_ACP, 0, &units, None, PCSTR::null(), None) };
+            if len > 0 {
+                let mut ansi = vec![0u8; len as usize];
+                let written = unsafe {
+                    WideCharToMultiByte(CP_ACP, 0, &units, Some(&mut ansi), PCSTR::null(), None)
+                };
+                if written > 0 {
+                    ansi.truncate(written as usize);
+                    ansi.push(0);
+                    push(formats.ole_text, ansi);
+                }
+            }
+            continue;
+        }
+        match rep.uti.as_str() {
+            UTI_RTF => {
+                let mut bytes = rep.data.clone();
+                if bytes.last() != Some(&0) {
+                    bytes.push(0);
+                }
+                push(formats.rtf, bytes);
+            }
+            UTI_WINDOWS_CF_HTML => {
+                if rep.data[0] == 0 {
+                    continue;
+                }
+                let mut payload = crate::platform::formats::replay_html(&rep.data);
+                if payload.last() != Some(&0) {
+                    payload.push(0);
+                }
+                push(formats.html, payload);
+            }
+            UTI_PNG if !wrote_image => {
+                wrote_image = true;
+                push(formats.png, rep.data.clone());
+                if let Some(dib) = crate::platform::image::png_to_dib(&rep.data) {
+                    push(formats.dib, dib);
+                }
+            }
+            _ => {}
+        }
+    }
+    PreparedWrite {
+        entries,
+        dib_image_hash,
+    }
+}
+
 pub fn write(
     representations: &[Representation],
     validate: impl FnOnce() -> Result<(), PasteOutcome>,
 ) -> Result<WriteReceipt, PasteOutcome> {
-    let _section = SectionGuard::lock();
     let formats = Formats::register();
+    let prepared = prepare_content(&formats, representations);
+    if prepared.entries.is_empty() {
+        return Err(PasteOutcome::Failed);
+    }
+    let _section = SectionGuard::lock();
     let markers = privacy_markers(register)?;
     let Some(owner_hwnd) = clipboard_owner_hwnd() else {
         return Err(PasteOutcome::Failed);
@@ -1614,7 +1707,7 @@ pub fn write(
     forget_write();
     let (markers_complete, written_markers) = write_privacy_markers(markers, set_bytes);
     let (content_written, content_hashes, dib_image_hash) = if markers_complete {
-        write_content(&formats, representations)
+        write_prepared(&formats, &prepared, set_bytes)
     } else {
         (false, Vec::new(), None)
     };
@@ -1639,100 +1732,110 @@ pub fn write(
     })
 }
 
-fn write_content(
+fn write_prepared(
     formats: &Formats,
-    representations: &[Representation],
+    prepared: &PreparedWrite,
+    mut publish: impl FnMut(u32, &[u8]) -> bool,
 ) -> (bool, Vec<WrittenContent>, Option<[u8; 32]>) {
-    // Publish rich/image formats before plain text so receivers pick the
-    // highest-fidelity representation first, matching macOS replay ordering.
-    let ordered = representations
-        .iter()
-        .filter(|rep| !clipmini::is_plain_text_uti(&rep.uti))
-        .chain(
-            representations
-                .iter()
-                .filter(|rep| clipmini::is_plain_text_uti(&rep.uti)),
-        );
-    let mut wrote_any = false;
-    let mut all_written = true;
-    let mut wrote_text = false;
-    let mut hashes = Vec::new();
-    let mut dib_image_hash = None;
-    for rep in ordered {
-        if clipmini::is_plain_text_uti(&rep.uti) {
-            if wrote_text {
-                continue;
-            }
-            let text = clipmini::model::decode_plain_text(Representation {
-                uti: rep.uti.clone(),
-                data: rep.data.clone(),
-            });
-            let mut utf16: Vec<u16> = text.encode_utf16().collect();
-            let units = utf16.clone();
-            utf16.push(0);
-            let bytes =
-                unsafe { std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2) };
-            let written = set_bytes_hashed(formats.unicode, bytes, formats, &mut hashes);
-            wrote_any |= written;
-            all_written &= written;
-            let len = unsafe { WideCharToMultiByte(CP_ACP, 0, &units, None, PCSTR::null(), None) };
-            if len > 0 {
-                let mut ansi = vec![0u8; len as usize];
-                let written = unsafe {
-                    WideCharToMultiByte(CP_ACP, 0, &units, Some(&mut ansi), PCSTR::null(), None)
-                };
-                if written > 0 {
-                    ansi.truncate(written as usize);
-                    ansi.push(0);
-                    let written = set_bytes_hashed(formats.ole_text, &ansi, formats, &mut hashes);
-                    wrote_any |= written;
-                    all_written &= written;
-                }
-            }
-            wrote_text = true;
-            continue;
-        }
-        match rep.uti.as_str() {
-            UTI_RTF => {
-                let mut bytes = rep.data.clone();
-                if bytes.last() != Some(&0) {
-                    bytes.push(0);
-                }
-                let written = set_bytes_hashed(formats.rtf, &bytes, formats, &mut hashes);
-                wrote_any |= written;
-                all_written &= written;
-            }
-            UTI_WINDOWS_CF_HTML => {
-                let mut payload = crate::platform::formats::replay_html(&rep.data);
-                if payload.last() != Some(&0) {
-                    payload.push(0);
-                }
-                let written = set_bytes_hashed(formats.html, &payload, formats, &mut hashes);
-                wrote_any |= written;
-                all_written &= written;
-            }
-            UTI_PNG => {
-                let written = set_bytes_hashed(formats.png, &rep.data, formats, &mut hashes);
-                wrote_any |= written;
-                all_written &= written;
-                if let Some(dib) = crate::platform::image::png_to_dib(&rep.data) {
-                    let written = set_bytes_hashed(formats.dib, &dib, formats, &mut hashes);
-                    if written {
-                        dib_image_hash = dib_pixel_evidence(&dib);
-                    }
-                    wrote_any |= written;
-                    all_written &= written;
-                }
-            }
-            _ => {}
+    let mut hashes = Vec::with_capacity(prepared.entries.len());
+    let mut dib_written = false;
+    for (content, bytes) in &prepared.entries {
+        if publish(content.format, bytes) {
+            hashes.push(content.clone());
+            dib_written |= content.format == formats.dib;
         }
     }
-    (wrote_any && all_written, hashes, dib_image_hash)
+    (
+        !hashes.is_empty() && hashes.len() == prepared.entries.len(),
+        hashes,
+        dib_written.then_some(prepared.dib_image_hash).flatten(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_skips_empty_data_and_preserves_rich_then_unicode_then_ansi_order() {
+        let formats = Formats {
+            unicode: 13,
+            ole_text: 1,
+            rtf: 100,
+            html: 101,
+            ..Formats::default()
+        };
+        let rep = |uti: &str, data: &[u8]| Representation {
+            uti: uti.into(),
+            data: data.to_vec(),
+        };
+        let mut reps = vec![
+            rep("unknown", b"ignored"),
+            rep(UTI_UTF16_PLAIN_TEXT, &[0, 0]),
+            rep(UTI_RTF, &[0]),
+            rep(UTI_WINDOWS_CF_HTML, &[]),
+        ];
+        let empty = prepare_content(&formats, &reps);
+        assert!(empty.entries.is_empty());
+        assert!(!write_prepared(&formats, &empty, |_, _| unreachable!()).0);
+        reps.extend([
+            rep(clipmini::UTI_UTF8_PLAIN_TEXT, b"Hi"),
+            rep(UTI_RTF, br"{\rtf1 Hi}"),
+            rep(UTI_RTF, b"duplicate"),
+            rep(UTI_WINDOWS_CF_HTML, b"<b>Hi</b>"),
+            rep(clipmini::UTI_UTF8_PLAIN_TEXT, b"other"),
+        ]);
+        let prepared = prepare_content(&formats, &reps);
+        let (published, hashes, dib) = write_prepared(&formats, &prepared, |format, bytes| {
+            match format {
+                13 => assert_eq!(bytes, b"H\0i\0\0\0"),
+                1 => assert_eq!(bytes, b"Hi\0"),
+                100 => assert_eq!(bytes, b"{\\rtf1 Hi}\0"),
+                101 => assert_eq!(
+                    crate::platform::formats::fragment(bytes),
+                    Some(b"<b>Hi</b>".as_slice())
+                ),
+                _ => unreachable!(),
+            }
+            true
+        });
+        assert!(published && dib.is_none());
+        assert_eq!(
+            hashes.iter().map(|h| h.format).collect::<Vec<_>>(),
+            [100, 101, 13, 1]
+        );
+        assert_eq!(hashes[2].len, 4);
+        assert_eq!(hashes[2].hash, hash_bytes(b"H\0i\0"));
+        assert_eq!(hashes[3].len, 2);
+        assert_eq!(hashes[3].hash, hash_bytes(b"Hi"));
+    }
+
+    #[test]
+    fn partial_image_replay_tracks_only_published_formats() {
+        let formats = Formats {
+            png: 100,
+            dib: 8,
+            ..Formats::default()
+        };
+        let data =
+            crate::platform::image::encode_png(&image::DynamicImage::new_rgba8(1, 1)).unwrap();
+        let prepared = prepare_content(
+            &formats,
+            &[Representation {
+                uti: UTI_PNG.into(),
+                data,
+            }],
+        );
+        assert!(prepared.dib_image_hash.is_some());
+        for success in [formats.png, formats.dib] {
+            let (published, hashes, dib) =
+                write_prepared(&formats, &prepared, |format, _| format == success);
+            assert!(!published);
+            assert_eq!(hashes.len(), 1);
+            assert_eq!(hashes[0].format, success);
+            assert_eq!(dib.is_some(), success == formats.dib);
+        }
+    }
 
     #[test]
     fn spreadsheet_detection_combines_format_declarations_and_executable_names() {

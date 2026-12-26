@@ -110,6 +110,11 @@ struct Composition {
     window: Option<Compose>,
 }
 
+pub(super) enum Presentation {
+    Details(String),
+    Sequence,
+}
+
 #[derive(Default)]
 pub(super) struct Commands {
     chosen: Cell<Option<usize>>,
@@ -117,6 +122,8 @@ pub(super) struct Commands {
     anchor: Cell<Option<i64>>,
     composition: RefCell<Option<Composition>>,
     details: Cell<Option<i64>>,
+    pub(super) pending: RefCell<Option<Presentation>>,
+    scheduled: Cell<bool>,
     transpose: RefCell<Option<Retained<NSMenuItem>>>,
     token: Cell<u64>,
 }
@@ -560,9 +567,6 @@ impl App {
         let Some(request) = self.commands.composition.take() else {
             return;
         };
-        if let Some(window) = request.window {
-            window.dismiss()
-        }
         if let Some((text, copy_only)) = result {
             if pasteboard::change_count(&self.runtime.board()) != Some(request.count) {
                 self.handle_paste_outcome(PasteOutcome::CancelClipboardChanged);
@@ -585,6 +589,12 @@ impl App {
             .token
             .set(self.commands.token.get().wrapping_add(1));
         self.commands.details.set(None);
+        if matches!(
+            *self.commands.pending.borrow(),
+            Some(Presentation::Details(_))
+        ) {
+            self.commands.pending.take();
+        }
         if let Some(window) = self
             .commands
             .composition
@@ -676,17 +686,53 @@ impl App {
         if token != self.commands.token.get() || !self.panel_visible() {
             return;
         }
-        self.commands.details.set(None);
         let Some(details) = details else {
+            self.commands.details.set(None);
             self.history_error();
             return;
         };
-        let alert = NSAlert::new(self.mtm);
-        alert.setMessageText(&NSString::from_str(
-            self.ui.strings.t("记录详情", "Entry Details"),
-        ));
-        alert.setInformativeText(&NSString::from_str(&details));
-        self.run_alert(&alert);
+        // Keep the row ID until display so a queued deletion can cancel it.
+        self.commands
+            .pending
+            .replace(Some(Presentation::Details(details)));
+    }
+
+    pub(super) fn schedule_presentation(&self) {
+        if self.commands.pending.borrow().is_none() || self.commands.scheduled.replace(true) {
+            return;
+        }
+        // A modal loop must not hold the timer's ticking guard. If this block
+        // runs in another tick or a tracking loop, the next idle tick retries.
+        let weak = self.weak.clone();
+        let show = RcBlock::new(move || {
+            let Some(app) = weak.upgrade() else { return };
+            app.commands.scheduled.set(false);
+            if app.ticking.get()
+                || app.is_modal_or_tracking()
+                || app.runtime.locked.load(Ordering::SeqCst)
+                || !app.runtime.session_active.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            match app.commands.pending.take() {
+                Some(Presentation::Details(details)) => {
+                    if app.commands.details.take().is_none() || !app.panel_visible() {
+                        return;
+                    }
+                    let alert = NSAlert::new(app.mtm);
+                    alert.setMessageText(&NSString::from_str(
+                        app.ui.strings.t("记录详情", "Entry Details"),
+                    ));
+                    alert.setInformativeText(&NSString::from_str(&details));
+                    app.run_alert(&alert);
+                }
+                Some(Presentation::Sequence) => {
+                    app.present_sequence();
+                }
+                None => {}
+            }
+        });
+        unsafe { NSRunLoop::mainRunLoop().performBlock(&show) };
     }
 
     pub fn preview_query(&self) -> String {
@@ -712,8 +758,60 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in crate::app) fn check_deferred_presentations(app: &App) {
+        let pump = || {
+            NSRunLoop::mainRunLoop().runUntilDate(
+                &objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.05),
+            );
+        };
+        app.panel().window.orderFront(None);
+        app.commands.details.set(Some(42));
+        let token = app.commands.token.get();
+        app.details_ready(token, Some("private".into()));
+        app.schedule_presentation();
+        {
+            let _tick = ActivityGuard::enter(&app.ticking);
+            pump();
+            assert!(!app.commands.scheduled.get());
+            assert!(matches!(
+                *app.commands.pending.borrow(),
+                Some(Presentation::Details(_))
+            ));
+        }
+        app.schedule_presentation();
+        app.forget_ids(&HashSet::from([42]));
+        assert!(app.commands.pending.borrow().is_none());
+        app.details_ready(token, Some("stale".into()));
+        assert!(app.commands.pending.borrow().is_none());
+        pump();
+        app.hide_panel_only();
+
+        app.sequence.replace(Some(sequence::tests::fixture()));
+        {
+            let _tick = ActivityGuard::enter(&app.ticking);
+            for _ in 0..2 {
+                assert!(app.present_sequence());
+                app.schedule_presentation();
+            }
+        }
+        {
+            let _menu = app.modal_guard();
+            pump();
+            assert!(!app.commands.scheduled.get());
+            assert!(matches!(
+                *app.commands.pending.borrow(),
+                Some(Presentation::Sequence)
+            ));
+        }
+        app.schedule_presentation();
+        app.stop_sequence();
+        assert!(app.commands.pending.borrow().is_none());
+        pump();
+        assert!(!app.commands.scheduled.get());
+    }
 
     #[test]
     fn details_use_readable_formats_and_sizes() {

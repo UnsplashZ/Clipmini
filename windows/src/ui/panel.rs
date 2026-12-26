@@ -283,9 +283,7 @@ impl Component for Panel {
                 if self.focus.get() != PanelFocus::Search || !panel_keys::can_focus(generation) {
                     return;
                 }
-                crate::platform::process::make_tool_window(self.hwnd.get(), true);
                 crate::platform::process::hide_from_taskbar(self.hwnd.get());
-                crate::platform::process::activate_window(self.hwnd.get());
                 let _ = self.search_ref.request_focus();
                 self.focus_attempts = self.focus_attempts.saturating_add(1);
                 if self.focus_attempts < 3 {
@@ -315,8 +313,9 @@ impl Component for Panel {
         );
         let focus_ref = self.search_ref.clone();
         let focus_serial = input.focus_serial;
+        let generation = input.generation;
         context.use_effect("panel-refocus", focus_serial, move || {
-            if focus_serial > 0 {
+            if focus_serial > 0 && panel_keys::can_focus(generation) {
                 let _ = focus_ref.request_focus();
             }
             None
@@ -354,6 +353,8 @@ impl Component for Panel {
             let query_empty = input.query.trim().is_empty();
             let quicklook_open = input.quicklook_open;
             let multi_count = checked.len();
+            let numbered_ids = input.numbered_ids.clone();
+            let displayed_rows = Rc::clone(&rows);
             RoutedCallback::new(move |event: KeyEventInfo| {
                 if details || crate::platform::process::menu_active() {
                     return false;
@@ -432,13 +433,20 @@ impl Component for Panel {
                     return true;
                 }
                 if ctrl {
-                    let index = match event.key.0 {
-                        0x31..=0x39 => Some((event.key.0 - 0x31) as usize),
-                        0x30 => Some(9),
+                    let number = match event.key.0 {
+                        0x31..=0x39 => Some((event.key.0 - 0x30) as u8),
+                        0x30 => Some(10),
                         _ => None,
                     };
-                    if let Some(index) = index {
-                        if multi_count == 0 && panel_keys::can_use_rows() {
+                    if let Some(number) = number {
+                        if multi_count == 0
+                            && panel_keys::can_use_rows()
+                            && let Some(index) = crate::digit_row(
+                                number,
+                                &numbered_ids,
+                                displayed_rows.iter().map(|row| row.summary.id),
+                            )
+                        {
                             on_event.call(PanelEvent::Paste(index, shift));
                         }
                         return true;

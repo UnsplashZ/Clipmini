@@ -64,15 +64,16 @@ impl SingleInstance {
 impl Drop for SingleInstance {
     fn drop(&mut self) {
         unsafe {
-            if self.window != 0 {
-                let _ = PostMessageW(
+            let closing = self.window != 0
+                && PostMessageW(
                     Some(HWND(self.window as *mut core::ffi::c_void)),
                     WM_CLOSE,
                     WPARAM(0),
                     LPARAM(0),
-                );
-            }
-            if let Some(listener) = self.thread.take()
+                )
+                .is_ok();
+            if closing
+                && let Some(listener) = self.thread.take()
                 && listener.thread().id() != thread::current().id()
             {
                 let _ = listener.join();
@@ -105,20 +106,23 @@ pub fn acquire() -> Option<SingleInstance> {
 
     let callbacks = Arc::new(Callbacks::default());
     let listener_callbacks = Arc::clone(&callbacks);
-    let (sender, receiver) = mpsc::channel();
+    // The listener should only pump messages after the caller accepted the HWND.
+    let (sender, receiver) = mpsc::sync_channel(0);
     let listener = thread::Builder::new()
         .name("clipmini-single-instance".into())
         .spawn(move || {
-            let window = create_listener(&listener_callbacks);
-            let _ = sender.send(window.map_or(0, |handle| handle.0 as isize));
-            if window.is_some() {
+            let Some(window) = create_listener(&listener_callbacks) else {
+                return;
+            };
+            if sender.send(window.0 as isize).is_ok() {
                 message_loop();
+            } else {
+                let _ = unsafe { DestroyWindow(window) };
             }
-        })
-        .ok()?;
+        });
 
-    match receiver.recv_timeout(Duration::from_secs(5)) {
-        Ok(window) if window != 0 => Some(SingleInstance {
+    match (listener, receiver.recv_timeout(Duration::from_secs(5))) {
+        (Ok(listener), Ok(window)) => Some(SingleInstance {
             mutex: mutex.0 as isize,
             window,
             callbacks,

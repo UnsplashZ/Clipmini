@@ -9,20 +9,22 @@
 use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, HHOOK, IsWindow,
-    KBDLLHOOKSTRUCT, MSG, PostMessageW, STYLESTRUCT, SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WM_ACTIVATE, WM_APP, WM_EXITSIZEMOVE, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_NCDESTROY, WM_STYLECHANGING, WM_SYSKEYDOWN,
+    CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, IsWindow,
+    KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, STYLESTRUCT,
+    SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_EXITSIZEMOVE,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_NCDESTROY, WM_QUIT,
+    WM_STYLECHANGING, WM_SYSKEYDOWN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
@@ -38,7 +40,8 @@ static DETAILS_OPEN: AtomicBool = AtomicBool::new(false);
 static ROWS_READY: AtomicBool = AtomicBool::new(true);
 static COMPOSING: AtomicBool = AtomicBool::new(false);
 const SUBCLASS_ID: usize = 0x50414E4C;
-static HOOK: AtomicIsize = AtomicIsize::new(0);
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+static STOP_HOOK: AtomicBool = AtomicBool::new(false);
 
 const WM_PANEL_DRAG_MOVE: u32 = WM_APP + 0x41;
 const WM_PANEL_DRAG_END: u32 = WM_APP + 0x42;
@@ -49,6 +52,7 @@ thread_local! {
 }
 
 pub fn mark_panel_opened(generation: u64) {
+    rows_ready(false);
     DEACTIVATED.store(false, Ordering::SeqCst);
     set_details(false);
     COMPOSING.store(false, Ordering::SeqCst);
@@ -87,7 +91,10 @@ pub fn current(generation: u64) -> bool {
 }
 
 pub fn can_focus(generation: u64) -> bool {
+    let hwnd = PANEL_HWND.load(Ordering::SeqCst);
     current(generation)
+        && hwnd != 0
+        && hwnd == crate::platform::process::foreground_hwnd()
         && !DEACTIVATED.load(Ordering::SeqCst)
         && !DETAILS_OPEN.load(Ordering::SeqCst)
         && !crate::platform::process::menu_active()
@@ -98,6 +105,7 @@ pub fn detach(generation: u64) {
         return;
     }
     GENERATION.store(0, Ordering::SeqCst);
+    rows_ready(false);
     READY.set(None);
     DRAG_GENERATION.fetch_add(1, Ordering::SeqCst);
     let hwnd = PANEL_HWND.swap(0, Ordering::SeqCst);
@@ -113,7 +121,7 @@ pub fn detach(generation: u64) {
 /// capture changes inside WinUI cannot interrupt a gesture.
 pub fn begin_drag(hwnd: isize) {
     let hwnd = crate::platform::process::root_hwnd(hwnd);
-    if hwnd == 0 {
+    if hwnd == 0 || PANEL_HWND.load(Ordering::SeqCst) != hwnd {
         return;
     }
     let mut cursor = POINT::default();
@@ -148,14 +156,18 @@ pub fn begin_drag(hwnd: isize) {
                     let y = start_y + (cursor.y - start_cursor.y);
                     if (x, y) != last {
                         last = (x, y);
-                        let _ = unsafe {
+                        if unsafe {
                             PostMessageW(
                                 Some(window),
                                 WM_PANEL_DRAG_MOVE,
                                 WPARAM(x as usize),
                                 LPARAM(y as isize),
                             )
-                        };
+                        }
+                        .is_err()
+                        {
+                            return;
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(8));
@@ -202,12 +214,12 @@ fn notify_panel_moved(hwnd: HWND) {
 }
 
 pub fn uninstall() {
-    let raw = HOOK.swap(0, Ordering::SeqCst);
-    if raw != 0 {
-        unsafe {
-            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void));
-        }
+    STOP_HOOK.store(true, Ordering::SeqCst);
+    let thread = HOOK_THREAD.load(Ordering::SeqCst);
+    if thread != 0 {
+        let _ = unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
     }
+    *SENDER.lock().unwrap_or_else(|error| error.into_inner()) = None;
 }
 
 pub fn install(sender: UiSender) {
@@ -219,9 +231,18 @@ pub fn install(sender: UiSender) {
             .spawn(|| unsafe {
                 let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0);
                 if let Ok(hook) = hook {
-                    HOOK.store(hook.0 as isize, Ordering::SeqCst);
                     let mut message = MSG::default();
-                    while GetMessageW(&mut message, None, 0, 0).0 > 0 {}
+                    // Publish the thread only once WM_QUIT can be queued. Shutdown
+                    // may have raced startup before this point.
+                    let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+                    HOOK_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+                    while !STOP_HOOK.load(Ordering::SeqCst) {
+                        if GetMessageW(&mut message, None, 0, 0).0 <= 0 {
+                            break;
+                        }
+                    }
+                    HOOK_THREAD.store(0, Ordering::SeqCst);
+                    let _ = UnhookWindowsHookEx(hook);
                 }
             });
     });
@@ -296,7 +317,12 @@ extern "system" fn panel_proc(
         styles.styleNew |= WS_EX_TOOLWINDOW.0 | WS_EX_NOREDIRECTIONBITMAP.0;
         styles.styleNew &= !WS_EX_APPWINDOW.0;
     }
+    if message == WM_ACTIVATE && (wparam.0 as u32 & 0xffff) != 0 {
+        DEACTIVATED.store(false, Ordering::SeqCst);
+    }
     if message == WM_ACTIVATE && (wparam.0 as u32 & 0xffff) == 0 {
+        COMPOSING.store(false, Ordering::SeqCst);
+        DRAG_GENERATION.fetch_add(1, Ordering::SeqCst);
         let activated_own = crate::platform::process::hwnd_is_own(lparam.0);
         DEACTIVATED.store(true, Ordering::SeqCst);
         let settled = ready_for().is_some_and(|age| age >= Duration::from_millis(150));
@@ -335,6 +361,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             let panel = PANEL_HWND.load(Ordering::SeqCst);
             let foreground = GetForegroundWindow().0 as isize;
             if panel != 0
+                && !DEACTIVATED.load(Ordering::SeqCst)
                 && foreground == panel
                 && IsWindow(Some(HWND(panel as *mut core::ffi::c_void))).as_bool()
             {
@@ -371,13 +398,13 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
                             .as_ref()
-                        {
-                            let _ = sender.send(UiEvent::PanelKey {
+                            && sender.send(UiEvent::PanelKey {
                                 generation,
                                 key: event,
-                            });
+                            })
+                        {
+                            return LRESULT(1);
                         }
-                        return LRESULT(1);
                     }
                 }
             }
@@ -411,7 +438,10 @@ mod tests {
     #[test]
     fn late_detach_cannot_clear_reopened_panel() {
         mark_panel_opened(1);
+        rows_ready(true);
+        assert!(can_use_rows());
         detach(1);
+        assert!(!can_use_rows());
         mark_panel_opened(2);
         detach(1);
         assert!(current(2));

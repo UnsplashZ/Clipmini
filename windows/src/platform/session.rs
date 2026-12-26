@@ -1,11 +1,8 @@
 //! Session lock, remote-session and power notifications.
 //!
 //! [`start`] spawns a dedicated message-only window thread so the UI thread
-//! never waits on Win32. Locking or disconnecting the session sets
-//! `locked = true`, `session_active = false`, invalidates in-flight capture
-//! work and resets the clipboard baseline so nothing is captured later.
-//! Unlocking or resuming does the reverse; the baseline is reset so copies
-//! made while away are not replayed into the history.
+//! never waits on Win32. Lock, disconnect and suspend independently pause
+//! capture. Reopening after the last pause resets the clipboard baseline.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -16,15 +13,19 @@ use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Power::RegisterSuspendResumeNotification;
-use windows::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+use windows::Win32::System::Power::{
+    RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification,
 };
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW,
-    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RegisterClassW, SetWindowLongPtrW, TranslateMessage,
-    WINDOW_EX_STYLE, WM_CLIPBOARDUPDATE, WM_NCCREATE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
+    CREATESTRUCTW, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PostQuitMessage,
+    PostThreadMessageW, RegisterClassW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_NCCREATE, WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE,
     WNDCLASSW, WS_POPUP, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT,
     WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
     WTS_SESSION_TERMINATE, WTS_SESSION_UNLOCK,
@@ -33,15 +34,48 @@ use windows::core::PCWSTR;
 
 use crate::runtime::Runtime;
 
+#[derive(Default)]
+pub struct Listener {
+    id: Option<u32>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
 /// Starts session/power observation on a private message-only window thread.
 ///
-/// Safe to call once during startup. The thread lives for the process; if the
+/// Safe to call once during startup. The thread lives until shutdown; if the
 /// window cannot be created the application simply keeps its initial
 /// unlocked/active state.
 pub fn start(runtime: Arc<Runtime>) {
-    let _ = thread::Builder::new()
+    let mut listener = runtime
+        .session_thread
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let context = Arc::clone(&runtime);
+    match thread::Builder::new()
         .name("clipmini-session".into())
-        .spawn(move || run(runtime));
+        .spawn(move || run(context))
+    {
+        Ok(worker) => listener.worker = Some(worker),
+        Err(error) => eprintln!("Failed to start session listener: {error}"),
+    }
+}
+
+pub fn stop(runtime: &Runtime) {
+    let mut listener = runtime
+        .session_thread
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let worker = listener.worker.take();
+    if let Some(id) = listener.id
+        && let Err(error) = unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) }
+    {
+        eprintln!("Failed to wake session listener for shutdown: {error}");
+        return;
+    }
+    drop(listener);
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
 }
 
 fn run(runtime: Arc<Runtime>) {
@@ -80,25 +114,49 @@ fn run(runtime: Arc<Runtime>) {
         };
         // Non-fatal: lock notifications are a privacy improvement, not a
         // prerequisite for capture.
-        let _ = WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
+        let wts_registered =
+            WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION).is_ok();
         // Targeted suspend/resume notifications work for message-only windows
         // where a plain WM_POWERBROADCAST broadcast would not reach us.
-        let _ = RegisterSuspendResumeNotification(window.into(), DEVICE_NOTIFY_WINDOW_HANDLE);
+        let power_handle =
+            RegisterSuspendResumeNotification(window.into(), DEVICE_NOTIFY_WINDOW_HANDLE).ok();
 
         let listening = AddClipboardFormatListener(window).is_ok();
         runtime
             .clipboard_listener
             .store(listening, Ordering::Release);
+        // Publish the thread ID only after CreateWindowExW created the queue.
+        runtime
+            .session_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .id = Some(GetCurrentThreadId());
         let mut message = MSG::default();
-        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+        while !runtime.stopped.load(Ordering::SeqCst) && GetMessageW(&mut message, None, 0, 0).0 > 0
+        {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        runtime
+            .session_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .id = None;
         if listening {
             runtime.clipboard_listener.store(false, Ordering::Release);
             let _ = RemoveClipboardFormatListener(window);
             runtime.wake_monitor();
         }
+        if let Some(handle) = power_handle {
+            let _ = UnregisterSuspendResumeNotification(handle);
+        }
+        if wts_registered {
+            let _ = WTSUnRegisterSessionNotification(window);
+        }
+        // Clear GWLP_USERDATA and destroy the window before `runtime` drops so
+        // WM_DESTROY / WM_NCDESTROY can never dereference a dangling pointer.
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        let _ = DestroyWindow(window);
     }
 }
 
@@ -109,6 +167,10 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
+        if message == WM_CLOSE {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
         if message == WM_NCCREATE {
             let create = &*(lparam.0 as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
@@ -123,12 +185,14 @@ unsafe extern "system" fn window_proc(
                     session_changed(runtime, wparam.0 as u32);
                 } else if message == WM_POWERBROADCAST {
                     match wparam.0 as u32 {
-                        PBT_APMSUSPEND => set_power_active(runtime, false),
+                        PBT_APMSUSPEND => runtime.set_power_active(false),
                         PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
-                            set_power_active(runtime, true);
+                            runtime.set_power_active(true);
                         }
-                        _ => {}
+                        _ => return DefWindowProcW(hwnd, message, wparam, lparam),
                     }
+                    super::ticker::wake();
+                    return LRESULT(1);
                 }
             }
         }
@@ -138,40 +202,62 @@ unsafe extern "system" fn window_proc(
 
 fn session_changed(runtime: &Runtime, event: u32) {
     match event {
-        WTS_SESSION_LOCK
-        | WTS_SESSION_LOGOFF
-        | WTS_SESSION_TERMINATE
-        | WTS_REMOTE_DISCONNECT
-        | WTS_CONSOLE_DISCONNECT => set_state(runtime, true, false),
-        WTS_SESSION_UNLOCK | WTS_SESSION_LOGON | WTS_REMOTE_CONNECT | WTS_CONSOLE_CONNECT => {
-            set_state(runtime, false, true);
+        WTS_SESSION_LOCK => runtime.set_session_state(Some(true), None),
+        WTS_SESSION_UNLOCK => runtime.set_session_state(Some(false), None),
+        WTS_SESSION_LOGOFF | WTS_SESSION_TERMINATE => {
+            runtime.set_session_state(Some(true), Some(false))
         }
-        _ => {}
+        WTS_SESSION_LOGON => runtime.set_session_state(Some(false), Some(true)),
+        WTS_REMOTE_DISCONNECT | WTS_CONSOLE_DISCONNECT => {
+            runtime.set_session_state(None, Some(false));
+        }
+        WTS_REMOTE_CONNECT | WTS_CONSOLE_CONNECT => {
+            // Reconnecting a console or RDP session does not itself unlock the
+            // lock screen; keep `locked` intact until WTS_SESSION_UNLOCK arrives.
+            runtime.set_session_state(None, Some(true));
+        }
+        _ => return,
     }
-}
-
-fn set_state(runtime: &Runtime, locked: bool, active: bool) {
-    runtime.locked.store(locked, Ordering::SeqCst);
-    runtime.session_active.store(active, Ordering::SeqCst);
-    if !active && let Some(history) = runtime.history() {
-        history.discard_undo();
-    }
-    runtime.reset_baseline();
-    super::ticker::wake();
-}
-
-/// Sleep closes capture without touching `locked`: if the machine resumes on
-/// the lock screen, the pending WTS unlock notification is what reopens it,
-/// and a resume after a remote disconnect stays paused as well.
-fn set_power_active(runtime: &Runtime, active: bool) {
-    runtime.session_active.store(active, Ordering::SeqCst);
-    if !active && let Some(history) = runtime.history() {
-        history.discard_undo();
-    }
-    runtime.reset_baseline();
     super::ticker::wake();
 }
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::UiSender;
+
+    #[test]
+    fn capture_reopens_only_when_unlocked_connected_and_awake() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let runtime = Runtime::new(Default::default(), UiSender::new(sender));
+        let active = || runtime.session_active.load(Ordering::SeqCst);
+        let epoch = || runtime.capture_epoch.load(Ordering::SeqCst);
+        session_changed(&runtime, WTS_SESSION_LOCK);
+        session_changed(&runtime, WTS_REMOTE_DISCONNECT);
+        runtime.set_power_active(false);
+        runtime.set_power_active(true);
+        session_changed(&runtime, WTS_REMOTE_CONNECT);
+        assert!(runtime.locked.load(Ordering::SeqCst));
+        assert!(!active());
+        session_changed(&runtime, WTS_SESSION_UNLOCK);
+        assert!(active());
+        assert_eq!(epoch(), 2);
+        runtime.set_power_active(true);
+        assert_eq!(epoch(), 2);
+
+        session_changed(&runtime, WTS_CONSOLE_DISCONNECT);
+        runtime.set_power_active(false);
+        runtime.set_power_active(true);
+        assert!(!active());
+        runtime.set_power_active(false);
+        session_changed(&runtime, WTS_CONSOLE_CONNECT);
+        assert!(!active());
+        runtime.set_power_active(true);
+        assert!(active());
+        assert_eq!(epoch(), 4);
+    }
 }
