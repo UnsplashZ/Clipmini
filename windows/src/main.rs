@@ -22,13 +22,13 @@ use core::compose::{ComposeEntry, MergeOrder, Separator};
 use windows_reactor::*;
 
 use config::{
-    CaptureProblem, EMPTY_LIST_HEIGHT, FOOTER_HEIGHT, HOVER_HEADER_GAP, HOVER_HEADER_HEIGHT,
+    CaptureProblem, EMPTY_LIST_HEIGHT, FILTER_HEIGHT, HOVER_HEADER_GAP, HOVER_HEADER_HEIGHT,
     HOVER_IMAGE_HEIGHT, HOVER_IMAGE_WIDTH, HOVER_LEAVE_DELAY_MS, HOVER_MIN_WIDTH, HOVER_PADDING,
     HOVER_SHOW_DELAY_MS, HOVER_SWITCH_DELAY_MS, HOVER_TEXT_HEIGHT, HOVER_WIDTH, OCR_HEIGHT,
     OCR_WIDTH, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, PANEL_WIDTH, PanelPosition, PasteOutcome,
-    QUICKLOOK_HEIGHT, QUICKLOOK_WIDTH, ROW_HEIGHT, RowKind, RowModel, SEARCH_HEIGHT,
-    SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION, Settings, Shortcut, UI_TICK_INTERVAL,
-    display_hotkey,
+    QUICKLOOK_HEIGHT, QUICKLOOK_WIDTH, ROW_HEIGHT, RowKind, RowModel, SNAPSHOT_LIMIT,
+    STATUS_TRANSIENT_DURATION, Settings, Shortcut, UI_TICK_INTERVAL, display_hotkey,
+    panel_fixed_height,
 };
 use events::UiSender;
 use events::{QuickLookPayload, UiEvent};
@@ -1697,7 +1697,7 @@ impl RootApp {
     }
 
     fn clear_paste_error(&mut self) {
-        clear_paste_error_in(self.strings, &mut self.action_error);
+        take_paste_error(self.strings, &mut self.action_error);
     }
 
     fn replay_entry(&mut self, id: i64, text_only: bool, copy_only: bool) {
@@ -3080,16 +3080,21 @@ impl RootApp {
         let settings = self.settings();
         let scale = settings.panel_scale as f64 / 100.0;
         let width = PANEL_WIDTH;
-        let filter_height = if self.filters_open { 40.0 } else { 0.0 };
-        let height = if rows.is_empty() {
-            EMPTY_LIST_HEIGHT + SEARCH_HEIGHT + filter_height + FOOTER_HEIGHT
+        let filter_height = if self.filters_open {
+            FILTER_HEIGHT
+        } else {
+            0.0
+        };
+        let body_height = if rows.is_empty() {
+            EMPTY_LIST_HEIGHT
         } else {
             let visible = rows
                 .len()
                 .min(settings.visible_rows)
                 .min(*config::VISIBLE_ROWS.end());
-            SEARCH_HEIGHT + filter_height + visible as f64 * ROW_HEIGHT + FOOTER_HEIGHT
-        } + 2.0; // Outer 1 px stroke on both sides.
+            visible as f64 * ROW_HEIGHT
+        };
+        let height = panel_fixed_height(filter_height) + body_height;
         let saved = settings.panel_position;
         let (work, dpi) = saved
             .and_then(|position| {
@@ -3104,8 +3109,8 @@ impl RootApp {
             })
             .unwrap_or((target_work, target_dpi));
         let (scale, height) = fit_panel(work, dpi, scale, height, filter_height);
-        let physical_width = (width * scale * dpi as f64 / 96.0) as i32;
-        let physical_height = (height * scale * dpi as f64 / 96.0) as i32;
+        let physical_width = (width * scale * dpi as f64 / 96.0).round() as i32;
+        let physical_height = (height * scale * dpi as f64 / 96.0).round() as i32;
         let min_x = work[0] + 8;
         let min_y = work[1] + 8;
         let max_x = (work[0] + work[2] - physical_width - 8).max(min_x);
@@ -3346,12 +3351,6 @@ impl Application for RootApp {
                         .is_some_and(|until| now_millis() >= until)
                 {
                     self.pause_resume();
-                }
-                if let Some(until) = self.status_until
-                    && (now_millis() >= until || self.status.is_none())
-                {
-                    self.status_until = None;
-                    self.status = None;
                 }
                 if self
                     .ocr_copied_until
@@ -3814,6 +3813,15 @@ impl Application for RootApp {
                 self.save_settings(settings);
             }
         }
+        // Let compose and OCR read their errors before moving a visible paste failure to the footer.
+        refresh_status(
+            self.strings,
+            self.panel_open,
+            &mut self.action_error,
+            &mut self.status,
+            &mut self.status_until,
+            now_millis(),
+        );
         if !self.panel_open && self.sequence.is_none() && !self.rows.is_empty() {
             self.rows = Rc::default();
         }
@@ -4118,11 +4126,11 @@ impl Application for RootApp {
     }
 }
 
-fn fit_panel(work: [i32; 4], dpi: u32, scale: f64, height: f64, filter: f64) -> (f64, f64) {
+fn fit_panel(work: [i32; 4], dpi: u32, scale: f64, height: f64, filter_height: f64) -> (f64, f64) {
     let logical = 96.0 / dpi.max(96) as f64;
     let available_width = f64::from((work[2] - 16).max(1)) * logical;
     let available_height = f64::from((work[3] - 16).max(1)) * logical;
-    let fixed = SEARCH_HEIGHT + filter + FOOTER_HEIGHT + 2.0;
+    let fixed = panel_fixed_height(filter_height);
     let scale = scale
         .min(available_width / PANEL_WIDTH)
         .min(available_height / (fixed + ROW_HEIGHT));
@@ -4438,22 +4446,30 @@ fn paste_failure_message(strings: Strings, outcome: PasteOutcome) -> Option<&'st
     }
 }
 
-fn clear_paste_error_in(strings: Strings, action_error: &mut Option<String>) {
-    let stale = action_error
-        .as_deref()
-        .is_some_and(|error| is_paste_message(strings, error));
-    if stale {
-        *action_error = None;
+fn refresh_status(
+    strings: Strings,
+    panel_open: bool,
+    action_error: &mut Option<String>,
+    status: &mut Option<String>,
+    status_until: &mut Option<i64>,
+    now: i64,
+) {
+    if panel_open && let Some(message) = take_paste_error(strings, action_error) {
+        *status = Some(message);
+        *status_until = Some(now + config::PASTE_ERROR_DURATION.as_millis() as i64);
+    } else if status_until.is_some_and(|until| now >= until || status.is_none()) {
+        *status = None;
+        *status_until = None;
     }
 }
 
-fn clear_paste_error_for_status(
-    strings: Strings,
-    action_error: &mut Option<String>,
-    status: &str,
-) {
+fn take_paste_error(strings: Strings, action_error: &mut Option<String>) -> Option<String> {
+    action_error.take_if(|message| is_paste_message(strings, message))
+}
+
+fn clear_paste_error_for_status(strings: Strings, action_error: &mut Option<String>, status: &str) {
     if !is_paste_message(strings, status) {
-        clear_paste_error_in(strings, action_error);
+        take_paste_error(strings, action_error);
     }
 }
 
@@ -4463,7 +4479,7 @@ fn clear_paste_error_for_outcome(
     outcome: PasteOutcome,
 ) {
     if matches!(outcome, PasteOutcome::Pasted) {
-        clear_paste_error_in(strings, action_error);
+        take_paste_error(strings, action_error);
     }
 }
 
@@ -4586,15 +4602,33 @@ mod tests {
     }
 
     #[test]
+    fn panel_has_equal_space_above_and_below_the_list() {
+        use super::config::{FOOTER_HEIGHT, LIST_VERTICAL_INSET, PANEL_BORDER, SEARCH_HEIGHT};
+
+        let top = PANEL_BORDER + SEARCH_HEIGHT + LIST_VERTICAL_INSET;
+        let bottom = LIST_VERTICAL_INSET + FOOTER_HEIGHT + PANEL_BORDER;
+        assert_eq!(top, 61.0);
+        assert_eq!(top, bottom);
+        assert_eq!(super::panel_fixed_height(0.0), top + bottom);
+        assert_eq!(
+            super::panel_fixed_height(super::FILTER_HEIGHT),
+            top + bottom + 40.0
+        );
+    }
+
+    #[test]
     fn fitting_panel_preserves_complete_rows_at_high_dpi() {
-        for dpi in [120, 144, 192] {
-            let work = [-1366, 0, 1366, 728];
-            let fixed = super::SEARCH_HEIGHT + super::FOOTER_HEIGHT + 40.0 + 2.0;
-            let (scale, height) = super::fit_panel(work, dpi, 1.35, fixed + 600.0, 40.0);
-            assert!(height * scale * dpi as f64 / 96.0 <= 712.0);
-            assert!(super::PANEL_WIDTH * scale * dpi as f64 / 96.0 <= 1350.0);
-            assert!(height >= fixed + super::ROW_HEIGHT);
-            assert_eq!((height - fixed) % super::ROW_HEIGHT, 0.0);
+        let work = [-1366, 0, 1366, 728];
+        for filter_height in [0.0, super::FILTER_HEIGHT] {
+            let fixed = super::panel_fixed_height(filter_height);
+            for dpi in [120, 144, 192] {
+                let (scale, height) =
+                    super::fit_panel(work, dpi, 1.35, fixed + 600.0, filter_height);
+                assert!(height * scale * dpi as f64 / 96.0 <= 712.0);
+                assert!(super::PANEL_WIDTH * scale * dpi as f64 / 96.0 <= 1350.0);
+                assert!(height >= fixed + super::ROW_HEIGHT);
+                assert_eq!((height - fixed) % super::ROW_HEIGHT, 0.0);
+            }
         }
     }
 
@@ -4737,6 +4771,50 @@ mod tests {
         ));
         assert!(!super::is_paste_message(strings, strings.history_error()));
         assert!(!super::is_paste_message(strings, ""));
+    }
+
+    #[test]
+    fn paste_error_expires_four_seconds_after_panel_shows_it() {
+        let strings = super::Strings::new(false);
+        let failure = Some(strings.paste_failed().to_owned());
+        let mut error = failure.clone();
+        let mut status = None;
+        let mut until = None;
+        let mut refresh = |open, now| {
+            super::refresh_status(strings, open, &mut error, &mut status, &mut until, now);
+            (error.clone(), status.clone(), until)
+        };
+
+        assert_eq!(refresh(false, 0), (failure.clone(), None, None));
+        assert_eq!(refresh(true, 10_000), (None, failure.clone(), Some(14_000)));
+        assert_eq!(refresh(true, 13_999), (None, failure, Some(14_000)));
+        assert_eq!(refresh(true, 14_000), (None, None, None));
+        assert_eq!(refresh(false, 15_000), (None, None, None));
+        assert_eq!(refresh(true, 16_000), (None, None, None));
+    }
+
+    #[test]
+    fn open_panel_promotes_new_paste_errors_and_preserves_other_errors() {
+        let strings = super::Strings::new(true);
+        let mut status = Some(strings.history_cleared().to_owned());
+        let mut until = Some(1_500);
+        let mut error = Some(strings.paste_target_changed().to_owned());
+        super::refresh_status(strings, true, &mut error, &mut status, &mut until, 500);
+        assert_eq!(error, None);
+        assert_eq!(status.as_deref(), Some(strings.paste_target_changed()));
+        assert_eq!(until, Some(4_500));
+
+        for message in [
+            strings.history_error(),
+            strings.storage_unavailable(),
+            strings.capture_save_failed(),
+        ] {
+            error = Some(message.to_owned());
+            super::refresh_status(strings, true, &mut error, &mut status, &mut until, 4_500);
+            assert_eq!(error.as_deref(), Some(message));
+            assert_eq!(status, None);
+            assert_eq!(until, None);
+        }
     }
 
     #[test]

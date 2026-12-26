@@ -27,9 +27,9 @@
 | 系统要求 | 下载 |
 | --- | --- |
 | macOS 27+ · Apple 芯片 | [0.5.13 应用 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.13/Clipmini-0.5.13-arm64.zip) |
-| Windows 11 22H2+ · x64 | [0.5.13 安装程序](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.13/Clipmini-0.5.13-windows-x64-setup.exe) · [便携 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.13/Clipmini-0.5.13-windows-x64.zip) |
+| Windows 11 22H2+ · x64 | [0.5.14 安装程序](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.14/Clipmini-0.5.14-windows-x64-setup.exe) · [便携 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.14/Clipmini-0.5.14-windows-x64.zip) |
 
-[0.5.13 发行说明](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.13) · [SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.13/SHA256SUMS.txt) · [更新日志](CHANGELOG.md)
+[Windows 0.5.14 发行说明](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.14) · [SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.14/SHA256SUMS.txt) · [macOS 0.5.13 发行说明](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.13) · [更新日志](CHANGELOG.md)
 
 ## 预览
 

@@ -495,7 +495,9 @@ const FOREGROUND_RESTORE_DELAY: Duration = Duration::from_millis(15);
 
 const TARGET_FOCUS_SETTLE: Duration = Duration::from_millis(45);
 const CHILD_FOCUS_SETTLE: Duration = Duration::from_millis(25);
-const MOUSE_BUTTON_RELEASE_TIMEOUT: Duration = Duration::from_millis(150);
+const MOUSE_BUTTON_RELEASE_TIMEOUT: Duration = Duration::from_millis(300);
+const FOCUS_POLL_TIMEOUT: Duration = Duration::from_millis(60);
+const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const MENU_MASK_VK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
 fn send_target_message(hwnd: HWND, message: u32, timeout_ms: u32) -> bool {
@@ -636,30 +638,40 @@ pub fn wait_target_ready_for_paste(target: &TargetSnapshot) -> bool {
         }
         thread::sleep(CHILD_FOCUS_SETTLE);
     }
-    if !is_foreground(target) {
+    let target_tid = unsafe { GetWindowThreadProcessId(top_hwnd, None) };
+    if target_tid == 0 {
         return false;
     }
     let mut info = GUITHREADINFO {
         cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    unsafe {
-        if GetGUIThreadInfo(0, &mut info).is_err() {
-            return target.focus_hwnd == 0;
+    let deadline = Instant::now() + FOCUS_POLL_TIMEOUT;
+    loop {
+        if !is_foreground(target) || unsafe { GetGUIThreadInfo(target_tid, &mut info) }.is_err() {
+            return false;
         }
+        let in_menu_mode = info.flags.0 & GUI_INMENUMODE.0 != 0;
         let focus_root = if info.hwndFocus.0.is_null() {
             0
         } else {
-            GetAncestor(info.hwndFocus, GA_ROOT).0 as isize
+            unsafe { GetAncestor(info.hwndFocus, GA_ROOT) }.0 as isize
         };
-        target_focus_ready(
-            info.flags.0 & GUI_INMENUMODE.0 != 0,
+        if target_focus_ready(
+            in_menu_mode,
             info.hwndActive.0 as isize,
             info.hwndFocus.0 as isize,
             focus_root,
             target.hwnd,
             target.focus_hwnd,
-        ) && is_foreground(target)
+        ) {
+            return is_foreground(target);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if in_menu_mode || remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(FOCUS_POLL_INTERVAL.min(remaining));
     }
 }
 

@@ -7,8 +7,9 @@ use clipmini::transform::Transform;
 use windows_reactor::*;
 
 use crate::config::{
-    FOOTER_HEIGHT, PANEL_CORNER_RADIUS, PANEL_WIDTH, ROW_HEIGHT, RowModel, Shortcut,
-    ShortcutSettings, Thumbnail,
+    DRAG_HANDLE_HEIGHT, FILTER_HEIGHT, FOOTER_BUTTON_HEIGHT, FOOTER_HEIGHT, LIST_VERTICAL_INSET,
+    PANEL_BORDER, PANEL_CORNER_RADIUS, PANEL_HORIZONTAL_INSET, PANEL_WIDTH, ROW_HEIGHT, RowModel,
+    SEARCH_BOX_HEIGHT, Shortcut, ShortcutSettings, Thumbnail,
 };
 use crate::platform::panel_keys;
 use crate::ui::font::{self, WithUiFont};
@@ -502,9 +503,9 @@ impl Component for Panel {
             .font_size(14.0 * s)
             .padding(Thickness {
                 left: 10.0,
-                top: 8.0 * s,
+                top: 6.0 * s,
                 right: 6.0,
-                bottom: 0.0,
+                bottom: 6.0 * s,
             })
             .element_ref(&search_ref)
             .on_text_changed(Callback::new(move |text: Rc<str>| {
@@ -515,12 +516,14 @@ impl Component for Panel {
                 query.replace(text.to_string());
                 query_event.call(PanelEvent::Query(text.to_string()));
             }))
-            .height(36.0 * s)
+            .min_height(0.0)
+            .height(SEARCH_BOX_HEIGHT * s)
+            .vertical_alignment(VerticalAlignment::Center)
             .margin(Thickness {
                 left: 0.0,
-                top: 10.0 * s,
+                top: 0.0,
                 right: 8.0 * s,
-                bottom: 10.0 * s,
+                bottom: 0.0,
             });
         let search_icon = FontIcon::new()
             .glyph("\u{E721}")
@@ -528,8 +531,8 @@ impl Component for Panel {
             .foreground(ThemeBrush::PrimaryText)
             .opacity(0.65)
             .margin(Thickness {
-                left: 12.0 * s,
-                top: 3.0 * s,
+                left: PANEL_HORIZONTAL_INSET * s,
+                top: 0.0,
                 right: 8.0 * s,
                 bottom: 0.0,
             });
@@ -544,7 +547,7 @@ impl Component for Panel {
         let filter = Button::new()
             .style(ButtonStyle::Subtle)
             .min_height(0.0)
-            .height(36.0 * s)
+            .height(SEARCH_BOX_HEIGHT * s)
             .padding(Thickness {
                 left: 12.0 * s,
                 top: 0.0,
@@ -570,7 +573,7 @@ impl Component for Panel {
             search_actions.push(
                 Button::new()
                     .min_height(0.0)
-                    .height(36.0 * s)
+                    .height(SEARCH_BOX_HEIGHT * s)
                     .content(panel_label(strings.t("撤销删除", "Undo delete"), 14.0 * s))
                     .on_click(Callback::new(move |_| {
                         undo.call(PanelEvent::Action("undo_delete".into()));
@@ -588,11 +591,12 @@ impl Component for Panel {
                 search_box.grid_column(0),
                 focus_region(search_actions, &self.focus, PanelFocus::Button)
                     .grid_column(1)
+                    .vertical_alignment(VerticalAlignment::Center)
                     .margin(Thickness {
                         left: 8.0 * s,
-                        top: 10.0 * s,
-                        right: 12.0 * s,
-                        bottom: 10.0 * s,
+                        top: 0.0,
+                        right: PANEL_HORIZONTAL_INSET * s,
+                        bottom: 0.0,
                     }),
             ));
         let filters_row: View = if input.filters_open {
@@ -613,11 +617,12 @@ impl Component for Panel {
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(2.0 * s)
-                .height(40.0 * s)
+                .height(FILTER_HEIGHT * s)
+                .vertical_alignment(VerticalAlignment::Center)
                 .margin(Thickness {
-                    left: 12.0 * s,
+                    left: PANEL_HORIZONTAL_INSET * s,
                     top: 0.0,
-                    right: 12.0 * s,
+                    right: PANEL_HORIZONTAL_INSET * s,
                     bottom: 0.0,
                 })
                 .children(vec![
@@ -763,7 +768,7 @@ impl Component for Panel {
         let actions_button: View = Button::new()
             .style(ButtonStyle::Subtle)
             .min_height(0.0)
-            .height(30.0 * s)
+            .height(FOOTER_BUTTON_HEIGHT * s)
             .padding(Thickness {
                 left: 10.0 * s,
                 top: 0.0,
@@ -777,7 +782,7 @@ impl Component for Panel {
         let preview_button: View = Button::new()
             .style(ButtonStyle::Subtle)
             .min_height(0.0)
-            .height(30.0 * s)
+            .height(FOOTER_BUTTON_HEIGHT * s)
             .padding(Thickness {
                 left: 10.0 * s,
                 top: 0.0,
@@ -797,7 +802,7 @@ impl Component for Panel {
                     Button::new()
                         .style(ButtonStyle::Accent)
                         .min_height(0.0)
-                        .height(32.0 * s)
+                        .height(FOOTER_BUTTON_HEIGHT * s)
                         .padding(Thickness {
                             left: 12.0 * s,
                             top: 0.0,
@@ -813,7 +818,7 @@ impl Component for Panel {
                         .into(),
                     Button::new()
                         .min_height(0.0)
-                        .height(32.0 * s)
+                        .height(FOOTER_BUTTON_HEIGHT * s)
                         .padding(Thickness {
                             left: 12.0 * s,
                             top: 0.0,
@@ -827,7 +832,7 @@ impl Component for Panel {
                     Button::new()
                         .style(ButtonStyle::Subtle)
                         .min_height(0.0)
-                        .height(32.0 * s)
+                        .height(FOOTER_BUTTON_HEIGHT * s)
                         .padding(Thickness {
                             left: 10.0 * s,
                             top: 0.0,
@@ -852,22 +857,25 @@ impl Component for Panel {
             .border_brush(ThemeBrush::CardStroke)
             .border_thickness(Thickness {
                 left: 0.0,
-                top: 1.0 * s,
+                top: PANEL_BORDER * s,
                 right: 0.0,
                 bottom: 0.0,
             })
             .padding(Thickness {
-                left: 12.0 * s,
-                top: 3.0 * s,
-                right: 4.0 * s,
-                bottom: 3.0 * s,
+                left: PANEL_HORIZONTAL_INSET * s,
+                top: 8.0 * s,
+                right: PANEL_HORIZONTAL_INSET * s,
+                bottom: 8.0 * s,
             })
             .content(
                 Grid::new()
                     .columns([GridLength::STAR, GridLength::Auto])
                     .children((
                         footer_text.grid_column(0),
-                        Grid::new().children((footer_actions,)).grid_column(1),
+                        Grid::new()
+                            .children((footer_actions,))
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .grid_column(1),
                     )),
             );
         let empty_text = if input.query.trim().is_empty() {
@@ -917,7 +925,7 @@ impl Component for Panel {
         };
         let drag_hwnd = Rc::clone(&self.hwnd);
         let drag_handle = Border::new()
-            .height(14.0 * s)
+            .height(DRAG_HANDLE_HEIGHT * s)
             .background(Color::transparent())
             .pointer_cursor(InputSystemCursorShape::SizeAll)
             .on_pointer_pressed(RoutedCallback::new(move |event: PointerEventInfo| {
@@ -951,7 +959,15 @@ impl Component for Panel {
             .children((
                 header.grid_row(0),
                 focus_region(filters_row, &self.focus, PanelFocus::Button).grid_row(1),
-                Grid::new().children((body,)).grid_row(2),
+                Border::new()
+                    .padding(Thickness {
+                        left: 0.0,
+                        top: LIST_VERTICAL_INSET * s,
+                        right: 0.0,
+                        bottom: LIST_VERTICAL_INSET * s,
+                    })
+                    .content(body)
+                    .grid_row(2),
                 focus_region(footer, &self.focus, PanelFocus::Button).grid_row(3),
             ));
         // Desktop Acrylic is the transient-surface material; do not layer a
@@ -992,7 +1008,7 @@ impl Component for Panel {
         Border::new()
             .background(Color::transparent())
             .border_brush(ThemeBrush::CardStroke)
-            .border_thickness(Thickness::uniform(s))
+            .border_thickness(Thickness::uniform(PANEL_BORDER * s))
             .corner_radius(CornerRadius::uniform(PANEL_CORNER_RADIUS * s))
             .content(content)
             .on_preview_key_down(key_handler)
@@ -1414,17 +1430,20 @@ fn row_view(
         .opacity(0.65)
         .text_wrapping(TextWrapping::NoWrap)
         .ui_font();
-    let text = StackPanel::new().spacing(2.0 * s).children((
-        title_view,
-        TextBlock::new()
-            .text(meta)
-            .font_size(12.0 * s)
-            .foreground(ThemeBrush::PrimaryText)
-            .opacity(0.65)
-            .text_wrapping(TextWrapping::NoWrap)
-            .text_trimming(TextTrimming::CharacterEllipsis)
-            .ui_font(),
-    ));
+    let text = StackPanel::new()
+        .vertical_alignment(VerticalAlignment::Center)
+        .spacing(2.0 * s)
+        .children((
+            title_view,
+            TextBlock::new()
+                .text(meta)
+                .font_size(12.0 * s)
+                .foreground(ThemeBrush::PrimaryText)
+                .opacity(0.65)
+                .text_wrapping(TextWrapping::NoWrap)
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .ui_font(),
+        ));
     let leading: View = if let Some(thumbnail) = thumbnail {
         Image::new()
             .automation_name(strings.t("图片缩略图", "Image thumbnail"))

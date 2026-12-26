@@ -22,7 +22,10 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_TIFF, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{
+    CF_BITMAP, CF_DIB, CF_DIBV5, CF_HDROP, CF_LOCALE, CF_OEMTEXT, CF_PALETTE, CF_TEXT, CF_TIFF,
+    CF_UNICODETEXT,
+};
 use windows::Win32::UI::Shell::DragQueryFileW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE, IsWindow, MSG,
@@ -107,7 +110,7 @@ impl Formats {
     fn register() -> Self {
         Self {
             unicode: CF_UNICODETEXT.0 as u32,
-            ole_text: windows::Win32::System::Ole::CF_TEXT.0 as u32,
+            ole_text: CF_TEXT.0 as u32,
             rtf: register("Rich Text Format"),
             html: register("HTML Format"),
             png: register("PNG"),
@@ -298,6 +301,12 @@ impl Board {
             }
         }
         None
+    }
+
+    fn close(self) -> bool {
+        let closed = unsafe { CloseClipboard() }.is_ok();
+        std::mem::forget(self);
+        closed
     }
 }
 
@@ -1685,6 +1694,36 @@ fn prepare_content(formats: &Formats, representations: &[Representation]) -> Pre
     }
 }
 
+fn matches_written_formats(written: &[u32], available: &[u32]) -> bool {
+    let wrote_text =
+        written.contains(&(CF_UNICODETEXT.0 as u32)) || written.contains(&(CF_TEXT.0 as u32));
+    let wrote_dib = written.contains(&(CF_DIB.0 as u32));
+    let text_formats = [CF_UNICODETEXT, CF_TEXT, CF_LOCALE, CF_OEMTEXT].map(|f| f.0 as u32);
+    let dib_formats = [CF_BITMAP, CF_DIBV5, CF_PALETTE].map(|f| f.0 as u32);
+    written.iter().all(|format| available.contains(format))
+        && available.iter().all(|format| {
+            written.contains(format)
+                || (wrote_text && text_formats.contains(format))
+                || (wrote_dib && dib_formats.contains(format))
+        })
+}
+
+fn verified_write_sequence(
+    before: u32,
+    after: u32,
+    written: &[u32],
+    inspect: impl FnOnce() -> Option<Vec<u32>>,
+) -> Result<u32, PasteOutcome> {
+    if before == after {
+        return Ok(after);
+    }
+    let formats = inspect().ok_or(PasteOutcome::CancelClipboardChanged)?;
+    if !matches_written_formats(written, &formats) {
+        return Err(PasteOutcome::CancelClipboardChanged);
+    }
+    Ok(after)
+}
+
 pub fn write(
     representations: &[Representation],
     validate: impl FnOnce() -> Result<(), PasteOutcome>,
@@ -1712,22 +1751,41 @@ pub fn write(
         (false, Vec::new(), None)
     };
     let published = markers_complete && content_written;
-    // Read the sequence while the board is still ours so an intervening
-    // add-only update cannot be attributed to our write.
-    let sequence = sequence().ok_or(PasteOutcome::Failed)?;
-    drop(board);
+    // Windows can synthesize additional text and bitmap formats during CloseClipboard.
+    let seq_before_close = sequence().ok_or(PasteOutcome::Failed)?;
+    if !board.close() {
+        return Err(PasteOutcome::Failed);
+    }
     if owner_window() != Some(owner_hwnd) {
         return Err(PasteOutcome::CancelClipboardChanged);
     }
+    let seq_after_close = sequence().ok_or(PasteOutcome::Failed)?;
+    let markers = written_marker_records(markers, &written_markers);
+    let mut written_formats = written_markers;
+    written_formats.extend(content_hashes.iter().map(|content| content.format));
+    // Another writer can add formats without replacing our owner window.
+    let inspect = || {
+        let board = Board::open(None)?;
+        if owner_window() != Some(owner_hwnd) {
+            return None;
+        }
+        let formats = list_formats()?;
+        if sequence() != Some(seq_after_close) || owner_window() != Some(owner_hwnd) {
+            return None;
+        }
+        board.close().then_some(formats)
+    };
+    let final_sequence =
+        verified_write_sequence(seq_before_close, seq_after_close, &written_formats, inspect)?;
     remember_write(WrittenBoard {
-        sequence,
+        sequence: final_sequence,
         owner: owner_hwnd.0 as isize,
-        markers: written_marker_records(markers, &written_markers),
+        markers,
         content_hashes,
         dib_image_hash,
     });
     Ok(WriteReceipt {
-        sequence,
+        sequence: final_sequence,
         published,
     })
 }
@@ -1755,6 +1813,55 @@ fn write_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_write_sequence_skips_reopening() {
+        let result = verified_write_sequence(3, 3, &[13, 1], || panic!("unexpected reopen"));
+        assert_eq!(result, Ok(3));
+    }
+
+    #[test]
+    fn text_synthesis_uses_the_post_close_sequence() {
+        let written = [0xc001, 0xc002, 0xc003, 13, 1];
+        let result = verified_write_sequence(3, 5, &written, || {
+            Some(vec![0xc001, 0xc002, 0xc003, 13, 1, 16, 7])
+        });
+        assert_eq!(result, Ok(5));
+        assert!(matches_written_formats(&[13], &[13, 1, 16, 7]));
+        assert!(matches_written_formats(&[1], &[1, 13, 16, 7]));
+    }
+
+    #[test]
+    fn dib_synthesis_uses_the_post_close_sequence() {
+        let result =
+            verified_write_sequence(9, 12, &[0xc004, 8], || Some(vec![0xc004, 8, 2, 17, 9]));
+        assert_eq!(result, Ok(12));
+    }
+
+    #[test]
+    fn external_add_only_format_cancels_the_write() {
+        let result = verified_write_sequence(3, 6, &[13, 1], || Some(vec![13, 1, 16, 7, 0xc005]));
+        assert_eq!(result, Err(PasteOutcome::CancelClipboardChanged));
+    }
+
+    #[test]
+    fn synthesis_requires_the_corresponding_published_content() {
+        for format in [2, 17, 9] {
+            assert!(!matches_written_formats(&[13, 1], &[13, 1, format]));
+            assert!(!matches_written_formats(&[0xc004], &[0xc004, format]));
+        }
+        for format in [13, 1, 16, 7] {
+            assert!(!matches_written_formats(&[8], &[8, format]));
+        }
+    }
+
+    #[test]
+    fn unstable_or_incomplete_reopened_board_cancels_the_write() {
+        for observed in [None, Some(vec![13, 1, 16, 7])] {
+            let result = verified_write_sequence(3, 5, &[0xc001, 13, 1], || observed);
+            assert_eq!(result, Err(PasteOutcome::CancelClipboardChanged));
+        }
+    }
 
     #[test]
     fn replay_skips_empty_data_and_preserves_rich_then_unicode_then_ansi_order() {

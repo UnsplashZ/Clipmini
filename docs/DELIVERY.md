@@ -1,5 +1,9 @@
 # 验收方法与记录
 
+## 2026-12-26 版本 0.5.14 Windows 粘贴修复与面板对称优化
+
+Windows 11（`10.0.26300` x64，`rustc 1.96.0`）实机复现并验证 `CloseClipboard()` 为 `CF_UNICODETEXT`/`CF_TEXT` 合成 `CF_LOCALE`/`CF_OEMTEXT` 导致序列号跳变的问题，修复后通过 `cargo test --locked`（188 项通过，1 项发行 ZIP 专测忽略）、`cargo clippy --all-targets -- -D warnings` 及 `cargo build --release --locked`，覆盖合成格式白名单与外部新增格式拒绝、鼠标抬键与目标线程焦点轮询、面板上下对称高度计算与高 DPI 取整以及粘贴错误 4 秒自动清除，并在 Windows 11 桌面完成双击/快捷键粘贴与面板布局验收。macOS 0.5.14 未重新打包，macOS 下载仍为 0.5.13。
+
 ## 2026-12-26 版本 0.5.13 双端焦点恢复与稳定性加固
 
 macOS 端通过全量 `cargo test --locked`（核心库 69 项与 macOS 应用 157 项全部通过）、`cargo test --lib --features bundled-sqlite`（69 项通过）及 `cargo clippy --all-targets -- -D warnings`，覆盖 WAL 隐私删除/清理截断、WAL 负版本保护、无关过期记录不阻断撤销、协作焦点交接与延迟弹窗/菜单守卫、浮动合并窗自复制归属、暂停态权限刷新以及更新下载 `Accept-Encoding: identity` 与压缩响应校验。

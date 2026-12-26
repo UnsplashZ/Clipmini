@@ -33,14 +33,27 @@ pub const SNAPSHOT_LIMIT: usize = RETENTION_MAX_ENTRIES;
 pub const PANEL_WIDTH: f64 = 480.0;
 pub const PANEL_TOP_MARGIN: f64 = 64.0;
 pub const PANEL_SIDE_MARGIN: f64 = 24.0;
+pub const PANEL_BORDER: f64 = 1.0;
+pub const PANEL_HORIZONTAL_INSET: f64 = 12.0;
+pub const DRAG_HANDLE_HEIGHT: f64 = 14.0;
+pub const SEARCH_BOX_HEIGHT: f64 = 36.0;
+pub const SEARCH_HEIGHT: f64 = DRAG_HANDLE_HEIGHT + SEARCH_BOX_HEIGHT;
+pub const FILTER_HEIGHT: f64 = 40.0;
+pub const LIST_VERTICAL_INSET: f64 = 10.0;
 pub const ROW_HEIGHT: f64 = 60.0;
 pub const DEFAULT_VISIBLE_ROWS: usize = 7;
 pub const VISIBLE_ROWS: std::ops::RangeInclusive<usize> = 4..=10;
 pub const EMPTY_LIST_HEIGHT: f64 = 132.0;
-pub const FOOTER_HEIGHT: f64 = 40.0;
-pub const SEARCH_HEIGHT: f64 = 70.0;
+pub const FOOTER_HEIGHT: f64 = 50.0;
+pub const FOOTER_BUTTON_HEIGHT: f64 = 32.0;
 pub const PANEL_CORNER_RADIUS: f64 = 8.0;
+
+pub const fn panel_fixed_height(filter_height: f64) -> f64 {
+    SEARCH_HEIGHT + filter_height + 2.0 * LIST_VERTICAL_INSET + FOOTER_HEIGHT + 2.0 * PANEL_BORDER
+}
+
 pub const STATUS_TRANSIENT_DURATION: Duration = Duration::from_millis(1500);
+pub const PASTE_ERROR_DURATION: Duration = Duration::from_secs(4);
 pub const ONBOARDING_WIDTH: f64 = 520.0;
 pub const ONBOARDING_HEIGHT: f64 = 420.0;
 pub const SETTINGS_WIDTH: f64 = 640.0;
