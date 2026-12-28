@@ -8,7 +8,7 @@
 ; Invoked via windows/build-installer.ps1 with /DMyAppVersion=... /DMyStageDir=... /DMyOutputDir=...
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.14"
+  #define MyAppVersion "0.5.15"
 #endif
 #ifndef MyStageDir
   #define MyStageDir "..\target\installer-stage"
