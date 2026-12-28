@@ -2,9 +2,13 @@
 
 use std::cmp::Reverse;
 
-use crate::config::{RowKind, RowModel};
+#[cfg(test)]
+use crate::config::RowKind;
+use crate::config::RowModel;
+use crate::platform::formats::{RichTextExtract, capture_text_result};
 use clipmini::History;
 use clipmini::constants::MAX_TEXT_OUTPUT_BYTES;
+use clipmini::table::Table;
 use clipmini::transform::{OUTPUT_TOO_LARGE, Transform, output_len};
 
 /// Longest merged text rendered in the compose preview pane.
@@ -122,6 +126,7 @@ impl From<&RowModel> for ComposeEntry {
     }
 }
 
+#[cfg(test)]
 pub fn selection(
     rows: &[RowModel],
     checked: &[i64],
@@ -170,6 +175,8 @@ pub struct ComposePreview {
 pub enum ComposeError {
     Missing,
     Unreadable,
+    ContainsNull,
+    NoExtractableText,
     Cancelled,
     TooLarge,
     Transform(&'static str),
@@ -182,6 +189,10 @@ impl ComposeError {
             Self::Missing => "A selected item was deleted or expired. Select the items again.",
             Self::Unreadable if zh => "无法读取所选记录的文本，请重新选择",
             Self::Unreadable => "Could not read the selected text. Select the items again.",
+            Self::ContainsNull if zh => "文本中含有空字符（NUL），无法写入剪贴板",
+            Self::ContainsNull => "Text containing NUL cannot be written to the clipboard.",
+            Self::NoExtractableText if zh => "所选记录中没有可提取的文本",
+            Self::NoExtractableText => "A selected item has no extractable text.",
             Self::Cancelled if zh => "已取消合并",
             Self::Cancelled => "Merge cancelled",
             Self::TooLarge if zh => "结果超过 64 MiB 上限",
@@ -262,7 +273,12 @@ impl ComposeRequest {
                     drop(capture);
                     Ok(clipmini::model::decode_plain_text(rep))
                 } else {
-                    crate::capture_text(&capture).ok_or(ComposeError::Unreadable)
+                    match capture_text_result(&capture) {
+                        RichTextExtract::Text(text) => Ok(text),
+                        RichTextExtract::NoText => Err(ComposeError::NoExtractableText),
+                        RichTextExtract::Malformed => Err(ComposeError::Unreadable),
+                        RichTextExtract::TooLarge => Err(ComposeError::TooLarge),
+                    }
                 }
             },
             || {
@@ -292,6 +308,9 @@ impl ComposeRequest {
         if self.ids.is_empty() {
             return Err(ComposeError::Missing);
         }
+        if self.separator.contains('\0') {
+            return Err(ComposeError::ContainsNull);
+        }
         let separators = self
             .separator
             .len()
@@ -305,6 +324,9 @@ impl ComposeRequest {
             check()?;
             let body = load(id)?;
             check()?;
+            if body.contains('\0') {
+                return Err(ComposeError::ContainsNull);
+            }
             bytes = output_len([bytes, body.len()]).map_err(|_| ComposeError::TooLarge)?;
             let separator = if position == 0 {
                 ""
@@ -326,10 +348,13 @@ impl ComposeRequest {
         }
         check()?;
         if let Some(transform) = self.transform {
-            text = transform.apply(&text).map_err(|error| match error {
+            text = apply_transform(transform, &text).map_err(|error| match error {
                 OUTPUT_TOO_LARGE => ComposeError::TooLarge,
                 _ => ComposeError::Transform(error),
             })?;
+            if text.contains('\0') {
+                return Err(ComposeError::ContainsNull);
+            }
             bytes = output_len([text.len()]).map_err(|_| ComposeError::TooLarge)?;
             if preview && bytes > PREVIEW_BYTES {
                 let mut prefix = String::with_capacity(PREVIEW_BYTES);
@@ -347,6 +372,18 @@ impl ComposeRequest {
             text,
             bytes,
         })
+    }
+}
+
+/// Windows text is already decoded, so a leading BOM is actual cell content.
+pub fn apply_transform(transform: Transform, text: &str) -> Result<String, &'static str> {
+    if transform == Transform::Transpose {
+        let table = Table::parse_preserving_bom(text).ok_or(clipmini::transform::INVALID_TABLE)?;
+        table
+            .export(text, 0..table.rows(), 0..table.cols(), true)
+            .ok_or(OUTPUT_TOO_LARGE)
+    } else {
+        transform.apply(text)
     }
 }
 
@@ -401,6 +438,80 @@ mod tests {
 
     fn joined(entries: &[ComposeEntry], order: MergeOrder, separator: &str) -> String {
         render(entries, order, separator, false).text
+    }
+
+    #[test]
+    fn checks_full_input_separator_and_result_before_preview_truncation() {
+        for (body, separator, transform) in [
+            ("x".repeat(PREVIEW_BYTES + 1) + "\0", "", None),
+            ("x".repeat(PREVIEW_BYTES + 1), "\0", None),
+            ("\0".to_string(), "", Some(Transform::UrlEncode)),
+            (
+                "x".repeat(PREVIEW_BYTES + 1) + "%00",
+                "",
+                Some(Transform::UrlDecode),
+            ),
+        ] {
+            let request = ComposeRequest {
+                ids: vec![1, 2],
+                separator: separator.into(),
+                transform,
+            };
+            for preview in [true, false] {
+                assert_eq!(
+                    request.merge(preview, |_| Ok(body.clone()), || Ok(true), || false),
+                    Err(ComposeError::ContainsNull)
+                );
+            }
+        }
+        assert_eq!(
+            apply_transform(Transform::Transpose, "\u{feff}A\tB").unwrap(),
+            "\u{feff}A\nB"
+        );
+    }
+
+    #[test]
+    fn loads_rtf_only_history_and_rejects_nontext_and_nulls() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipmini-compose-rtf-{}",
+            getrandom::u64().unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let history = History::open(&dir.join("history.db"), [0x19; 32]).unwrap();
+        for (data, expected) in [
+            (r"{\rtf1 hello}", Ok("hello".to_owned())),
+            (r"{\rtf1 {\pict abc}}", Err(ComposeError::NoExtractableText)),
+            (r"{\rtf1 \u0?}", Err(ComposeError::ContainsNull)),
+        ] {
+            let id = history
+                .save(
+                    clipmini::Capture {
+                        created_at: clipmini::now_millis(),
+                        source_app: None,
+                        mode: clipmini::SaveMode::Standard,
+                        representations: vec![clipmini::Representation {
+                            uti: clipmini::UTI_RTF.into(),
+                            data: data.as_bytes().to_vec(),
+                        }],
+                    },
+                    &Default::default(),
+                    0,
+                    &Default::default(),
+                )
+                .unwrap()
+                .unwrap();
+            let request = ComposeRequest {
+                ids: vec![id],
+                separator: String::new(),
+                transform: None,
+            };
+            assert_eq!(
+                request.load(&history, true, || false).map(|p| p.text),
+                expected
+            );
+        }
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

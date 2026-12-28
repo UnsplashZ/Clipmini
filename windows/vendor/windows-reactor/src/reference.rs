@@ -431,6 +431,9 @@ impl ElementRef<ScrollView> {
 /// The scroll position and sizes of a [`ScrollView`], in view pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScrollViewMetrics {
+    /// True for an observed offset change attributed to user input or inertia.
+    /// Initial, layout-only and request completion snapshots report false.
+    pub user_initiated: bool,
     pub horizontal_offset: f64,
     pub vertical_offset: f64,
     pub viewport_width: f64,

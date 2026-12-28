@@ -316,6 +316,7 @@ pub enum EventId {
     DragLeave,
     DragOver,
     Drop,
+    FocusChanged,
     GotFocus,
     ImageFailed,
     ImageOpened,
@@ -338,6 +339,7 @@ pub enum EventId {
     PointerMoved,
     PointerPressed,
     PointerReleased,
+    PointerWheelChanged,
     PreviewKeyDown,
     SelectedDateChanged,
     SelectedDatesChanged,
@@ -350,6 +352,7 @@ pub enum EventId {
     Toggled,
     Unchecked,
     ValueChanged,
+    VerticalOffsetChanged,
     ViewportChanged,
 }
 pub fn object_category(kind: ObjectType) -> ObjectCategory {
@@ -583,10 +586,16 @@ pub fn event_contracts(kind: ObjectType) -> &'static [EventContract] {
             id: EventId::TextChanged,
             value: ValueType::String,
         }],
-        ObjectType::Button => &[EventContract {
-            id: EventId::Click,
-            value: ValueType::Unit,
-        }],
+        ObjectType::Button => &[
+            EventContract {
+                id: EventId::Click,
+                value: ValueType::Unit,
+            },
+            EventContract {
+                id: EventId::FocusChanged,
+                value: ValueType::Bool,
+            },
+        ],
         ObjectType::CheckBox => &[
             EventContract {
                 id: EventId::Click,
@@ -619,12 +628,16 @@ pub fn event_contracts(kind: ObjectType) -> &'static [EventContract] {
                 value: ValueType::PointerEventInfo,
             },
             EventContract {
+                id: EventId::PointerWheelChanged,
+                value: ValueType::PointerWheelEventInfo,
+            },
+            EventContract {
                 id: EventId::PointerCaptureLost,
-                value: ValueType::Unit,
+                value: ValueType::PointerEventInfo,
             },
             EventContract {
                 id: EventId::PointerCanceled,
-                value: ValueType::Unit,
+                value: ValueType::PointerEventInfo,
             },
             EventContract {
                 id: EventId::DoubleTapped,
@@ -692,6 +705,10 @@ pub fn event_contracts(kind: ObjectType) -> &'static [EventContract] {
         }],
         ObjectType::TreeNode => &[],
         ObjectType::ListView => &[
+            EventContract {
+                id: EventId::VerticalOffsetChanged,
+                value: ValueType::Unit,
+            },
             EventContract {
                 id: EventId::ViewportChanged,
                 value: ValueType::Index,

@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use clipmini::transform::Transform;
 use windows_reactor::*;
@@ -11,37 +12,124 @@ use crate::config::{
     PANEL_BORDER, PANEL_CORNER_RADIUS, PANEL_HORIZONTAL_INSET, PANEL_WIDTH, ROW_HEIGHT, RowModel,
     SEARCH_BOX_HEIGHT, Shortcut, ShortcutSettings, Thumbnail,
 };
+use crate::core::filters::{self, Filters};
 use crate::platform::panel_keys;
 use crate::ui::font::{self, WithUiFont};
 use crate::ui::strings::Strings;
+
+impl RowModel {
+    pub fn can_extract_text(&self) -> bool {
+        self.has_text() || self.kind == crate::config::RowKind::Rich
+    }
+
+    fn list_key(&self) -> Key {
+        (self.summary.id as u64).into()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowTarget {
+    pub panel_generation: u64,
+    pub list_generation: u64,
+    pub row_id: i64,
+    pub index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchTarget {
+    pub panel_generation: u64,
+    pub checked_generation: u64,
+    pub checked_ids: Arc<[i64]>,
+}
 
 #[derive(Clone)]
 pub enum PanelEvent {
     Viewport(usize),
     Query(String),
+    SetLiteralSearch(bool),
     RetrySearch,
-    Select(usize),
-    Navigate(usize),
-    Paste(usize, bool),
+    Select(RowTarget),
+    Navigate(RowTarget),
+    Paste(RowTarget, bool),
     Escape,
     Settings,
     Filters,
-    Action(String),
-    QuickLook(usize),
-    QuickLookHover(usize),
-    Delete(usize),
-    Toggle(usize),
+    Action(Option<RowTarget>, String),
+    QuickLook(RowTarget),
+    QuickLookHover {
+        panel_generation: u64,
+        list_generation: u64,
+        sync_pointed_row_id: Option<i64>,
+    },
+    Delete(RowTarget),
+    Toggle(RowTarget),
     ToggleFilters,
     SetFilter(String),
-    Sequence,
-    Compose,
-    ClearSelection,
+    Sequence(BatchTarget),
+    Compose(BatchTarget),
+    ClearSelection(BatchTarget),
     CloseHover,
-    RowContext(usize),
-    RowHover(usize, f64),
-    RowLeave(usize),
-    OpenActions,
+    RowContext(RowTarget),
+    RowHover(RowTarget, f64),
+    RowLeave(RowTarget),
+    OpenActions(Option<RowTarget>),
     CloseDetails,
+}
+
+impl PanelEvent {
+    pub fn is_current(
+        &self,
+        panel: u64,
+        list: u64,
+        rows: &[RowModel],
+        checked_generation: u64,
+        checked: &[i64],
+    ) -> bool {
+        match self {
+            Self::Select(t)
+            | Self::Navigate(t)
+            | Self::Paste(t, _)
+            | Self::Action(Some(t), _)
+            | Self::QuickLook(t)
+            | Self::Delete(t)
+            | Self::Toggle(t)
+            | Self::RowContext(t)
+            | Self::RowHover(t, _)
+            | Self::RowLeave(t)
+            | Self::OpenActions(Some(t)) => {
+                (t.panel_generation, t.list_generation) == (panel, list)
+                    && rows
+                        .get(t.index)
+                        .is_some_and(|row| row.summary.id == t.row_id)
+            }
+            Self::QuickLookHover {
+                panel_generation,
+                list_generation,
+                ..
+            } => (*panel_generation, *list_generation) == (panel, list),
+            Self::Sequence(t) | Self::Compose(t) | Self::ClearSelection(t) => {
+                t.panel_generation == panel
+                    && t.checked_generation == checked_generation
+                    && t.checked_ids.as_ref() == checked
+            }
+            _ => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchFailure {
+    Search,
+    LiteralMigration,
+}
+
+impl SearchFailure {
+    fn retry(self) -> PanelEvent {
+        match self {
+            Self::Search => PanelEvent::RetrySearch,
+            Self::LiteralMigration => PanelEvent::SetLiteralSearch(true),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -51,7 +139,12 @@ pub struct PanelInput {
     pub sources: Rc<Vec<String>>,
     pub thumbnails: Rc<std::collections::HashMap<i64, Rc<Thumbnail>>>,
     pub numbered_ids: Vec<i64>,
-    pub checked: Rc<std::collections::HashSet<i64>>,
+    pub list_generation: u64,
+    pub checked_generation: u64,
+    pub checked_ids: Arc<[i64]>,
+    pub batch_feedback: Option<String>,
+    pub literal_search: bool,
+    pub filters: Filters,
     pub filters_open: bool,
     pub hide_previews: bool,
     pub can_undo: bool,
@@ -60,7 +153,8 @@ pub struct PanelInput {
     pub selected: Option<usize>,
     pub query: String,
     pub status: Option<String>,
-    pub search_failed: bool,
+    pub search_failure: Option<SearchFailure>,
+    pub searching: bool,
     pub height: f64,
     pub width: f64,
     pub scale: f64,
@@ -82,7 +176,12 @@ impl PartialEq for PanelInput {
             && Rc::ptr_eq(&self.rows, &other.rows)
             && Rc::ptr_eq(&self.sources, &other.sources)
             && self.numbered_ids == other.numbered_ids
-            && self.checked == other.checked
+            && self.list_generation == other.list_generation
+            && self.checked_generation == other.checked_generation
+            && self.checked_ids == other.checked_ids
+            && self.batch_feedback == other.batch_feedback
+            && self.literal_search == other.literal_search
+            && self.filters == other.filters
             && self.filters_open == other.filters_open
             && self.hide_previews == other.hide_previews
             && self.can_undo == other.can_undo
@@ -91,7 +190,8 @@ impl PartialEq for PanelInput {
             && self.selected == other.selected
             && self.query == other.query
             && self.status == other.status
-            && self.search_failed == other.search_failed
+            && self.search_failure == other.search_failure
+            && self.searching == other.searching
             && self.height == other.height
             && self.width == other.width
             && self.scale == other.scale
@@ -126,7 +226,7 @@ enum PanelFocus {
     Search,
     List,
     Button,
-    Checkbox(usize),
+    Checkbox(RowTarget),
 }
 
 fn focus_region(
@@ -146,48 +246,155 @@ fn focus_region(
         }))
 }
 
-fn delete_key(focus: PanelFocus, event: KeyEventInfo, query_empty: bool) -> bool {
+fn sequence_key(event: KeyEventInfo, count: usize) -> bool {
+    count >= 2 && event.key == VirtualKey::ENTER && event.modifiers == InputModifiers::CONTROL
+}
+
+fn delete_key(focus: PanelFocus, event: KeyEventInfo, unfiltered: bool) -> bool {
     focus == PanelFocus::List
         && event.key == VirtualKey::DELETE
         && (event.modifiers == InputModifiers::SHIFT
-            || (event.modifiers == InputModifiers::CONTROL && query_empty))
+            || (event.modifiers == InputModifiers::CONTROL && unfiltered))
 }
 
-fn first_press(event: KeyEventInfo) -> bool {
+pub fn first_press(event: KeyEventInfo) -> bool {
     !event.status.is_released && !event.status.was_down && event.status.repeat_count <= 1
 }
 
+type PointedRow = (i64, usize, u64, u64);
+
+#[derive(Clone, Default)]
+struct PointerState {
+    sync_pointed_row: Rc<Cell<Option<PointedRow>>>,
+    scroll_generation: Rc<Cell<u64>>,
+    last_hover_epoch: Rc<Cell<u64>>,
+}
+
+impl PointerState {
+    fn scroll(&self) {
+        self.scroll_generation
+            .set(self.scroll_generation.get().wrapping_add(1));
+        self.sync_pointed_row.set(None);
+    }
+
+    fn snapshot(&self, target: RowTarget) -> PointedRow {
+        (
+            target.row_id,
+            target.index,
+            target.list_generation,
+            self.scroll_generation.get(),
+        )
+    }
+
+    fn enter(&self, target: RowTarget, hover_epoch: u64) -> bool {
+        let row = Some(self.snapshot(target));
+        // Closing the delayed preview must allow another move over the same row
+        // without invalidating Space's synchronous hit test.
+        let closed = self.last_hover_epoch.replace(hover_epoch) != hover_epoch;
+        self.sync_pointed_row.replace(row) != row || closed
+    }
+
+    fn leave(&self, target: RowTarget) {
+        if self.sync_pointed_row.get() == Some(self.snapshot(target)) {
+            self.sync_pointed_row.set(None);
+        }
+    }
+
+    fn quicklook(&self, panel_generation: u64, list_generation: u64) -> PanelEvent {
+        let sync_pointed_row_id = self
+            .sync_pointed_row
+            .get()
+            .filter(|&(_, _, list, scroll)| {
+                list == list_generation && scroll == self.scroll_generation.get()
+            })
+            .map(|(id, ..)| id);
+        PanelEvent::QuickLookHover {
+            panel_generation,
+            list_generation,
+            sync_pointed_row_id,
+        }
+    }
+}
+
+fn space_previews(focus: PanelFocus, literal: bool, empty: bool, ctrl: bool, open: bool) -> bool {
+    ctrl || ((focus != PanelFocus::Search || !literal) && (empty || open))
+}
+
+impl PanelInput {
+    fn key_snapshot(&self) -> panel_keys::PanelKeySnapshot {
+        panel_keys::PanelKeySnapshot {
+            panel_generation: self.generation,
+            list_generation: self.list_generation,
+            checked_generation: self.checked_generation,
+            rows_ready: !self.searching && self.search_failure.is_none(),
+            numbered_ids: std::array::from_fn(|index| self.numbered_ids.get(index).copied()),
+            selected_id: self
+                .selected
+                .and_then(|index| self.rows.get(index))
+                .map(|row| row.summary.id),
+            checked_ids: self.checked_ids.clone(),
+        }
+    }
+
+    fn batch(&self) -> BatchTarget {
+        BatchTarget {
+            panel_generation: self.generation,
+            checked_generation: self.checked_generation,
+            checked_ids: self.checked_ids.clone(),
+        }
+    }
+
+    fn footer_lines(&self, visible_checked: usize) -> (String, Option<String>, Option<&str>) {
+        let total = self.checked_ids.len();
+        let status = self.status.clone().unwrap_or_else(|| {
+            self.strings
+                .footer(
+                    self.query.is_empty() && !self.literal_search,
+                    self.quicklook_open,
+                )
+                .to_owned()
+        });
+        let count = (total > 0).then(|| {
+            self.strings
+                .checked_count(total, total.saturating_sub(visible_checked))
+        });
+        (status, count, self.batch_feedback.as_deref())
+    }
+}
+
 pub struct Panel {
+    pointer: PointerState,
+    generations: (u64, u64),
     search_ref: ElementRef<TextBox>,
     list_ref: ElementRef<ListView>,
     actions_ref: ElementRef<Button>,
     hwnd: Rc<std::cell::Cell<isize>>,
-    focus_attempts: u8,
+    focus_retry_timer: Option<ComponentTimer>,
     focus: Rc<Cell<PanelFocus>>,
     help_open: bool,
 }
 
 #[derive(Clone)]
 pub enum PanelMessage {
-    Select(Option<usize>),
-    Paste(usize, bool),
-    QuickLook(usize),
-    Action(String),
-    CloseHover,
-    RowContext(usize),
+    Emit(PanelEvent),
     CloseDetails,
     Noop,
     Ready(u64, isize),
-    Focus(u64),
-    Toggle(usize),
-    ToggleFilters,
-    SetFilter(String),
-    Sequence,
-    Compose,
-    ClearSelection,
+    Focus(u64, u8),
 }
 
 impl Panel {
+    fn focus_search(&mut self, context: &ComponentContext<Self>, generation: u64, attempt: u8) {
+        crate::platform::process::hide_from_taskbar(self.hwnd.get());
+        let _ = self.search_ref.request_focus();
+        self.focus_retry_timer = (attempt < 3).then(|| {
+            context.set_timeout(
+                std::time::Duration::from_millis(25),
+                PanelMessage::Focus(generation, attempt + 1),
+            )
+        });
+    }
+
     fn bind_window(generation: u64, context: &ComponentContext<Self>) {
         let _ = context
             .run_window(move |handle| PanelMessage::Ready(generation, handle.as_raw() as isize));
@@ -202,17 +409,27 @@ impl Component for Panel {
         let hwnd = Rc::clone(&input.hwnd);
         Self::bind_window(input.generation, context);
         Self {
+            pointer: PointerState::default(),
+            generations: (input.generation, input.list_generation),
             search_ref: ElementRef::new(),
             list_ref: ElementRef::new(),
             actions_ref: ElementRef::new(),
             hwnd,
-            focus_attempts: 0,
+            focus_retry_timer: None,
             focus: Rc::new(Cell::new(PanelFocus::Search)),
             help_open: false,
         }
     }
 
     fn input_changed(&mut self, input: &Self::Input, context: &ComponentContext<Self>) {
+        let generations = (input.generation, input.list_generation);
+        if self.generations.0 != input.generation {
+            self.focus_retry_timer = None;
+        }
+        if self.generations != generations || input.hide_previews || input.details.is_some() {
+            self.generations = generations;
+            self.pointer = PointerState::default();
+        }
         if !Rc::ptr_eq(&self.hwnd, &input.hwnd) {
             self.hwnd = Rc::clone(&input.hwnd);
             self.focus.set(PanelFocus::Search);
@@ -224,35 +441,19 @@ impl Component for Panel {
     fn update(&mut self, message: PanelMessage, context: &ComponentContext<Self>) {
         let input = context.input().clone();
         match message {
-            PanelMessage::Select(index) => {
-                if let Some(index) = index {
-                    input.on_event.call(PanelEvent::Select(index));
-                }
-            }
-            PanelMessage::Action(key) if key == "shortcut_help" => {
+            PanelMessage::Emit(PanelEvent::Action(_, key)) if key == "shortcut_help" => {
                 input.on_event.call(PanelEvent::CloseHover);
+                self.pointer.scroll();
                 self.help_open = true;
                 panel_keys::set_details(true);
             }
-            PanelMessage::Action(key) => input.on_event.call(PanelEvent::Action(key)),
-            PanelMessage::CloseHover => input.on_event.call(PanelEvent::CloseHover),
-            PanelMessage::RowContext(index) => input.on_event.call(PanelEvent::RowContext(index)),
+            PanelMessage::Emit(event) => input.on_event.call(event),
             PanelMessage::CloseDetails if self.help_open => {
                 self.help_open = false;
                 panel_keys::set_details(input.details.is_some());
                 let _ = self.search_ref.request_focus();
             }
             PanelMessage::CloseDetails => input.on_event.call(PanelEvent::CloseDetails),
-            PanelMessage::Paste(index, plain) => {
-                input.on_event.call(PanelEvent::Paste(index, plain))
-            }
-            PanelMessage::QuickLook(index) => input.on_event.call(PanelEvent::QuickLook(index)),
-            PanelMessage::Toggle(index) => input.on_event.call(PanelEvent::Toggle(index)),
-            PanelMessage::ToggleFilters => input.on_event.call(PanelEvent::ToggleFilters),
-            PanelMessage::SetFilter(filter) => input.on_event.call(PanelEvent::SetFilter(filter)),
-            PanelMessage::Sequence => input.on_event.call(PanelEvent::Sequence),
-            PanelMessage::Compose => input.on_event.call(PanelEvent::Compose),
-            PanelMessage::ClearSelection => input.on_event.call(PanelEvent::ClearSelection),
             PanelMessage::Noop => {}
             PanelMessage::Ready(generation, raw) => {
                 if input.generation != generation
@@ -272,27 +473,17 @@ impl Component for Panel {
                     input.width,
                     input.height,
                 );
-                crate::platform::process::hide_from_taskbar(self.hwnd.get());
-                let _ = self.search_ref.request_focus();
-                self.focus_attempts = 1;
-                let _ = context.set_timeout(
-                    std::time::Duration::from_millis(25),
-                    PanelMessage::Focus(generation),
-                );
+                self.focus_search(context, generation, 1);
             }
-            PanelMessage::Focus(generation) => {
+            PanelMessage::Focus(generation, attempt) => {
+                if generation != input.generation {
+                    return;
+                }
+                self.focus_retry_timer = None;
                 if self.focus.get() != PanelFocus::Search || !panel_keys::can_focus(generation) {
                     return;
                 }
-                crate::platform::process::hide_from_taskbar(self.hwnd.get());
-                let _ = self.search_ref.request_focus();
-                self.focus_attempts = self.focus_attempts.saturating_add(1);
-                if self.focus_attempts < 3 {
-                    let _ = context.set_timeout(
-                        std::time::Duration::from_millis(25),
-                        PanelMessage::Focus(generation),
-                    );
-                }
+                self.focus_search(context, generation, attempt);
             }
         }
     }
@@ -302,6 +493,22 @@ impl Component for Panel {
         let s = input.scale;
         let rows = input.rows.clone();
         let on_event = input.on_event.clone();
+        // The hook must only see IDs from a committed ListView.
+        let keys = input.key_snapshot();
+        context.use_effect(
+            "panel-keys",
+            (
+                keys.panel_generation,
+                keys.list_generation,
+                keys.checked_generation,
+                keys.selected_id,
+                keys.rows_ready,
+            ),
+            move || {
+                panel_keys::set_snapshot(keys);
+                None
+            },
+        );
         let position = input.position;
         let hwnd = self.hwnd.clone();
         context.use_effect(
@@ -344,14 +551,27 @@ impl Component for Panel {
             }
             None
         });
-        let checked = input.checked.clone();
+        let checked: std::collections::HashSet<_> = input.checked_ids.iter().copied().collect();
+        let list_generation = input.list_generation;
+        let target = move |index: usize, row: &RowModel| RowTarget {
+            panel_generation: generation,
+            list_generation,
+            row_id: row.summary.id,
+            index,
+        };
+        let selected_target =
+            selected.and_then(|index| rows.get(index).map(|row| target(index, row)));
         let row_count = rows.len();
         let panel_hwnd = Rc::clone(&self.hwnd);
         let key_handler = {
             let on_event = on_event.clone();
             let details = input.details.is_some() || self.help_open;
             let focus = Rc::clone(&self.focus);
-            let query_empty = input.query.trim().is_empty();
+            let query_empty = input.query.is_empty();
+            let unfiltered = !filters::has_active_query_or_filters(&input.query, &input.filters);
+            let literal = input.literal_search;
+            let pointer = self.pointer.clone();
+            let batch = input.batch();
             let quicklook_open = input.quicklook_open;
             let multi_count = checked.len();
             let numbered_ids = input.numbered_ids.clone();
@@ -365,6 +585,12 @@ impl Component for Panel {
                 if panel_keys::ime_owns_key(panel_hwnd.get(), event) {
                     return false;
                 }
+                if sequence_key(event, multi_count) {
+                    if first_press(event) {
+                        on_event.call(PanelEvent::Sequence(batch.clone()));
+                    }
+                    return true;
+                }
                 let focused = focus.get();
                 if matches!(focused, PanelFocus::Button | PanelFocus::Checkbox(_))
                     && matches!(
@@ -372,18 +598,23 @@ impl Component for Panel {
                         VirtualKey::ENTER | VirtualKey::SPACE | VirtualKey::UP | VirtualKey::DOWN
                     )
                 {
-                    if let PanelFocus::Checkbox(index) = focused
-                        && event.key == VirtualKey::ENTER
+                    if let PanelFocus::Checkbox(target) = focused
+                        && matches!(event.key, VirtualKey::ENTER | VirtualKey::SPACE)
                     {
-                        if first_press(event) && panel_keys::can_use_rows() {
-                            on_event.call(PanelEvent::Toggle(index));
+                        if event.modifiers == InputModifiers::NONE
+                            && first_press(event)
+                            && panel_keys::can_use_rows()
+                        {
+                            on_event.call(PanelEvent::Toggle(target));
                         }
                         return true;
                     }
                     return false;
                 }
                 if event.key == VirtualKey::ESCAPE {
-                    on_event.call(PanelEvent::Escape);
+                    if first_press(event) {
+                        on_event.call(PanelEvent::Escape);
+                    }
                     return true;
                 }
                 if event.modifiers.contains(InputModifiers::ALT)
@@ -392,23 +623,14 @@ impl Component for Panel {
                     return false;
                 }
                 if event.key == VirtualKey::ENTER {
-                    if !panel_keys::can_use_rows() {
-                        return true;
-                    }
-                    if shift {
-                        if let Some(index) = selected {
-                            on_event.call(PanelEvent::Paste(index, true));
+                    if !shift && multi_count >= 2 {
+                        if first_press(event) {
+                            on_event.call(PanelEvent::Compose(batch.clone()));
                         }
-                    } else if ctrl {
-                        if multi_count >= 2 {
-                            on_event.call(PanelEvent::Sequence);
-                        } else if let Some(index) = selected {
-                            on_event.call(PanelEvent::Paste(index, false));
-                        }
-                    } else if multi_count >= 2 {
-                        on_event.call(PanelEvent::Compose);
-                    } else if let Some(index) = selected {
-                        on_event.call(PanelEvent::Paste(index, false));
+                    } else if panel_keys::can_use_rows()
+                        && let Some(target) = selected_target
+                    {
+                        on_event.call(PanelEvent::Paste(target, shift));
                     }
                     return true;
                 }
@@ -420,16 +642,16 @@ impl Component for Panel {
                         } else {
                             (current + 1).min(row_count - 1)
                         };
-                        on_event.call(PanelEvent::Navigate(next));
+                        on_event.call(PanelEvent::Navigate(target(next, &displayed_rows[next])));
                     }
                     return true;
                 }
-                if delete_key(focused, event, query_empty) {
+                if delete_key(focused, event, unfiltered) {
                     if first_press(event)
                         && panel_keys::can_use_rows()
-                        && let Some(index) = selected
+                        && let Some(target) = selected_target
                     {
-                        on_event.call(PanelEvent::Delete(index));
+                        on_event.call(PanelEvent::Delete(target));
                     }
                     return true;
                 }
@@ -448,7 +670,10 @@ impl Component for Panel {
                                 displayed_rows.iter().map(|row| row.summary.id),
                             )
                         {
-                            on_event.call(PanelEvent::Paste(index, shift));
+                            on_event.call(PanelEvent::Paste(
+                                target(index, &displayed_rows[index]),
+                                shift,
+                            ));
                         }
                         return true;
                     }
@@ -456,9 +681,9 @@ impl Component for Panel {
                         VirtualKey::M => {
                             if first_press(event)
                                 && panel_keys::can_use_rows()
-                                && let Some(index) = selected
+                                && let Some(target) = selected_target
                             {
-                                on_event.call(PanelEvent::Toggle(index));
+                                on_event.call(PanelEvent::Toggle(target));
                             }
                             return true;
                         }
@@ -467,12 +692,16 @@ impl Component for Panel {
                             return true;
                         }
                         VirtualKey::K => {
-                            on_event.call(PanelEvent::OpenActions);
+                            on_event.call(if multi_count >= 2 {
+                                PanelEvent::Compose(batch.clone())
+                            } else {
+                                PanelEvent::OpenActions(selected_target)
+                            });
                             return true;
                         }
                         VirtualKey::Y => {
-                            if let Some(index) = selected {
-                                on_event.call(PanelEvent::QuickLook(index));
+                            if let Some(target) = selected_target {
+                                on_event.call(PanelEvent::QuickLook(target));
                             }
                             return true;
                         }
@@ -483,10 +712,10 @@ impl Component for Panel {
                         _ => {}
                     }
                 }
-                if (ctrl || query_empty || quicklook_open) && event.key == VirtualKey::SPACE {
-                    if let Some(index) = selected {
-                        on_event.call(PanelEvent::QuickLookHover(index));
-                    }
+                if event.key == VirtualKey::SPACE
+                    && space_previews(focused, literal, query_empty, ctrl, quicklook_open)
+                {
+                    on_event.call(pointer.quicklook(generation, list_generation));
                     return true;
                 }
                 false
@@ -566,8 +795,22 @@ impl Component for Panel {
                         panel_label(strings.filters(), 14.0 * s),
                     )),
             )
-            .on_click(context.message(PanelMessage::ToggleFilters));
-        let mut search_actions: Vec<View> = vec![filter.into()];
+            .on_click(context.message(PanelMessage::Emit(PanelEvent::ToggleFilters)));
+        let literal = input.literal_search;
+        let toggle = ToggleButton::new()
+            .is_checked(literal)
+            .min_width(0.0)
+            .height(SEARCH_BOX_HEIGHT * s)
+            .automation_help_text(strings.literal_hint())
+            .content(panel_label(strings.literal_search(), 13.0 * s))
+            .on_is_checked_changed(context.callback(move |value| match value {
+                Some(value) if value != literal => {
+                    PanelMessage::Emit(PanelEvent::SetLiteralSearch(value))
+                }
+                _ => PanelMessage::Noop,
+            }))
+            .tooltip(strings.literal_hint());
+        let mut search_actions: Vec<View> = vec![toggle, filter.into()];
         if input.can_undo {
             let undo = input.on_event.clone();
             search_actions.push(
@@ -576,7 +819,7 @@ impl Component for Panel {
                     .height(SEARCH_BOX_HEIGHT * s)
                     .content(panel_label(strings.t("撤销删除", "Undo delete"), 14.0 * s))
                     .on_click(Callback::new(move |_| {
-                        undo.call(PanelEvent::Action("undo_delete".into()));
+                        undo.call(PanelEvent::Action(None, "undo_delete".into()));
                     }))
                     .into(),
             );
@@ -600,20 +843,28 @@ impl Component for Panel {
                     }),
             ));
         let filters_row: View = if input.filters_open {
-            let sources = input.sources.iter().map(|name| {
-                MenuItem::item(crate::core::filters::source_token(name), name.as_str())
-            });
-            let source_filter = filter_control(strings.t("来源 ▾", "Source ▾"), s)
-                .automation_name(strings.t("筛选来源", "Filter by source"))
-                .is_enabled(!input.sources.is_empty())
-                .menu(Menu::new(
-                    sources,
-                    context.callback(|key: Key| {
-                        key.as_str().map_or(PanelMessage::Noop, |token| {
-                            PanelMessage::SetFilter(token.to_owned())
-                        })
-                    }),
-                ));
+            let sources = input
+                .sources
+                .iter()
+                .map(|name| source_item(name, input.filters.source.as_deref()));
+            let source_filter = filter_control(
+                if input.filters.source.is_some() {
+                    strings.t("✓ 来源 ▾", "✓ Source ▾")
+                } else {
+                    strings.t("来源 ▾", "Source ▾")
+                },
+                s,
+            )
+            .automation_name(strings.t("筛选来源", "Filter by source"))
+            .is_enabled(!input.sources.is_empty())
+            .menu(Menu::new(
+                sources,
+                context.callback(|key: Key| {
+                    key.as_str().map_or(PanelMessage::Noop, |token| {
+                        PanelMessage::Emit(PanelEvent::SetFilter(token.to_owned()))
+                    })
+                }),
+            ));
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(2.0 * s)
@@ -675,25 +926,28 @@ impl Component for Panel {
         } else {
             Grid::new().into()
         };
-        let menu_click: Callback<Key> = context
-            .callback(|key: Key| PanelMessage::Action(key.as_str().unwrap_or_default().to_owned()));
+        let menu_click = |target: Option<RowTarget>| {
+            context.callback(move |key: Key| {
+                let key = key.as_str().unwrap_or_default();
+                let row = target.filter(|_| key.starts_with("a:") || key.starts_with("c:"));
+                PanelMessage::Emit(PanelEvent::Action(row, key.to_owned()))
+            })
+        };
         let multi_active = !checked.is_empty();
         // Deliver pointer changes directly to the root. A panel message would
         // rebuild every list item on each row crossing.
         let hover_enabled = !input.hide_previews && !self.help_open && input.details.is_none();
-        let on_hover = hover_events(input.on_event.clone(), hover_enabled);
-        let on_hover = Callback::new(move |event| {
-            if panel_keys::current(generation) {
-                on_hover.call(event);
-            }
-        });
+        let mut visible_checked = 0;
         let items: Vec<DataItem> = rows
             .iter()
             .enumerate()
             .map(|(index, row)| {
                 let (title, highlight) = row_title(row, strings, input.hide_previews);
                 let thumbnail = input.thumbnails.get(&row.summary.id).cloned();
-                DataItem::new(index.to_string(), &title).content(row_view(
+                let target = target(index, row);
+                let is_checked = checked.contains(&target.row_id);
+                visible_checked += usize::from(is_checked);
+                DataItem::new(row.list_key(), &title).content(row_view(
                     row,
                     RowViewParams {
                         thumbnail,
@@ -701,42 +955,52 @@ impl Component for Panel {
                             .numbered_ids
                             .iter()
                             .position(|&id| id == row.summary.id),
-                        index,
-                        checked: checked.contains(&row.summary.id),
+                        target,
+                        checked: is_checked,
                         multi_active,
                         focus: Rc::clone(&self.focus),
                         title,
                         highlight,
                         hide_previews: input.hide_previews,
-                        on_hover: on_hover.clone(),
+                        pointer: self.pointer.clone(),
+                        hover_enabled,
+                        hover_epoch: input.hover_epoch,
+                        on_hover: on_event.clone(),
                         scale: s,
                         strings,
                     },
-                    menu_click.clone(),
+                    menu_click(Some(target)),
                     context,
                 ))
             })
             .collect();
+        let pointer = self.pointer.clone();
+        let selection_rows = rows.clone();
         let list = ListView::new()
             .element_ref(&self.list_ref)
             .items(items)
+            .on_vertical_offset_changed_sync(move || pointer.scroll())
             .on_viewport(Callback::new(move |index| {
-                on_hover.call(PanelEvent::Viewport(index));
+                if panel_keys::current(generation) {
+                    on_event.call(PanelEvent::Viewport(index));
+                }
             }))
             .selection_mode(ListViewSelectionMode::Single)
             .selected_index(selected)
-            .on_selection_changed(context.callback(PanelMessage::Select))
+            .on_selection_changed(context.callback(move |index: Option<usize>| {
+                index
+                    .and_then(|i| selection_rows.get(i).map(|row| target(i, row)))
+                    .map_or(PanelMessage::Noop, |t| {
+                        PanelMessage::Emit(PanelEvent::Select(t))
+                    })
+            }))
             .margin(Thickness {
                 left: 8.0 * s,
                 top: 0.0,
                 right: 8.0 * s,
                 bottom: 0.0,
             });
-        let footer_text = input.status.clone().unwrap_or_else(|| {
-            strings
-                .footer(input.query.trim().is_empty(), input.quicklook_open)
-                .to_string()
-        });
+        let (footer_text, count, feedback) = input.footer_lines(visible_checked);
         let footer_text = TextBlock::new()
             .automation_live_setting(AutomationLiveSetting::Polite)
             .text(footer_text)
@@ -763,7 +1027,7 @@ impl Component for Panel {
             selected_checked,
             input.hide_previews,
             strings,
-            menu_click.clone(),
+            menu_click(selected_target),
         );
         let actions_button: View = Button::new()
             .style(ButtonStyle::Subtle)
@@ -777,7 +1041,7 @@ impl Component for Panel {
             })
             .content(panel_label(strings.actions(), 13.0 * s))
             .element_ref(&self.actions_ref)
-            .on_click(context.message(PanelMessage::CloseHover))
+            .on_click(context.message(PanelMessage::Emit(PanelEvent::CloseHover)))
             .menu(actions_menu);
         let preview_button: View = Button::new()
             .style(ButtonStyle::Subtle)
@@ -791,7 +1055,11 @@ impl Component for Panel {
             })
             .content(panel_label(strings.preview(), 13.0 * s))
             .is_enabled(selected.is_some())
-            .on_click(context.callback(move |_| PanelMessage::QuickLook(selected.unwrap_or(0))))
+            .on_click(context.callback(move |_| {
+                selected_target.map_or(PanelMessage::Noop, |t| {
+                    PanelMessage::Emit(PanelEvent::QuickLook(t))
+                })
+            }))
             .into();
         let footer_actions: View = if checked_count > 0 {
             let can_batch = checked_count >= 2;
@@ -814,7 +1082,10 @@ impl Component for Panel {
                             14.0 * s,
                         ))
                         .is_enabled(can_batch)
-                        .on_click(context.message(PanelMessage::Sequence))
+                        .on_click(
+                            context
+                                .message(PanelMessage::Emit(PanelEvent::Sequence(input.batch()))),
+                        )
                         .into(),
                     Button::new()
                         .min_height(0.0)
@@ -827,7 +1098,9 @@ impl Component for Panel {
                         })
                         .content(panel_label(strings.merge_selected(), 14.0 * s))
                         .is_enabled(can_batch)
-                        .on_click(context.message(PanelMessage::Compose))
+                        .on_click(
+                            context.message(PanelMessage::Emit(PanelEvent::Compose(input.batch()))),
+                        )
                         .into(),
                     Button::new()
                         .style(ButtonStyle::Subtle)
@@ -840,7 +1113,11 @@ impl Component for Panel {
                             bottom: 0.0,
                         })
                         .content(panel_label(strings.cancel(), 13.0 * s))
-                        .on_click(context.message(PanelMessage::ClearSelection))
+                        .on_click(
+                            context.message(PanelMessage::Emit(PanelEvent::ClearSelection(
+                                input.batch(),
+                            ))),
+                        )
                         .into(),
                     actions_button,
                 ])
@@ -852,8 +1129,39 @@ impl Component for Panel {
                 .children(vec![preview_button, actions_button])
                 .into()
         };
+        // Keep validation and selection visible even while the status changes.
+        let mut footer_rows = Vec::<View>::new();
+        if let Some(message) = feedback {
+            footer_rows.push(
+                panel_label(message, 12.0 * s)
+                    .foreground(ThemeBrush::SystemCritical)
+                    .automation_live_setting(AutomationLiveSetting::Polite)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .into(),
+            );
+        }
+        if let Some(count) = count {
+            footer_rows.push(
+                Grid::new()
+                    .columns([GridLength::Auto, GridLength::STAR])
+                    .column_spacing(8.0 * s)
+                    .children((panel_label(count, 12.0 * s), footer_text.grid_column(1)))
+                    .into(),
+            );
+            footer_rows.push(footer_actions);
+        } else {
+            footer_rows.push(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .children((
+                        footer_text,
+                        Grid::new().children((footer_actions,)).grid_column(1),
+                    ))
+                    .into(),
+            );
+        }
         let footer = Border::new()
-            .height(FOOTER_HEIGHT * s)
+            .min_height(FOOTER_HEIGHT * s)
             .border_brush(ThemeBrush::CardStroke)
             .border_thickness(Thickness {
                 left: 0.0,
@@ -867,23 +1175,13 @@ impl Component for Panel {
                 right: PANEL_HORIZONTAL_INSET * s,
                 bottom: 8.0 * s,
             })
-            .content(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .children((
-                        footer_text.grid_column(0),
-                        Grid::new()
-                            .children((footer_actions,))
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .grid_column(1),
-                    )),
-            );
-        let empty_text = if input.query.trim().is_empty() {
+            .content(StackPanel::new().spacing(3.0 * s).children(footer_rows));
+        let empty_text = if !filters::has_active_query_or_filters(&input.query, &input.filters) {
             strings.empty_history()
         } else {
             strings.no_search_matches()
         };
-        let body: View = if rows.is_empty() && input.search_failed {
+        let body: View = if let Some(error) = input.search_failure {
             let retry = input.on_event.clone();
             let failure = StackPanel::new()
                 .horizontal_alignment(HorizontalAlignment::Center)
@@ -891,14 +1189,18 @@ impl Component for Panel {
                 .spacing(8.0 * s)
                 .children((
                     TextBlock::new()
-                        .text(strings.search_failed())
+                        .text(match error {
+                            SearchFailure::Search => strings.search_failed(),
+                            SearchFailure::LiteralMigration => strings
+                                .t("切换到原文搜索失败", "Could not switch to literal search"),
+                        })
                         .font_size(13.0 * s)
                         .foreground(ThemeBrush::SystemCritical)
                         .ui_font(),
                     Button::new()
                         .horizontal_alignment(HorizontalAlignment::Center)
                         .content(font::label(strings.retry()))
-                        .on_click(Callback::new(move |()| retry.call(PanelEvent::RetrySearch))),
+                        .on_click(Callback::new(move |()| retry.call(error.retry()))),
                 ));
             focus_region(failure, &self.focus, PanelFocus::Button).into()
         } else if rows.is_empty() {
@@ -1249,7 +1551,7 @@ fn build_actions_menu(
 
 fn entry_actions(row: &RowModel, index: usize, checked: bool, strings: Strings) -> Vec<MenuItem> {
     // Compose validates transposition against the full text loaded by ID.
-    let enabled = row.has_text();
+    let enabled = row.can_extract_text();
     let mut transforms = Vec::new();
     for (transform_index, transform) in Transform::ALL.iter().enumerate() {
         let key = format!("a:{index}:transform:{transform_index}");
@@ -1301,9 +1603,13 @@ fn ocr_action(row: &RowModel, index: usize, strings: Strings) -> Option<MenuItem
 }
 
 fn build_row_menu(row: &RowModel, index: usize, strings: Strings, on_click: Callback<Key>) -> Menu {
+    Menu::new(row_menu_items(row, index, strings), on_click)
+}
+
+fn row_menu_items(row: &RowModel, index: usize, strings: Strings) -> Vec<MenuItem> {
     let mut items = vec![
         MenuItem::item(format!("c:{index}:paste"), strings.paste()),
-        if row.has_text() {
+        if row.can_extract_text() {
             MenuItem::item(format!("c:{index}:plain"), strings.paste_plain())
         } else {
             MenuItem::disabled(format!("c:{index}:plain"), strings.paste_plain())
@@ -1321,37 +1627,31 @@ fn build_row_menu(row: &RowModel, index: usize, strings: Strings, on_click: Call
         format!("c:{index}:actions"),
         strings.t("操作…", "Actions…"),
     ));
-    Menu::new(items, on_click)
+    items
 }
 
-fn hover_events(on_event: Callback<PanelEvent>, enabled: bool) -> Callback<PanelEvent> {
-    let pointed = Cell::new(None);
-    Callback::new(move |event| {
-        match event {
-            // A scroll invalidates the row position even when its index stays the same.
-            PanelEvent::Viewport(_) => pointed.set(None),
-            PanelEvent::RowHover(index, _) => {
-                if !enabled || pointed.replace(Some(index)) == Some(index) {
-                    return;
-                }
-            }
-            PanelEvent::RowLeave(index) if pointed.get() == Some(index) => pointed.set(None),
-            _ => {}
-        }
-        on_event.call(event);
-    })
+fn source_item(name: &str, active: Option<&str>) -> MenuItem {
+    if let Some(source) = active.filter(|source| filters::source_eq_folded(source, name)) {
+        // Emit the active spelling as well, so reselecting removes that exact token.
+        MenuItem::item(filters::source_token(source), format!("✓ {name}"))
+    } else {
+        MenuItem::item(filters::source_token(name), name)
+    }
 }
 
 struct RowViewParams {
     thumbnail: Option<Rc<Thumbnail>>,
     shortcut: Option<usize>,
-    index: usize,
+    target: RowTarget,
     checked: bool,
     multi_active: bool,
     focus: Rc<Cell<PanelFocus>>,
     title: String,
     highlight: Option<std::ops::Range<usize>>,
     hide_previews: bool,
+    pointer: PointerState,
+    hover_enabled: bool,
+    hover_epoch: u64,
     on_hover: Callback<PanelEvent>,
     scale: f64,
     strings: Strings,
@@ -1361,14 +1661,17 @@ fn row_view(
     row: &RowModel,
     params: RowViewParams,
     menu_click: Callback<Key>,
-    context: &mut ViewContext<Panel>,
+    context: &ViewContext<Panel>,
 ) -> View {
     let RowViewParams {
         thumbnail,
         shortcut,
-        index,
+        target,
         checked,
         multi_active,
+        pointer,
+        hover_enabled,
+        hover_epoch,
         focus,
         title,
         highlight,
@@ -1377,6 +1680,7 @@ fn row_view(
         scale: s,
         strings,
     } = params;
+    let index = target.index;
     let icon: View = match row.kind {
         crate::config::RowKind::Image => FontIcon::new()
             .glyph("\u{E91B}")
@@ -1456,7 +1760,7 @@ fn row_view(
     let checkbox = CheckBox::new()
         .automation_name(selection_name)
         .is_checked(checked)
-        .on_click(context.message(PanelMessage::Toggle(index)))
+        .on_click(context.message(PanelMessage::Emit(PanelEvent::Toggle(target))))
         .min_width(0.0)
         .width(28.0 * s)
         .min_height(0.0)
@@ -1470,7 +1774,7 @@ fn row_view(
             GridLength::Auto,
         ])
         .children((
-            focus_region(checkbox, &focus, PanelFocus::Checkbox(index)).grid_column(0),
+            focus_region(checkbox, &focus, PanelFocus::Checkbox(target)).grid_column(0),
             Border::new()
                 .width(32.0 * s)
                 .height(32.0 * s)
@@ -1507,8 +1811,15 @@ fn row_view(
     // built-in Fluent state styling avoids a duplicate accent bar.
     let row_menu = build_row_menu(row, index, strings, menu_click);
     let enter = on_hover.clone();
-    let hover = Callback::new(move |event: PointerEventInfo| {
-        enter.call(PanelEvent::RowHover(index, event.window_y - event.y));
+    let pointed = pointer.clone();
+    let hover = RoutedCallback::new(move |event: PointerEventInfo| {
+        if hover_enabled
+            && panel_keys::current(target.panel_generation)
+            && pointed.enter(target, hover_epoch)
+        {
+            enter.call(PanelEvent::RowHover(target, event.window_y - event.y));
+        }
+        false
     });
     Border::new()
         .height(ROW_HEIGHT * s)
@@ -1523,17 +1834,23 @@ fn row_view(
         .content(row_grid)
         .on_pointer_entered(hover.clone())
         .on_pointer_moved(hover)
-        .on_pointer_exited(Callback::new(move |_: PointerEventInfo| {
-            on_hover.call(PanelEvent::RowLeave(index));
+        .on_pointer_exited(RoutedCallback::new(move |_: PointerEventInfo| {
+            pointer.leave(target);
+            if hover_enabled && panel_keys::current(target.panel_generation) {
+                on_hover.call(PanelEvent::RowLeave(target));
+            }
+            false
         }))
         .on_pointer_pressed(context.callback(move |event: PointerEventInfo| {
             if event.is_right_button_pressed {
-                PanelMessage::RowContext(index)
+                PanelMessage::Emit(PanelEvent::RowContext(target))
             } else {
                 PanelMessage::Noop
             }
         }))
-        .on_double_tapped(context.callback(move |_| PanelMessage::Paste(index, false)))
+        .on_double_tapped(
+            context.callback(move |_| PanelMessage::Emit(PanelEvent::Paste(target, false))),
+        )
         .menu(row_menu)
 }
 
@@ -1558,7 +1875,8 @@ fn filter_button(
     s: f64,
     context: &mut ViewContext<Panel>,
 ) -> Button {
-    filter_control(label, s).on_click(context.message(PanelMessage::SetFilter(token.to_owned())))
+    filter_control(label, s)
+        .on_click(context.message(PanelMessage::Emit(PanelEvent::SetFilter(token.to_owned()))))
 }
 
 fn panel_label(text: impl AsRef<str>, size: f64) -> TextBlock {
@@ -1576,7 +1894,12 @@ mod tests {
             sources: Rc::default(),
             thumbnails: Rc::default(),
             numbered_ids: Vec::new(),
-            checked: Rc::default(),
+            list_generation: 2,
+            checked_generation: 3,
+            checked_ids: Arc::default(),
+            batch_feedback: None,
+            literal_search: false,
+            filters: Filters::default(),
             filters_open: false,
             hide_previews: false,
             can_undo: false,
@@ -1585,7 +1908,8 @@ mod tests {
             selected: None,
             query: String::new(),
             status: None,
-            search_failed: false,
+            search_failure: None,
+            searching: false,
             height: 1.0,
             width: 1.0,
             scale: 1.0,
@@ -1624,28 +1948,95 @@ mod tests {
     }
 
     #[test]
-    fn hover_resumes_on_the_same_row_after_scrolling_and_ignores_repeated_moves() {
-        let seen = Rc::new(RefCell::new(Vec::new()));
-        let events = seen.clone();
-        let send = Callback::new(move |event| {
-            if let PanelEvent::RowHover(index, top) = event {
-                events.borrow_mut().push((index, top));
-            }
+    fn hover_is_synchronous_without_selection_and_resets_on_leave_or_scroll() {
+        let state = PointerState::default();
+        let target = RowTarget {
+            panel_generation: 1,
+            list_generation: 2,
+            row_id: 55,
+            index: 3,
+        };
+        let pointed = || match state.quicklook(1, 2) {
+            PanelEvent::QuickLookHover {
+                sync_pointed_row_id,
+                ..
+            } => sync_pointed_row_id,
+            _ => unreachable!(),
+        };
+        assert!(state.enter(target, 0));
+        assert!(!state.enter(target, 0));
+        assert!(state.enter(target, 1));
+        assert_eq!(pointed(), Some(55));
+        assert!(!state.enter(target, 1));
+        state.leave(RowTarget {
+            row_id: 23,
+            ..target
         });
-        let hover = hover_events(send.clone(), true);
-        for index in 0..100 {
-            hover.call(PanelEvent::RowHover(index, 120.0));
-            hover.call(PanelEvent::RowHover(index, 120.0));
-        }
-        hover.call(PanelEvent::RowLeave(98));
-        hover.call(PanelEvent::RowHover(99, 120.0));
-        hover.call(PanelEvent::Viewport(97));
-        hover.call(PanelEvent::RowHover(99, 116.5));
-        hover.call(PanelEvent::RowLeave(99));
-        hover.call(PanelEvent::RowHover(99, 116.5));
-        hover_events(send, false).call(PanelEvent::RowHover(100, 180.0));
-        assert_eq!(seen.borrow().len(), 102);
-        assert_eq!(seen.borrow()[100..], [(99, 116.5), (99, 116.5)]);
+        assert_eq!(pointed(), Some(55));
+        assert!(matches!(
+            state.quicklook(1, 3),
+            PanelEvent::QuickLookHover {
+                sync_pointed_row_id: None,
+                ..
+            }
+        ));
+        state.scroll();
+        assert_eq!(pointed(), None);
+        assert!(state.enter(target, 1));
+        state.leave(target);
+        assert_eq!(pointed(), None);
+    }
+
+    #[test]
+    fn committed_keys_and_retry_follow_the_displayed_search() {
+        let mut input = panel_input();
+        input.rows = Rc::new(vec![text_row()]);
+        input.selected = Some(0);
+        input.numbered_ids = vec![1];
+        let committed = input.key_snapshot();
+        assert!(committed.rows_ready);
+        assert_eq!(committed.selected_id, Some(1));
+        input.searching = true;
+        assert!(!input.key_snapshot().rows_ready);
+        input.searching = false;
+        input.search_failure = Some(SearchFailure::LiteralMigration);
+        assert!(!input.key_snapshot().rows_ready);
+        assert!(matches!(
+            SearchFailure::LiteralMigration.retry(),
+            PanelEvent::SetLiteralSearch(true)
+        ));
+        assert!(matches!(
+            SearchFailure::Search.retry(),
+            PanelEvent::RetrySearch
+        ));
+        input.search_failure = None;
+        input.list_generation += 1;
+        input.numbered_ids = vec![2];
+        assert_eq!(committed.numbered_ids[0], Some(1));
+        assert_eq!(input.key_snapshot().numbered_ids[0], Some(2));
+    }
+
+    #[test]
+    fn ctrl_enter_precedes_checkbox_activation_and_filters_block_ctrl_delete() {
+        let mut event = KeyEventInfo {
+            key: VirtualKey::ENTER,
+            original_key: VirtualKey::ENTER,
+            modifiers: InputModifiers::CONTROL,
+            status: PhysicalKeyStatus::default(),
+        };
+        assert!(sequence_key(event, 2));
+        assert!(!sequence_key(event, 1));
+        event.modifiers = InputModifiers::NONE;
+        assert!(!sequence_key(event, 2));
+        event.key = VirtualKey::DELETE;
+        event.modifiers = InputModifiers::CONTROL;
+        let (_, filters) = Filters::parse_query("#text");
+        assert!(!delete_key(
+            PanelFocus::List,
+            event,
+            !filters::has_active_query_or_filters("", &filters)
+        ));
+        assert!(delete_key(PanelFocus::List, event, true));
     }
 
     #[test]
@@ -1690,6 +2081,117 @@ mod tests {
             source_label: String::new(),
             time_label: String::new(),
             kind: crate::config::RowKind::Text,
+        }
+    }
+
+    #[test]
+    fn pure_rtf_enables_transform_and_plain_paste_but_images_do_not() {
+        let strings = Strings::new(false);
+        let mut row = text_row();
+        row.summary.has_text = false;
+        row.summary.kind = clipmini::EntryKind::RichText;
+        for (kind, allowed) in [
+            (crate::config::RowKind::Rich, true),
+            (crate::config::RowKind::Image, false),
+        ] {
+            row.kind = kind;
+            assert_eq!(row.can_extract_text(), allowed);
+            let actions = entry_actions(&row, 4, false, strings);
+            let MenuItem::Submenu { items, .. } = &actions[2] else {
+                panic!("missing transforms")
+            };
+            assert!(
+                !items.is_empty()
+                    && items.iter().all(
+                        |item| matches!(item, MenuItem::Item { enabled, .. } if *enabled == allowed)
+                    )
+            );
+            assert!(matches!(&row_menu_items(&row, 4, strings)[1],
+                MenuItem::Item { enabled, key, .. } if *enabled == allowed && key.as_str() == Some("c:4:plain")));
+        }
+    }
+
+    #[test]
+    fn stable_keys_and_row_targets_reject_recycled_positions() {
+        let mut rows = [text_row(), text_row()];
+        rows[1].summary.id = 83;
+        let key = rows[1].list_key();
+        assert_eq!(key, Key::from(83u64));
+        let event = PanelEvent::Delete(RowTarget {
+            panel_generation: 4,
+            list_generation: 5,
+            row_id: 83,
+            index: 1,
+        });
+        assert!(event.is_current(4, 5, &rows, 0, &[]));
+        assert!(!event.is_current(4, 6, &rows, 0, &[]));
+        assert!(!event.is_current(5, 5, &rows, 0, &[]));
+        rows.swap(0, 1);
+        assert_eq!(key, rows[0].list_key());
+        assert!(!event.is_current(4, 5, &rows, 0, &[]));
+    }
+
+    #[test]
+    fn selection_snapshot_survives_search_but_rejects_changes_to_membership_or_order() {
+        let mut input = panel_input();
+        input.checked_ids = Arc::from([8, 4, 1]);
+        input.status = Some(input.strings.searching().into());
+        input.batch_feedback = Some(input.strings.merge_too_few().into());
+        let event = PanelEvent::Compose(input.batch());
+        let (status, count, feedback) = input.footer_lines(1);
+        assert_eq!(status, input.strings.searching());
+        assert_eq!(count.as_deref(), Some("3 selected (2 hidden)"));
+        assert_eq!(feedback, Some(input.strings.merge_too_few()));
+        assert!(event.is_current(1, 77, &[], 3, &[8, 4, 1]));
+        assert!(!event.is_current(1, 77, &[], 4, &[8, 4, 1]));
+        assert!(!event.is_current(1, 77, &[], 3, &[4, 8, 1]));
+        assert!(!event.is_current(1, 77, &[], 3, &[8, 4]));
+    }
+
+    #[test]
+    fn literal_search_allows_leading_and_repeated_spaces() {
+        for empty in [true, false] {
+            for open in [true, false] {
+                assert!(!space_previews(
+                    PanelFocus::Search,
+                    true,
+                    empty,
+                    false,
+                    open
+                ));
+                assert!(space_previews(PanelFocus::Search, true, empty, true, open));
+            }
+        }
+        assert!(space_previews(PanelFocus::List, true, true, false, false));
+        assert!(space_previews(
+            PanelFocus::Search,
+            false,
+            true,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn active_source_highlight_and_toggle_use_the_same_unicode_fold() {
+        for (shown, active) in [
+            ("Éditeur Pro", "éditeur pro"),
+            ("Straße", "STRASSE"),
+            ("İ", "i\u{307}"),
+        ] {
+            let token = filters::source_token(active);
+            assert_eq!(
+                source_item(shown, Some(active)),
+                MenuItem::item(token.clone(), format!("✓ {shown}"))
+            );
+            assert_eq!(
+                filters::apply_filter(&token, &token, &[shown.to_owned()]),
+                ""
+            );
+            assert_eq!(
+                source_item(shown, Some("Other")),
+                MenuItem::item(filters::source_token(shown), shown)
+            );
         }
     }
 

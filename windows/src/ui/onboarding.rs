@@ -6,29 +6,41 @@ use crate::config::{ONBOARDING_HEIGHT, ONBOARDING_WIDTH};
 use crate::ui::font::{self, WithUiFont};
 use crate::ui::strings::Strings;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnboardingOutcome {
+    Enable,
+    Decline,
+    Dismissed,
+}
+
 #[derive(Clone, PartialEq)]
-pub struct OnboardingInput {
+pub struct OnboardingInput<T = OnboardingOutcome> {
     pub strings: Strings,
-    pub on_done: Callback<bool>,
+    pub on_done: Callback<T>,
     pub visual_epoch: u64,
 }
 
-pub struct OnboardingWindow {
-    pending: Option<Callback<bool>>,
+pub struct OnboardingWindow<T: From<OnboardingOutcome> = OnboardingOutcome> {
+    pending: Option<Callback<T>>,
 }
 
-impl Drop for OnboardingWindow {
-    fn drop(&mut self) {
-        // Closing the window from the title bar also declines recording.
+impl<T: From<OnboardingOutcome>> OnboardingWindow<T> {
+    fn finish(&mut self, outcome: OnboardingOutcome) {
         if let Some(done) = self.pending.take() {
-            done.call(false);
+            done.call(outcome.into());
         }
     }
 }
 
-impl Component for OnboardingWindow {
-    type Input = OnboardingInput;
-    type Message = bool;
+impl<T: From<OnboardingOutcome>> Drop for OnboardingWindow<T> {
+    fn drop(&mut self) {
+        self.finish(OnboardingOutcome::Dismissed);
+    }
+}
+
+impl<T: From<OnboardingOutcome> + Clone + PartialEq + 'static> Component for OnboardingWindow<T> {
+    type Input = OnboardingInput<T>;
+    type Message = OnboardingOutcome;
 
     fn create(input: &Self::Input, _: &ComponentContext<Self>) -> Self {
         Self {
@@ -36,10 +48,8 @@ impl Component for OnboardingWindow {
         }
     }
 
-    fn update(&mut self, enable: bool, _: &ComponentContext<Self>) {
-        if let Some(done) = self.pending.take() {
-            done.call(enable);
-        }
+    fn update(&mut self, outcome: OnboardingOutcome, _: &ComponentContext<Self>) {
+        self.finish(outcome);
     }
 
     fn view(&self, input: &Self::Input, context: &mut ViewContext<Self>) -> View {
@@ -107,12 +117,35 @@ impl Component for OnboardingWindow {
                         Button::new()
                             .content(font::label(strings.t("启用记录", "Enable recording")))
                             .style(ButtonStyle::Accent)
-                            .on_click(context.message(true)),
+                            .on_click(context.message(OnboardingOutcome::Enable)),
                         Button::new()
                             .content(font::label(strings.t("暂不开启", "Not now")))
-                            .on_click(context.message(false)),
+                            .on_click(context.message(OnboardingOutcome::Decline)),
                     )),
             ));
         ScrollViewer::new().content(content).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn button_or_close_delivers_exactly_one_outcome() {
+        use OnboardingOutcome::*;
+        for outcome in [Enable, Decline, Dismissed] {
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let sink = events.clone();
+            let mut window = OnboardingWindow::<OnboardingOutcome> {
+                pending: Some(Callback::new(move |event| sink.borrow_mut().push(event))),
+            };
+            if outcome != Dismissed {
+                window.finish(outcome);
+            }
+            drop(window);
+            assert_eq!(*events.borrow(), [outcome]);
+        }
     }
 }

@@ -185,7 +185,7 @@ pub fn parse_excluded_file_types(raw: &str) -> Vec<String> {
     raw.split([',', '，', ';', '；', '\n', '\r'])
         .map(file_extension)
         .filter(|value| !value.is_empty())
-        .map(str::to_ascii_lowercase)
+        .map(str::to_lowercase)
         .filter(|value| seen.insert(value.clone()))
         .collect()
 }
@@ -378,9 +378,14 @@ impl Settings {
 
     pub fn excludes_file_extension(&self, ext: &str) -> bool {
         let ext = file_extension(ext);
-        self.excluded_file_types
-            .iter()
-            .any(|excluded| excluded.eq_ignore_ascii_case(ext))
+        if ext.is_empty() {
+            return false;
+        }
+        self.excluded_file_types.iter().any(|excluded| {
+            let rule = file_extension(excluded);
+            rule.eq_ignore_ascii_case(ext)
+                || (!ext.is_ascii() && rule.to_lowercase() == ext.to_lowercase())
+        })
     }
 
     pub fn excludes_format(&self, format: &str) -> bool {
@@ -419,14 +424,9 @@ impl Settings {
         let Some(identity) = identity else {
             return false;
         };
-        let path = std::path::Path::new(identity);
-        let file_name = path.file_name().and_then(|name| name.to_str());
-        let stem = path.file_stem().and_then(|name| name.to_str());
-        self.excluded_apps.iter().any(|excluded| {
-            excluded.eq_ignore_ascii_case(identity)
-                || file_name.is_some_and(|name| name.eq_ignore_ascii_case(excluded))
-                || stem.is_some_and(|stem| stem.eq_ignore_ascii_case(excluded))
-        })
+        self.excluded_apps
+            .iter()
+            .any(|rule| crate::platform::process::matches_app(rule, identity))
     }
 
     pub fn is_table_source(exe: Option<&str>) -> bool {
@@ -500,6 +500,7 @@ pub enum PasteOutcome {
     NoClipboardText,
     TargetExcluded,
     ClipboardProtected,
+    UnsupportedNullText,
     Failed,
     CancelStale,
     CancelClipboardChanged,
@@ -535,6 +536,17 @@ pub struct TargetSnapshot {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extension_rules_are_symmetric() {
+        let settings = Settings {
+            excluded_file_types: vec![".pdf".into(), " .DOCX ".into()],
+            ..Default::default()
+        };
+        assert!(settings.excludes_file_extension(" PDF "));
+        assert!(settings.excludes_file_extension(".docx"));
+        assert!(!settings.excludes_file_extension("doc"));
+    }
+
     use super::*;
 
     #[test]

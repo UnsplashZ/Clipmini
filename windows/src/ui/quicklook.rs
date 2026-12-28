@@ -3,7 +3,13 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Duration;
 
+use super::quicklook_doc::*;
 use clipmini::table::Table;
 use windows_reactor::*;
 
@@ -11,17 +17,8 @@ use crate::config::{PANEL_CORNER_RADIUS, QUICKLOOK_HEIGHT, QUICKLOOK_WIDTH};
 use crate::ui::font::{self, WithUiFont};
 use crate::ui::strings::Strings;
 
-const TEXT_LINE_HEIGHT: f64 = 20.0;
-const TEXT_PADDING: f64 = 12.0;
-const TEXT_FONT_SIZE: f64 = 13.0;
-/// Consolas uses a 1126-unit advance in a 2048-unit em.
-const TEXT_CELL_WIDTH: f64 = TEXT_FONT_SIZE * 1126.0 / 2048.0;
-const TAB_SPACES: &str = "    ";
 const IMAGE_MARGIN: f64 = 8.0;
-const GRID_CELL_WIDTH: f64 = 132.0;
-const GRID_CELL_HEIGHT: f64 = 26.0;
-const GRID_GUTTER: f64 = 66.0;
-const GRID_LABEL_MAX_BYTES: usize = 1024;
+const TRACK: f64 = 12.0;
 const FIND_HIGHLIGHT: Color = Color::argb(0x55, 0, 120, 215);
 const IMAGE_SELECTION_FILL: Color = Color::argb(0x33, 0, 120, 215);
 const ZOOM_MIN: f64 = 0.1;
@@ -37,13 +34,6 @@ pub enum Preview {
 }
 
 impl Preview {
-    fn parse_table(&self, loaded: bool) -> Option<Table> {
-        if !loaded {
-            return None;
-        }
-        Table::parse(self.text()?)
-    }
-
     fn text(&self) -> Option<&str> {
         match self {
             Self::Text(text) | Self::Table(text) => Some(text),
@@ -53,27 +43,68 @@ impl Preview {
 }
 
 #[derive(Clone)]
+pub enum ExportSlice {
+    Text {
+        doc: Arc<TextDocument>,
+        range: Range<usize>,
+    },
+    Grid {
+        doc: Arc<TextDocument>,
+        rows: Range<usize>,
+        cols: Range<usize>,
+    },
+}
+
+impl ExportSlice {
+    /// Call on the paste or copy worker, after freezing the clipboard baseline.
+    pub fn materialize(self) -> Option<String> {
+        match self {
+            Self::Text { doc, range } => doc.text().get(range).map(str::to_owned),
+            Self::Grid { doc, rows, cols } => {
+                Table::parse_preserving_bom(doc.text())?.export(doc.text(), rows, cols, false)
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct QuickLookSelectionAction {
+    pub id: i64,
+    pub paste: bool,
+    pub slice: ExportSlice,
+}
+
+fn same_arc<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[derive(Clone)]
 pub struct QuickLookInput {
     pub id: i64,
     pub loaded: bool,
     /// Shared so rebuilding the root view does not copy a large preview.
     pub preview: Rc<Preview>,
+    /// The root builds the full document and optional grid on its preview worker.
+    pub doc: Option<Arc<TextDocument>>,
+    pub grid: Option<Arc<GridIndex>>,
+    pub on_export_slice: Callback<QuickLookSelectionAction>,
+    pub on_paste_image: Callback<(i64, [u32; 4])>,
     pub title: String,
     pub strings: Strings,
     pub position: ScreenPoint,
     pub size: (f64, f64),
     pub hwnd: Rc<Cell<isize>>,
     pub on_close: Callback<()>,
-    /// `Some` copies the given text; `None` lets the parent copy the entry
-    /// in its original formats by [`QuickLookInput::id`].
-    pub on_copy: Callback<(i64, Option<String>)>,
+    pub on_copy: Callback<i64>,
     pub on_paste: Callback<i64>,
     /// `None` selects the whole image, `Some([x, y, w, h])` a rectangle in
-    /// original image pixels.
+    /// preview pixels.
     pub on_ocr: Callback<(i64, Option<[u32; 4]>)>,
-    /// Pastes arbitrary text into the target application.
-    pub on_paste_text: Callback<(i64, String)>,
-    /// Crops the original image to `[x, y, w, h]` pixels and copies the PNG.
+    /// Crops the preview image to `[x, y, w, h]` pixels and copies the PNG.
     pub on_copy_image_selection: Callback<(i64, [u32; 4])>,
     pub on_navigate: Callback<i32>,
     pub feedback: Option<(String, bool)>,
@@ -87,6 +118,10 @@ impl PartialEq for QuickLookInput {
         self.id == other.id
             && self.loaded == other.loaded
             && Rc::ptr_eq(&self.preview, &other.preview)
+            && same_arc(&self.doc, &other.doc)
+            && same_arc(&self.grid, &other.grid)
+            && self.on_export_slice == other.on_export_slice
+            && self.on_paste_image == other.on_paste_image
             && self.title == other.title
             && self.strings == other.strings
             && self.position == other.position
@@ -96,7 +131,6 @@ impl PartialEq for QuickLookInput {
             && self.on_copy == other.on_copy
             && self.on_paste == other.on_paste
             && self.on_ocr == other.on_ocr
-            && self.on_paste_text == other.on_paste_text
             && self.on_copy_image_selection == other.on_copy_image_selection
             && self.on_navigate == other.on_navigate
             && self.feedback == other.feedback
@@ -170,15 +204,6 @@ impl GridAnchor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GridHit {
-    Cell(usize, usize),
-    Column(usize),
-    Row(usize),
-    All,
-    Outside,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RunKind {
     Normal,
     Find,
@@ -192,43 +217,324 @@ struct RunStyle {
     bold: bool,
 }
 
+type Point = (f64, f64);
+type DragId = (u32, u64);
+type FocusedAction = Rc<Cell<Option<&'static str>>>;
+
+#[derive(Default, Clone)]
+struct DragGuard {
+    drag_seq: Rc<Cell<u64>>,
+    pointer_drag_guard: Rc<Cell<Option<DragId>>>,
+}
+
+impl DragGuard {
+    fn press(&self, pointer: u32) -> DragId {
+        let seq = self.drag_seq.get().wrapping_add(1);
+        self.drag_seq.set(seq);
+        self.pointer_drag_guard.set(Some((pointer, seq)));
+        (pointer, seq)
+    }
+    fn current(&self) -> Option<DragId> {
+        self.pointer_drag_guard.get()
+    }
+    fn blocked(&self) -> bool {
+        self.current().is_some()
+    }
+    fn commit(&self, id: DragId) {
+        if self.current() == Some(id) {
+            self.pointer_drag_guard.set(None);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DragPhase {
+    Press,
+    Move,
+    Release,
+    Lost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollInput {
+    Delta(f64, f64),
+    Page(f64),
+    Edge { end: bool, both: bool },
+    Track { horizontal: bool, fraction: f64 },
+}
+
+impl ScrollInput {
+    fn key(event: KeyEventInfo) -> Option<Self> {
+        let ctrl = event.modifiers.contains(InputModifiers::CONTROL);
+        Some(match event.key {
+            VirtualKey::PAGE_UP => Self::Page(-1.0),
+            VirtualKey::PAGE_DOWN => Self::Page(1.0),
+            VirtualKey::LEFT => Self::Delta(-4.0 * TEXT_CELL_WIDTH, 0.0),
+            VirtualKey::RIGHT => Self::Delta(4.0 * TEXT_CELL_WIDTH, 0.0),
+            VirtualKey::HOME | VirtualKey::END => Self::Edge {
+                end: event.key == VirtualKey::END,
+                both: ctrl,
+            },
+            _ => return None,
+        })
+    }
+    fn wheel(event: PointerWheelEventInfo) -> Self {
+        let step = event.delta as f64 / 120.0 * (3.0 * TEXT_LINE_HEIGHT);
+        if event.horizontal {
+            Self::Delta(step, 0.0)
+        } else if event.modifiers.contains(InputModifiers::SHIFT) {
+            Self::Delta(-step, 0.0)
+        } else {
+            Self::Delta(0.0, -step)
+        }
+    }
+    fn target(self, mut view: Viewport, extent: Point) -> Point {
+        let (dx, dy) = match self {
+            Self::Delta(x, y) => (x, y),
+            Self::Page(n) => (0.0, view.height * n),
+            Self::Edge { end, both } => {
+                view.x = if end { extent.0 } else { 0.0 };
+                if both {
+                    view.y = if end { extent.1 } else { 0.0 };
+                }
+                (0.0, 0.0)
+            }
+            Self::Track {
+                horizontal,
+                fraction,
+            } => {
+                if horizontal {
+                    view.x = (extent.0 - view.width) * fraction;
+                } else {
+                    view.y = (extent.1 - view.height) * fraction;
+                }
+                (0.0, 0.0)
+            }
+        };
+        view.scroll_by(dx, dy, extent);
+        (view.x, view.y)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ScrollId {
+    req_id: u64,
+    doc_gen: u64,
+    scroll_serial: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingScroll {
+    hit: (usize, usize),
+    retried: bool,
+}
+
+#[derive(Default)]
+struct ScrollState {
+    view: Viewport,
+    scroll_serial: u64,
+    user_scroll_epoch: u64,
+    req_id: u64,
+    pending_find_scroll: Option<PendingScroll>,
+    in_flight_programmatic_target: Rc<Cell<Option<Point>>>,
+    pending_user_scroll_target: Option<Point>,
+}
+
+impl ScrollState {
+    fn ready(&self) -> bool {
+        self.view.width > 0.0 && self.view.height > 0.0
+    }
+    fn invalidate(&mut self) {
+        self.req_id = self.req_id.wrapping_add(1);
+        self.pending_find_scroll = None;
+        self.pending_user_scroll_target = None;
+        self.in_flight_programmatic_target.set(None);
+    }
+    fn reset(&mut self) {
+        self.invalidate();
+        self.view = Viewport::default();
+        self.scroll_serial = self.scroll_serial.wrapping_add(1);
+    }
+    fn user_scrolled(&mut self) {
+        self.user_scroll_epoch = self.user_scroll_epoch.wrapping_add(1);
+        self.invalidate();
+    }
+    fn observe(&mut self, serial: u64, m: ScrollViewMetrics) -> bool {
+        if serial != self.scroll_serial {
+            return false;
+        }
+        if m.user_initiated {
+            self.user_scrolled();
+        }
+        self.view = Viewport {
+            x: m.horizontal_offset,
+            y: m.vertical_offset,
+            width: m.viewport_width,
+            height: m.viewport_height,
+        };
+        true
+    }
+    fn queue_find(&mut self, hit: (usize, usize), started: Option<u64>) {
+        if started.is_none_or(|epoch| epoch == self.user_scroll_epoch) {
+            // A new hit can arrive between a zero-size layout and completion
+            // of the previous request. Retire that completion immediately.
+            self.invalidate();
+            self.pending_find_scroll = Some(PendingScroll {
+                hit,
+                retried: false,
+            });
+        }
+    }
+    fn relative(&mut self, input: ScrollInput, extent: Point, virtual_mode: bool) -> Point {
+        // The first override is relative to the visible viewport, never an
+        // outstanding find target. Later deltas accumulate until completion.
+        let mut base = self.view;
+        if let Some((x, y)) = self.pending_user_scroll_target {
+            base.x = x;
+            base.y = y;
+        }
+        let target = input.target(base, extent);
+        self.user_scrolled();
+        if virtual_mode {
+            (self.view.x, self.view.y) = target;
+        } else {
+            self.pending_user_scroll_target = Some(target);
+        }
+        target
+    }
+    fn id(&self, doc_gen: u64) -> ScrollId {
+        ScrollId {
+            req_id: self.req_id,
+            doc_gen,
+            scroll_serial: self.scroll_serial,
+        }
+    }
+    fn begin(&mut self, doc_gen: u64, target: Point) -> ScrollId {
+        self.req_id = self.req_id.wrapping_add(1);
+        self.in_flight_programmatic_target.set(Some(target));
+        self.id(doc_gen)
+    }
+    fn finish(&mut self, id: ScrollId, doc_gen: u64, metrics: Option<ScrollViewMetrics>) -> bool {
+        if id != self.id(doc_gen) || self.in_flight_programmatic_target.take().is_none() {
+            return false;
+        }
+        self.pending_user_scroll_target = None;
+        if let Some(m) = metrics {
+            self.observe(id.scroll_serial, m);
+        }
+        if (metrics.is_none() || !self.ready())
+            && let Some(pending) = &mut self.pending_find_scroll
+            && !pending.retried
+        {
+            pending.retried = true;
+            return true;
+        }
+        self.pending_find_scroll = None;
+        false
+    }
+}
+
+#[derive(Default)]
+struct Generation(Arc<AtomicU64>);
+impl Generation {
+    fn id(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+    fn bump(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+    fn cancellation(&self) -> impl Fn() -> bool + Send + 'static {
+        let id = self.id();
+        let current = self.0.clone();
+        move || current.load(Ordering::Relaxed) != id
+    }
+}
+impl Drop for Generation {
+    fn drop(&mut self) {
+        self.bump();
+    }
+}
+
+#[derive(Default)]
+struct Search {
+    generation: Generation,
+    timer: Option<ComponentTimer>,
+    query: Rc<str>,
+    started_scroll_epoch: u64,
+    busy: bool,
+    failed: bool,
+    results: Arc<FindResult>,
+    index: usize,
+}
+impl Search {
+    fn cancel(&mut self) {
+        self.generation.bump();
+        self.timer = None;
+        self.busy = false;
+        self.failed = false;
+        self.results = Arc::default();
+        self.index = 0;
+    }
+    fn hit(&self) -> Option<(usize, usize)> {
+        self.results.indexed_matches.get(self.index).copied()
+    }
+    fn complete(&mut self, id: u64, result: Option<Arc<FindResult>>) -> bool {
+        if id != self.generation.id() {
+            return false;
+        }
+        self.busy = false;
+        self.failed = result.is_none();
+        self.results = result.unwrap_or_default();
+        true
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct TransposeRequest {
+    req_id: u64,
+    doc_gen: u64,
+    mode: BodyMode,
+    selection: Option<GridRegion>,
+}
+
 pub struct QuickLookWindow {
     entry_id: i64,
     loaded: bool,
     preview: Rc<Preview>,
+    supplied_doc: Option<Arc<TextDocument>>,
+    supplied_grid: Option<Arc<GridIndex>>,
+    doc: Option<Arc<TextDocument>>,
+    grid: Option<Arc<GridIndex>>,
+    doc_gen: Generation,
+    show_grid: bool,
+    grid_output: Option<Arc<TextDocument>>,
+    transpose_gen: Generation,
+    transposing: bool,
+    table_error: Option<String>,
+    find_worker: Option<crate::LatestWorker>,
+    transpose_worker: Option<crate::LatestWorker>,
+
     image: Option<EncodedImage>,
     image_size: Option<(u32, u32)>,
-    table: Option<Table>,
-    show_grid: bool,
-    button_focused: Rc<Cell<bool>>,
     zoom: f64,
     fit_image: bool,
     find_open: bool,
-    find_query: String,
-    find_matches: Vec<(usize, usize)>,
-    find_count: usize,
-    find_index: usize,
-    find_line: usize,
-    find_revision: u64,
-    find_serial: u64,
-    grid_find_count: usize,
-    grid_find_index: usize,
-    grid_find_cell: Option<(usize, usize)>,
-    grid_scroll: Option<ScrollViewMetrics>,
+    find_focused: Rc<Cell<bool>>,
+    focused_action: FocusedAction,
+    focus_serial: u64,
+    search: Search,
+    scroll: ScrollState,
+    drag: DragGuard,
+    active_drag: Option<DragId>,
     selection: Option<(usize, usize)>,
     text_anchor: Option<usize>,
-    text_dragging: bool,
     grid_selection: Option<GridRegion>,
     grid_anchor: Option<GridAnchor>,
-    grid_dragging: bool,
     image_selection: Option<[u32; 4]>,
-    image_drag_anchor: Option<(f64, f64)>,
+    image_drag_anchor: Option<Point>,
     image_drag_rect: Option<(f64, f64, f64, f64)>,
-    image_dragging: bool,
-    grid_output: Option<String>,
-    table_error: Option<String>,
-    selection_status: Option<String>,
-    scroll_serial: u64,
+    track_grab: Rc<Cell<Option<(bool, u32, f64)>>>,
+    viewport_ref: ElementRef<Grid>,
     find_ref: ElementRef<TextBox>,
     scroll_ref: ElementRef<ScrollView>,
     root_ref: ElementRef<Border>,
@@ -251,6 +557,7 @@ pub enum QuickLookMessage {
     ToggleTranspose,
     Copy,
     CopyKey,
+    PasteKey,
     CopySelection,
     Paste,
     PasteSelection,
@@ -259,20 +566,22 @@ pub enum QuickLookMessage {
     ClearSelection,
     Ocr,
     OcrSelection,
-    CopyImageSelection,
-    TextPressed(PointerEventInfo),
-    TextMoved(PointerEventInfo),
-    TextReleased(PointerEventInfo),
-    GridPressed(PointerEventInfo),
-    GridMoved(PointerEventInfo),
-    GridReleased(PointerEventInfo),
-    ImagePressed(PointerEventInfo),
-    ImageMoved(PointerEventInfo),
-    ImageReleased(PointerEventInfo),
-    PointerCancelled,
+
+    Drag(u64, DragPhase, DragId, PointerEventInfo, Viewport),
+    Scroll(u64, ScrollInput),
     Viewport(u64, ScrollViewMetrics),
+    Resize(u64, Point),
+    Scrolled(ScrollId, Option<ScrollViewMetrics>),
+    Find(u64),
+    Found(u64, Option<Arc<FindResult>>),
+    Transposed(TransposeRequest, Option<Arc<TextDocument>>),
+
     Close,
 }
+
+use QuickLookMessage as Msg;
+
+type Ctx<'a> = ComponentContext<'a, QuickLookWindow>;
 
 impl Component for QuickLookWindow {
     type Input = WindowInput;
@@ -286,286 +595,207 @@ impl Component for QuickLookWindow {
             crate::platform::process::make_quicklook_window(raw);
             QuickLookMessage::Ready
         });
-        let mut window = Self {
-            entry_id: input.id,
-            loaded: input.loaded,
-            preview: input.preview.clone(),
-            image: None,
-            image_size: None,
-            table: None,
-            show_grid: false,
-            button_focused: Rc::new(Cell::new(false)),
-            zoom: 1.0,
-            fit_image: false,
-            find_open: false,
-            find_query: String::new(),
-            find_matches: Vec::new(),
-            find_count: 0,
-            find_index: 0,
-            find_line: 0,
-            find_revision: 0,
-            find_serial: 0,
-            grid_find_count: 0,
-            grid_find_index: 0,
-            grid_find_cell: None,
-            grid_scroll: None,
-            selection: None,
-            text_anchor: None,
-            text_dragging: false,
-            grid_selection: None,
-            grid_anchor: None,
-            grid_dragging: false,
-            image_selection: None,
-            image_drag_anchor: None,
-            image_drag_rect: None,
-            image_dragging: false,
-            grid_output: None,
-            table_error: None,
-            selection_status: None,
-            scroll_serial: 0,
-            find_ref: ElementRef::new(),
-            scroll_ref: ElementRef::new(),
-            root_ref: ElementRef::new(),
-            on_close: crate::WindowClose::new(&input.on_close),
-        };
-        window.load(input);
+
+        let mut window = Self::initial(input);
+        window.load(input, context);
         window
     }
 
-    fn input_changed(&mut self, input: &Self::Input, _: &ComponentContext<Self>) {
+    fn input_changed(&mut self, input: &Self::Input, context: &Ctx) {
         self.on_close.update(&input.on_close);
-        // The worker replaces the summary with the full payload for the same id.
         if input.id != self.entry_id
             || self.loaded != input.loaded
             || !Rc::ptr_eq(&input.preview, &self.preview)
+            || !same_arc(&input.doc, &self.supplied_doc)
+            || !same_arc(&input.grid, &self.supplied_grid)
         {
-            self.load(input);
+            self.load(input, context);
         }
     }
 
-    fn update(&mut self, message: QuickLookMessage, context: &ComponentContext<Self>) {
+    fn update(&mut self, message: Msg, context: &Ctx) {
         let input = context.input();
-        let mode = self.body_mode(input);
+        let serial = self.scroll.scroll_serial;
+        let mode = self.mode();
+        if self.blocked(&message) {
+            return;
+        }
         match message {
-            QuickLookMessage::Ready => {
-                let hwnd = input.hwnd.get();
-                if hwnd != 0 {
-                    crate::platform::process::activate_window(hwnd);
+            Msg::Ready => {
+                if input.hwnd.get() != 0 {
+                    crate::platform::process::activate_window(input.hwnd.get());
                 }
-                let _ = self.root_ref.request_focus();
-                // Bump the effect serial so focus is retried after the first
-                // native visual tree has finished binding the root border.
-                self.find_serial = self.find_serial.wrapping_add(1);
+                if self.focused_action.get().is_none() {
+                    self.focus_serial += 1;
+                }
             }
-            QuickLookMessage::ToggleFind => {
-                if matches!(&*input.preview, Preview::Text(_) | Preview::Table(_)) {
+            Msg::ToggleFind => {
+                if mode != BodyMode::Image {
                     self.find_open = true;
-                    self.find_serial = self.find_serial.wrapping_add(1);
+                    self.find_focused.set(true);
+                    self.focus_serial += 1;
                 }
             }
-            QuickLookMessage::CloseFind => {
-                self.clear_find();
-                self.find_serial = self.find_serial.wrapping_add(1);
-                let _ = self.root_ref.request_focus();
-            }
-            QuickLookMessage::Query(query) => {
-                self.apply_query(input, &query);
-            }
-            QuickLookMessage::Next => self.step_find(input, true),
-            QuickLookMessage::Previous => self.step_find(input, false),
-            QuickLookMessage::Escape => {
-                if self.find_open {
-                    self.clear_find();
-                    self.find_serial = self.find_serial.wrapping_add(1);
-                    let _ = self.root_ref.request_focus();
-                } else if self.selection.is_some()
-                    || self.grid_selection.is_some()
-                    || self.image_selection.is_some()
-                {
-                    let had_image_selection = self.image_selection.is_some();
-                    self.clear_text_selection();
-                    self.clear_grid_selection();
-                    self.clear_image_state();
-                    if had_image_selection {
-                        self.reset_button_focus();
-                    }
+            Msg::CloseFind | Msg::Escape if self.find_open => self.close_find(),
+            Msg::CloseFind => {}
+            Msg::Escape => {
+                if self.has_selection() {
+                    self.clear_selection();
                 } else {
-                    self.on_close.notify();
+                    self.close();
                 }
             }
-            QuickLookMessage::ZoomIn => {
-                self.image_drag_anchor = None;
-                self.image_drag_rect = None;
-                self.image_dragging = false;
-                self.fit_image = false;
-                self.zoom = (self.zoom * ZOOM_STEP).min(ZOOM_MAX);
+            Msg::Close => self.close(),
+            Msg::Query(query) => {
+                if self.find_open && self.search.query != query {
+                    self.search.query = query;
+                    self.schedule_find(context);
+                }
             }
-            QuickLookMessage::ZoomOut => {
-                self.image_drag_anchor = None;
-                self.image_drag_rect = None;
-                self.image_dragging = false;
-                self.fit_image = false;
-                self.zoom = (self.zoom / ZOOM_STEP).max(ZOOM_MIN);
+            Msg::Find(id) => self.start_find(id, context),
+            Msg::Found(id, result) => {
+                if self.search.complete(id, result)
+                    && let Some(hit) = self.search.hit()
+                {
+                    self.scroll
+                        .queue_find(hit, Some(self.search.started_scroll_epoch));
+                    self.reveal(context);
+                }
             }
-            QuickLookMessage::ResetZoom => {
-                self.image_drag_anchor = None;
-                self.image_drag_rect = None;
-                self.image_dragging = false;
-                self.fit_image = false;
-                self.zoom = 1.0;
+            Msg::Next | Msg::Previous => {
+                if let Some(i) = self
+                    .search
+                    .results
+                    .step(self.search.index, matches!(message, Msg::Next))
+                {
+                    self.search.index = i;
+                    self.scroll
+                        .queue_find(self.search.results.indexed_matches[i], None);
+                    self.reveal(context);
+                }
             }
-            QuickLookMessage::ToggleGrid => {
-                if self.table.is_some() && self.grid_output.is_none() {
+            Msg::ZoomIn | Msg::ZoomOut | Msg::ResetZoom => {
+                self.fit_image = false;
+                self.zoom = match message {
+                    Msg::ZoomIn => (self.zoom * ZOOM_STEP).min(ZOOM_MAX),
+                    Msg::ZoomOut => (self.zoom / ZOOM_STEP).max(ZOOM_MIN),
+                    _ => 1.0,
+                };
+            }
+            Msg::ToggleGrid => {
+                if self.grid.is_some() && self.grid_output.is_none() {
                     self.show_grid = !self.show_grid;
-                    self.clear_grid_selection();
-                    self.reset_surface(input);
-                    self.reset_button_focus();
+                    self.grid_selection = None;
+                    self.reset_surface(context);
                 }
             }
-            QuickLookMessage::ToggleTranspose => self.toggle_transpose(input),
-            QuickLookMessage::Copy => input.on_copy.call((input.id, None)),
-            QuickLookMessage::CopyKey if !input.loaded && self.selection.is_some() => {
-                self.selection_status = Some(
-                    input
-                        .strings
-                        .t("请等待完整内容加载", "Wait for the full preview to load.")
-                        .to_owned(),
-                );
-            }
-            QuickLookMessage::CopyKey if !input.loaded => input.on_copy.call((input.id, None)),
-            QuickLookMessage::CopyKey => self.copy_key(input),
-            QuickLookMessage::CopySelection | QuickLookMessage::PasteSelection if !input.loaded => {
-            }
-            QuickLookMessage::CopySelection => self.copy_selection(input, mode),
-            QuickLookMessage::Paste => input.on_paste.call(input.id),
-            QuickLookMessage::PasteSelection => self.paste_selection(input, mode),
-            QuickLookMessage::CopyResult => {
-                if let Some(output) = self.grid_output.clone() {
-                    input.on_copy.call((input.id, Some(output)));
-                    self.selection_status = None;
+            Msg::ToggleTranspose => {
+                if mode == BodyMode::TableOutput {
+                    self.grid_output = None;
+                    self.reset_surface(context);
+                } else if mode == BodyMode::Grid && !self.transposing {
+                    self.start_transpose(context);
                 }
             }
-            QuickLookMessage::PasteResult => {
-                if let Some(output) = self.grid_output.clone() {
-                    input.on_paste_text.call((input.id, output));
-                    self.selection_status = None;
+            Msg::Transposed(request, output) => {
+                if !self.accept_transpose(&request) {
+                    return;
+                }
+                self.transposing = false;
+                if let Some(doc) = output {
+                    self.grid_output = Some(doc);
+                    self.reset_surface(context);
+                } else {
+                    self.table_error = Some(
+                        input
+                            .strings
+                            .t(
+                                "无法转置，请缩小选区（上限 64 MiB）",
+                                "Try a smaller selection (64 MiB limit).",
+                            )
+                            .into(),
+                    );
                 }
             }
-            QuickLookMessage::ClearSelection => {
-                self.clear_text_selection();
-                self.clear_grid_selection();
-                self.clear_image_state();
-                self.selection_status = None;
-                self.reset_button_focus();
+            Msg::Copy
+            | Msg::Paste
+            | Msg::CopyKey
+            | Msg::PasteKey
+            | Msg::CopySelection
+            | Msg::PasteSelection
+            | Msg::CopyResult
+            | Msg::PasteResult => {
+                self.transfer(message, context);
             }
-            QuickLookMessage::Ocr => {
-                if mode == BodyMode::Image {
-                    input.on_ocr.call((input.id, None));
-                }
-            }
-            QuickLookMessage::OcrSelection => {
-                if let Some(rect) = self.image_selection {
-                    input.on_ocr.call((input.id, Some(rect)));
-                }
-            }
-            QuickLookMessage::CopyImageSelection => {
-                if let Some(rect) = self.image_selection {
-                    input.on_copy_image_selection.call((input.id, rect));
-                }
-            }
-            QuickLookMessage::TextPressed(event) => {
-                if event.is_left_button_pressed
-                    && let Some(offset) = self.pointer_text_offset(input, event.x, event.y)
-                {
-                    self.selection = None;
-                    self.text_anchor = Some(offset);
-                    self.text_dragging = true;
-                    self.selection_status = None;
-                }
-            }
-            QuickLookMessage::TextMoved(event) => {
-                if self.text_dragging
-                    && event.is_left_button_pressed
-                    && let Some(anchor) = self.text_anchor
-                    && let Some(offset) = self.pointer_text_offset(input, event.x, event.y)
-                {
-                    self.selection =
-                        (anchor != offset).then_some((anchor.min(offset), anchor.max(offset)));
-                }
-            }
-            QuickLookMessage::TextReleased(event) => {
-                if self.text_dragging {
-                    if let Some(anchor) = self.text_anchor
-                        && let Some(offset) = self.pointer_text_offset(input, event.x, event.y)
-                    {
-                        self.selection =
-                            (anchor != offset).then_some((anchor.min(offset), anchor.max(offset)));
+            Msg::ClearSelection => self.clear_selection(),
+            Msg::Ocr | Msg::OcrSelection => {
+                if mode == BodyMode::Image && input.loaded {
+                    if matches!(message, Msg::Ocr) {
+                        input.on_ocr.call((input.id, None));
+                    } else if let Some(rect) = self.image_selection {
+                        input.on_ocr.call((input.id, Some(rect)));
                     }
-                    self.text_anchor = None;
-                    self.text_dragging = false;
                 }
             }
-            QuickLookMessage::GridPressed(event) => {
-                if event.is_left_button_pressed {
-                    self.grid_pointer_down(event);
+            Msg::Drag(s, phase, id, event, view) => {
+                if s == serial && self.loaded {
+                    self.handle_drag(phase, id, event, view);
                 }
             }
-            QuickLookMessage::GridMoved(event) => {
-                if self.grid_dragging && event.is_left_button_pressed {
-                    self.grid_pointer_move(event.x, event.y);
+            Msg::Viewport(s, m) => {
+                if !self.scroll.observe(s, m) {
+                    return;
+                }
+                if mode == BodyMode::Image {
+                    if self.fit_image
+                        && !self.drag.blocked()
+                        && let Some(size) = self.image_size
+                        && let Some(zoom) =
+                            fit_image_zoom(size, m.viewport_width, m.viewport_height)
+                    {
+                        self.zoom = zoom;
+                    }
+                } else if self.scroll.in_flight_programmatic_target.get().is_none() {
+                    self.reveal(context);
                 }
             }
-            QuickLookMessage::GridReleased(event) => {
-                if self.grid_dragging {
-                    self.grid_pointer_move(event.x, event.y);
-                    self.grid_dragging = false;
-                    self.grid_anchor = None;
+            Msg::Resize(s, (width, height)) => {
+                if s != serial || width <= 0.0 || height <= 0.0 {
+                    return;
+                }
+                let view = &mut self.scroll.view;
+                view.width = width;
+                view.height = height;
+                let extent = self.extent();
+                self.scroll.view.scroll_by(0.0, 0.0, extent);
+                self.reveal(context);
+            }
+            Msg::Scroll(s, action) => {
+                if s != serial || !self.scroll.ready() {
+                    return;
+                }
+                let virtual_mode = self.virtual_mode();
+                let target = self.scroll.relative(action, self.extent(), virtual_mode);
+                if !virtual_mode {
+                    self.issue_scroll(target, context);
                 }
             }
-            QuickLookMessage::ImagePressed(event) => {
-                if event.is_left_button_pressed {
-                    self.image_pointer_down(event.x, event.y);
+            Msg::Scrolled(id, metrics) => {
+                if self.scroll.finish(id, self.doc_gen.id(), metrics) {
+                    self.reveal(context);
                 }
             }
-            QuickLookMessage::ImageMoved(event) => {
-                if self.image_dragging && event.is_left_button_pressed {
-                    self.image_pointer_move(event.x, event.y);
-                }
-            }
-            QuickLookMessage::ImageReleased(event) => {
-                if self.image_dragging {
-                    self.image_pointer_up(event.x, event.y);
-                }
-            }
-            QuickLookMessage::PointerCancelled => {
-                self.text_dragging = false;
-                self.text_anchor = None;
-                self.grid_dragging = false;
-                self.grid_anchor = None;
-                self.image_dragging = false;
-                self.image_drag_anchor = None;
-                self.image_drag_rect = None;
-            }
-            QuickLookMessage::Viewport(serial, metrics) => match viewport_update(
-                self.scroll_serial,
-                serial,
-                mode,
-                self.fit_image,
-                self.image_size,
-                metrics,
-            ) {
-                ViewportUpdate::None => {}
-                ViewportUpdate::Grid(metrics) => self.grid_scroll = Some(metrics),
-                ViewportUpdate::ImageZoom(zoom) => self.zoom = zoom,
-            },
-            QuickLookMessage::Close => self.on_close.notify(),
         }
     }
 
     fn view(&self, input: &Self::Input, context: &mut ViewContext<Self>) -> View {
         let strings = input.strings;
-        let mode = self.body_mode(input);
-        context.window_title(input.title.clone());
+        let mode = self.mode();
+        let title = self.doc.as_ref().map_or_else(
+            || input.title.chars().take(256).collect(),
+            |doc| doc.title.clone(),
+        );
+        context.window_title(title.clone());
         let hwnd = input.hwnd.clone();
         let position = input.position;
         context.use_effect("quicklook-position", position, move || {
@@ -583,7 +813,7 @@ impl Component for QuickLookWindow {
                 .theme(crate::ui::theme::window()),
         );
         let header = TextBlock::new()
-            .text(input.title.clone())
+            .text(title)
             .font_size(15.0)
             .foreground(ThemeBrush::PrimaryText)
             .text_wrapping(TextWrapping::NoWrap)
@@ -596,57 +826,18 @@ impl Component for QuickLookWindow {
             })
             .ui_font();
 
-        let is_image = mode == BodyMode::Image;
-        let is_grid = mode == BodyMode::Grid;
-        let is_table_output = mode == BodyMode::TableOutput;
-
-        let find_status = self.find_status_text(mode, strings);
-        let find_bar: View = if !is_image && self.find_open {
-            let editor = TextBox::new()
-                .automation_name(strings.t("查找", "Find"))
-                .placeholder_text(strings.t("查找", "Find"))
-                .text(self.find_query.clone())
-                .width(220.0)
-                .element_ref(&self.find_ref)
-                .on_text_changed(context.callback(|text: Rc<str>| QuickLookMessage::Query(text)));
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(8.0)
-                .children((
-                    editor,
-                    TextBlock::new()
-                        .text(find_status)
-                        .font_size(12.0)
-                        .width(190.0)
-                        .foreground(ThemeBrush::PrimaryText)
-                        .opacity(0.7)
-                        .ui_font(),
-                    Button::new()
-                        .content(font::label(strings.t("上一个", "Previous")))
-                        .is_enabled(self.find_result_count(mode) > 0)
-                        .on_click(context.message(QuickLookMessage::Previous)),
-                    Button::new()
-                        .content(font::label(strings.t("下一个", "Next")))
-                        .is_enabled(self.find_result_count(mode) > 0)
-                        .on_click(context.message(QuickLookMessage::Next)),
-                    Button::new()
-                        .automation_name(strings.t("关闭查找", "Close find"))
-                        .content(font::label("\u{2715}"))
-                        .on_click(context.message(QuickLookMessage::CloseFind)),
-                ))
+        let find_bar = self.find_bar(strings, context);
+        let body = if mode == BodyMode::Image {
+            self.image_view(strings, context)
+        } else if self.document().is_none() {
+            TextBlock::new()
+                .text(input.preview.text().unwrap_or_default())
+                .text_wrapping(TextWrapping::Wrap)
+                .ui_font()
                 .into()
         } else {
-            StackPanel::new().into()
+            self.document_view(context)
         };
-
-        let body = match &*input.preview {
-            Preview::Image(_) => self.image_view(strings, context),
-            Preview::Text(text) | Preview::Table(text) if is_grid => self.grid_view(text, context),
-            Preview::Text(text) | Preview::Table(text) => {
-                self.text_surface_view(self.grid_output.as_deref().unwrap_or(text), context)
-            }
-        };
-
         let error_bar = InfoBar::new()
             .title(strings.t("无法转置", "Can't transpose"))
             .message(self.table_error.as_deref().unwrap_or_default())
@@ -654,261 +845,8 @@ impl Component for QuickLookWindow {
             .is_open(self.table_error.is_some())
             .is_closable(false);
 
-        let mut actions: Vec<View> = Vec::new();
-        if is_image {
-            actions.push(
-                Button::new()
-                    .automation_name(strings.t("缩小", "Zoom out"))
-                    .content("\u{2212}")
-                    .on_click(context.message(QuickLookMessage::ZoomOut))
-                    .into(),
-            );
-            actions.push(
-                TextBlock::new()
-                    .text(format!("{}%", (self.zoom * 100.0).round() as i32))
-                    .font_size(12.0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .ui_font()
-                    .into(),
-            );
-            actions.push(
-                Button::new()
-                    .automation_name(strings.t("放大", "Zoom in"))
-                    .content(font::label("+"))
-                    .on_click(context.message(QuickLookMessage::ZoomIn))
-                    .into(),
-            );
-            actions.push(
-                Button::new()
-                    .content(font::label(strings.t("原始大小", "Actual size")))
-                    .on_click(context.message(QuickLookMessage::ResetZoom))
-                    .into(),
-            );
-        } else if self.table.is_some() && !is_table_output {
-            let label = if is_grid {
-                strings.t("显示原文", "Show Text")
-            } else {
-                strings.t("显示表格", "Show Table")
-            };
-            actions.push(
-                Button::new()
-                    .content(font::label(label))
-                    .on_click(context.message(QuickLookMessage::ToggleGrid))
-                    .into(),
-            );
-        }
-        actions.push(
-            Button::new()
-                .content(font::label(strings.t("复制", "Copy")))
-                .style(ButtonStyle::Accent)
-                .on_click(context.message(QuickLookMessage::Copy))
-                .into(),
-        );
-        actions.push(
-            Button::new()
-                .content(font::label(strings.t("粘贴", "Paste")))
-                .on_click(context.message(QuickLookMessage::Paste))
-                .into(),
-        );
-        if is_image {
-            actions.push(
-                Button::new()
-                    .content(font::label(strings.t("识别文字…", "Recognize Text…")))
-                    .on_click(context.message(QuickLookMessage::Ocr))
-                    .into(),
-            );
-        }
-        actions.push(
-            Button::new()
-                .content(font::label(strings.t("关闭", "Close")))
-                .on_click(context.message(QuickLookMessage::Close))
-                .into(),
-        );
-        let main_row = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(8.0)
-            .children(actions);
-
-        let mut selection_actions: Vec<View> = Vec::new();
-        if is_image {
-            if self.image_selection.is_some() {
-                selection_actions.push(
-                    Button::new()
-                        .content(font::label(strings.t("复制选区", "Copy Selection")))
-                        .on_click(context.message(QuickLookMessage::CopyImageSelection))
-                        .into(),
-                );
-                selection_actions.push(
-                    Button::new()
-                        .content(font::label(
-                            strings.t("识别选区文字", "Recognize Selection"),
-                        ))
-                        .on_click(context.message(QuickLookMessage::OcrSelection))
-                        .into(),
-                );
-                selection_actions.push(
-                    Button::new()
-                        .content(font::label(strings.t("取消选择", "Cancel Selection")))
-                        .on_click(context.message(QuickLookMessage::ClearSelection))
-                        .into(),
-                );
-            }
-        } else if is_table_output {
-            selection_actions.push(
-                Button::new()
-                    .content(font::label(strings.t("复制结果", "Copy Result")))
-                    .on_click(context.message(QuickLookMessage::CopyResult))
-                    .into(),
-            );
-            selection_actions.push(
-                Button::new()
-                    .content(font::label(strings.t("粘贴结果", "Paste Result")))
-                    .on_click(context.message(QuickLookMessage::PasteResult))
-                    .into(),
-            );
-            selection_actions.push(
-                Button::new()
-                    .content(font::label(strings.t("返回表格", "Back to Table")))
-                    .on_click(context.message(QuickLookMessage::ToggleTranspose))
-                    .into(),
-            );
-        } else {
-            selection_actions.push(
-                Button::new()
-                    .content(font::label(strings.t("复制选区", "Copy Selection")))
-                    .is_enabled(input.loaded)
-                    .on_click(context.message(QuickLookMessage::CopySelection))
-                    .into(),
-            );
-            selection_actions.push(
-                Button::new()
-                    .content(font::label(strings.t("粘贴选区", "Paste Selection")))
-                    .is_enabled(input.loaded)
-                    .on_click(context.message(QuickLookMessage::PasteSelection))
-                    .into(),
-            );
-            selection_actions.push(
-                Button::new()
-                    .content(font::label(strings.t("取消选择", "Cancel Selection")))
-                    .on_click(context.message(QuickLookMessage::ClearSelection))
-                    .into(),
-            );
-            if is_grid {
-                selection_actions.push(
-                    Button::new()
-                        .content(font::label(strings.t("转置预览", "Transpose Preview")))
-                        .on_click(context.message(QuickLookMessage::ToggleTranspose))
-                        .into(),
-                );
-            }
-        }
-        let footer_status = self
-            .selection_status
-            .as_deref()
-            .map(|text| (text, false))
-            .or_else(|| {
-                input
-                    .feedback
-                    .as_ref()
-                    .map(|(text, is_error)| (text.as_str(), *is_error))
-            });
-        if let Some((status, is_error)) = footer_status {
-            selection_actions.push(
-                TextBlock::new()
-                    .text(status)
-                    .font_size(12.0)
-                    .foreground(if is_error {
-                        ThemeBrush::SystemCritical
-                    } else {
-                        ThemeBrush::PrimaryText
-                    })
-                    .opacity(if is_error { 1.0 } else { 0.75 })
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .ui_font()
-                    .into(),
-            );
-        }
-        let mut footer_children: Vec<View> = Vec::new();
-        if !selection_actions.is_empty() {
-            footer_children.push(
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(8.0)
-                    .children(selection_actions)
-                    .into(),
-            );
-        }
-        footer_children.push(main_row.into());
-        let footer = StackPanel::new().spacing(8.0).children(footer_children);
-
-        let find_ref = self.find_ref.clone();
-        let root_focus_ref = self.root_ref.clone();
-        let should_focus_find = self.find_open;
-        context.use_effect(
-            "quicklook-find-focus",
-            (self.find_serial, self.find_open, input.id),
-            move || {
-                if should_focus_find {
-                    let _ = find_ref.request_focus();
-                } else {
-                    let _ = root_focus_ref.request_focus();
-                }
-                None
-            },
-        );
-
-        let scroll_ref = self.scroll_ref.clone();
-        let scroll_target = self.find_scroll_target(mode);
-        let scroll_serial = self.scroll_serial;
-        let find_revision = self.find_revision;
-        let scroll_mode = mode as u8;
-        let should_scroll = self.find_open && scroll_target.is_some();
-        context.use_effect(
-            "quicklook-find-scroll",
-            (find_revision, scroll_mode, scroll_serial, self.find_open),
-            move || {
-                if should_scroll && let Some((x, y)) = scroll_target {
-                    let _ = scroll_ref.request_scroll_to(x, y, false, |_| {});
-                }
-                None
-            },
-        );
-
-        let reset_scroll_ref = self.scroll_ref.clone();
-        let reset_scroll_serial = self.scroll_serial;
-        context.use_effect("quicklook-scroll-reset", reset_scroll_serial, move || {
-            if !should_scroll {
-                let _ = reset_scroll_ref.request_scroll_to(0.0, 0.0, false, |_| {});
-            }
-            None
-        });
-
-        let viewport_ref = self.scroll_ref.clone();
-        let observe = is_grid || (is_image && self.fit_image);
-        let viewport_serial = self.scroll_serial;
-        let viewport_callback = context.callback(move |metrics| {
-            QuickLookMessage::Viewport(viewport_serial, metrics)
-        });
-        context.use_effect_guard(
-            "quicklook-viewport",
-            (observe, self.scroll_serial),
-            move || {
-                observe.then(|| {
-                    viewport_ref.observe_view(move |metrics| {
-                        viewport_callback.call(metrics);
-                    })
-                })
-            },
-        );
-
-        // Focus events bubble to the footer from all its buttons. Find bar
-        // buttons already receive Enter and Space while the bar is open.
-        let entered = Rc::clone(&self.button_focused);
-        let left = Rc::clone(&self.button_focused);
-        let footer = Border::new()
-            .content(footer)
-            .on_got_focus(Callback::new(move |_| entered.set(true)))
-            .on_lost_focus(Callback::new(move |_| left.set(false)));
+        let footer = self.footer(input, context);
+        self.effects(context);
         let content = Grid::new()
             .rows([
                 GridLength::Auto,
@@ -917,31 +855,20 @@ impl Component for QuickLookWindow {
                 GridLength::Auto,
                 GridLength::Auto,
             ])
-            .children((
-                Border::new().content(header).grid_row(0),
-                Border::new().content(find_bar).grid_row(1),
-                Border::new().content(body).grid_row(2),
-                Border::new().content(error_bar).grid_row(3),
-                footer.grid_row(4),
-            ));
-
-        let toggle_find = context.message(QuickLookMessage::ToggleFind);
-        let escape = context.message(QuickLookMessage::Escape);
-        let next = context.message(QuickLookMessage::Next);
-        let previous = context.message(QuickLookMessage::Previous);
-        let paste = context.message(QuickLookMessage::Paste);
-        let copy_key = context.message(QuickLookMessage::CopyKey);
-        let zoom_in = context.message(QuickLookMessage::ZoomIn);
-        let zoom_out = context.message(QuickLookMessage::ZoomOut);
-        let reset_zoom = context.message(QuickLookMessage::ResetZoom);
-        let navigate = input.on_navigate.clone();
-        let find_open = self.find_open;
-        let button_focused = Rc::clone(&self.button_focused);
-        let root_focused = Rc::clone(&self.button_focused);
-        let hwnd = Rc::clone(&input.hwnd);
-        let root_ref = self.root_ref.clone();
+            .keyed_children([
+                keyed("title", Border::new().content(header).grid_row(0)),
+                keyed("find", Border::new().content(find_bar).grid_row(1)),
+                // Remount just the scroller on a new document or mode so its
+                // native offsets and observers can't leak into the next surface.
+                keyed(
+                    format!("body-{}", self.scroll.scroll_serial),
+                    Border::new().content(body).grid_row(2),
+                ),
+                keyed("error", Border::new().content(error_bar).grid_row(3)),
+                keyed("footer", Border::new().content(footer).grid_row(4)),
+            ]);
         Border::new()
-            .element_ref(&root_ref)
+            .element_ref(&self.root_ref)
             .is_tab_stop(true)
             .allow_focus_on_interaction(true)
             .background(Color::transparent())
@@ -949,118 +876,116 @@ impl Component for QuickLookWindow {
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(CornerRadius::uniform(PANEL_CORNER_RADIUS))
             .content(content.margin(16.0))
-            .on_got_focus(Callback::new(move |info: FocusEventInfo| {
-                if info.is_direct {
-                    root_focused.set(false);
-                }
-            }))
-            .on_preview_key_down(RoutedCallback::new(move |event: KeyEventInfo| {
-                if crate::platform::panel_keys::ime_owns_key(hwnd.get(), event)
-                    || (button_focused.get()
-                        && matches!(event.key, VirtualKey::ENTER | VirtualKey::SPACE))
-                {
-                    return false;
-                }
-                let ctrl = event.modifiers.contains(InputModifiers::CONTROL);
-                let shift = event.modifiers.contains(InputModifiers::SHIFT);
-                if event.key == VirtualKey::F && ctrl {
-                    toggle_find.call(());
-                    true
-                } else if event.key == VK_F3 {
-                    if shift {
-                        previous.call(());
-                    } else {
-                        next.call(());
-                    }
-                    true
-                } else if ctrl && event.key.0 == 0x47 && !shift {
-                    // Ctrl+G: next find match.
-                    next.call(());
-                    true
-                } else if ctrl && shift && event.key.0 == 0x47 {
-                    previous.call(());
-                    true
-                } else if is_image && ctrl && (event.key.0 == 0xBB || event.key.0 == 0x6B) {
-                    zoom_in.call(());
-                    true
-                } else if is_image && ctrl && (event.key.0 == 0xBD || event.key.0 == 0x6D) {
-                    zoom_out.call(());
-                    true
-                } else if is_image && ctrl && event.key.0 == 0x30 {
-                    reset_zoom.call(());
-                    true
-                } else if ctrl && !shift && !find_open && event.key == VirtualKey::C {
-                    copy_key.call(());
-                    true
-                } else if event.key == VirtualKey::ESCAPE
-                    || (event.key == VirtualKey::SPACE && !find_open)
-                {
-                    escape.call(());
-                    true
-                } else if !find_open && event.key == VirtualKey::UP {
-                    navigate.call(-1);
-                    true
-                } else if !find_open && event.key == VirtualKey::DOWN {
-                    navigate.call(1);
-                    true
-                } else if !find_open && event.key == VirtualKey::ENTER {
-                    paste.call(());
-                    true
-                } else {
-                    false
-                }
-            }))
+            .on_preview_key_down(self.keys(input, context))
             .into()
     }
 }
 
 impl QuickLookWindow {
-    fn reset_button_focus(&self) {
-        self.button_focused.set(false);
-        if !self.find_open {
-            let _ = self.root_ref.request_focus();
+    fn initial(input: &WindowInput) -> Self {
+        Self {
+            entry_id: input.id,
+            loaded: input.loaded,
+            preview: input.preview.clone(),
+            supplied_doc: input.doc.clone(),
+            supplied_grid: input.grid.clone(),
+            doc: None,
+            grid: None,
+            doc_gen: Generation::default(),
+            show_grid: false,
+            grid_output: None,
+            transpose_gen: Generation::default(),
+            transposing: false,
+            table_error: None,
+            find_worker: None,
+            transpose_worker: None,
+
+            image: None,
+            image_size: None,
+            zoom: 1.0,
+            fit_image: false,
+            find_open: false,
+            find_focused: Rc::default(),
+            focused_action: Rc::default(),
+            focus_serial: 0,
+            search: Search::default(),
+            scroll: ScrollState::default(),
+            drag: DragGuard::default(),
+            active_drag: None,
+            selection: None,
+            text_anchor: None,
+            grid_selection: None,
+            grid_anchor: None,
+            image_selection: None,
+            image_drag_anchor: None,
+            image_drag_rect: None,
+            track_grab: Rc::default(),
+            viewport_ref: ElementRef::new(),
+            find_ref: ElementRef::new(),
+            scroll_ref: ElementRef::new(),
+            root_ref: ElementRef::new(),
+            on_close: crate::WindowClose::new(&input.on_close),
         }
     }
+    fn close(&mut self) {
+        self.doc_gen.bump();
 
-    fn load(&mut self, input: &QuickLookInput) {
-        self.button_focused.set(false);
-        if input.id != self.entry_id || input.preview.text().is_none() {
-            self.clear_find();
-            self.find_serial = 0;
+        self.cancel_transpose();
+        self.search.cancel();
+        self.scroll.invalidate();
+        self.on_close.notify();
+    }
+    fn close_find(&mut self) {
+        self.find_open = false;
+        self.find_focused.set(false);
+        self.search.query = Rc::default();
+        self.search.cancel();
+        self.scroll.pending_find_scroll = None;
+        self.focus_serial += 1;
+    }
+    fn load(&mut self, input: &WindowInput, context: &Ctx) {
+        self.doc_gen.bump();
+
+        if self.find_open && (self.entry_id != input.id || input.preview.text().is_none()) {
+            self.close_find();
         }
         self.entry_id = input.id;
         self.loaded = input.loaded;
         self.preview = input.preview.clone();
+        self.supplied_doc = input.doc.clone();
+        self.supplied_grid = input.grid.clone();
         self.zoom = 1.0;
-        self.fit_image = matches!(&*input.preview, Preview::Image(_));
-        self.clear_image_state();
         self.image = None;
         self.image_size = None;
+        self.fit_image = matches!(*input.preview, Preview::Image(_));
+        self.grid_output = None;
+        self.grid_selection = None;
+        self.doc = input.doc.clone();
+        self.grid = if input.loaded {
+            input.grid.clone()
+        } else {
+            None
+        };
         if let Preview::Image(data) = &*input.preview {
-            self.image = Some(EncodedImage::new(data.clone()));
+            self.image = Some(EncodedImage::new(data.as_slice()));
             self.image_size = crate::platform::image::dimensions(data);
         }
-        self.table = input.preview.parse_table(input.loaded);
-        self.show_grid = self.table.is_some() && matches!(&*input.preview, Preview::Table(_));
-        self.grid_output = None;
-        self.clear_grid_selection();
-        self.reset_surface(input);
+        self.show_grid = self.grid.is_some() && matches!(*self.preview, Preview::Table(_));
+        self.reset_surface(context);
     }
-
-    fn reset_surface(&mut self, input: &QuickLookInput) {
-        self.clear_text_selection();
+    fn reset_surface(&mut self, context: &Ctx) {
+        self.cancel_transpose();
+        self.selection = None;
+        self.image_selection = None;
+        self.end_drag();
+        self.drag.pointer_drag_guard.set(None);
         self.table_error = None;
-        self.selection_status = None;
-        self.grid_scroll = None;
-        self.scroll_serial = self.scroll_serial.wrapping_add(1);
-        if self.find_open {
-            let query = self.find_query.clone();
-            self.apply_query(input, &query);
-        }
+        self.track_grab.set(None);
+        self.scroll.reset();
+        self.schedule_find(context);
     }
-
-    fn body_mode(&self, input: &QuickLookInput) -> BodyMode {
-        if matches!(&*input.preview, Preview::Image(_)) {
+    fn mode(&self) -> BodyMode {
+        if self.image.is_some() {
             BodyMode::Image
         } else if self.grid_output.is_some() {
             BodyMode::TableOutput
@@ -1070,388 +995,353 @@ impl QuickLookWindow {
             BodyMode::Text
         }
     }
-
-    fn visible_text<'a>(&'a self, input: &'a QuickLookInput) -> Option<&'a str> {
-        match self.body_mode(input) {
-            BodyMode::Text => input.preview.text(),
-            BodyMode::TableOutput => self.grid_output.as_deref(),
-            BodyMode::Grid | BodyMode::Image => None,
+    fn document(&self) -> Option<&Arc<TextDocument>> {
+        self.grid_output.as_ref().or(self.doc.as_ref())
+    }
+    fn extent(&self) -> Point {
+        match self.mode() {
+            BodyMode::Grid => self.grid.as_ref().unwrap().extent(),
+            _ => self.document().map_or((0.0, 0.0), |doc| doc.extent()),
         }
     }
-
-    fn reset_find(&mut self) {
-        self.find_query.clear();
-        self.find_matches.clear();
-        self.find_count = 0;
-        self.find_index = 0;
-        self.find_line = 0;
-        self.grid_find_count = 0;
-        self.grid_find_index = 0;
-        self.grid_find_cell = None;
-        self.find_revision = self.find_revision.wrapping_add(1);
+    fn virtual_mode(&self) -> bool {
+        ViewportMode::for_extent(self.extent()) == ViewportMode::Virtual
     }
-
-    fn clear_find(&mut self) {
-        self.find_open = false;
-        self.reset_find();
-    }
-
-    fn clear_text_selection(&mut self) {
-        self.selection = None;
-        self.text_anchor = None;
-        self.text_dragging = false;
-    }
-
-    fn clear_grid_selection(&mut self) {
-        self.grid_selection = None;
-        self.grid_anchor = None;
-        self.grid_dragging = false;
-    }
-
-    fn clear_image_state(&mut self) {
-        self.image_selection = None;
-        self.image_drag_anchor = None;
-        self.image_drag_rect = None;
-        self.image_dragging = false;
-    }
-
-    fn apply_query(&mut self, input: &QuickLookInput, query: &str) {
-        self.reset_find();
-        if query.is_empty() {
+    fn schedule_find(&mut self, context: &Ctx) {
+        self.search.cancel();
+        self.scroll.pending_find_scroll = None;
+        if !self.find_open || self.search.query.is_empty() {
             return;
         }
-        self.find_query.push_str(query);
-        if let Some(text) = self.visible_text(input) {
-            let matches = collect_matches(text, query);
-            self.find_line = matches
-                .first()
-                .map_or(0, |&(offset, _)| line_of(text, offset));
-            self.find_count = matches.len();
-            self.find_matches = matches;
-        } else if let (Some(table), Some(text)) = (&self.table, input.preview.text()) {
-            (self.grid_find_count, self.grid_find_cell) = grid_find_scan(table, text, query);
+        self.search.busy = true;
+        self.search.started_scroll_epoch = self.scroll.user_scroll_epoch;
+        let id = self.search.generation.id();
+        self.search.timer =
+            Some(context.set_local_timeout(Duration::from_millis(60), move || Msg::Find(id)));
+    }
+    fn start_find(&mut self, id: u64, context: &Ctx) {
+        if id != self.search.generation.id() {
+            return;
+        }
+        self.search.timer = None;
+        let query = self.search.query.to_string();
+        let grid = if self.mode() == BodyMode::Grid {
+            self.grid.clone()
+        } else {
+            None
+        };
+        let doc = self.document().cloned();
+        let cancel = self.search.generation.cancellation();
+        let completion = context.completion();
+        if !submit(&mut self.find_worker, "quicklook-find", move || {
+            let result = try_work(|| match grid {
+                Some(grid) => grid.find(&query, &cancel),
+                None => doc?.find(&query, &cancel),
+            })
+            .map(Arc::new);
+            if !cancel() {
+                let _ = completion.complete_with(move || Msg::Found(id, result));
+            }
+        }) {
+            self.search.complete(id, None);
+        }
+    }
+    fn reveal(&mut self, context: &Ctx) {
+        let Some(pending) = self.scroll.pending_find_scroll else {
+            return;
+        };
+        let view = self.scroll.view;
+        let target = match self.mode() {
+            BodyMode::Grid => self
+                .grid
+                .as_ref()
+                .and_then(|grid| grid.find_target(view, pending.hit)),
+            _ => self
+                .document()
+                .and_then(|doc| doc.find_target(view, pending.hit)),
+        };
+        let Some(target) = target else {
+            return;
+        };
+        if self.virtual_mode() {
+            (self.scroll.view.x, self.scroll.view.y) = target;
+            self.scroll.pending_find_scroll = None;
+        } else {
+            // Issue even if already visible: this hit may supersede a queued ScrollTo.
+            self.issue_scroll(target, context);
+        }
+    }
+    fn issue_scroll(&mut self, target: Point, context: &Ctx) {
+        let id = self.scroll.begin(self.doc_gen.id(), target);
+        let sender = context.sender();
+        if !self
+            .scroll_ref
+            .request_scroll_to(target.0, target.1, false, move |result| {
+                let _ = sender.send(Msg::Scrolled(id, result.ok()));
+            })
+        {
+            let _ = context.sender().send(Msg::Scrolled(id, None));
+        }
+    }
+    fn cancel_transpose(&mut self) {
+        self.transpose_gen.bump();
+        self.transposing = false;
+    }
+    fn transpose_request(&self) -> TransposeRequest {
+        TransposeRequest {
+            req_id: self.transpose_gen.id(),
+            doc_gen: self.doc_gen.id(),
+            mode: self.mode(),
+            selection: self.grid_selection.clone(),
+        }
+    }
+    fn accept_transpose(&self, request: &TransposeRequest) -> bool {
+        self.transposing && !self.drag.blocked() && &self.transpose_request() == request
+    }
+    fn start_transpose(&mut self, context: &Ctx) {
+        let Some(doc) = self.doc.clone() else {
+            return;
+        };
+        self.transpose_gen.bump();
+        self.transposing = true;
+        self.table_error = None;
+        let request = self.transpose_request();
+        let failed = request.clone();
+        let cancel = self.transpose_gen.cancellation();
+        let completion = context.completion();
+        if !submit(
+            &mut self.transpose_worker,
+            "quicklook-transpose",
+            move || {
+                let output = try_work(|| transpose(&doc, request.selection.clone(), &cancel));
+                if !cancel() {
+                    let _ = completion.complete_with(move || Msg::Transposed(request, output));
+                }
+            },
+        ) {
+            let _ = context.sender().send(Msg::Transposed(failed, None));
         }
     }
 
-    fn step_find(&mut self, input: &QuickLookInput, forward: bool) {
-        match self.body_mode(input) {
-            BodyMode::Grid => {
-                if self.grid_find_count == 0 || self.find_query.is_empty() {
-                    return;
-                }
-                let Some(text) = input.preview.text() else {
-                    return;
-                };
-                let Some(table) = self.table.as_ref() else {
-                    return;
-                };
-                let query = self.find_query.clone();
-                if let Some(cell) =
-                    grid_find_step(table, text, &query, self.grid_find_cell, forward)
-                {
-                    self.grid_find_cell = Some(cell);
-                    let count = self.grid_find_count;
-                    self.grid_find_index = if forward {
-                        (self.grid_find_index + 1) % count
-                    } else {
-                        (self.grid_find_index + count - 1) % count
-                    };
-                    self.find_revision = self.find_revision.wrapping_add(1);
-                }
+    fn has_selection(&self) -> bool {
+        self.loaded
+            && match self.mode() {
+                BodyMode::Grid => self.grid_selection.is_some(),
+                BodyMode::Image => self.image_selection.is_some(),
+                _ => self.selection.is_some(),
             }
-            BodyMode::Text | BodyMode::TableOutput => {
-                if self.find_count == 0 || self.find_matches.is_empty() {
-                    return;
-                }
-                let index = if forward {
-                    (self.find_index + 1) % self.find_count
-                } else {
-                    (self.find_index + self.find_count - 1) % self.find_count
-                };
-                let offset = self.find_matches[index].0;
-                let line = self
-                    .visible_text(input)
-                    .map_or(0, |text| line_of(text, offset));
-                self.find_index = index;
-                self.find_line = line;
-                self.find_revision = self.find_revision.wrapping_add(1);
-            }
-            BodyMode::Image => {}
+    }
+    fn clear_selection(&mut self) {
+        if self.mode() == BodyMode::Grid {
+            self.cancel_transpose();
+            self.grid_selection = None;
         }
+        self.selection = None;
+        self.image_selection = None;
     }
-
-    fn find_result_count(&self, mode: BodyMode) -> usize {
-        match mode {
-            BodyMode::Grid => self.grid_find_count,
-            BodyMode::Image => 0,
-            _ => self.find_count,
+    fn blocked(&self, msg: &Msg) -> bool {
+        if self.transposing && matches!(msg, Msg::PasteKey) {
+            return true;
         }
+        self.drag.blocked()
+            && matches!(
+                msg,
+                Msg::CopyKey
+                    | Msg::PasteKey
+                    | Msg::Copy
+                    | Msg::Paste
+                    | Msg::CopySelection
+                    | Msg::PasteSelection
+                    | Msg::CopyResult
+                    | Msg::PasteResult
+                    | Msg::ZoomIn
+                    | Msg::ZoomOut
+                    | Msg::ResetZoom
+                    | Msg::Ocr
+                    | Msg::OcrSelection
+                    | Msg::ToggleTranspose
+                    | Msg::ToggleGrid
+            )
     }
-
-    fn find_status_text(&self, mode: BodyMode, strings: Strings) -> String {
-        if self.find_query.is_empty() {
-            return String::new();
-        }
-        match mode {
-            BodyMode::Grid => {
-                if self.grid_find_count == 0 {
-                    return strings.t("无匹配", "No matches").to_owned();
-                }
-                let (row, col) = self.grid_find_cell.unwrap_or((0, 0));
-                if strings.zh() {
-                    format!(
-                        "{}/{} · 行{} 列{}",
-                        self.grid_find_index + 1,
-                        self.grid_find_count,
-                        row + 1,
-                        col + 1
-                    )
-                } else {
-                    format!(
-                        "{}/{} · row {} col {}",
-                        self.grid_find_index + 1,
-                        self.grid_find_count,
-                        row + 1,
-                        col + 1
-                    )
-                }
-            }
-            BodyMode::Image => String::new(),
-            _ => {
-                if self.find_count == 0 {
-                    return strings.t("无匹配", "No matches").to_owned();
-                }
-                if strings.zh() {
-                    format!(
-                        "{}/{} · 第 {} 行",
-                        self.find_index + 1,
-                        self.find_count,
-                        self.find_line + 1
-                    )
-                } else {
-                    format!(
-                        "{}/{} · line {}",
-                        self.find_index + 1,
-                        self.find_count,
-                        self.find_line + 1
-                    )
-                }
-            }
-        }
-    }
-
-    fn find_scroll_target(&self, mode: BodyMode) -> Option<(f64, f64)> {
-        match mode {
-            BodyMode::Grid => {
-                if self.grid_find_count == 0 {
-                    return None;
-                }
-                let (row, col) = self.grid_find_cell?;
-                Some((
-                    GRID_GUTTER + col as f64 * GRID_CELL_WIDTH,
-                    GRID_CELL_HEIGHT + row as f64 * GRID_CELL_HEIGHT,
-                ))
-            }
-            BodyMode::Text | BodyMode::TableOutput => {
-                if self.find_count == 0 {
-                    return None;
-                }
-                Some((0.0, self.find_line as f64 * TEXT_LINE_HEIGHT))
-            }
-            BodyMode::Image => None,
-        }
-    }
-
-    fn pointer_text_offset(&self, input: &QuickLookInput, x: f64, y: f64) -> Option<usize> {
-        self.visible_text(input)
-            .map(|text| text_offset_at(text, x, y))
-    }
-
-    fn selected_text_from(&self, input: &QuickLookInput) -> Option<String> {
-        selected_text(self.visible_text(input)?, self.selection)
-    }
-
-    fn copy_selection(&mut self, input: &QuickLookInput, mode: BodyMode) {
-        let strings = input.strings;
-        match mode {
-            BodyMode::Grid => {
-                if let Some(text) = self.export_grid_selection(input, false) {
-                    input.on_copy.call((input.id, Some(text)));
-                    self.selection_status = None;
-                } else {
-                    self.selection_status = Some(
-                        if self.grid_selection.is_some() {
-                            strings.t(
-                                "选区超过 64 MiB，请缩小选区",
-                                "Selection exceeds 64 MiB. Select fewer cells.",
-                            )
-                        } else {
-                            strings.t("请选择单元格或整列", "Select cells or a whole column first")
-                        }
-                        .to_owned(),
-                    );
-                }
-            }
-            BodyMode::Text | BodyMode::TableOutput => {
-                if let Some(text) = self.selected_text_from(input) {
-                    input.on_copy.call((input.id, Some(text)));
-                    self.selection_status = None;
-                } else {
-                    self.selection_status =
-                        Some(strings.t("请先选择文字", "Select text first").to_owned());
-                }
-            }
-            BodyMode::Image => {}
-        }
-    }
-
-    fn paste_selection(&mut self, input: &QuickLookInput, mode: BodyMode) {
-        let strings = input.strings;
-        match mode {
-            BodyMode::Grid => {
-                if let Some(text) = self.export_grid_selection(input, false) {
-                    input.on_paste_text.call((input.id, text));
-                    self.selection_status = None;
-                } else {
-                    self.selection_status = Some(
-                        if self.grid_selection.is_some() {
-                            strings.t(
-                                "选区超过 64 MiB，请缩小选区",
-                                "Selection exceeds 64 MiB. Select fewer cells.",
-                            )
-                        } else {
-                            strings.t("请选择单元格或整列", "Select cells or a whole column first")
-                        }
-                        .to_owned(),
-                    );
-                }
-            }
-            BodyMode::Text | BodyMode::TableOutput => {
-                if let Some(text) = self.selected_text_from(input) {
-                    input.on_paste_text.call((input.id, text));
-                    self.selection_status = None;
-                } else {
-                    self.selection_status =
-                        Some(strings.t("请先选择文字", "Select text first").to_owned());
-                }
-            }
-            BodyMode::Image => {}
-        }
-    }
-
-    fn copy_key(&mut self, input: &QuickLookInput) {
-        match self.body_mode(input) {
-            BodyMode::Grid => {
-                if self.grid_selection.is_some() {
-                    self.copy_selection(input, BodyMode::Grid);
-                } else {
-                    input.on_copy.call((input.id, None));
-                }
-            }
-            BodyMode::Text => {
-                if let Some(text) = self.selected_text_from(input) {
-                    input.on_copy.call((input.id, Some(text)));
-                    self.selection_status = None;
-                } else {
-                    input.on_copy.call((input.id, None));
-                }
-            }
-            BodyMode::TableOutput => {
-                if let Some(text) = self.selected_text_from(input) {
-                    input.on_copy.call((input.id, Some(text)));
-                    self.selection_status = None;
-                } else if let Some(output) = self.grid_output.clone() {
-                    input.on_copy.call((input.id, Some(output)));
-                    self.selection_status = None;
-                } else {
-                    input.on_copy.call((input.id, None));
-                }
-            }
-            BodyMode::Image => {
-                if let Some(rect) = self.image_selection {
-                    input.on_copy_image_selection.call((input.id, rect));
-                } else {
-                    input.on_copy.call((input.id, None));
-                }
-            }
-        }
-    }
-
-    fn export_grid_selection(&self, input: &QuickLookInput, transpose: bool) -> Option<String> {
-        let text = input.preview.text()?;
-        let table = self.table.as_ref()?;
-        let region = self.grid_selection.as_ref()?;
-        if region.rows.is_empty() || region.cols.is_empty() {
+    fn transfer_target(&self, msg: &Msg) -> Option<Transfer> {
+        if self.blocked(msg) {
             return None;
         }
-        table.export(text, region.rows.clone(), region.cols.clone(), transpose)
+        match msg {
+            Msg::Copy | Msg::Paste => return Some(Transfer::Original),
+            Msg::CopyKey | Msg::PasteKey
+                if !self.has_selection() && self.mode() != BodyMode::TableOutput =>
+            {
+                return Some(Transfer::Original);
+            }
+            _ => {}
+        }
+        if !self.loaded {
+            return None;
+        }
+        let result = matches!(msg, Msg::CopyResult | Msg::PasteResult);
+        let shortcut = matches!(msg, Msg::CopyKey | Msg::PasteKey);
+        if result && self.mode() != BodyMode::TableOutput {
+            return None;
+        }
+        let slice = match self.mode() {
+            BodyMode::Image => return self.image_selection.map(Transfer::Image),
+            BodyMode::Grid => {
+                let region = self.grid_selection.clone()?;
+                ExportSlice::Grid {
+                    doc: self.doc.clone()?,
+                    rows: region.rows,
+                    cols: region.cols,
+                }
+            }
+            BodyMode::Text | BodyMode::TableOutput => {
+                let doc = self.document()?.clone();
+                let range = if result || (shortcut && self.selection.is_none()) {
+                    0..doc.text().len()
+                } else {
+                    let (a, b) = self.selection?;
+                    let range = a.min(b)..a.max(b);
+                    doc.selection(range.clone())?;
+                    range
+                };
+                ExportSlice::Text { doc, range }
+            }
+        };
+        Some(Transfer::Slice(slice))
+    }
+    fn transfer(&mut self, msg: Msg, context: &Ctx) {
+        let Some(target) = self.transfer_target(&msg) else {
+            return;
+        };
+        let paste = matches!(
+            msg,
+            Msg::Paste | Msg::PasteKey | Msg::PasteSelection | Msg::PasteResult
+        );
+        let input = context.input();
+        let id = input.id;
+
+        match target {
+            Transfer::Original if paste => input.on_paste.call(id),
+            Transfer::Original => input.on_copy.call(id),
+            Transfer::Image(rect) => send_image(input, paste, rect),
+            Transfer::Slice(slice) => {
+                let action = QuickLookSelectionAction { id, paste, slice };
+                input.on_export_slice.call(action);
+            }
+        }
     }
 
-    fn toggle_transpose(&mut self, input: &QuickLookInput) {
-        if self.grid_output.is_some() {
-            self.grid_output = None;
-        } else if self.show_grid
-            && let (Some(table), Some(text)) = (&self.table, input.preview.text())
-        {
-            let (rows, cols) = match self.grid_selection.as_ref() {
-                Some(region) => (region.rows.clone(), region.cols.clone()),
-                None => (0..table.rows(), 0..table.cols()),
-            };
-            let Some(output) = table.export(text, rows, cols, true) else {
-                self.table_error = Some(
-                    input
-                        .strings
-                        .t(
-                            "转置结果超过 64 MiB 上限，请缩小选区",
-                            "The result exceeds 64 MiB. Select fewer cells.",
-                        )
-                        .to_owned(),
-                );
-                return;
-            };
-            self.grid_output = Some(output);
-        } else {
+    fn end_drag(&mut self) {
+        self.active_drag = None;
+        self.image_drag_anchor = None;
+        self.image_drag_rect = None;
+        self.grid_anchor = None;
+        self.text_anchor = None;
+    }
+
+    fn handle_drag(
+        &mut self,
+        phase: DragPhase,
+        id: DragId,
+        event: PointerEventInfo,
+        view: Viewport,
+    ) {
+        if !self.loaded || self.drag.current() != Some(id) || id.0 != event.pointer_id {
             return;
         }
-        self.clear_find();
-        self.reset_surface(input);
-        self.reset_button_focus();
+        let (x, y) = (event.x, event.y);
+        if phase == DragPhase::Press {
+            self.end_drag();
+            self.active_drag = Some(id);
+            match self.mode() {
+                BodyMode::Image => self.image_pointer_down(x, y),
+                BodyMode::Grid => {
+                    self.cancel_transpose();
+                    self.grid_selection = None;
+                    self.grid_anchor = self
+                        .grid
+                        .as_ref()
+                        .and_then(|g| GridAnchor::from_hit(g.hit_test(view, x, y)));
+                }
+                _ => {
+                    self.selection = None;
+                    self.text_anchor = self.document().and_then(|doc| doc.hit_test(view, x, y));
+                }
+            }
+        }
+        if self.active_drag != Some(id) {
+            return;
+        }
+        if phase == DragPhase::Lost {
+            // External loss is not a release. Keep guarding until the next
+            // successful gesture, including when a late release is delivered.
+            self.end_drag();
+            return;
+        }
+        match self.mode() {
+            BodyMode::Image if phase == DragPhase::Release => self.image_pointer_up(x, y),
+            BodyMode::Image => self.image_pointer_move(x, y),
+            BodyMode::Grid => {
+                if let (Some(anchor), Some(grid)) = (self.grid_anchor, &self.grid) {
+                    let cell = grid_point_to_cell(view.x + x, view.y + y, grid.rows, grid.cols);
+                    self.grid_selection = Some(anchor.region(cell, grid.rows, grid.cols));
+                }
+            }
+            _ => {
+                if let Some(a) = self.text_anchor
+                    && let Some(b) = self.document().and_then(|doc| doc.hit_test(view, x, y))
+                {
+                    self.selection = (a != b).then_some((a.min(b), a.max(b)));
+                }
+            }
+        }
+        if phase == DragPhase::Release {
+            self.end_drag();
+            self.drag.commit(id);
+            // Handled pointer events bypass the ScrollView's native focus transfer.
+            self.focused_action.set(None);
+            let _ = self.root_ref.request_focus();
+        }
     }
-
-    fn grid_pointer_down(&mut self, event: PointerEventInfo) {
-        let Some((rows, cols)) = self
-            .table
-            .as_ref()
-            .map(|table| (table.rows(), table.cols()))
-        else {
-            return;
+    fn selection_surface(&self, border: Border, context: &ViewContext<Self>) -> Border {
+        if !self.loaded {
+            return border;
+        }
+        let serial = self.scroll.scroll_serial;
+        // Resolve the pointer against the submitted surface, even if a newer
+        // viewport observation is ahead of this message in the UI queue.
+        let mut view = self.scroll.view;
+        if !self.virtual_mode() {
+            (view.x, view.y) = local_origin(view);
+        }
+        let handler = |phase| {
+            let drag = self.drag.clone();
+            let send = context.forward();
+            RoutedCallback::new(move |event: PointerEventInfo| {
+                let id = match phase {
+                    DragPhase::Press if event.is_left_button_pressed => {
+                        drag.press(event.pointer_id)
+                    }
+                    DragPhase::Press => return false,
+                    DragPhase::Move if !event.is_left_button_pressed => return false,
+                    _ => {
+                        let Some(id) = drag.current().filter(|id| id.0 == event.pointer_id) else {
+                            return false;
+                        };
+                        id
+                    }
+                };
+                send.call(Msg::Drag(serial, phase, id, event, view));
+                true
+            })
         };
-        let hit = grid_hit_at(event.x, event.y, rows, cols);
-        let Some(anchor) = GridAnchor::from_hit(hit) else {
-            self.clear_grid_selection();
-            self.selection_status = None;
-            return;
-        };
-        let to = grid_point_to_cell(event.x, event.y, rows, cols);
-        self.grid_anchor = Some(anchor);
-        self.grid_dragging = true;
-        self.grid_selection = Some(anchor.region(to, rows, cols));
-        self.selection_status = None;
-    }
-
-    fn grid_pointer_move(&mut self, x: f64, y: f64) {
-        let Some(anchor) = self.grid_anchor else {
-            return;
-        };
-        let Some((rows, cols)) = self
-            .table
-            .as_ref()
-            .map(|table| (table.rows(), table.cols()))
-        else {
-            return;
-        };
-        let to = grid_point_to_cell(x, y, rows, cols);
-        self.grid_selection = Some(anchor.region(to, rows, cols));
+        border
+            .capture_pointer_on_press(true)
+            .on_pointer_pressed(handler(DragPhase::Press))
+            .on_pointer_moved(handler(DragPhase::Move))
+            .on_pointer_released(handler(DragPhase::Release))
+            .on_pointer_capture_lost_info(handler(DragPhase::Lost))
+            .on_pointer_canceled_info(handler(DragPhase::Lost))
     }
 
     fn image_point(&self, x: f64, y: f64) -> Option<(f64, f64)> {
@@ -1472,8 +1362,6 @@ impl QuickLookWindow {
             self.image_selection = None;
             self.image_drag_anchor = Some(point);
             self.image_drag_rect = Some((point.0, point.1, point.0, point.1));
-            self.image_dragging = true;
-            self.selection_status = None;
         }
     }
 
@@ -1486,7 +1374,6 @@ impl QuickLookWindow {
     }
 
     fn image_pointer_up(&mut self, x: f64, y: f64) {
-        self.image_dragging = false;
         let anchor = self.image_drag_anchor.take();
         self.image_drag_rect = None;
         if let (Some((ax, ay)), Some((px, py)), Some((width, height))) =
@@ -1497,26 +1384,561 @@ impl QuickLookWindow {
         }
     }
 
-    fn text_surface_view(&self, source: &str, context: &mut ViewContext<Self>) -> View {
-        let spans = line_spans(source);
-        let line_count = spans.len().max(1);
-        let max_width = spans
-            .iter()
-            .map(|&(start, end)| line_visual_width(&source[start..end]))
-            .fold(0.0_f64, f64::max);
-        let content_width = max_width + TEXT_PADDING * 2.0 + 4.0;
-        let content_height = line_count as f64 * TEXT_LINE_HEIGHT + TEXT_PADDING * 2.0;
-        let query_active = !self.find_query.is_empty();
-        let mut lines: Vec<View> = Vec::with_capacity(spans.len());
-        for &(start, end) in spans.iter() {
-            let line = &source[start..end];
+    fn effects(&self, context: &mut ViewContext<Self>) {
+        let serial = self.scroll.scroll_serial;
+        let viewport = self.viewport_ref.clone();
+        let scroll = self.scroll_ref.clone();
+        let send = context.forward();
+        let virtual_mode = self.virtual_mode();
+        context.use_effect_guard("quicklook-viewport", serial, move || {
+            if virtual_mode {
+                viewport.observe_composition_host(move |event| {
+                    let (CompositionHostEvent::Ready { width, height, .. }
+                    | CompositionHostEvent::Metrics { width, height, .. }) = event;
+                    send.call(Msg::Resize(serial, (width, height)));
+                })
+            } else {
+                scroll.observe_view(move |metrics| send.call(Msg::Viewport(serial, metrics)))
+            }
+        });
+        let focused = self.focused_action.clone();
+        let root = self.root_ref.clone();
+        let find = self.find_ref.clone();
+        let open = self.find_open;
+        let removed = focused.get().filter(|key| !self.action_enabled(key));
+        let restore = move || {
+            if open {
+                let _ = find.request_focus();
+            } else if focused.get().is_none() {
+                let _ = root.request_focus();
+            }
+        };
+        let explicit = restore.clone();
+        context.use_effect("quicklook-focus", self.focus_serial, move || {
+            explicit();
+            None
+        });
+        let focused = self.focused_action.clone();
+        context.use_effect("quicklook-lost-action", removed, move || {
+            if let Some(key) = removed
+                && focused.get().is_none_or(|current| current == key)
+            {
+                focused.set(None);
+                restore();
+            }
+            None
+        });
+    }
+    fn keys(
+        &self,
+        input: &WindowInput,
+        context: &ViewContext<Self>,
+    ) -> RoutedCallback<KeyEventInfo> {
+        let hwnd = input.hwnd.clone();
+        let navigate = input.on_navigate.clone();
+        let send = context.forward();
+        let gate = KeyGate {
+            focused: self.focused_action.clone(),
+            drag: self.drag.clone(),
+            editor: self.find_focused.clone(),
+            open: self.find_open,
+            image: self.mode() == BodyMode::Image,
+            transposing: self.transposing,
+            virtual_mode: self.virtual_mode(),
+            in_flight: self.scroll.in_flight_programmatic_target.clone(),
+        };
+        let serial = self.scroll.scroll_serial;
+        RoutedCallback::new(move |event: KeyEventInfo| {
+            if crate::platform::panel_keys::ime_owns_key(hwnd.get(), event) {
+                return false;
+            }
+            match gate.route(event) {
+                KeyAction::Pass => return false,
+                KeyAction::Consume => {}
+                KeyAction::Message(msg) => send.call(msg),
+                KeyAction::Navigate(delta) => navigate.call(delta),
+                KeyAction::Scroll(action) => send.call(Msg::Scroll(serial, action)),
+            }
+            true
+        })
+    }
+    fn action_enabled(&self, key: &str) -> bool {
+        let mode = self.mode();
+        match key {
+            "copy_all" | "paste_all" | "close" => true,
+            "zoom_in" | "zoom_out" | "zoom_reset" => {
+                mode == BodyMode::Image && !self.drag.blocked()
+            }
+            "ocr" => mode == BodyMode::Image && self.loaded,
+            "toggle_grid" => self.grid.is_some() && mode != BodyMode::TableOutput,
+            "copy_result" | "paste_result" | "back_table" => mode == BodyMode::TableOutput,
+            "copy_sel" | "paste_sel" | "clear_sel" => self.has_selection(),
+            "ocr_sel" => mode == BodyMode::Image && self.has_selection(),
+            "transpose" => mode == BodyMode::Grid && !self.transposing,
+            "next" | "previous" => self.find_open && self.search.hit().is_some(),
+            "close_find" => self.find_open,
+            _ => false,
+        }
+    }
+    fn button(
+        &self,
+        s: Strings,
+        context: &ViewContext<Self>,
+        key: &'static str,
+        label: &'static str,
+        msg: Msg,
+    ) -> KeyedView {
+        let focus = self.focused_action.clone();
+        let mut button = Button::new()
+            .is_enabled(self.action_enabled(key))
+            .content(font::label(label))
+            .on_click(context.message(msg))
+            .on_focus_changed_sync(move |entered| focus_changed(&focus, key, entered));
+        if matches!(key, "copy_result" | "paste_result")
+            || key == "copy_all" && self.mode() != BodyMode::TableOutput
+        {
+            button = button.style(ButtonStyle::Accent);
+        }
+        button = match key {
+            "zoom_in" => button.automation_name(s.t("放大", "Zoom in")),
+            "zoom_out" => button.automation_name(s.t("缩小", "Zoom out")),
+            "close_find" => button.automation_name(s.t("关闭查找", "Close find")),
+            _ => button,
+        };
+        keyed(key, button)
+    }
+    fn find_status(&self, s: Strings) -> String {
+        if self.search.busy {
+            return s.t("正在查找…", "Finding…").into();
+        }
+        if self.search.failed {
+            return s.t("查找失败", "Find failed").into();
+        }
+        if self.search.query.is_empty() {
+            return String::new();
+        }
+        let Some((a, b)) = self.search.hit() else {
+            return s.t("无匹配", "No matches").into();
+        };
+        let where_text = if self.search.results.truncated {
+            s.t("显示已截断", "truncated").into()
+        } else if self.mode() == BodyMode::Grid {
+            format!(
+                "{}{} {}{}",
+                s.t("行", "row "),
+                a + 1,
+                s.t("列", "col "),
+                b + 1
+            )
+        } else {
+            format!(
+                "{}{}",
+                s.t("行", "line "),
+                self.document().and_then(|d| d.line_of(a)).unwrap_or(0) + 1
+            )
+        };
+        format!(
+            "{}/{} · {}",
+            self.search.index + 1,
+            self.search.results.total_matches,
+            where_text
+        )
+    }
+    fn find_bar(&self, s: Strings, context: &ViewContext<Self>) -> View {
+        if !self.find_open {
+            return StackPanel::new().into();
+        }
+        let enter = self.find_focused.clone();
+        let leave = self.find_focused.clone();
+        let editor = Border::new()
+            .on_got_focus(move |_| enter.set(true))
+            .on_lost_focus(move |_| leave.set(false))
+            .content(
+                TextBox::new()
+                    .automation_name(s.t("查找", "Find"))
+                    .placeholder_text(s.t("查找", "Find"))
+                    .text(self.search.query.clone())
+                    .width(195.0)
+                    .element_ref(&self.find_ref)
+                    .on_text_changed(context.callback(Msg::Query)),
+            );
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(6.0)
+            .keyed_children([
+                keyed("editor", editor),
+                keyed(
+                    "status",
+                    TextBlock::new()
+                        .text(self.find_status(s))
+                        .font_size(12.0)
+                        .width(202.0)
+                        .ui_font(),
+                ),
+                self.button(
+                    s,
+                    context,
+                    "previous",
+                    s.t("上一个", "Previous"),
+                    Msg::Previous,
+                ),
+                self.button(s, context, "next", s.t("下一个", "Next"), Msg::Next),
+                self.button(s, context, "close_find", "✕", Msg::CloseFind),
+            ])
+            .into()
+    }
+    fn footer(&self, input: &WindowInput, context: &ViewContext<Self>) -> View {
+        let s = input.strings;
+        let mode = self.mode();
+        let output = mode == BodyMode::TableOutput;
+        let button = |key, label, msg| self.button(s, context, key, label, msg);
+        let mut main = Vec::new();
+        if mode == BodyMode::Image {
+            main.extend([
+                button("zoom_out", "−", Msg::ZoomOut),
+                keyed(
+                    "zoom",
+                    TextBlock::new()
+                        .text(format!("{:.0}%", self.zoom * 100.0))
+                        .font_size(12.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .ui_font(),
+                ),
+                button("zoom_in", "+", Msg::ZoomIn),
+                button("zoom_reset", s.t("原始大小", "Actual size"), Msg::ResetZoom),
+            ]);
+        } else if output {
+            main.extend([
+                button(
+                    "copy_result",
+                    s.t("复制结果", "Copy Result"),
+                    Msg::CopyResult,
+                ),
+                button(
+                    "paste_result",
+                    s.t("粘贴结果", "Paste Result"),
+                    Msg::PasteResult,
+                ),
+            ]);
+        } else if self.grid.is_some() {
+            main.push(button(
+                "toggle_grid",
+                if self.show_grid {
+                    s.t("显示原文", "Show Text")
+                } else {
+                    s.t("显示表格", "Show Table")
+                },
+                Msg::ToggleGrid,
+            ));
+        }
+        main.extend([
+            button(
+                "copy_all",
+                if output {
+                    s.t("复制原记录", "Copy Original")
+                } else {
+                    s.t("复制全部", "Copy All")
+                },
+                Msg::Copy,
+            ),
+            button(
+                "paste_all",
+                if output {
+                    s.t("粘贴原记录", "Paste Original")
+                } else {
+                    s.t("粘贴全部", "Paste All")
+                },
+                Msg::Paste,
+            ),
+        ]);
+        if mode == BodyMode::Image {
+            main.push(button("ocr", s.t("识别文字…", "Recognize Text…"), Msg::Ocr));
+        }
+        main.push(button("close", s.t("关闭", "Close"), Msg::Close));
+        let mut selection = Vec::new();
+        if mode != BodyMode::Image || self.has_selection() {
+            selection.extend([
+                button(
+                    "copy_sel",
+                    s.t("复制选区", "Copy Selection"),
+                    Msg::CopySelection,
+                ),
+                button(
+                    "paste_sel",
+                    s.t("粘贴选区", "Paste Selection"),
+                    Msg::PasteSelection,
+                ),
+                button(
+                    "clear_sel",
+                    s.t("取消选择", "Clear Selection"),
+                    Msg::ClearSelection,
+                ),
+            ]);
+        }
+        if mode == BodyMode::Image && self.has_selection() {
+            selection.push(button(
+                "ocr_sel",
+                s.t("识别选区文字", "Recognize Selection"),
+                Msg::OcrSelection,
+            ));
+        } else if output {
+            selection.push(button(
+                "back_table",
+                s.t("返回表格", "Back to Table"),
+                Msg::ToggleTranspose,
+            ));
+        } else if mode == BodyMode::Grid {
+            selection.push(button(
+                "transpose",
+                if self.transposing {
+                    s.t("正在转置…", "Transposing…")
+                } else {
+                    s.t("转置预览", "Transpose Preview")
+                },
+                Msg::ToggleTranspose,
+            ));
+        }
+        let row = |children: Vec<KeyedView>| {
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .keyed_children(children)
+        };
+        let mut rows = Vec::new();
+        if let Some((status, error)) = input
+            .feedback
+            .as_ref()
+            .map(|(text, error)| (text.as_str(), *error))
+        {
+            rows.push(keyed(
+                "feedback",
+                TextBlock::new()
+                    .text(status)
+                    .font_size(12.0)
+                    .foreground(if error {
+                        ThemeBrush::SystemCritical
+                    } else {
+                        ThemeBrush::PrimaryText
+                    })
+                    .ui_font(),
+            ));
+        }
+        if !selection.is_empty() {
+            rows.push(keyed("selection", row(selection)));
+        }
+        rows.push(keyed("main", row(main)));
+        StackPanel::new().spacing(8.0).keyed_children(rows).into()
+    }
+
+    fn document_view(&self, context: &ViewContext<Self>) -> View {
+        let virtual_mode = self.virtual_mode();
+        let extent = self.extent();
+        let view = if self.scroll.ready() {
+            self.scroll.view
+        } else {
+            Viewport {
+                width: QUICKLOOK_WIDTH - 32.0,
+                height: QUICKLOOK_HEIGHT - 190.0,
+                ..Default::default()
+            }
+        };
+        let origin = if virtual_mode {
+            (view.x, view.y)
+        } else {
+            local_origin(view)
+        };
+        let offset = (view.x - origin.0, view.y - origin.1);
+        let is_grid = self.mode() == BodyMode::Grid;
+        let children = if is_grid {
+            self.grid_cells(view, offset)
+        } else {
+            self.text_lines(view, offset)
+        };
+        let canvas = Canvas::new().is_hit_test_visible(false).children(children);
+        let serial = self.scroll.scroll_serial;
+        let send = context.forward();
+        let in_flight = self.scroll.in_flight_programmatic_target.clone();
+        let wheel = RoutedCallback::new(move |event: PointerWheelEventInfo| {
+            if !virtual_mode && in_flight.get().is_none() {
+                return false;
+            }
+            send.call(Msg::Scroll(serial, ScrollInput::wheel(event)));
+            true
+        });
+        let surface = Border::new()
+            .background(Color::transparent())
+            .is_tab_stop(virtual_mode)
+            .allow_focus_on_interaction(true)
+            .pointer_cursor(if is_grid {
+                InputSystemCursorShape::Arrow
+            } else {
+                InputSystemCursorShape::IBeam
+            });
+        let surface = self.selection_surface(surface, context);
+        if virtual_mode {
+            // A left/top aligned child larger than its Grid slot gets a native
+            // layout clip. This keeps overscan out of the header and footer.
+            let canvas = canvas
+                .width(view.width + 2.0 * GRID_CELL_WIDTH)
+                .height(view.height + 8.0 * GRID_CELL_HEIGHT)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .vertical_alignment(VerticalAlignment::Top);
+            let host = Grid::new()
+                .element_ref(&self.viewport_ref)
+                .children([View::from(
+                    surface.content(Grid::new().children([View::from(canvas)])),
+                )]);
+            let layout = Grid::new()
+                .rows([GridLength::STAR, GridLength::Pixel(TRACK)])
+                .columns([GridLength::STAR, GridLength::Pixel(TRACK)])
+                .children((
+                    host,
+                    self.track(true, view, context).grid_row(1),
+                    self.track(false, view, context).grid_column(1),
+                ));
+            return Border::new()
+                .on_pointer_wheel_changed(wheel)
+                .content(layout)
+                .into();
+        }
+        // Only the empty spacer and this one placement use native document
+        // coordinates. Descendants and pointer input stay near the viewport.
+        let surface = surface
+            .canvas_left(origin.0)
+            .canvas_top(origin.1)
+            .width((extent.0 - origin.0).min(view.width + offset.0 + 2.0 * GRID_CELL_WIDTH))
+            .height((extent.1 - origin.1).min(view.height + offset.1 + 8.0 * GRID_CELL_HEIGHT))
+            .content(canvas);
+        self.document_scroller(
+            Border::new()
+                .background(Color::transparent())
+                .on_pointer_wheel_changed(wheel)
+                .content(Canvas::new().children([View::from(surface)])),
+        )
+        .into()
+    }
+
+    fn document_scroller(&self, content: Border) -> ScrollView {
+        // WinUI measures the direct child along the enabled content axes.
+        let (width, height) = self.extent();
+        ScrollView::new()
+            .content_orientation(ScrollingContentOrientation::Both)
+            .content(
+                content
+                    .width(width)
+                    .height(height)
+                    .horizontal_alignment(HorizontalAlignment::Left)
+                    .vertical_alignment(VerticalAlignment::Top),
+            )
+            .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
+            .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
+            .element_ref(&self.scroll_ref)
+    }
+
+    fn track(&self, horizontal: bool, view: Viewport, context: &ViewContext<Self>) -> Border {
+        let extent = self.extent();
+        let (size, total, pos) = if horizontal {
+            (view.width, extent.0, view.x)
+        } else {
+            (view.height, extent.1, view.y)
+        };
+        let track = Border::new().background(ThemeBrush::CardBackground);
+        if total <= size {
+            return track;
+        }
+        let length = (size * size / total).max(24.0).min(size);
+        let travel = size - length;
+        let start = pos / (total - size) * travel;
+        let thumb = Border::new()
+            .background(ThemeBrush::PrimaryText)
+            .opacity(0.45)
+            .corner_radius(CornerRadius::uniform(4.0))
+            .is_hit_test_visible(false);
+        let thumb = if horizontal {
+            thumb
+                .canvas_left(start)
+                .canvas_top(2.0)
+                .width(length)
+                .height(TRACK - 4.0)
+        } else {
+            thumb
+                .canvas_top(start)
+                .canvas_left(2.0)
+                .height(length)
+                .width(TRACK - 4.0)
+        };
+        let serial = self.scroll.scroll_serial;
+        let handler = |phase| {
+            let grab = self.track_grab.clone();
+            let send = context.forward();
+            RoutedCallback::new(move |event: PointerEventInfo| {
+                let coord = if horizontal { event.x } else { event.y };
+                let pointer = event.pointer_id;
+                if phase == DragPhase::Press && event.is_left_button_pressed {
+                    let offset = if (start..=start + length).contains(&coord) {
+                        coord - start
+                    } else {
+                        length / 2.0
+                    };
+                    grab.set(Some((horizontal, pointer, offset)));
+                }
+                let Some((axis, id, offset)) = grab.get() else {
+                    return false;
+                };
+                if axis != horizontal || id != pointer {
+                    return false;
+                }
+                if matches!(phase, DragPhase::Release | DragPhase::Lost) {
+                    grab.set(None);
+                }
+                if phase != DragPhase::Lost && travel > 0.0 {
+                    let fraction = ((coord - offset) / travel).clamp(0.0, 1.0);
+                    send.call(Msg::Scroll(
+                        serial,
+                        ScrollInput::Track {
+                            horizontal,
+                            fraction,
+                        },
+                    ));
+                }
+                true
+            })
+        };
+        track
+            .capture_pointer_on_press(true)
+            .on_pointer_pressed(handler(DragPhase::Press))
+            .on_pointer_moved(handler(DragPhase::Move))
+            .on_pointer_released(handler(DragPhase::Release))
+            .on_pointer_capture_lost_info(handler(DragPhase::Lost))
+            .on_pointer_canceled_info(handler(DragPhase::Lost))
+            .content(
+                Canvas::new()
+                    .is_hit_test_visible(false)
+                    .children([View::from(thumb)]),
+            )
+    }
+
+    fn text_lines(&self, view: Viewport, offset: Point) -> Vec<View> {
+        let Some(doc) = self.document() else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        let anchor = self.search.hit();
+        for row in doc.visible_lines(view) {
+            let Some(slice) = doc.line_slice(row, view, anchor) else {
+                continue;
+            };
+            if slice.range.is_empty() {
+                continue;
+            }
+            let line = &doc.text()[slice.range.clone()];
             let runs = text_line_runs(
                 line,
-                start,
+                slice.range.start,
                 self.selection,
-                &self.find_matches,
-                self.find_index,
-                query_active,
+                &self.search.results.indexed_matches,
+                self.search.index,
+                anchor.is_some(),
             );
             let mut run_views: Vec<View> = Vec::with_capacity(runs.len());
             for (text, style) in runs {
@@ -1552,195 +1974,131 @@ impl QuickLookWindow {
                 run_views.push(run.into());
             }
             let line_panel = StackPanel::new()
+                .canvas_left(slice.local_x + offset.0)
+                .canvas_top(slice.local_y + offset.1)
                 .orientation(Orientation::Horizontal)
                 .spacing(0.0)
                 .height(TEXT_LINE_HEIGHT)
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .is_hit_test_visible(false)
                 .children(run_views);
+
             lines.push(line_panel.into());
         }
-        let surface = Border::new()
-            .width(content_width)
-            .height(content_height)
-            .padding(TEXT_PADDING)
-            .background(Color::transparent())
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .vertical_alignment(VerticalAlignment::Top)
-            .capture_pointer_on_press(true)
-            .pointer_cursor(InputSystemCursorShape::IBeam)
-            .on_pointer_pressed(context.callback(QuickLookMessage::TextPressed))
-            .on_pointer_moved(context.callback(QuickLookMessage::TextMoved))
-            .on_pointer_released(context.callback(QuickLookMessage::TextReleased))
-            .on_pointer_capture_lost(context.message(QuickLookMessage::PointerCancelled))
-            .on_pointer_canceled(context.message(QuickLookMessage::PointerCancelled))
-            .content(
-                StackPanel::new()
-                    .spacing(0.0)
-                    .is_hit_test_visible(false)
-                    .children(lines),
-            );
-        ScrollView::new()
-            .content(surface)
-            .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
-            .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
-            .element_ref(&self.scroll_ref)
-            .into()
+        lines
     }
-
-    fn grid_view(&self, text: &str, context: &mut ViewContext<Self>) -> View {
-        let Some(table) = self.table.as_ref() else {
-            return self.text_surface_view(text, context);
-        };
-        let rows = table.rows();
-        let cols = table.cols();
-        let total_width = GRID_GUTTER + cols as f64 * GRID_CELL_WIDTH;
-        let total_height = GRID_CELL_HEIGHT + rows as f64 * GRID_CELL_HEIGHT;
-        let metrics = self.grid_scroll.unwrap_or(ScrollViewMetrics {
-            horizontal_offset: 0.0,
-            vertical_offset: 0.0,
-            viewport_width: QUICKLOOK_WIDTH - 32.0,
-            viewport_height: QUICKLOOK_HEIGHT - 190.0,
-            extent_width: total_width,
-            extent_height: total_height,
-        });
-        let (visible_rows, visible_cols) = grid_visible_range(
-            metrics.horizontal_offset,
-            metrics.vertical_offset,
-            metrics.viewport_width,
-            metrics.viewport_height,
-            rows,
-            cols,
-        );
-        let query_active = !self.find_query.is_empty();
-        let query_lower = self.find_query.to_lowercase();
-        let mut cells: Vec<(usize, usize, String, bool)> =
-            Vec::with_capacity(visible_rows.len().saturating_mul(visible_cols.len()));
-        table.visit_range(
-            text,
-            visible_rows.clone(),
-            visible_cols.clone(),
-            |row, col, value| {
-                let label = cell_label(&value);
-                let matched = query_active && value.to_lowercase().contains(&query_lower);
-                cells.push((row, col, label, matched));
-                Some(())
-            },
-        );
-
-        let mut children: Vec<View> = Vec::new();
-        for (row, col, label, matched) in cells {
-            let selected = self
-                .grid_selection
-                .as_ref()
-                .is_some_and(|region| region.contains(row, col));
-            let current = query_active && self.grid_find_cell == Some((row, col));
-            let view = grid_cell_view(
-                &label,
-                GridCellBox {
-                    x: GRID_GUTTER + col as f64 * GRID_CELL_WIDTH,
-                    y: GRID_CELL_HEIGHT + row as f64 * GRID_CELL_HEIGHT,
-                    width: GRID_CELL_WIDTH,
-                    height: GRID_CELL_HEIGHT,
-                },
-                GridCellState {
-                    selected,
-                    current,
-                    matched: query_active && matched,
-                    header: false,
-                },
-            );
-            children.push(view);
+    fn grid_cells(&self, view: Viewport, offset: Point) -> Vec<View> {
+        let grid = self.grid.as_ref().unwrap();
+        let (rows, cols) = (grid.rows, grid.cols);
+        let (visible_rows, visible_cols) = grid.visible_cells(view);
+        let visible_rows = visible_rows.start.saturating_sub(6)..(visible_rows.end + 6).min(rows);
+        let mut children = Vec::new();
+        for row in visible_rows.clone() {
+            for col in visible_cols.clone() {
+                let Some((x, y)) = grid.cell_origin(view, row, col) else {
+                    continue;
+                };
+                let Some(label) = grid.label(row, col) else {
+                    continue;
+                };
+                children.push(grid_cell_view(
+                    &label,
+                    GridCellBox {
+                        x: x + offset.0,
+                        y: y + offset.1,
+                        width: GRID_CELL_WIDTH,
+                        height: GRID_CELL_HEIGHT,
+                    },
+                    GridCellState {
+                        selected: self
+                            .grid_selection
+                            .as_ref()
+                            .is_some_and(|region| region.contains(row, col)),
+                        current: self.search.hit() == Some((row, col)),
+                        matched: self
+                            .search
+                            .results
+                            .indexed_matches
+                            .binary_search(&(row, col))
+                            .is_ok(),
+                        header: false,
+                    },
+                ));
+            }
         }
-        for col in visible_cols {
-            let selected = self.grid_selection.as_ref().is_some_and(|region| {
-                region.cols.contains(&col) && region.rows.start == 0 && region.rows.end == rows
-            });
-            let label = column_label(col);
-            children.push(grid_cell_view(
-                &label,
-                GridCellBox {
-                    x: GRID_GUTTER + col as f64 * GRID_CELL_WIDTH,
-                    y: 0.0,
-                    width: GRID_CELL_WIDTH,
-                    height: GRID_CELL_HEIGHT,
-                },
-                GridCellState {
-                    selected,
-                    current: false,
-                    matched: false,
-                    header: true,
-                },
-            ));
+        let left = offset.0 - view.x;
+        let top = offset.1 - view.y;
+        if view.y < GRID_CELL_HEIGHT {
+            for col in visible_cols {
+                let selected = self.grid_selection.as_ref().is_some_and(|region| {
+                    region.cols.contains(&col) && region.rows.start == 0 && region.rows.end == rows
+                });
+                let label = column_label(col);
+                children.push(grid_cell_view(
+                    &label,
+                    GridCellBox {
+                        x: left + GRID_GUTTER + col as f64 * GRID_CELL_WIDTH,
+                        y: top,
+                        width: GRID_CELL_WIDTH,
+                        height: GRID_CELL_HEIGHT,
+                    },
+                    GridCellState {
+                        selected,
+                        current: false,
+                        matched: false,
+                        header: true,
+                    },
+                ));
+            }
         }
-        for row in visible_rows {
-            let selected = self.grid_selection.as_ref().is_some_and(|region| {
-                region.rows.contains(&row) && region.cols.start == 0 && region.cols.end == cols
+        if view.x < GRID_GUTTER {
+            for row in visible_rows {
+                let selected = self.grid_selection.as_ref().is_some_and(|region| {
+                    region.rows.contains(&row) && region.cols.start == 0 && region.cols.end == cols
+                });
+                let label = (row + 1).to_string();
+                children.push(grid_cell_view(
+                    &label,
+                    GridCellBox {
+                        x: left,
+                        y: top + GRID_CELL_HEIGHT + row as f64 * GRID_CELL_HEIGHT,
+                        width: GRID_GUTTER,
+                        height: GRID_CELL_HEIGHT,
+                    },
+                    GridCellState {
+                        selected,
+                        current: false,
+                        matched: false,
+                        header: true,
+                    },
+                ));
+            }
+        }
+        if view.x < GRID_GUTTER && view.y < GRID_CELL_HEIGHT {
+            let all_selected = self.grid_selection.as_ref().is_some_and(|region| {
+                region.rows.start == 0
+                    && region.rows.end == rows
+                    && region.cols.start == 0
+                    && region.cols.end == cols
             });
-            let label = (row + 1).to_string();
             children.push(grid_cell_view(
-                &label,
+                "",
                 GridCellBox {
-                    x: 0.0,
-                    y: GRID_CELL_HEIGHT + row as f64 * GRID_CELL_HEIGHT,
+                    x: left,
+                    y: top,
                     width: GRID_GUTTER,
                     height: GRID_CELL_HEIGHT,
                 },
                 GridCellState {
-                    selected,
+                    selected: all_selected,
                     current: false,
                     matched: false,
                     header: true,
                 },
             ));
         }
-        let all_selected = self.grid_selection.as_ref().is_some_and(|region| {
-            region.rows.start == 0
-                && region.rows.end == rows
-                && region.cols.start == 0
-                && region.cols.end == cols
-        });
-        children.push(grid_cell_view(
-            "",
-            GridCellBox {
-                x: 0.0,
-                y: 0.0,
-                width: GRID_GUTTER,
-                height: GRID_CELL_HEIGHT,
-            },
-            GridCellState {
-                selected: all_selected,
-                current: false,
-                matched: false,
-                header: true,
-            },
-        ));
-
-        let canvas = Canvas::new()
-            .width(total_width)
-            .height(total_height)
-            .is_hit_test_visible(false)
-            .children(children);
-        let surface = Border::new()
-            .width(total_width)
-            .height(total_height)
-            .background(Color::transparent())
-            .capture_pointer_on_press(true)
-            .pointer_cursor(InputSystemCursorShape::Arrow)
-            .on_pointer_pressed(context.callback(QuickLookMessage::GridPressed))
-            .on_pointer_moved(context.callback(QuickLookMessage::GridMoved))
-            .on_pointer_released(context.callback(QuickLookMessage::GridReleased))
-            .on_pointer_capture_lost(context.message(QuickLookMessage::PointerCancelled))
-            .on_pointer_canceled(context.message(QuickLookMessage::PointerCancelled))
-            .content(canvas);
-        ScrollView::new()
-            .content(surface)
-            .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
-            .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
-            .element_ref(&self.scroll_ref)
-            .into()
+        children
     }
-
     fn image_view(&self, strings: Strings, context: &mut ViewContext<Self>) -> View {
         let encoded = self.image.clone().expect("image preview has encoded data");
         let image = Image::new()
@@ -1763,7 +2121,7 @@ impl QuickLookWindow {
         let display_height = height as f64 * self.zoom;
         let content_width = display_width + IMAGE_MARGIN * 2.0;
         let content_height = display_height + IMAGE_MARGIN * 2.0;
-        let selection_rect = if self.image_dragging {
+        let selection_rect = if self.image_drag_anchor.is_some() {
             self.image_drag_rect
         } else {
             self.image_selection.map(|rect| {
@@ -1803,13 +2161,8 @@ impl QuickLookWindow {
             .width(content_width)
             .height(content_height)
             .background(Color::transparent())
-            .capture_pointer_on_press(true)
-            .pointer_cursor(InputSystemCursorShape::Cross)
-            .on_pointer_pressed(context.callback(QuickLookMessage::ImagePressed))
-            .on_pointer_moved(context.callback(QuickLookMessage::ImageMoved))
-            .on_pointer_released(context.callback(QuickLookMessage::ImageReleased))
-            .on_pointer_capture_lost(context.message(QuickLookMessage::PointerCancelled))
-            .on_pointer_canceled(context.message(QuickLookMessage::PointerCancelled));
+            .pointer_cursor(InputSystemCursorShape::Cross);
+        let pointer_surface = self.selection_surface(pointer_surface, context);
         let canvas = Canvas::new()
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
@@ -1825,158 +2178,144 @@ impl QuickLookWindow {
     }
 }
 
-fn line_spans(source: &str) -> Vec<(usize, usize)> {
-    let bytes = source.as_bytes();
-    let mut spans = Vec::new();
-    let mut start = 0;
-    let mut index = 0;
-    while index <= bytes.len() {
-        if index == bytes.len() || bytes[index] == b'\n' {
-            let mut end = index;
-            if end > start && bytes[end - 1] == b'\r' {
-                end -= 1;
-            }
-            spans.push((start, end));
-            start = index + 1;
-            if index == bytes.len() {
-                break;
-            }
-        }
-        index += 1;
-    }
-    if spans.is_empty() {
-        spans.push((0, 0));
-    }
-    spans
+enum Transfer {
+    Original,
+    Image([u32; 4]),
+    Slice(ExportSlice),
 }
 
-fn line_of(source: &str, offset: usize) -> usize {
-    let offset = offset.min(source.len());
-    source[..offset]
-        .bytes()
-        .filter(|&byte| byte == b'\n')
-        .count()
-}
-
-#[cfg(test)]
-fn cell_to_offset(source: &str, line: usize, col: usize) -> usize {
-    let spans = line_spans(source);
-    let Some(&(start, end)) = spans.get(line) else {
-        return source.len();
-    };
-    let slice = &source[start..end];
-    match slice.char_indices().nth(col) {
-        Some((byte_index, _)) => start + byte_index,
-        None => end,
-    }
-}
-
-#[cfg(test)]
-fn offset_to_cell(source: &str, offset: usize) -> (usize, usize) {
-    let spans = line_spans(source);
-    let offset = offset.min(source.len());
-    let line = spans
-        .partition_point(|&(start, _)| start <= offset)
-        .saturating_sub(1);
-    let Some(&(start, end)) = spans.get(line) else {
-        return (0, 0);
-    };
-    let clamped = offset.clamp(start, end);
-    (line, source[start..clamped].chars().count())
-}
-
-fn char_visual_width(ch: char) -> f64 {
-    match ch {
-        '\t' => TEXT_CELL_WIDTH * TAB_SPACES.len() as f64,
-        // Common full-width CJK fallback glyphs advance by one em.
-        '\u{2e80}'..='\u{a4cf}'
-        | '\u{ac00}'..='\u{d7a3}'
-        | '\u{f900}'..='\u{faff}'
-        | '\u{fe10}'..='\u{fe19}'
-        | '\u{fe30}'..='\u{fe6f}'
-        | '\u{ff01}'..='\u{ff60}'
-        | '\u{ffe0}'..='\u{ffe6}'
-        | '\u{1f300}'..='\u{1faff}'
-        | '\u{20000}'..='\u{3fffd}' => TEXT_FONT_SIZE,
-        '\u{0300}'..='\u{036f}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' => 0.0,
-        _ => TEXT_CELL_WIDTH,
-    }
-}
-
-fn line_visual_width(line: &str) -> f64 {
-    line.chars().map(char_visual_width).sum()
-}
-
-fn text_offset_at(source: &str, x: f64, y: f64) -> usize {
-    let spans = line_spans(source);
-    let line = if y <= TEXT_PADDING {
-        0
+fn send_image(input: &WindowInput, paste: bool, rect: [u32; 4]) {
+    let callback = if paste {
+        &input.on_paste_image
     } else {
-        ((y - TEXT_PADDING) / TEXT_LINE_HEIGHT).floor().max(0.0) as usize
+        &input.on_copy_image_selection
     };
-    let line = line.min(spans.len().saturating_sub(1));
-    let Some(&(start, end)) = spans.get(line) else {
-        return source.len();
-    };
-    if x <= TEXT_PADDING {
-        return start;
-    }
-    let target = x - TEXT_PADDING;
-    let slice = &source[start..end];
-    let mut acc = 0.0;
-    for (byte_index, ch) in slice.char_indices() {
-        let w = char_visual_width(ch);
-        if acc + w > target {
-            return start + byte_index;
-        }
-        acc += w;
-    }
-    end
+    callback.call((input.id, rect));
 }
 
-fn selected_text(source: &str, range: Option<(usize, usize)>) -> Option<String> {
-    let (a, b) = range?;
-    let start = a.min(b);
-    let end = a.max(b);
-    if start == end || start >= source.len() {
+fn local_origin(view: Viewport) -> Point {
+    (
+        (view.x - 2.0 * GRID_CELL_WIDTH).max(0.0).floor(),
+        (view.y - 9.0 * GRID_CELL_HEIGHT).max(0.0).floor(),
+    )
+}
+
+fn submit(
+    worker: &mut Option<crate::LatestWorker>,
+    name: &str,
+    job: impl FnOnce() + Send + 'static,
+) -> bool {
+    if worker.is_none() {
+        *worker = crate::LatestWorker::start(name);
+    }
+    worker.as_ref().is_some_and(|w| w.submit(Box::new(job)))
+}
+fn try_work<T>(job: impl FnOnce() -> Option<T>) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+        .ok()
+        .flatten()
+}
+fn transpose(
+    doc: &TextDocument,
+    region: Option<GridRegion>,
+    cancel: impl Fn() -> bool,
+) -> Option<Arc<TextDocument>> {
+    if cancel() {
         return None;
     }
-    let end = end.min(source.len());
-    let text = source.get(start..end)?;
-    (!text.is_empty()).then(|| text.to_owned())
+    let table = Table::parse_preserving_bom(doc.text())?;
+    if cancel() {
+        return None;
+    }
+    let region = region.unwrap_or_else(|| GridRegion {
+        rows: 0..table.rows(),
+        cols: 0..table.cols(),
+    });
+    let text = table.export(doc.text(), region.rows, region.cols, true)?;
+    TextDocument::build(text, cancel).map(Arc::new)
+}
+fn first_press(event: KeyEventInfo) -> bool {
+    !event.status.is_released && !event.status.was_down && event.status.repeat_count <= 1
+}
+fn focus_changed(focus: &FocusedAction, key: &'static str, entered: bool) {
+    if entered {
+        focus.set(Some(key));
+    } else if focus.get() == Some(key) {
+        focus.set(None);
+    }
 }
 
-fn collect_matches(source: &str, query: &str) -> Vec<(usize, usize)> {
-    let mut matches = Vec::new();
-    if query.is_empty() {
-        return matches;
-    }
-    let query_lower = query.to_lowercase();
-    if query_lower.is_empty() {
-        return matches;
-    }
-    let mut lowered = String::with_capacity(source.len());
-    let mut starts = Vec::with_capacity(source.len());
-    let mut ends = Vec::with_capacity(source.len());
-    for (byte_pos, ch) in source.char_indices() {
-        let byte_end = byte_pos + ch.len_utf8();
-        for lch in ch.to_lowercase() {
-            let lstart = lowered.len();
-            lowered.push(lch);
-            for _ in lstart..lowered.len() {
-                starts.push(byte_pos);
-                ends.push(byte_end);
+enum KeyAction {
+    Pass,
+    Consume,
+    Message(Msg),
+    Navigate(i32),
+    Scroll(ScrollInput),
+}
+struct KeyGate {
+    focused: FocusedAction,
+    drag: DragGuard,
+    editor: Rc<Cell<bool>>,
+    open: bool,
+    image: bool,
+    transposing: bool,
+    virtual_mode: bool,
+    in_flight: Rc<Cell<Option<Point>>>,
+}
+impl KeyGate {
+    fn route(&self, event: KeyEventInfo) -> KeyAction {
+        use KeyAction::*;
+        let ctrl = event.modifiers.contains(InputModifiers::CONTROL);
+        let shift = event.modifiers.contains(InputModifiers::SHIFT);
+        let key = event.key;
+        let button = self.focused.get().is_some();
+        let activation = matches!(key, VirtualKey::ENTER | VirtualKey::SPACE);
+        let zoom = self.image && ctrl && matches!(key.0, 0xBB | 0x6B | 0xBD | 0x6D | 0x30 | 0x60);
+        if self.drag.blocked() && (activation || ctrl && key == VirtualKey::C || zoom) {
+            return Consume;
+        }
+        if button && activation {
+            return Pass;
+        }
+        if key == VirtualKey::ESCAPE || key == VirtualKey::SPACE && !self.open {
+            return if first_press(event) {
+                Message(Msg::Escape)
+            } else {
+                Consume
+            };
+        }
+        if ctrl && key == VirtualKey::F {
+            return Message(Msg::ToggleFind);
+        }
+        if key == VK_F3 || ctrl && key == VirtualKey::G {
+            return Message(if shift { Msg::Previous } else { Msg::Next });
+        }
+        if zoom {
+            return Message(match key.0 {
+                0xBB | 0x6B => Msg::ZoomIn,
+                0xBD | 0x6D => Msg::ZoomOut,
+                _ => Msg::ResetZoom,
+            });
+        }
+        if !button
+            && !self.editor.get()
+            && (self.virtual_mode || self.in_flight.get().is_some())
+            && let Some(action) = ScrollInput::key(event)
+        {
+            return Scroll(action);
+        }
+        if !self.open {
+            match key {
+                VirtualKey::UP => return Navigate(-1),
+                VirtualKey::DOWN => return Navigate(1),
+                VirtualKey::C if ctrl && !shift && !button => return Message(Msg::CopyKey),
+                VirtualKey::ENTER if self.transposing => return Consume,
+                VirtualKey::ENTER => return Message(Msg::PasteKey),
+                _ => {}
             }
         }
+        Pass
     }
-    for (offset, matched) in lowered.match_indices(&query_lower) {
-        if let (Some(&orig_start), Some(&orig_end)) =
-            (starts.get(offset), ends.get(offset + matched.len() - 1))
-        {
-            matches.push((orig_start, orig_end));
-        }
-    }
-    matches
 }
 
 fn match_index_at(matches: &[(usize, usize)], position: usize) -> Option<usize> {
@@ -2044,38 +2383,6 @@ fn text_line_runs(
     runs
 }
 
-fn grid_hit_at(x: f64, y: f64, rows: usize, cols: usize) -> GridHit {
-    if rows == 0 || cols == 0 || !x.is_finite() || !y.is_finite() {
-        return GridHit::Outside;
-    }
-    let total_width = GRID_GUTTER + cols as f64 * GRID_CELL_WIDTH;
-    let total_height = GRID_CELL_HEIGHT + rows as f64 * GRID_CELL_HEIGHT;
-    if x < 0.0 || y < 0.0 || x >= total_width || y >= total_height {
-        return GridHit::Outside;
-    }
-    let header_row = y < GRID_CELL_HEIGHT;
-    let gutter = x < GRID_GUTTER;
-    let col = if gutter {
-        0
-    } else {
-        (((x - GRID_GUTTER) / GRID_CELL_WIDTH).floor() as usize).min(cols - 1)
-    };
-    let row = if header_row {
-        0
-    } else {
-        (((y - GRID_CELL_HEIGHT) / GRID_CELL_HEIGHT).floor() as usize).min(rows - 1)
-    };
-    if header_row && gutter {
-        GridHit::All
-    } else if header_row {
-        GridHit::Column(col)
-    } else if gutter {
-        GridHit::Row(row)
-    } else {
-        GridHit::Cell(row, col)
-    }
-}
-
 fn grid_point_to_cell(x: f64, y: f64, rows: usize, cols: usize) -> (usize, usize) {
     if rows == 0 || cols == 0 {
         return (0, 0);
@@ -2091,132 +2398,6 @@ fn grid_point_to_cell(x: f64, y: f64, rows: usize, cols: usize) -> (usize, usize
         (((y - GRID_CELL_HEIGHT) / GRID_CELL_HEIGHT).floor().max(0.0) as usize).min(rows - 1)
     };
     (row, col)
-}
-
-fn grid_visible_range(
-    horizontal_offset: f64,
-    vertical_offset: f64,
-    viewport_width: f64,
-    viewport_height: f64,
-    rows: usize,
-    cols: usize,
-) -> (Range<usize>, Range<usize>) {
-    if rows == 0 || cols == 0 {
-        return (0..0, 0..0);
-    }
-    let viewport_width = viewport_width.max(GRID_CELL_WIDTH);
-    let viewport_height = viewport_height.max(GRID_CELL_HEIGHT);
-    let first_row = if vertical_offset <= GRID_CELL_HEIGHT {
-        0
-    } else {
-        ((vertical_offset - GRID_CELL_HEIGHT) / GRID_CELL_HEIGHT).floor() as usize
-    };
-    let last_row = if vertical_offset + viewport_height <= GRID_CELL_HEIGHT {
-        first_row + 1
-    } else {
-        (((vertical_offset + viewport_height - GRID_CELL_HEIGHT) / GRID_CELL_HEIGHT).ceil()
-            as usize)
-            .max(first_row + 1)
-    };
-    let first_col = if horizontal_offset <= GRID_GUTTER {
-        0
-    } else {
-        ((horizontal_offset - GRID_GUTTER) / GRID_CELL_WIDTH).floor() as usize
-    };
-    let last_col = if horizontal_offset + viewport_width <= GRID_GUTTER {
-        first_col + 1
-    } else {
-        (((horizontal_offset + viewport_width - GRID_GUTTER) / GRID_CELL_WIDTH).ceil() as usize)
-            .max(first_col + 1)
-    };
-    let first_row = first_row.saturating_sub(2).min(rows - 1);
-    let last_row = (last_row + 2).min(rows);
-    let first_col = first_col.saturating_sub(1).min(cols - 1);
-    let last_col = (last_col + 1).min(cols);
-    (first_row..last_row, first_col..last_col)
-}
-
-fn cell_label(value: &str) -> String {
-    let limit = value.len().min(GRID_LABEL_MAX_BYTES);
-    let mut end = limit;
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    let text = &value[..end];
-    let first_line = text.split(['\r', '\n']).next().unwrap_or_default();
-    let mut label = first_line.to_owned();
-    if first_line.len() < value.len() {
-        label.push('…');
-    }
-    label
-}
-
-fn grid_find_scan(table: &Table, text: &str, query: &str) -> (usize, Option<(usize, usize)>) {
-    if query.is_empty() || table.rows() == 0 || table.cols() == 0 {
-        return (0, None);
-    }
-    let query_lower = query.to_lowercase();
-    let mut count = 0usize;
-    let mut first = None;
-    table.visit_range(text, 0..table.rows(), 0..table.cols(), |row, col, value| {
-        if value.to_lowercase().contains(&query_lower) {
-            count += 1;
-            if first.is_none() {
-                first = Some((row, col));
-            }
-        }
-        Some(())
-    });
-    (count, first)
-}
-
-fn grid_find_step(
-    table: &Table,
-    text: &str,
-    query: &str,
-    current: Option<(usize, usize)>,
-    forward: bool,
-) -> Option<(usize, usize)> {
-    if query.is_empty() || table.rows() == 0 || table.cols() == 0 {
-        return None;
-    }
-    let query_lower = query.to_lowercase();
-    let cols = table.cols();
-    let total = table.rows() * cols;
-    let current_index = current.map(|(row, col)| row * cols + col);
-    let mut after = None;
-    let mut before = None;
-    let mut first = None;
-    let mut last = None;
-    if forward {
-        let start = current_index.map_or(0, |index| index + 1);
-        table.visit_range(text, 0..table.rows(), 0..table.cols(), |row, col, value| {
-            if value.to_lowercase().contains(&query_lower) {
-                let index = row * cols + col;
-                if first.is_none() {
-                    first = Some((row, col));
-                }
-                if after.is_none() && index >= start {
-                    after = Some((row, col));
-                }
-            }
-            Some(())
-        });
-        after.or(first)
-    } else {
-        let start = current_index.unwrap_or(total);
-        table.visit_range(text, 0..table.rows(), 0..table.cols(), |row, col, value| {
-            if value.to_lowercase().contains(&query_lower) {
-                let index = row * cols + col;
-                if index < start {
-                    before = Some((row, col));
-                }
-                last = Some((row, col));
-            }
-            Some(())
-        });
-        before.or(last)
-    }
 }
 
 fn column_label(mut index: usize) -> String {
@@ -2313,36 +2494,6 @@ fn grid_cell_view(label: &str, rect: GridCellBox, state: GridCellState) -> View 
     cell.into()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum ViewportUpdate {
-    None,
-    Grid(ScrollViewMetrics),
-    ImageZoom(f64),
-}
-
-fn viewport_update(
-    current_serial: u64,
-    message_serial: u64,
-    mode: BodyMode,
-    fit_image: bool,
-    image_size: Option<(u32, u32)>,
-    metrics: ScrollViewMetrics,
-) -> ViewportUpdate {
-    if message_serial != current_serial {
-        return ViewportUpdate::None;
-    }
-    if mode == BodyMode::Grid {
-        ViewportUpdate::Grid(metrics)
-    } else if fit_image
-        && let Some(size) = image_size
-        && let Some(zoom) = fit_image_zoom(size, metrics.viewport_width, metrics.viewport_height)
-    {
-        ViewportUpdate::ImageZoom(zoom)
-    } else {
-        ViewportUpdate::None
-    }
-}
-
 fn fit_image_zoom(
     (width, height): (u32, u32),
     viewport_width: f64,
@@ -2409,30 +2560,125 @@ fn image_pixels_to_display(
 mod tests {
     use super::*;
 
+    fn input() -> WindowInput {
+        WindowInput {
+            id: 42,
+            loaded: true,
+            preview: Rc::new(Preview::Text(String::new())),
+            doc: None,
+            grid: None,
+            on_export_slice: Callback::new(|_| {}),
+            on_paste_image: Callback::new(|_| {}),
+            title: String::new(),
+            strings: Strings::new(true),
+            position: ScreenPoint::new(0, 0),
+            size: (720.0, 560.0),
+            hwnd: Rc::default(),
+            on_close: Callback::new(|_| {}),
+            on_copy: Callback::new(|_| {}),
+            on_paste: Callback::new(|_| {}),
+            on_ocr: Callback::new(|_| {}),
+
+            on_copy_image_selection: Callback::new(|_| {}),
+            on_navigate: Callback::new(|_| {}),
+            feedback: None,
+            visual_epoch: 0,
+        }
+    }
+    fn doc(text: impl Into<String>) -> Arc<TextDocument> {
+        Arc::new(TextDocument::build(text.into(), || false).unwrap())
+    }
+    fn window(text: &str) -> QuickLookWindow {
+        let mut window = QuickLookWindow::initial(&input());
+        let doc = doc(text);
+        window.grid = GridIndex::build(doc.clone(), || false).map(Arc::new);
+        window.doc = Some(doc);
+        window
+    }
+    fn image_window() -> QuickLookWindow {
+        let mut window = QuickLookWindow::initial(&input());
+        window.image = Some(EncodedImage::new(vec![1u8]));
+        window.image_size = Some((2048, 128));
+        window.zoom = 0.5;
+        window
+    }
+    fn key(key: VirtualKey, ctrl: bool) -> KeyEventInfo {
+        KeyEventInfo {
+            key,
+            original_key: key,
+            status: Default::default(),
+            modifiers: if ctrl {
+                InputModifiers::CONTROL
+            } else {
+                InputModifiers::NONE
+            },
+        }
+    }
+    fn gate(w: &QuickLookWindow) -> KeyGate {
+        KeyGate {
+            focused: w.focused_action.clone(),
+            drag: w.drag.clone(),
+            editor: w.find_focused.clone(),
+            open: w.find_open,
+            image: w.mode() == BodyMode::Image,
+            transposing: w.transposing,
+            virtual_mode: w.virtual_mode(),
+            in_flight: w.scroll.in_flight_programmatic_target.clone(),
+        }
+    }
+    fn pointer(id: u32, x: f64, y: f64) -> PointerEventInfo {
+        PointerEventInfo {
+            pointer_id: id,
+            x,
+            y,
+            ..Default::default()
+        }
+    }
+    fn metrics(x: f64, y: f64, user_initiated: bool) -> ScrollViewMetrics {
+        ScrollViewMetrics {
+            horizontal_offset: x,
+            vertical_offset: y,
+            viewport_width: 700.0,
+            viewport_height: 300.0,
+            extent_width: 5000.0,
+            extent_height: 6000.0,
+            user_initiated,
+        }
+    }
+
     #[test]
     fn line_and_cell_mapping_handles_crlf_and_multibyte() {
-        let source = "ab\ncd\r\nαβ\n";
-        assert_eq!(line_spans(source), vec![(0, 2), (3, 5), (7, 11), (12, 12)]);
-        assert_eq!(cell_to_offset(source, 1, 1), 4);
-        assert_eq!(offset_to_cell(source, 4), (1, 1));
-        assert_eq!(cell_to_offset(source, 2, 1), 9);
-        assert_eq!(offset_to_cell(source, 9), (2, 1));
-        assert_eq!(cell_to_offset(source, 2, 99), 11);
-        assert_eq!(offset_to_cell(source, source.len()), (3, 0));
+        let doc = doc("ab\ncd\r\nαβ\n");
         assert_eq!(
-            text_offset_at(
-                source,
-                TEXT_PADDING + TEXT_CELL_WIDTH * 1.5,
-                TEXT_PADDING + TEXT_LINE_HEIGHT * 1.2
+            (0..4)
+                .map(|i| doc.line_range(i).unwrap())
+                .collect::<Vec<_>>(),
+            [0..2, 3..5, 7..11, 12..12]
+        );
+        for (line, byte) in [(1, 4), (2, 9)] {
+            assert_eq!(doc.byte_at(line, TEXT_CELL_WIDTH), Some(byte));
+            assert_eq!(doc.line_of(byte), Some(line));
+        }
+        assert_eq!(doc.byte_at(2, 999.0), Some(11));
+        assert_eq!(doc.line_of(12), Some(3));
+        assert_eq!(
+            doc.hit_test(
+                Viewport::default(),
+                TEXT_PADDING + 1.5 * TEXT_CELL_WIDTH,
+                TEXT_PADDING + 1.2 * TEXT_LINE_HEIGHT
             ),
-            4
+            Some(4)
         );
     }
 
     #[test]
     fn long_line_hit_testing_uses_consolas_advance_and_full_width_cjk() {
         let source = format!("{}{}\tz", "a".repeat(128), "中".repeat(120));
-        let hit = |x| text_offset_at(&source, TEXT_PADDING + x, TEXT_PADDING);
+        let doc = doc(source.clone());
+        let hit = |x| {
+            doc.hit_test(Viewport::default(), TEXT_PADDING + x, TEXT_PADDING)
+                .unwrap()
+        };
         let advance = 7.1474609375;
         let cjk_start = 128.0 * advance;
         let tab_start = cjk_start + 120.0 * 13.0;
@@ -2441,7 +2687,7 @@ mod tests {
         assert_eq!(hit(cjk_start + 119.5 * 13.0), 128 + 119 * 3);
         assert_eq!(hit(tab_start + 3.9 * advance), 128 + 120 * 3);
         assert_eq!(hit(tab_start + 4.1 * advance), source.len() - 1);
-        assert_eq!(line_visual_width(&source), tab_start + 5.0 * advance);
+        assert_eq!(doc.max_visual_width, tab_start + 5.0 * advance);
     }
 
     #[test]
@@ -2451,47 +2697,45 @@ mod tests {
         let runs = text_line_runs(source, 0, selection, &[], 0, false);
         assert_eq!(runs[1].0, "    ");
         assert_eq!(runs[1].1.kind, RunKind::Selected);
-        assert_eq!(selected_text(source, selection).as_deref(), Some("\t"));
+        assert_eq!(doc(source).selection(1..2), Some("\t"));
     }
 
     #[test]
     fn only_loaded_rectangular_previews_offer_a_grid() {
-        for preview in [
-            Preview::Text("a,b\n1,2".into()),
-            Preview::Text("a\tb".into()),
-            Preview::Table("a\tb".into()),
-        ] {
-            assert!(preview.parse_table(false).is_none());
-            let table = preview.parse_table(true).unwrap();
-            assert_eq!(table.cols(), 2);
-            let text = preview.text().unwrap();
-            assert_eq!(grid_find_scan(&table, text, "b"), (1, Some((0, 1))));
-            assert!(table.export(text, 0..table.rows(), 0..2, true).is_some());
+        for text in ["a,b\n1,2", "a\tb"] {
+            let w = window(text);
+            assert!(w.action_enabled("toggle_grid"));
+            let grid = w.grid.as_ref().unwrap();
+            assert_eq!(grid.cols, 2);
+            assert_eq!(grid.find("b", || false).unwrap().indexed_matches, [(0, 1)]);
         }
-        assert!(Preview::Table("a\tb\n1".into()).parse_table(true).is_none());
-        assert!(
-            Preview::Text("plain text".into())
-                .parse_table(true)
-                .is_none()
-        );
-        assert!(Preview::Image(vec![]).parse_table(true).is_none());
+        assert!(!window("a\tb\n1").action_enabled("toggle_grid"));
+        assert!(!window("plain text").action_enabled("toggle_grid"));
+        assert!(!image_window().action_enabled("toggle_grid"));
     }
-
     #[test]
     fn selected_text_normalizes_and_rejects_empty_ranges() {
-        let source = "hello\nworld";
-        assert_eq!(selected_text(source, Some((1, 4))).as_deref(), Some("ell"));
-        assert_eq!(selected_text(source, Some((4, 1))).as_deref(), Some("ell"));
-        assert_eq!(selected_text(source, Some((2, 2))), None);
-        assert_eq!(selected_text(source, None), None);
-        assert_eq!(selected_text("αβγ", Some((0, 4))).as_deref(), Some("αβ"));
-        assert_eq!(selected_text("αβγ", Some((0, 1))), None);
+        let mut w = window("αβγ");
+        for (range, expected) in [
+            (Some((0, 4)), Some("αβ")),
+            (Some((4, 0)), Some("αβ")),
+            (Some((0, 1)), None),
+            (Some((0, 0)), None),
+            (None, None),
+        ] {
+            w.selection = range;
+            let result = match w.transfer_target(&Msg::CopySelection) {
+                Some(Transfer::Slice(slice)) => slice.materialize(),
+                _ => None,
+            };
+            assert_eq!(result.as_deref(), expected);
+        }
     }
 
     #[test]
     fn text_find_styles_selection_and_current_match() {
         let source = "ababa";
-        let matches = collect_matches(source, "aba");
+        let matches = doc(source).find("aba", || false).unwrap().indexed_matches;
         assert_eq!(matches, vec![(0, 3)]);
         let runs = text_line_runs(source, 0, Some((1, 2)), &matches, 0, true);
         let kinds: Vec<(String, RunStyle)> = runs;
@@ -2520,32 +2764,25 @@ mod tests {
 
     #[test]
     fn grid_hit_testing_covers_headers_cells_and_outside() {
-        assert_eq!(grid_hit_at(1.0, 1.0, 5, 4), GridHit::All);
+        let w = window(&"a\tb\tc\td\n".repeat(5));
+        let grid = w.grid.unwrap();
+        let hit = |x, y| grid.hit_test(Viewport::default(), x, y);
+        assert_eq!(hit(1.0, 1.0), GridHit::All);
         assert_eq!(
-            grid_hit_at(GRID_GUTTER + GRID_CELL_WIDTH * 2.2, 5.0, 5, 4),
+            hit(GRID_GUTTER + GRID_CELL_WIDTH * 2.2, 5.0),
             GridHit::Column(2)
         );
+        assert_eq!(hit(5.0, GRID_CELL_HEIGHT * 4.2), GridHit::Row(3));
         assert_eq!(
-            grid_hit_at(5.0, GRID_CELL_HEIGHT + GRID_CELL_HEIGHT * 3.2, 5, 4),
-            GridHit::Row(3)
-        );
-        assert_eq!(
-            grid_hit_at(
-                GRID_GUTTER + GRID_CELL_WIDTH * 1.5,
-                GRID_CELL_HEIGHT + GRID_CELL_HEIGHT * 2.5,
-                5,
-                4
-            ),
+            hit(GRID_GUTTER + GRID_CELL_WIDTH * 1.5, GRID_CELL_HEIGHT * 3.5),
             GridHit::Cell(2, 1)
         );
         assert_eq!(
-            grid_hit_at(GRID_GUTTER + GRID_CELL_WIDTH * 4.0, 1.0, 5, 4),
+            hit(GRID_GUTTER + 4.0 * GRID_CELL_WIDTH, 1.0),
             GridHit::Outside
         );
-        assert_eq!(grid_hit_at(-1.0, 1.0, 5, 4), GridHit::Outside);
-        assert_eq!(grid_hit_at(1.0, 1.0, 0, 4), GridHit::Outside);
+        assert_eq!(hit(-1.0, 1.0), GridHit::Outside);
     }
-
     #[test]
     fn grid_anchor_regions_select_rectangle_row_column_and_all() {
         let rows = 4;
@@ -2581,28 +2818,29 @@ mod tests {
 
     #[test]
     fn grid_visible_range_covers_viewport_with_overscan() {
-        let (rows, cols) = grid_visible_range(0.0, 0.0, 500.0, 300.0, 100, 20);
-        assert_eq!(rows.start, 0);
-        assert!(rows.end > 10);
-        assert_eq!(cols.start, 0);
-        assert!(cols.end > 3);
-        let (rows, cols) = grid_visible_range(
-            0.0,
-            GRID_CELL_HEIGHT + GRID_CELL_HEIGHT * 50.0,
-            500.0,
-            300.0,
-            100,
-            20,
+        let w = window(&format!("{}\n", "a\t".repeat(19)).repeat(100));
+        let grid = w.grid.unwrap();
+        let mut view = Viewport {
+            width: 500.0,
+            height: 300.0,
+            ..Default::default()
+        };
+        let (rows, cols) = grid.visible_cells(view);
+        assert!(rows.start == 0 && rows.end > 10 && cols.start == 0 && cols.end > 3);
+        view.y = 51.0 * GRID_CELL_HEIGHT;
+        let (rows, cols) = grid.visible_cells(view);
+        assert!(
+            rows.start > 40
+                && rows.start < 51
+                && rows.end > 60
+                && rows.end <= 100
+                && cols.end <= 20
         );
-        assert!(rows.start > 40 && rows.start < 51);
-        assert!(rows.end > 60 && rows.end <= 100);
-        assert!(cols.end <= 20);
     }
-
     #[test]
     fn table_region_export_and_transpose() {
         let text = "a\tb\tc\n1\t2\t3\n4\t5\t6";
-        let table = Table::parse(text).unwrap();
+        let table = Table::parse_preserving_bom(text).unwrap();
         let region = GridAnchor::Cell(1, 1).region((2, 2), table.rows(), table.cols());
         assert_eq!(
             table
@@ -2624,43 +2862,31 @@ mod tests {
 
     #[test]
     fn grid_find_counts_and_steps_row_major_with_wrap() {
-        let text = "a\tb\tc\nx\tb\ty\nb\tz\tb";
-        let table = Table::parse(text).unwrap();
-        assert_eq!(grid_find_scan(&table, text, "b"), (4, Some((0, 1))));
-        assert_eq!(grid_find_scan(&table, text, "missing"), (0, None));
-        let first = grid_find_step(&table, text, "b", None, true);
-        assert_eq!(first, Some((0, 1)));
-        let second = grid_find_step(&table, text, "b", first, true);
-        assert_eq!(second, Some((1, 1)));
-        let third = grid_find_step(&table, text, "b", second, true);
-        assert_eq!(third, Some((2, 0)));
-        let fourth = grid_find_step(&table, text, "b", third, true);
-        assert_eq!(fourth, Some((2, 2)));
-        assert_eq!(
-            grid_find_step(&table, text, "b", fourth, true),
-            Some((0, 1))
-        );
-        assert_eq!(
-            grid_find_step(&table, text, "b", first, false),
-            Some((2, 2))
-        );
+        let grid = window("a\tb\tc\nx\tb\ty\nb\tz\tb").grid.unwrap();
+        let result = grid.find("b", || false).unwrap();
+        assert_eq!(result.total_matches, 4);
+        assert_eq!(result.indexed_matches, [(0, 1), (1, 1), (2, 0), (2, 2)]);
+        assert_eq!(result.step(0, false), Some(3));
+        assert_eq!(result.step(3, true), Some(0));
+        assert_eq!(grid.find("missing", || false).unwrap().total_matches, 0);
     }
-
     #[test]
     fn cell_labels_stop_at_first_line_and_byte_limit() {
-        assert_eq!(cell_label("first\nsecond"), "first…");
-        assert_eq!(cell_label("only"), "only");
-        let long = "a".repeat(GRID_LABEL_MAX_BYTES + 50);
-        let label = cell_label(&long);
-        assert_eq!(label.len(), GRID_LABEL_MAX_BYTES + "…".len());
-        assert!(label.ends_with('…'));
-        let mut unicode = "é".repeat(GRID_LABEL_MAX_BYTES);
-        unicode.push('x');
-        let label = cell_label(&unicode);
-        assert!(label.ends_with('…'));
-        assert!(label.trim_end_matches('…').len() <= GRID_LABEL_MAX_BYTES);
+        let grid = window(&format!(
+            "\"first\nsecond\"\tonly\t{}\t{}",
+            "a".repeat(1100),
+            "é".repeat(1024)
+        ))
+        .grid
+        .unwrap();
+        assert_eq!(&*grid.label(0, 0).unwrap(), "first…");
+        assert_eq!(&*grid.label(0, 1).unwrap(), "only");
+        for col in 2..4 {
+            let label = grid.label(0, col).unwrap();
+            assert_eq!(label.strip_suffix('…').unwrap().len(), 1024);
+            assert!(Arc::ptr_eq(&label, &grid.label(0, col).unwrap()));
+        }
     }
-
     #[test]
     fn quicklook_fits_the_measured_viewport_and_keeps_selection_in_image_pixels() {
         assert_eq!(fit_image_zoom((320, 180), 0.0, 0.0), None);
@@ -2702,48 +2928,600 @@ mod tests {
 
     #[test]
     fn stale_viewport_messages_are_ignored_after_scroll_serial_changes() {
-        let grid_metrics = ScrollViewMetrics {
-            horizontal_offset: 120.0,
-            vertical_offset: 104.0,
-            viewport_width: 700.0,
-            viewport_height: 300.0,
-            extent_width: 2000.0,
-            extent_height: 4000.0,
-        };
-        let image_metrics = ScrollViewMetrics {
-            horizontal_offset: 0.0,
-            vertical_offset: 0.0,
-            viewport_width: 976.0,
-            viewport_height: 616.0,
-            extent_width: 976.0,
-            extent_height: 616.0,
-        };
+        let mut state = ScrollState::default();
+        state.reset();
+        assert!(!state.observe(0, metrics(120.0, 104.0, true)));
+        assert_eq!(state.user_scroll_epoch, 0);
+        assert!(!state.ready());
+        assert!(state.observe(1, metrics(120.0, 104.0, false)));
+        assert_eq!(state.view.x, 120.0);
+        assert_eq!(state.view.y, 104.0);
+    }
 
-        // A queued grid viewport must not drive image-fit zoom after navigation.
-        assert_eq!(
-            viewport_update(5, 4, BodyMode::Image, true, Some((320, 180)), grid_metrics),
-            ViewportUpdate::None
+    #[test]
+    fn unmeasured_view_keeps_new_hit_and_defers_retry_until_valid_metrics() {
+        let mut s = ScrollState::default();
+        s.observe(0, metrics(0.0, 0.0, false));
+        let old = s.begin(7, (200.0, 300.0));
+        s.observe(0, ScrollViewMetrics::default());
+        s.queue_find((9, 10), None);
+        assert!(!s.finish(old, 7, Some(metrics(200.0, 300.0, false))));
+        assert_eq!(s.pending_find_scroll.unwrap().hit, (9, 10));
+        assert!(!s.ready());
+        s.observe(0, metrics(0.0, 0.0, false));
+        let id = s.begin(7, (30.0, 40.0));
+        assert!(s.finish(id, 7, Some(ScrollViewMetrics::default())));
+        assert!(!s.ready());
+        assert!(s.pending_find_scroll.unwrap().retried);
+        s.observe(0, metrics(0.0, 0.0, false));
+        let retry = s.begin(7, (30.0, 40.0));
+        assert!(!s.finish(retry, 7, Some(metrics(30.0, 40.0, false))));
+        assert!(s.pending_find_scroll.is_none());
+    }
+
+    #[test]
+    fn standard_scroller_exposes_full_width_for_text_output_and_grid() {
+        let line = "x".repeat(300);
+        let mut table = window(&"a\t".repeat(20));
+        table.show_grid = true;
+        let mut output = window("a\tb");
+        output.grid_output = Some(doc(&line));
+        for w in [window(&line), output, table] {
+            let (width, height) = w.extent();
+            assert!(!w.virtual_mode() && width > QUICKLOOK_WIDTH);
+            assert_eq!(
+                w.document_scroller(Border::new()),
+                ScrollView::new()
+                    .element_ref(&w.scroll_ref)
+                    .content_orientation(ScrollingContentOrientation::Both)
+                    .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
+                    .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
+                    .content(
+                        Border::new()
+                            .width(width)
+                            .height(height)
+                            .horizontal_alignment(HorizontalAlignment::Left)
+                            .vertical_alignment(VerticalAlignment::Top)
+                    )
+            );
+        }
+    }
+    #[test]
+    fn standard_drag_uses_submitted_local_origin_even_after_new_metrics() {
+        let mut w = window(&"abcdefghij\n".repeat(20_000));
+        let mut submitted = Viewport {
+            x: 0.0,
+            y: 200_000.0,
+            width: 500.0,
+            height: 300.0,
+        };
+        (submitted.x, submitted.y) = local_origin(submitted);
+        w.scroll.observe(0, metrics(0.0, 300_000.0, false));
+        let y = 200_000.0 + TEXT_PADDING - submitted.y;
+        let id = w.drag.press(7);
+        w.handle_drag(DragPhase::Press, id, pointer(7, TEXT_PADDING, y), submitted);
+        w.handle_drag(
+            DragPhase::Release,
+            id,
+            pointer(7, TEXT_PADDING + 2.5 * TEXT_CELL_WIDTH, y),
+            submitted,
+        );
+        assert_eq!(w.selection, Some((110_000, 110_002)));
+    }
+
+    #[test]
+    fn synchronous_tab_enter_and_semantic_keys_survive_summary_replacement() {
+        let mut w = window("summary");
+        w.loaded = false;
+        let gate = gate(&w);
+        let enter = key(VirtualKey::ENTER, false);
+        assert!(matches!(
+            gate.route(enter),
+            KeyAction::Message(Msg::PasteKey)
+        ));
+        focus_changed(&w.focused_action, "close", true);
+        focus_changed(&w.focused_action, "paste_all", false);
+        assert!(matches!(gate.route(enter), KeyAction::Pass));
+        assert!(matches!(
+            gate.route(key(VirtualKey::SPACE, false)),
+            KeyAction::Pass
+        ));
+        assert!(!w.action_enabled("toggle_grid"));
+        w.loaded = true;
+        w.grid = window("a\tb").grid;
+        for name in ["toggle_grid", "copy_all", "paste_all", "close"] {
+            assert!(w.action_enabled(name));
+        }
+        assert!(w.action_enabled(w.focused_action.get().unwrap()));
+        assert!(matches!(gate.route(enter), KeyAction::Pass));
+        w.grid_output = Some(doc("a\nb"));
+        assert!(!w.action_enabled("toggle_grid"));
+        for name in ["copy_result", "paste_result", "back_table", "close"] {
+            assert!(w.action_enabled(name));
+        }
+        focus_changed(&w.focused_action, "close", false);
+        assert!(matches!(
+            gate.route(enter),
+            KeyAction::Message(Msg::PasteKey)
+        ));
+        let mut esc = key(VirtualKey::ESCAPE, false);
+        assert!(matches!(gate.route(esc), KeyAction::Message(Msg::Escape)));
+        esc.status.was_down = true;
+        assert!(matches!(gate.route(esc), KeyAction::Consume));
+    }
+    #[test]
+    fn summary_cannot_create_or_export_selections() {
+        let mut w = window("summary");
+        w.loaded = false;
+        let id = w.drag.press(7);
+        w.handle_drag(DragPhase::Press, id, pointer(7, 12.0, 12.0), w.scroll.view);
+        assert!(w.text_anchor.is_none());
+        w.drag.commit(id);
+        w.selection = Some((0, 5));
+        for key in ["copy_sel", "paste_sel", "clear_sel"] {
+            assert!(!w.action_enabled(key));
+        }
+        assert!(w.transfer_target(&Msg::CopySelection).is_none());
+        assert!(matches!(
+            w.transfer_target(&Msg::PasteKey),
+            Some(Transfer::Original)
+        ));
+    }
+    #[test]
+    fn synchronous_drag_blocks_four_entries_button_activation_and_zoom() {
+        let w = image_window();
+        let gate = gate(&w);
+        let id = w.drag.press(7);
+        focus_changed(&w.focused_action, "paste_all", true);
+        for msg in [
+            Msg::CopyKey,
+            Msg::PasteKey,
+            Msg::Copy,
+            Msg::Paste,
+            Msg::ZoomIn,
+            Msg::ZoomOut,
+            Msg::ResetZoom,
+        ] {
+            assert!(w.blocked(&msg));
+        }
+        for k in [
+            key(VirtualKey::C, true),
+            key(VirtualKey::ENTER, false),
+            key(VirtualKey::SPACE, false),
+            key(VirtualKey(0xBB), true),
+            key(VirtualKey(0xBD), true),
+            key(VirtualKey(0x30), true),
+        ] {
+            assert!(matches!(gate.route(k), KeyAction::Consume));
+        }
+        assert!(!w.action_enabled("zoom_in"));
+        w.drag.commit(id);
+        assert!(w.action_enabled("zoom_in"));
+        assert!(matches!(
+            gate.route(key(VirtualKey(0xBB), true)),
+            KeyAction::Message(Msg::ZoomIn)
+        ));
+    }
+    #[test]
+    fn selection_release_returns_enter_from_buttons_to_the_selection() {
+        let mut grid = window("a\tb");
+        grid.show_grid = true;
+        let mut output = window("a\tb");
+        output.grid_output = Some(doc("abc\ndef"));
+        for (mut w, button) in [
+            (window("abc\tdef"), "toggle_grid"),
+            (output, "back_table"),
+            (grid, "toggle_grid"),
+            (image_window(), "zoom_in"),
+        ] {
+            let gate = gate(&w);
+            let enter = key(VirtualKey::ENTER, false);
+            focus_changed(&w.focused_action, button, true);
+            assert!(matches!(gate.route(enter), KeyAction::Pass));
+            let id = w.drag.press(7);
+            w.handle_drag(DragPhase::Press, id, pointer(7, 12.0, 12.0), w.scroll.view);
+            assert!(matches!(gate.route(enter), KeyAction::Consume));
+            w.handle_drag(
+                DragPhase::Release,
+                id,
+                pointer(7, 42.0, 30.0),
+                w.scroll.view,
+            );
+            assert!(w.has_selection());
+            assert!(matches!(
+                gate.route(enter),
+                KeyAction::Message(Msg::PasteKey)
+            ));
+            assert!(matches!(
+                w.transfer_target(&Msg::PasteKey),
+                Some(Transfer::Slice(_) | Transfer::Image(_))
+            ));
+        }
+    }
+    #[test]
+    fn same_pointer_repress_and_external_loss_cannot_clear_new_drag() {
+        let mut w = window("abcdef");
+        focus_changed(&w.focused_action, "close", true);
+        let e = pointer(9, 12.0, 12.0);
+        let old = w.drag.press(9);
+        w.handle_drag(DragPhase::Press, old, e, w.scroll.view);
+        let current = w.drag.press(9);
+        assert!(current.1 > old.1);
+        w.handle_drag(DragPhase::Release, old, e, w.scroll.view);
+        w.handle_drag(DragPhase::Lost, old, e, w.scroll.view);
+        assert_eq!(w.drag.current(), Some(current));
+        w.handle_drag(DragPhase::Press, current, e, w.scroll.view);
+        w.handle_drag(
+            DragPhase::Release,
+            current,
+            pointer(10, 60.0, 12.0),
+            w.scroll.view,
+        );
+        assert!(w.drag.blocked());
+        w.handle_drag(DragPhase::Lost, current, e, w.scroll.view);
+        w.handle_drag(DragPhase::Release, current, e, w.scroll.view);
+        assert!(w.drag.blocked());
+        assert_eq!(w.focused_action.get(), Some("close"));
+        let next = w.drag.press(9);
+        w.handle_drag(DragPhase::Press, next, e, w.scroll.view);
+        w.handle_drag(DragPhase::Move, next, pointer(9, 21.0, 12.0), w.scroll.view);
+        w.handle_drag(
+            DragPhase::Release,
+            next,
+            pointer(9, 30.0, 12.0),
+            w.scroll.view,
+        );
+        w.handle_drag(DragPhase::Lost, next, e, w.scroll.view);
+        assert!(!w.drag.blocked());
+        assert_eq!(w.selection, Some((0, 2)));
+    }
+    #[test]
+    fn copy_and_paste_share_preview_pixels_after_release_then_capture_loss() {
+        let mut w = image_window();
+        let id = w.drag.press(5);
+        w.handle_drag(
+            DragPhase::Press,
+            id,
+            pointer(5, 8.0 + 100.0, 8.0 + 10.0),
+            w.scroll.view,
+        );
+        w.handle_drag(DragPhase::Move, id, pointer(5, 408.0, 48.0), w.scroll.view);
+        w.handle_drag(
+            DragPhase::Release,
+            id,
+            pointer(5, 908.0, 68.0),
+            w.scroll.view,
+        );
+        w.handle_drag(DragPhase::Lost, id, pointer(5, 0.0, 0.0), w.scroll.view);
+        let mut input = input();
+        let copied = Rc::new(Cell::new(None));
+        let pasted = Rc::new(Cell::new(None));
+        let (a, b) = (copied.clone(), pasted.clone());
+        input.on_copy_image_selection = Callback::new(move |value| a.set(Some(value)));
+        input.on_paste_image = Callback::new(move |value| b.set(Some(value)));
+        for (msg, paste) in [
+            (Msg::CopyKey, false),
+            (Msg::PasteKey, true),
+            (Msg::CopySelection, false),
+            (Msg::PasteSelection, true),
+        ] {
+            let Some(Transfer::Image(rect)) = w.transfer_target(&msg) else {
+                panic!()
+            };
+            send_image(&input, paste, rect);
+        }
+        assert_eq!(copied.get(), Some((42, [200, 20, 1600, 100])));
+        assert_eq!(copied.get(), pasted.get());
+        w.clear_selection();
+        for msg in [Msg::PasteKey, Msg::CopyKey] {
+            assert!(matches!(w.transfer_target(&msg), Some(Transfer::Original)));
+        }
+    }
+    #[test]
+    fn symmetric_shortcuts_share_source_grid_and_transposed_snapshots() {
+        let mut w = window("\u{feff}A\tB\n1\t2");
+        let gate = gate(&w);
+        assert!(matches!(
+            gate.route(key(VirtualKey::C, true)),
+            KeyAction::Message(Msg::CopyKey)
+        ));
+        assert!(matches!(
+            gate.route(key(VirtualKey::ENTER, false)),
+            KeyAction::Message(Msg::PasteKey)
+        ));
+        let check = |w: &QuickLookWindow, expected: &str| {
+            for msg in [Msg::CopyKey, Msg::PasteKey] {
+                let Some(Transfer::Slice(slice)) = w.transfer_target(&msg) else {
+                    panic!()
+                };
+                let source = match &slice {
+                    ExportSlice::Text { doc, .. } | ExportSlice::Grid { doc, .. } => doc,
+                };
+                assert!(Arc::ptr_eq(source, w.document().unwrap()));
+                assert_eq!(slice.materialize().as_deref(), Some(expected));
+            }
+        };
+        w.selection = Some((0, 4));
+        check(&w, "\u{feff}A");
+        w.selection = None;
+        w.show_grid = true;
+        for msg in [Msg::CopyKey, Msg::PasteKey] {
+            assert!(matches!(w.transfer_target(&msg), Some(Transfer::Original)));
+        }
+        w.grid_selection = Some(GridAnchor::Column(0).region((0, 0), 2, 2));
+        check(&w, "\u{feff}A\n1");
+        w.grid_output = transpose(w.doc.as_ref().unwrap(), None, || false);
+        check(&w, "\u{feff}A\t1\nB\t2");
+        w.selection = Some((5, 6));
+        check(&w, "1");
+        for msg in [Msg::Copy, Msg::Paste] {
+            assert!(matches!(w.transfer_target(&msg), Some(Transfer::Original)));
+        }
+        for msg in [Msg::CopyResult, Msg::PasteResult] {
+            let Some(Transfer::Slice(slice)) = w.transfer_target(&msg) else {
+                panic!()
+            };
+            assert_eq!(slice.materialize().as_deref(), Some("\u{feff}A\t1\nB\t2"));
+        }
+    }
+    #[test]
+    fn transpose_requires_same_request_document_mode_and_selection() {
+        let mut w = window("a\tb");
+        w.show_grid = true;
+        w.transposing = true;
+        assert!(w.blocked(&Msg::PasteKey));
+        assert!(matches!(
+            gate(&w).route(key(VirtualKey::ENTER, false)),
+            KeyAction::Consume
+        ));
+        assert!(!w.action_enabled("transpose"));
+        let request = w.transpose_request();
+        assert!(w.accept_transpose(&request));
+        w.grid_selection = Some(GridRegion::corners((0, 0), (0, 1)));
+        assert!(!w.accept_transpose(&request));
+        w.grid_selection = None;
+        w.show_grid = false;
+        assert!(!w.accept_transpose(&request));
+        w.show_grid = true;
+        w.doc_gen.bump();
+        assert!(!w.accept_transpose(&request));
+        let request = w.transpose_request();
+        w.transpose_gen.bump();
+        assert!(!w.accept_transpose(&request));
+        let canceled = w.transpose_gen.cancellation();
+        w.cancel_transpose();
+        assert!(transpose(w.doc.as_ref().unwrap(), None, canceled).is_none());
+    }
+    #[test]
+    fn modes_are_independent_and_grid_uses_local_f64_hit_testing() {
+        let mut w = window(&"\t".repeat(10_000));
+        assert!(!w.virtual_mode());
+        w.show_grid = true;
+        assert!(w.virtual_mode());
+        w.scroll.view = Viewport {
+            x: GRID_GUTTER + 9000.0 * GRID_CELL_WIDTH,
+            y: 0.0,
+            width: 700.0,
+            height: 300.0,
+        };
+        let id = w.drag.press(8);
+        w.handle_drag(DragPhase::Press, id, pointer(8, 1.0, 30.0), w.scroll.view);
+        w.handle_drag(
+            DragPhase::Release,
+            id,
+            pointer(8, 133.0, 30.0),
+            w.scroll.view,
         );
         assert_eq!(
-            viewport_update(5, 5, BodyMode::Image, true, Some((320, 180)), image_metrics),
-            ViewportUpdate::ImageZoom(3.0)
+            w.grid_selection,
+            Some(GridRegion {
+                rows: 0..1,
+                cols: 9000..9002
+            })
         );
-        // A superseded grid observation must not overwrite newer grid metrics.
+        w.grid_output = Some(doc("a\nb"));
+        assert!(!w.virtual_mode());
+        w.grid_output = Some(doc("\n".repeat(50_000)));
+        assert!(w.virtual_mode());
+        w.grid_output = None;
+        w.show_grid = false;
+        w.doc = Some(doc("x".repeat(150_000)));
+        assert!(w.virtual_mode());
         assert_eq!(
-            viewport_update(5, 4, BodyMode::Grid, false, None, grid_metrics),
-            ViewportUpdate::None
+            ViewportMode::for_extent((1_000_000.0, 1_000_000.0)),
+            ViewportMode::Standard
         );
+    }
+    #[test]
+    fn virtual_keyboard_scroll_preserves_history_buttons_and_editor() {
+        let w = window(&"\n".repeat(50_000));
+        let gate = gate(&w);
+        let extent = (2_000_000.0, 3_000_000.0);
+        let view = Viewport {
+            x: 30.0,
+            y: 500.0,
+            width: 500.0,
+            height: 300.0,
+        };
+        for (k, ctrl, expected) in [
+            (VirtualKey::PAGE_UP, false, (30.0, 200.0)),
+            (VirtualKey::PAGE_DOWN, false, (30.0, 800.0)),
+            (
+                VirtualKey::LEFT,
+                false,
+                (30.0 - 4.0 * TEXT_CELL_WIDTH, 500.0),
+            ),
+            (
+                VirtualKey::RIGHT,
+                false,
+                (30.0 + 4.0 * TEXT_CELL_WIDTH, 500.0),
+            ),
+            (VirtualKey::HOME, false, (0.0, 500.0)),
+            (VirtualKey::END, false, (1_999_500.0, 500.0)),
+            (VirtualKey::HOME, true, (0.0, 0.0)),
+            (VirtualKey::END, true, (1_999_500.0, 2_999_700.0)),
+        ] {
+            let KeyAction::Scroll(action) = gate.route(key(k, ctrl)) else {
+                panic!()
+            };
+            assert_eq!(action.target(view, extent), expected);
+        }
+        assert!(matches!(
+            gate.route(key(VirtualKey::UP, false)),
+            KeyAction::Navigate(-1)
+        ));
+        assert!(matches!(
+            gate.route(key(VirtualKey::DOWN, false)),
+            KeyAction::Navigate(1)
+        ));
+        let page = key(VirtualKey::PAGE_DOWN, false);
+        gate.editor.set(true);
+        assert!(matches!(gate.route(page), KeyAction::Pass));
+        gate.editor.set(false);
+        gate.focused.set(Some("close"));
+        assert!(matches!(gate.route(page), KeyAction::Pass));
+    }
+
+    #[test]
+    fn actual_scroll_during_debounce_or_scan_suppresses_only_automatic_reveal() {
+        let mut state = ScrollState::default();
+        let started = state.user_scroll_epoch;
+        state.observe(0, metrics(0.0, 0.0, false));
+        state.queue_find((20, 21), Some(started));
+        assert!(state.pending_find_scroll.is_some());
+        state.observe(0, metrics(200.0, 10.0, true));
+        assert!(state.pending_find_scroll.is_none());
+        state.queue_find((20, 21), Some(started));
+        assert!(state.pending_find_scroll.is_none());
+        state.queue_find((20, 21), None);
+        assert_eq!(state.pending_find_scroll.unwrap().hit, (20, 21));
+        let extent = (2_300_000_000.0, 1_000_000.0);
+        for action in [
+            ScrollInput::Track {
+                horizontal: true,
+                fraction: 0.5,
+            },
+            ScrollInput::wheel(PointerWheelEventInfo {
+                delta: 1,
+                horizontal: true,
+                ..Default::default()
+            }),
+            ScrollInput::Page(1.0),
+        ] {
+            state.relative(action, extent, true);
+            assert!(state.pending_find_scroll.is_none());
+        }
+        assert_eq!(state.view.x, (extent.0 - 700.0) / 2.0 + 0.5);
+        assert_eq!(state.view.y, 310.0);
+        assert_eq!(state.user_scroll_epoch, started + 4);
+    }
+    #[test]
+    fn inflight_find_is_overridden_from_actual_view_and_wheel_steps_accumulate() {
+        let mut w = window("abc");
+        let gate = gate(&w);
+        let s = &mut w.scroll;
+        let page = key(VirtualKey::PAGE_DOWN, false);
+        assert!(matches!(gate.route(page), KeyAction::Pass));
+        let extent = (5000.0, 6000.0);
+        s.observe(0, metrics(10.0, 20.0, false));
+        s.queue_find((100, 102), None);
+        let old = s.begin(8, (4000.0, 5000.0));
+        let KeyAction::Scroll(action) = gate.route(page) else {
+            panic!()
+        };
+        let target = s.relative(action, extent, false);
+        assert_eq!(target, (10.0, 320.0));
+        let first = s.begin(8, target);
+        s.observe(0, metrics(4000.0, 5000.0, false));
+        let wheel = ScrollInput::wheel(PointerWheelEventInfo {
+            delta: -1,
+            ..Default::default()
+        });
+        for i in 1..=12 {
+            let target = s.relative(wheel, extent, false);
+            assert_eq!(target, (10.0, 320.0 + i as f64 * 0.5));
+            s.begin(8, target);
+        }
+        assert_eq!(s.user_scroll_epoch, 13);
+        assert!(s.pending_find_scroll.is_none());
+        assert!(!s.finish(old, 8, Some(metrics(4000.0, 5000.0, false))));
+        assert!(!s.finish(first, 8, None));
+        assert_eq!(s.pending_user_scroll_target, Some((10.0, 326.0)));
         assert_eq!(
-            viewport_update(5, 5, BodyMode::Grid, false, None, grid_metrics),
-            ViewportUpdate::Grid(grid_metrics)
+            s.in_flight_programmatic_target.get(),
+            s.pending_user_scroll_target
         );
-        assert_eq!(
-            viewport_update(5, 5, BodyMode::Text, false, Some((320, 180)), image_metrics),
-            ViewportUpdate::None
-        );
-        assert_eq!(
-            viewport_update(5, 5, BodyMode::Image, false, Some((320, 180)), image_metrics),
-            ViewportUpdate::None
+        let last = s.id(8);
+        s.finish(last, 8, Some(metrics(10.0, 326.0, false)));
+        assert!(s.in_flight_programmatic_target.get().is_none());
+        assert!(s.pending_user_scroll_target.is_none());
+        assert_eq!(s.view.y, 326.0);
+    }
+    #[test]
+    fn visible_next_overrides_queued_scroll_and_failures_retry_once() {
+        let mut s = ScrollState::default();
+        s.queue_find((42, 43), None);
+        assert!(!s.ready());
+        s.observe(0, metrics(0.0, 0.0, false));
+        let old = s.begin(3, (4000.0, 0.0));
+        s.queue_find((0, 1), None);
+        let current = s.begin(3, (0.0, 0.0));
+        assert!(!s.finish(old, 3, None));
+        assert!(!s.finish(current, 4, None));
+        assert_eq!(s.in_flight_programmatic_target.get(), Some((0.0, 0.0)));
+        assert!(s.finish(current, 3, None));
+        assert!(s.pending_find_scroll.unwrap().retried);
+        let retry = s.begin(3, (0.0, 0.0));
+        assert!(!s.finish(retry, 3, None));
+        assert!(s.pending_find_scroll.is_none());
+        s.reset();
+        assert!(!s.finish(retry, 3, Some(metrics(20.0, 45.0, false))));
+        assert!(!s.ready());
+    }
+    #[test]
+    fn long_line_reveal_uses_both_axes_and_bounded_local_coordinates() {
+        let doc = doc(format!(
+            "{}{}{}hit",
+            "\n".repeat(40_000),
+            "a".repeat(300),
+            "\u{301}".repeat(20_000)
+        ));
+        let hit = doc.find("hit", || false).unwrap().indexed_matches[0];
+        let mut view = Viewport {
+            width: 660.0,
+            height: 360.0,
+            ..Default::default()
+        };
+        (view.x, view.y) = doc.find_target(view, hit).unwrap();
+        assert!(view.x > 1000.0 && view.y > 750_000.0);
+        let origin = local_origin(view);
+        let slice = doc.line_slice(40_000, view, Some(hit)).unwrap();
+        assert!(slice.range.contains(&hit.0));
+        assert!(slice.range.len() <= 16 * 1024);
+        assert!((0.0..2500.0).contains(&(view.x - origin.0 + slice.local_x)));
+        assert!((0.0..2500.0).contains(&(view.y - origin.1 + slice.local_y)));
+    }
+    #[test]
+    fn stale_failed_and_truncated_find_results_settle_without_overflow() {
+        let mut w = window(&"a".repeat(50_001));
+        let stale = w.search.generation.id();
+        let cancel = w.search.generation.cancellation();
+        w.search.cancel();
+        assert!(cancel());
+        let id = w.search.generation.id();
+        w.search.busy = true;
+        assert!(!w.search.complete(stale, None));
+        assert!(w.search.busy);
+        assert!(w.search.complete(id, None));
+        assert!(!w.search.busy && w.search.failed);
+        w.search.query = Rc::from("a");
+        let result = w.document().unwrap().find("a", || false).unwrap();
+        w.search.complete(id, Some(Arc::new(result)));
+        assert_eq!(w.search.results.step(0, false), Some(49_999));
+        assert_eq!(w.search.results.step(49_999, true), Some(0));
+        assert!(
+            w.find_status(Strings::new(true))
+                .contains("50001 · 显示已截断")
         );
     }
 }

@@ -13,31 +13,43 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clipmini::constants::SUMMARY_MAX_CHARS;
 use clipmini::now_millis;
 use clipmini::transform::Transform;
-use core::compose::{ComposeEntry, MergeOrder, Separator};
+use core::compose::{ComposeEntry, ComposeRequest, MergeOrder, Separator};
 use windows_reactor::*;
 
+use clipmini::history::{
+    CleanupCandidate, DeleteOutcome, HistorySnapshot, PruneEstimate, PruneOutcome, SearchResult,
+};
 use config::{
     CaptureProblem, EMPTY_LIST_HEIGHT, FILTER_HEIGHT, HOVER_HEADER_GAP, HOVER_HEADER_HEIGHT,
     HOVER_IMAGE_HEIGHT, HOVER_IMAGE_WIDTH, HOVER_LEAVE_DELAY_MS, HOVER_MIN_WIDTH, HOVER_PADDING,
     HOVER_SHOW_DELAY_MS, HOVER_SWITCH_DELAY_MS, HOVER_TEXT_HEIGHT, HOVER_WIDTH, OCR_HEIGHT,
-    OCR_WIDTH, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, PANEL_WIDTH, PanelPosition, PasteOutcome,
-    QUICKLOOK_HEIGHT, QUICKLOOK_WIDTH, ROW_HEIGHT, RowKind, RowModel, SNAPSHOT_LIMIT,
-    STATUS_TRANSIENT_DURATION, Settings, Shortcut, UI_TICK_INTERVAL, display_hotkey,
-    panel_fixed_height,
+    OCR_WIDTH, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, PANEL_WIDTH, PanelPosition, QUICKLOOK_HEIGHT,
+    QUICKLOOK_WIDTH, ROW_HEIGHT, RowKind, RowModel, SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION,
+    Settings, Shortcut, UI_TICK_INTERVAL, display_hotkey, panel_fixed_height,
 };
-use events::UiSender;
-use events::{QuickLookPayload, UiEvent};
+use core::compose::ComposeError;
+use core::filters::{self, Filters};
+use events::{HistoryCommit, HistoryWrite, SearchRequestKey, UiSender};
+use events::{HoverPayload, QuickLookPayload, SequenceStepIntent, UiEvent};
+use platform::formats::{RichTextExtract, capture_text_result};
 use platform::hotkey::{HotkeyAction, Hotkeys};
-use platform::paste::Task as PasteTask;
+use platform::paste::{PasteOutcome, Task as PasteTask};
+use platform::storage::{HistoryOpenErrorKind, SettingsLoad};
 use platform::ticker::Ticker;
+use platform::update::{UpdateCheckOutcome, UpdateUiState};
+use platform::{process, session, storage, toast, update};
 use runtime::Runtime;
-use ui::panel::{Panel, PanelEvent, PanelInput};
-use ui::strings::Strings;
+use ui::onboarding::OnboardingOutcome;
+use ui::panel::BatchTarget;
+use ui::panel::{Panel, PanelEvent, PanelInput, SearchFailure};
+use ui::quicklook_doc::{GridIndex, TextDocument};
+use ui::settings::RecoveryReason;
+use ui::strings::{Strings, is_paste_message, paste_failure_message};
 
 static INSTANCE: OnceLock<Arc<platform::single_instance::SingleInstance>> = OnceLock::new();
 
@@ -50,16 +62,21 @@ enum RootMsg {
     OpenDataDir,
     SaveRecoveredSettings,
     CloseSettings,
-    SettingsChanged(Box<Settings>),
-    OnboardingDone(bool),
+    SettingsChanged(Box<Settings>, Box<Settings>),
+    ReloadSettings,
+    RebuildHistory,
+    CleanupSource(String),
+    OnboardingDone(OnboardingOutcome),
     RetrySettings,
     RetryHistory,
     QuickLookNavigate(i32),
     CloseQuickLook,
-    QuickLookCopy((i64, Option<String>)),
+    QuickLookCopy(i64),
     QuickLookCopyImage((i64, [u32; 4])),
+    QuickLookPasteImage((i64, [u32; 4])),
+    ExportSlice(ui::quicklook::QuickLookSelectionAction),
     QuickLookPaste(i64),
-    QuickLookPasteText((i64, String)),
+
     QuickLookOcr((i64, Option<[u32; 4]>)),
     CloseOcr,
     OcrCopy(String),
@@ -67,19 +84,16 @@ enum RootMsg {
     ComposeOrder(MergeOrder),
     ComposeSeparator(Separator),
     ComposeTransform(Option<Transform>),
-    ComposeCopy(String),
-    ComposePaste((isize, String)),
+    ComposeSubmit((Option<isize>, ComposeRequest)),
     CloseCompose,
     ClearHistory,
     CheckUpdates,
     InstallUpdate,
 }
 
-#[derive(PartialEq)]
-enum TextSource {
-    QuickLook,
-    Compose(isize),
-    Ocr,
+enum Selection {
+    Slice(ui::quicklook::ExportSlice),
+    Image([u32; 4]),
 }
 
 // Native close drops the component without a button message. Explicit close
@@ -110,7 +124,171 @@ impl Drop for WindowClose {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StartupGate {
+    PendingPreflight,
+    Recovery(RecoveryReason),
+    Ready,
+}
+
+impl StartupGate {
+    fn editable(self, history_ready: bool, has_draft: bool, busy: bool) -> bool {
+        match self {
+            Self::Ready => history_ready,
+            Self::PendingPreflight | Self::Recovery(RecoveryReason::ReadOnly) => false,
+            Self::Recovery(_) => has_draft && !busy,
+        }
+    }
+
+    fn reason(self) -> Option<RecoveryReason> {
+        match self {
+            Self::Ready => None,
+            Self::PendingPreflight => Some(RecoveryReason::Pending),
+            Self::Recovery(reason) => Some(reason),
+        }
+    }
+}
+
+fn startup_settings(
+    read: storage::SettingsRead,
+    files: storage::StorageFiles,
+    pending: bool,
+    readonly: bool,
+) -> (Settings, StartupGate, Option<String>) {
+    let mut gate = StartupGate::Ready;
+    let mut error = None;
+    let settings = match read.load {
+        SettingsLoad::Loaded(mut settings) => {
+            settings.capture_enabled &= read.capture_enabled_present;
+            if files.has_data() && (read.retention_defaulted || read.retention_clamped) {
+                gate = StartupGate::PendingPreflight;
+            }
+            *settings
+        }
+        SettingsLoad::Missing => {
+            if files.has_data() {
+                gate = StartupGate::Recovery(RecoveryReason::MissingSettings);
+            }
+            Settings {
+                capture_enabled: false,
+                ..Settings::default()
+            }
+        }
+        SettingsLoad::Failed(message) => {
+            error = Some(message);
+            gate = StartupGate::Recovery(RecoveryReason::DamagedSettings);
+            Settings {
+                capture_enabled: false,
+                ..Settings::default()
+            }
+        }
+    };
+    if readonly {
+        gate = StartupGate::Recovery(RecoveryReason::ReadOnly);
+    } else if files.incomplete() {
+        gate = StartupGate::Recovery(RecoveryReason::IncompleteStorage);
+    } else if pending && !matches!(gate, StartupGate::Recovery(_)) {
+        gate = StartupGate::Recovery(RecoveryReason::Retention);
+    }
+    (settings, gate, error)
+}
+
+fn read_startup(readonly: bool) -> (Settings, StartupGate, Option<String>) {
+    let Some(dir) = storage::data_dir() else {
+        return startup_settings(
+            storage::load_settings_readonly(),
+            Default::default(),
+            true,
+            true,
+        );
+    };
+    let files = storage::inspect_storage_files(&dir);
+    let pending = storage::recovery_pending(&dir).unwrap_or(true);
+    startup_settings(storage::load_settings_readonly(), files, pending, readonly)
+}
+
+// Settings callbacks can still be queued when a tray action or a writer result arrives.
+fn merge_settings(mut latest: Settings, base: &Settings, next: Settings) -> Settings {
+    macro_rules! merge {
+        ($($field:ident),*) => { $(if base.$field != next.$field { latest.$field = next.$field; })* };
+    }
+    merge!(
+        capture_enabled,
+        excluded_apps,
+        excluded_file_types,
+        max_entry_mib,
+        retention,
+        table_mode,
+        shortcuts,
+        hide_previews,
+        visible_rows,
+        panel_scale,
+        panel_position,
+        auto_check_updates,
+        font_family,
+        theme
+    );
+    latest
+}
+
+fn onboarding_result(mut settings: Settings, outcome: OnboardingOutcome) -> Settings {
+    settings.has_seen_onboarding = true;
+    match outcome {
+        OnboardingOutcome::Enable => settings.capture_enabled = true,
+        OnboardingOutcome::Decline => settings.capture_enabled = false,
+        OnboardingOutcome::Dismissed => {}
+    }
+    settings
+}
+
+#[derive(Clone)]
+struct CheckedItem {
+    id: i64,
+    kind: RowKind,
+    has_text: bool,
+    summary: String,
+    created_at: i64,
+}
+
+impl From<&RowModel> for CheckedItem {
+    fn from(row: &RowModel) -> Self {
+        Self {
+            id: row.summary.id,
+            kind: row.kind,
+            has_text: row.has_text(),
+            summary: row.summary.summary.clone(),
+            created_at: row.summary.created_at,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CleanupScope {
+    All,
+    Time {
+        start: i64,
+        end: i64,
+        last_hour: bool,
+    },
+    Source(String),
+}
+
+struct PendingCleanup {
+    scope: CleanupScope,
+    session: u64,
+    undo_gen: u64,
+    freeze: runtime::CleanupFreeze,
+}
+
+struct CleanupPlan {
+    snapshot: Vec<CleanupCandidate>,
+    title: &'static str,
+    message: String,
+}
+
 struct QuickLookState {
+    doc: Option<Arc<TextDocument>>,
+    grid: Option<Arc<GridIndex>>,
     loaded: bool,
     id: i64,
     preview: Rc<ui::quicklook::Preview>,
@@ -126,7 +304,7 @@ const SEQ_SKIP: u32 = 4;
 const SEQ_STOP: u32 = 5;
 
 struct SequenceState {
-    ids: Vec<i64>,
+    items: Vec<CheckedItem>,
     item: usize,
     target: config::TargetSnapshot,
     copied_current: bool,
@@ -142,11 +320,11 @@ impl SequenceState {
         } else {
             self.item = self.item.saturating_sub(1);
         }
-        self.item < self.ids.len()
+        self.item < self.items.len()
     }
 
     fn can_copy_next(&self) -> bool {
-        self.copied_current && self.item + 1 < self.ids.len()
+        self.copied_current && self.item + 1 < self.items.len()
     }
 }
 
@@ -204,6 +382,156 @@ impl LatestWorker {
     }
 }
 
+fn submit_latest(worker: &mut Option<LatestWorker>, name: &str, task: WorkerTask) -> bool {
+    if worker.is_none() {
+        *worker = LatestWorker::start(name);
+    }
+    if worker.as_ref().is_some_and(|worker| worker.submit(task)) {
+        return true;
+    }
+    *worker = None;
+    false
+}
+
+fn matches_opening_capture(
+    waiting: Option<(u32, Instant)>,
+    initial: u32,
+    final_sequence: u32,
+) -> bool {
+    waiting.is_some_and(|(pending, _)| pending == initial || pending == final_sequence)
+}
+
+fn cleanup_candidates(
+    history: &clipmini::History,
+    scope: &CleanupScope,
+) -> clipmini::Result<Vec<CleanupCandidate>> {
+    match scope {
+        CleanupScope::All => history.clear_candidates(),
+        CleanupScope::Time { start, end, .. } => history.cleanup_candidates_between(*start, *end),
+        CleanupScope::Source(rule) => {
+            let mut candidates = history.source_cleanup_candidates()?;
+            candidates.retain(|row| {
+                row.source_app
+                    .as_deref()
+                    .is_some_and(|source| process::matches_source(rule, source))
+            });
+            Ok(candidates)
+        }
+    }
+}
+
+fn cleanup_prompt(
+    strings: Strings,
+    scope: &CleanupScope,
+    snapshot: &[CleanupCandidate],
+) -> (&'static str, String) {
+    let count = snapshot.len();
+    let title = match scope {
+        CleanupScope::All => strings.clear_title(),
+        CleanupScope::Time {
+            last_hour: true, ..
+        } => strings.t("清理最近一小时？", "Clear last hour?"),
+        CleanupScope::Time { .. } => strings.t("清理今天？", "Clear today?"),
+        CleanupScope::Source(_) => strings.t("清理旧记录", "Remove existing entries"),
+    };
+    let mut message = if let CleanupScope::Source(rule) = scope {
+        let sources: std::collections::BTreeSet<_> = snapshot
+            .iter()
+            .filter_map(|item| item.source_app.as_deref())
+            .collect();
+        let names: Vec<_> = sources.iter().map(|s| s.to_string()).collect();
+        let sample = &names[..names.len().min(12)];
+        let mut message = format!(
+            "{rule} · {}\n{}",
+            strings.cleanup_sources(&names, count),
+            sample.join("\n")
+        );
+        if sources.len() > sample.len() {
+            message.push('…');
+        }
+        message
+    } else if strings.zh() {
+        format!("将删除 {count} 条记录。")
+    } else {
+        format!("Delete {count} entries?")
+    };
+    message.push('\n');
+    message.push_str(strings.clear_message());
+    (title, message)
+}
+
+fn commit_retention(
+    runtime: &Runtime,
+    history: &clipmini::History,
+    proposed: Settings,
+    recovery: bool,
+    confirmed: &[i64],
+    persist: impl Fn(&Settings) -> Result<(), String>,
+) -> clipmini::Result<PruneOutcome> {
+    let policy = proposed.retention.retention();
+    let epoch = runtime.retention_policy().1;
+    let mut persisted = false;
+    let result = history.prune_confirmed_plan(
+        &policy,
+        confirmed,
+        || !runtime.stopped.load(Ordering::Acquire) && runtime.retention_policy().1 == epoch,
+        || {
+            let mut merged = if recovery {
+                proposed.clone()
+            } else {
+                runtime.settings()
+            };
+            merged.retention.clone_from(&proposed.retention);
+            persist(&merged).map_err(std::io::Error::other)?;
+            persisted = true;
+            Ok(())
+        },
+        |deleted| {
+            runtime.cancel_tasks_for_ids(deleted);
+            if recovery {
+                runtime.update_settings(proposed.clone());
+            } else {
+                let mut latest = runtime.settings.write().unwrap_or_else(|e| e.into_inner());
+                latest.retention.clone_from(&proposed.retention);
+                runtime.publish_retention(policy);
+            }
+        },
+    );
+    if result.is_err() && persisted && !recovery {
+        persist(&runtime.settings()).map_err(std::io::Error::other)?;
+    }
+    result
+}
+
+fn finish_prune(
+    runtime: &Runtime,
+    history: &clipmini::History,
+    operation: HistoryWrite,
+    result: clipmini::Result<PruneOutcome>,
+) {
+    let result = match result {
+        Ok(PruneOutcome::Applied(plan)) => {
+            runtime.invalidate();
+            Ok(history_commit(history, plan.ids))
+        }
+        Ok(_) => Err("Retention policy changed".into()),
+        Err(e) => Err(e.to_string()),
+    };
+    runtime.ui.send(UiEvent::HistoryWriteFinished {
+        version: runtime.history_version.load(Ordering::Acquire),
+        operation,
+        result,
+    });
+}
+
+fn history_commit(history: &clipmini::History, deleted_ids: Vec<i64>) -> HistoryCommit {
+    HistoryCommit {
+        deleted_ids,
+        usage_snapshot: history.usage_and_expiration().ok(),
+        database_size: storage::database_size(),
+    }
+}
+
 struct RootApp {
     runtime: Arc<Runtime>,
     tx: UiSender,
@@ -233,15 +561,45 @@ struct RootApp {
     rows: Rc<Vec<RowModel>>,
     sources: Rc<Vec<String>>,
     // Captures must not move shortcuts while the panel is open.
-    panel_max_id: i64,
+    panel_max_id: Option<i64>,
+    opening_capture: Option<(u32, Instant)>,
+    sources_dirty: bool,
+    literal_search: bool,
+    literal_filters: Filters,
+    list_generation: u64,
+    checked_generation: u64,
+    checked_ids: Arc<[i64]>,
+    batch_feedback: Option<String>,
+    details_id: Option<i64>,
     numbered_ids: Vec<i64>,
-    checked: Vec<i64>,
+    checked: Vec<CheckedItem>,
     filters_open: bool,
     selected: Option<usize>,
     query: String,
     status: Option<String>,
     status_until: Option<i64>,
     history_ready: bool,
+    startup_gate: StartupGate,
+    recovery_draft: Option<Settings>,
+    storage_error_kind: Option<HistoryOpenErrorKind>,
+    settings_revision: u64,
+    settings_commit_version: u64,
+    retention_pending: Option<Settings>,
+    draft_estimating: bool,
+    pending_cleanup: Option<PendingCleanup>,
+    prune_busy: bool,
+    notifications: Receiver<session::Notification>,
+    feedback_seq: u64,
+    feedback_monitor: ([i32; 4], u32),
+    toast_expected_sequence: Option<u32>,
+    sequence_menu_pending: bool,
+    quicklook_worker: Option<LatestWorker>,
+    reconcile_worker: Option<LatestWorker>,
+    batch_worker: Option<LatestWorker>,
+    batch_request: u64,
+    probe_busy: bool,
+    install_probe: Option<update::InstallProbe>,
+    update_outcome: Option<UpdateCheckOutcome>,
     storage_error: Option<String>,
     settings_error: Option<String>,
     settings_unsaved: bool,
@@ -258,7 +616,7 @@ struct RootApp {
     searches: Option<LatestWorker>,
     hover_images: Option<LatestWorker>,
     searching: bool,
-    search_failed: bool,
+    search_failure: Option<SearchFailure>,
     update_status: String,
     update_release: Option<platform::update::ReleaseInfo>,
     update_busy: bool,
@@ -299,235 +657,191 @@ impl RootApp {
     }
 
     fn set_transient_status(&mut self, text: impl Into<String>) {
+        self.expire_guidance();
         let text = text.into();
         clear_paste_error_for_status(self.strings, &mut self.action_error, &text);
         self.status = Some(text);
         self.status_until = Some(now_millis() + STATUS_TRANSIENT_DURATION.as_millis() as i64);
     }
 
-    fn start_search(&mut self) {
-        self.search_failed = false;
-        platform::panel_keys::rows_ready(false);
-        self.checked.clear();
-        self.thumbnail_anchor = 0;
-        let token = self.search_token.fetch_add(1, Ordering::SeqCst) + 1;
-        let max_id = self.panel_max_id;
-        let query = self.query.trim().to_string();
-        if query.is_empty() {
-            self.searching = false;
-            self.reload_rows();
-            return;
+    fn active_query(&self) -> bool {
+        filters::has_active_query_or_filters(&self.query, &self.literal_filters)
+    }
+
+    fn search_key(&self) -> SearchRequestKey {
+        SearchRequestKey {
+            panel_generation: self.panel_generation,
+            token: self.search_token.load(Ordering::Acquire),
+            version: self.runtime.history_version.load(Ordering::Acquire),
+            max_id: self.panel_max_id,
+            query: self.query.clone(),
+            literal_search: self.literal_search,
+            filters: self.literal_filters.clone(),
         }
-        let Some(history) = self.runtime.history() else {
-            self.searching = false;
-            self.search_failed = true;
-            self.rows = Rc::default();
-            self.sources = Rc::default();
-            self.row_thumbnails = Rc::default();
-            self.selected = None;
-            self.request_thumbnails();
-            self.assign_numbers();
-            return;
-        };
-        let (text, filters) =
-            core::filters::Filters::parse_query_with_sources(&query, &self.sources);
-        let text = text.trim().to_string();
-        let now = now_millis();
+    }
+
+    fn begin_search(&mut self) {
+        platform::panel_keys::rows_ready(false);
+        self.close_hover();
+        if self.quicklook.is_some() {
+            self.close_quicklook();
+        }
+        self.search_token.fetch_add(1, Ordering::AcqRel);
+        self.search_failure = None;
         self.searching = true;
+        self.thumbnail_anchor = 0;
+        self.selected = None;
         self.rows = Rc::default();
         self.request_thumbnails();
-        self.selected = None;
-        let tx = self.tx.clone();
-        let tokens = Arc::clone(&self.search_token);
-        let version = self.runtime.history_version.load(Ordering::SeqCst);
-        let task: WorkerTask = Box::new(move || {
-            if tokens.load(Ordering::SeqCst) != token {
-                return;
-            }
-            let is_current = || tokens.load(Ordering::SeqCst) == token;
-            let outcome = if text.is_empty() {
-                history.search_hits(
-                    "",
-                    SNAPSHOT_LIMIT,
-                    |summary| summary.id <= max_id && filters.matches(summary, now),
-                    is_current,
-                )
-            } else {
-                history.search_hits_matching(
-                    &text,
-                    SNAPSHOT_LIMIT,
-                    |summary| summary.id <= max_id && filters.matches(summary, now),
-                    Some(&mut |source: &str| {
-                        Some(
-                            platform::process::app_name(std::path::Path::new(source))
-                                .unwrap_or_else(|| source.to_string()),
-                        )
-                    }),
-                    is_current,
-                )
-            };
-            match outcome {
-                Ok(Some(rows)) => {
-                    let _ = tx.send(UiEvent::SearchReady {
-                        token,
-                        version,
-                        query,
-                        rows,
-                    });
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    let _ = tx.send(UiEvent::SearchFailed {
-                        token,
-                        version,
-                        query,
-                    });
-                }
-            }
-        });
-        if self.searches.is_none() {
-            self.searches = LatestWorker::start("clipmini-search");
-        }
-        if self
-            .searches
-            .as_ref()
-            .is_none_or(|worker| !worker.submit(task))
-        {
-            self.searches = None;
-            self.searching = false;
-            self.rows = Rc::default();
-            self.row_thumbnails = Rc::default();
-            self.selected = None;
-            self.search_failed = true;
-            self.assign_numbers();
-        }
+        self.assign_numbers();
     }
 
-    fn refresh_usage(&mut self) {
-        if let Some(history) = self.runtime.history()
-            && let Ok(usage) = history.usage_and_expiration()
-        {
-            self.next_expiration = usage.next_expiration;
-            self.usage_text = self.strings.usage_summary(usage.entries, usage.bytes);
-            if let Some(bytes) = platform::storage::database_size() {
-                let label = self.strings.t("数据库文件", "Database files");
-                self.usage_text
-                    .push_str(&format!(" · {label} {:.1} MiB", bytes as f64 / 1_048_576.0));
-            }
-        }
-    }
-
-    // A capture can evict an existing row. Never reassign its shortcut while
-    // the user is selecting a result in the open panel.
-    fn reconcile_history(&mut self) {
-        if !self.panel_open && !self.ocr_open && !self.compose_open && self.sequence.is_none() {
-            self.rows = Rc::default();
+    fn start_search(&mut self) {
+        self.begin_search();
+        if self.opening_capture.is_some() {
             return;
         }
         let Some(history) = self.runtime.history() else {
+            self.fail_search(SearchFailure::Search);
             return;
         };
-        let Ok(ids) = history.existing_ids() else {
-            self.action_error = Some(self.strings.history_error().to_owned());
+        let key = Box::new(self.search_key());
+        let tokens = self.search_token.clone();
+        let tx = self.tx.clone();
+        let refresh = self.sources_dirty;
+        let cached = if refresh || !self.active_query() {
+            Vec::new()
+        } else {
+            self.sources.as_ref().clone()
+        };
+        let work = Box::new(move || {
+            let current = || tokens.load(Ordering::Acquire) == key.token;
+            if !current() {
+                return;
+            }
+            let result = match search_snapshot(&history, &key, refresh, &cached, current) {
+                Ok(Some(result)) => Ok(result),
+                Ok(None) => return,
+                Err(error) => Err(error),
+            };
+            if current() {
+                tx.send(UiEvent::SearchRefreshed {
+                    key,
+                    result: result.map_err(|e| e.to_string()),
+                });
+            }
+        });
+        if !submit_latest(&mut self.searches, "clipmini-search", work) {
+            self.fail_search(SearchFailure::Search);
+        }
+    }
+
+    fn fail_search(&mut self, failure: SearchFailure) {
+        self.searching = false;
+        self.search_failure = Some(failure);
+        self.sources_dirty = true;
+    }
+
+    fn accept_search(&mut self, key: &SearchRequestKey, migration: bool) -> bool {
+        if !self.panel_open || key.token != self.search_token.load(Ordering::Acquire) {
+            return false;
+        }
+        if *key != self.search_key() {
+            self.sources_dirty = true;
+            if migration {
+                self.set_literal(true);
+            } else {
+                self.start_search();
+            }
+            return false;
+        }
+        true
+    }
+
+    fn finish_search(&mut self, snapshot: HistorySnapshot<SearchResult>) {
+        platform::panel_keys::rows_ready(false);
+        self.panel_max_id = Some(snapshot.bound);
+        self.runtime.note_history_id(snapshot.bound);
+        if let Some(sources) = snapshot.sources {
+            self.sources = Rc::new(sources);
+            self.sources_dirty = false;
+        }
+        self.searching = false;
+        self.search_failure = None;
+        self.rows = Rc::new(
+            snapshot
+                .rows
+                .into_iter()
+                .map(|result| row_from_result(result, self.strings))
+                .collect(),
+        );
+        self.selected = (!self.rows.is_empty()).then_some(0);
+        let visible: std::collections::HashSet<_> =
+            self.rows.iter().map(|r| r.summary.id).collect();
+        Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| visible.contains(id));
+        self.request_thumbnails();
+        self.assign_numbers();
+    }
+
+    fn reconcile_history(&mut self) {
+        let Some(history) = self.runtime.history() else {
             return;
         };
-        let current: std::collections::HashSet<_> = ids.into_iter().collect();
-        let removed: Vec<_> = self
+        let version = self.runtime.history_version.load(Ordering::Acquire);
+        let tx = self.tx.clone();
+        let mut tracked: Vec<_> = self
             .rows
             .iter()
             .map(|r| r.summary.id)
+            .chain(self.checked_ids.iter().copied())
+            .chain(
+                self.sequence
+                    .iter()
+                    .flat_map(|s| s.items.iter().map(|i| i.id)),
+            )
             .chain(self.compose_entries.iter().map(|e| e.id))
             .chain(self.ocr_open.then_some(self.ocr_id))
-            .filter(|id| !current.contains(id))
+            .chain(self.details_id)
+            .chain(self.quicklook.iter().map(|q| q.id))
+            .chain(self.hover_target.map(|h| h.0))
+            .chain(self.hover.iter().map(|h| h.id))
             .collect();
-        if !removed.is_empty() {
-            self.forget_ids(&removed);
-            let selected_id = self
-                .selected
-                .and_then(|index| self.rows.get(index))
-                .map(|row| row.summary.id);
-            Rc::make_mut(&mut self.rows).retain(|r| current.contains(&r.summary.id));
-            self.selected =
-                selected_id.and_then(|id| self.rows.iter().position(|row| row.summary.id == id));
-            self.close_hover();
-            self.request_thumbnails();
-        }
-        if self.panel_open && self.searching {
-            self.start_search();
+        let work = Box::new(move || {
+            let result = (|| {
+                if !tracked.is_empty() {
+                    let current: std::collections::HashSet<_> =
+                        history.existing_ids()?.into_iter().collect();
+                    tracked.retain(|id| !current.contains(id));
+                    tracked.sort_unstable();
+                    tracked.dedup();
+                }
+                Ok::<_, clipmini::Error>(history_commit(&history, tracked))
+            })();
+            tx.send(UiEvent::HistoryWriteFinished {
+                version,
+                operation: HistoryWrite::Reconcile,
+                result: result.map_err(|e| e.to_string()),
+            });
+        });
+        if !submit_latest(&mut self.reconcile_worker, "clipmini-reconcile", work) {
+            self.action_error = Some(self.strings.history_error().into());
         }
     }
 
+    fn checked_changed(&mut self) {
+        self.checked_generation += 1;
+        self.checked_ids = self.checked.iter().map(|item| item.id).collect();
+        self.batch_feedback = None;
+    }
+
     fn assign_numbers(&mut self) {
+        self.list_generation += 1;
         self.numbered_ids = self
             .rows
             .iter()
             .take(10)
             .map(|row| row.summary.id)
             .collect();
-        platform::panel_keys::rows_ready(self.panel_open);
-    }
-
-    fn reload_rows(&mut self) {
-        self.search_failed = false;
-        self.sources = Rc::default();
-        let Some(history) = self.runtime.history() else {
-            self.search_failed = self.panel_open;
-            self.rows = Rc::default();
-            self.row_thumbnails = Rc::default();
-            self.selected = None;
-            self.request_thumbnails();
-            self.assign_numbers();
-            return;
-        };
-        let Ok(summaries) = history.summaries(SNAPSHOT_LIMIT, 0) else {
-            self.search_failed = true;
-            self.rows = Rc::default();
-            self.row_thumbnails = Rc::default();
-            self.selected = None;
-            self.request_thumbnails();
-            self.assign_numbers();
-            return;
-        };
-        let strings = self.strings;
-        self.rows = summaries
-            .into_iter()
-            .filter(|summary| summary.id <= self.panel_max_id)
-            .map(|summary| RowModel {
-                source_label: summary
-                    .source_app
-                    .as_deref()
-                    .and_then(|path| platform::process::app_name(std::path::Path::new(path)))
-                    .or_else(|| summary.source_app.clone())
-                    .unwrap_or_else(|| strings.source_unknown().to_owned()),
-                time_label: relative_time(summary.created_at, strings),
-                kind: RowKind::from_entry(&summary),
-                hit: None,
-                summary,
-            })
-            .collect::<Vec<_>>()
-            .into();
-        // Keep the unfiltered snapshot in recency order while searches replace the rows.
-        let mut seen = std::collections::HashSet::new();
-        self.sources = Rc::new(
-            self.rows
-                .iter()
-                .filter(|row| row.summary.source_app.is_some())
-                .map(|row| row.source_label.trim())
-                .filter(|name| !name.is_empty() && seen.insert(name.to_lowercase()))
-                .map(str::to_owned)
-                .collect(),
-        );
-        if self.rows.is_empty() {
-            self.selected = None;
-        } else {
-            self.selected = Some(self.selected.unwrap_or(0).min(self.rows.len() - 1));
-        }
-        let visible: std::collections::HashSet<i64> =
-            self.rows.iter().map(|row| row.summary.id).collect();
-        Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| visible.contains(id));
-        self.checked.retain(|id| visible.contains(id));
-        self.request_thumbnails();
-        self.assign_numbers();
     }
 
     fn request_thumbnails(&mut self) {
@@ -568,8 +882,10 @@ impl RootApp {
         } else {
             platform::process::panel_target()
         };
-        self.runtime
-            .capture_before_panel(self.panel_target.as_ref());
+        self.opening_capture = self
+            .runtime
+            .capture_before_panel(self.panel_target.as_ref())
+            .map(|sequence| (sequence, Instant::now() + Duration::from_millis(150)));
         self.panel_open = true;
         self.thumbnail_anchor = 0;
         self.panel_focus_seen = false;
@@ -588,14 +904,14 @@ impl RootApp {
         self.actions_serial = 0;
         platform::panel_keys::set_details(false);
         self.details = None;
+        self.details_id = None;
         self.details_token.fetch_add(1, Ordering::SeqCst);
         self.close_hover();
         self.quicklook = None;
         self.quicklook_hwnd.set(0);
-        self.panel_max_id = i64::MAX;
-        self.reload_rows();
-        self.panel_max_id = self.rows.first().map_or(0, |row| row.summary.id);
-        self.selected = (!self.rows.is_empty()).then_some(0);
+        self.panel_max_id = self.runtime.high_water_id();
+        self.sources_dirty = true;
+        self.start_search();
         context.show_window("panel");
     }
 
@@ -650,19 +966,22 @@ impl RootApp {
         }
         self.panel_open = false;
         self.sources = Rc::default();
-        self.panel_max_id = i64::MAX;
+        self.panel_max_id = None;
+        self.opening_capture = None;
+        self.literal_search = false;
+        self.literal_filters = Filters::default();
+        self.checked.clear();
+        self.checked_changed();
         self.numbered_ids.clear();
         self.search_token.fetch_add(1, Ordering::SeqCst);
         self.searching = false;
-        self.search_failed = false;
-        // Sequential paste still needs the selected summaries for its menu.
-        if self.sequence.is_none() {
-            self.rows = Rc::default();
-        }
+        self.search_failure = None;
+        self.rows = Rc::default();
         self.request_thumbnails();
         self.actions_serial = 0;
         platform::panel_keys::set_details(false);
         self.details = None;
+        self.details_id = None;
         self.details_token.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -838,6 +1157,7 @@ impl RootApp {
         let kind = row.kind;
         let is_image = kind == RowKind::Image;
         let summary = row.summary.summary;
+        let extract = kind == RowKind::Rich && summary.is_empty();
         let excerpt = summary.chars().count() >= SUMMARY_MAX_CHARS;
         let (width, height) = if is_image {
             (
@@ -860,7 +1180,7 @@ impl RootApp {
             image: None,
             image_size: None,
             image_display: None,
-            loaded: !is_image,
+            loaded: !is_image && !extract,
             scale,
             width,
             height,
@@ -871,7 +1191,40 @@ impl RootApp {
         self.hover_target = None;
         self.hover_due = None;
         self.hover_leave_at = None;
-        if is_image {
+        if extract {
+            let history = self.runtime.history();
+            let tx = self.tx.clone();
+            let tokens = self.hover_token.clone();
+            let task = Box::new(move || {
+                let current = || tokens.load(Ordering::Acquire) == token;
+                if !current() {
+                    return;
+                }
+                let text = history
+                    .and_then(|h| h.load(id).ok().flatten())
+                    .filter(|_| current())
+                    .and_then(|capture| match capture_text_result(&capture) {
+                        RichTextExtract::Text(text) => {
+                            Some(text.chars().take(SUMMARY_MAX_CHARS).collect())
+                        }
+                        _ => None,
+                    });
+                if current() {
+                    tx.send(UiEvent::HoverReady {
+                        id,
+                        token,
+                        payload: HoverPayload::Text(text),
+                    });
+                }
+            });
+            if !submit_latest(&mut self.hover_images, "clipmini-hover", task) {
+                self.tx.send(UiEvent::HoverReady {
+                    id,
+                    token,
+                    payload: HoverPayload::Text(None),
+                });
+            }
+        } else if is_image {
             if let Some(thumb) = self.row_thumbnails.get(&id).cloned() {
                 self.set_hover_image(&thumb);
             }
@@ -894,22 +1247,18 @@ impl RootApp {
                             .and_then(|rep| platform::image::thumbnail_png(&rep.data, 1024))
                     });
                 if current() {
-                    let _ = tx.send(UiEvent::HoverReady { id, token, image });
+                    let _ = tx.send(UiEvent::HoverReady {
+                        id,
+                        token,
+                        payload: HoverPayload::Image(image),
+                    });
                 }
             });
-            if self.hover_images.is_none() {
-                self.hover_images = LatestWorker::start("clipmini-hover-image");
-            }
-            if self
-                .hover_images
-                .as_ref()
-                .is_none_or(|worker| !worker.submit(task))
-            {
-                self.hover_images = None;
+            if !submit_latest(&mut self.hover_images, "clipmini-hover", task) {
                 let _ = self.tx.send(UiEvent::HoverReady {
                     id,
                     token,
-                    image: None,
+                    payload: HoverPayload::Image(None),
                 });
             }
         }
@@ -953,74 +1302,54 @@ impl RootApp {
     }
 
     fn apply_filter(&mut self, filter: &str) {
-        self.close_hover();
-        let (text, mut filters) =
-            core::filters::Filters::parse_query_with_sources(&self.query, &self.sources);
-        let token = filter.trim();
-        if token.is_empty() {
-            filters = core::filters::Filters::default();
+        if self.literal_search {
+            let syntax = filters::literal_to_syntax("", &self.literal_filters);
+            let changed = filters::apply_filter(&syntax, filter, &self.sources);
+            self.literal_filters = Filters::parse_query_with_sources(&changed, &self.sources).1;
         } else {
-            let (_, parsed) = core::filters::Filters::parse_query(token);
-            if let Some(kind) = parsed.kind {
-                filters.kind = if filters.kind == Some(kind) {
-                    None
-                } else {
-                    Some(kind)
-                };
+            self.query = filters::apply_filter(&self.query, filter, &self.sources);
+        }
+        self.start_search();
+    }
+
+    fn set_literal(&mut self, enabled: bool) {
+        if enabled == self.literal_search {
+            return;
+        }
+        if enabled && self.sources_dirty && !self.query.is_empty() {
+            self.opening_capture = None;
+            self.begin_search();
+            let Some(history) = self.runtime.history() else {
+                self.fail_search(SearchFailure::LiteralMigration);
+                return;
+            };
+            let key = Box::new(self.search_key());
+            let tx = self.tx.clone();
+            let work = Box::new(move || {
+                let result = history
+                    .summaries_snapshot(0, key.max_id)
+                    .map(|mut snapshot| {
+                        snapshot.sources = snapshot
+                            .sources
+                            .map(|s| process::normalize_source_candidates(&s));
+                        snapshot
+                    })
+                    .map_err(|e| e.to_string());
+                tx.send(UiEvent::LiteralMigrationReady { key, result });
+            });
+            if !submit_latest(&mut self.searches, "clipmini-search", work) {
+                self.fail_search(SearchFailure::LiteralMigration);
             }
-            if let Some(day) = parsed.day {
-                filters.day = if filters.day == Some(day) {
-                    None
-                } else {
-                    Some(day)
-                };
-            }
-            if let Some(source) = parsed.source {
-                filters.source = if filters
-                    .source
-                    .as_deref()
-                    .is_some_and(|active| active.eq_ignore_ascii_case(&source))
-                {
-                    None
-                } else {
-                    Some(source)
-                };
-            }
+            return;
         }
-        let mut parts = Vec::new();
-        if !text.trim().is_empty() {
-            parts.push(text.trim().to_string());
+        if enabled {
+            (self.query, self.literal_filters) =
+                filters::syntax_to_literal(&self.query, &self.sources);
+        } else {
+            self.query = filters::literal_to_syntax(&self.query, &self.literal_filters);
+            self.literal_filters = Filters::default();
         }
-        if let Some(kind) = filters.kind {
-            parts.push(
-                match (kind, self.strings.zh()) {
-                    (core::filters::Kind::Text, true) => "#文本",
-                    (core::filters::Kind::Text, false) => "#text",
-                    (core::filters::Kind::Rich, true) => "#富文本",
-                    (core::filters::Kind::Rich, false) => "#rich",
-                    (core::filters::Kind::Image, true) => "#图片",
-                    (core::filters::Kind::Image, false) => "#image",
-                    (core::filters::Kind::Table, true) => "#表格",
-                    (core::filters::Kind::Table, false) => "#table",
-                }
-                .to_string(),
-            );
-        }
-        if let Some(day) = filters.day {
-            parts.push(
-                match (day, self.strings.zh()) {
-                    (core::filters::Day::Today, true) => "#今天",
-                    (core::filters::Day::Today, false) => "#today",
-                    (core::filters::Day::Yesterday, true) => "#昨天",
-                    (core::filters::Day::Yesterday, false) => "#yesterday",
-                }
-                .to_string(),
-            );
-        }
-        if let Some(source) = filters.source {
-            parts.push(core::filters::source_token(&source));
-        }
-        self.query = parts.join(" ");
+        self.literal_search = enabled;
         self.start_search();
     }
 
@@ -1031,18 +1360,22 @@ impl RootApp {
                 platform::process::activate_window(self.panel_hwnd.get());
                 self.panel_focus_serial = self.panel_focus_serial.wrapping_add(1);
             }
-        } else if !self.checked.is_empty() {
-            self.checked.clear();
-            self.panel_focus_serial = self.panel_focus_serial.wrapping_add(1);
-        } else if !self.query.trim().is_empty() || self.filters_open {
+        } else if self.details.is_some() {
+            self.clear_details();
+        } else if self.active_query() || self.filters_open {
+            self.literal_filters = Filters::default();
             self.search_token.fetch_add(1, Ordering::SeqCst);
             self.searching = false;
             self.query.clear();
             self.filters_open = false;
             self.selected = Some(0);
             self.close_hover();
-            self.reload_rows();
+            self.start_search();
             self.panel_focus_serial = self.panel_focus_serial.wrapping_add(1);
+        } else if !self.checked.is_empty() {
+            self.checked.clear();
+            self.checked_changed();
+            self.panel_focus_serial += 1;
         } else {
             self.close_panel(true);
         }
@@ -1115,7 +1448,7 @@ impl RootApp {
         let Some(row) = self.rows.get(index).cloned() else {
             return;
         };
-        if !row.has_text() {
+        if !row.can_extract_text() {
             self.set_transient_status(self.strings.no_transform_text());
             return;
         }
@@ -1135,6 +1468,9 @@ impl RootApp {
     }
 
     fn exclude_row(&mut self, index: usize) {
+        if !self.ready() {
+            return;
+        }
         let Some(row) = self.rows.get(index).cloned() else {
             return;
         };
@@ -1163,6 +1499,7 @@ impl RootApp {
             self.set_transient_status(self.strings.storage_unavailable());
             return;
         };
+        self.details_id = Some(row.summary.id);
         let token = self.details_token.fetch_add(1, Ordering::SeqCst) + 1;
         self.close_hover();
         let tx = self.tx.clone();
@@ -1179,7 +1516,7 @@ impl RootApp {
                     .ok()
                     .flatten()
                     .map(|capture| details_text(&capture, &source, &time, &mode, strings));
-                let _ = tx.send(UiEvent::DetailsReady { token, text });
+                let _ = tx.send(UiEvent::DetailsReady { id, token, text });
             });
     }
 
@@ -1337,7 +1674,14 @@ impl RootApp {
             if self.panel_open {
                 self.close_panel(true);
             }
-            self.show_sequence_menu();
+            // Reactor commits the tooltip after update returns. Enter the modal
+            // loop on the next wake so Explorer has received the new tooltip.
+            if self.toast_expected_sequence.is_some() {
+                self.sequence_menu_pending = true;
+                platform::ticker::wake();
+            } else {
+                self.show_sequence_menu();
+            }
             return;
         }
         if self.panel_open {
@@ -1347,8 +1691,201 @@ impl RootApp {
         }
     }
 
+    fn ready(&self) -> bool {
+        self.startup_gate == StartupGate::Ready && self.history_ready
+    }
+
+    fn enter_recovery(&mut self, reason: RecoveryReason, context: &ApplicationContext<Self>) {
+        self.startup_gate = StartupGate::Recovery(reason);
+        self.runtime.capture_enabled.store(false, Ordering::Release);
+        if let Some(history) = self.runtime.history() {
+            history.set_max_age_days(0);
+        }
+        if self.recovery_draft.is_none() {
+            self.recovery_draft = Some(self.settings());
+        }
+        self.settings_revision += 1;
+        if reason == RecoveryReason::IncompleteStorage {
+            self.storage_error_kind = Some(HistoryOpenErrorKind::IncompleteStorage);
+            self.storage_error = Some(
+                self.strings
+                    .storage_error_kind(HistoryOpenErrorKind::IncompleteStorage)
+                    .into(),
+            );
+        }
+        if let Some(dir) = storage::data_dir()
+            && let Err(e) = storage::mark_recovery_pending(&dir)
+        {
+            self.action_error = Some(e.to_string());
+        }
+        self.show_settings(context);
+    }
+
+    fn exit_startup_gate_to_ready(&mut self, context: &ApplicationContext<Self>) {
+        let mut settings = self.settings();
+        if let Some(history) = self.runtime.history() {
+            history.set_max_age_days(settings.retention.max_age_days);
+        }
+        self.runtime.reset_baseline();
+        self.runtime
+            .paused
+            .store(settings.paused, Ordering::Release);
+        self.runtime
+            .capture_enabled
+            .store(settings.capture_enabled, Ordering::Release);
+        self.startup_gate = StartupGate::Ready;
+        self.settings_error = None;
+        self.recovery_draft = None;
+        self.settings_revision += 1;
+        for action in Shortcut::ALL {
+            let _ = self.hotkeys.register(action, settings.shortcut(action));
+        }
+        if !settings.has_seen_onboarding {
+            if settings.capture_enabled {
+                settings.has_seen_onboarding = true;
+                self.runtime.update_preferences(settings);
+                self.persist_settings();
+            } else {
+                self.onboarding_open = true;
+                context.show_window("onboarding");
+            }
+        }
+        self.runtime.start_capture();
+        self.check_for_updates(false);
+    }
+
+    fn reload_settings(&mut self) {
+        if !matches!(self.startup_gate, StartupGate::Recovery(_))
+            || self.retention_pending.is_some()
+            || self.draft_estimating
+        {
+            return;
+        }
+        let (settings, gate, error) =
+            read_startup(self.startup_gate == StartupGate::Recovery(RecoveryReason::ReadOnly));
+        self.settings_error = error;
+        if self.settings_error.is_none() {
+            self.recovery_draft = Some(settings);
+        }
+        if let StartupGate::Recovery(reason) = gate {
+            self.startup_gate = StartupGate::Recovery(reason);
+        }
+        self.settings_revision += 1;
+        if let Some(history) = self.runtime.history()
+            && let Some(draft) = self.recovery_draft.as_ref()
+        {
+            let policy = draft.retention.retention();
+            let tx = self.tx.clone();
+            let version = self.settings_revision;
+            self.draft_estimating = true;
+            if std::thread::Builder::new()
+                .name("clipmini-reload".into())
+                .spawn(move || {
+                    tx.send(UiEvent::DraftEstimated {
+                        version,
+                        estimate: history.prune_estimate(&policy).map_err(|e| e.to_string()),
+                    });
+                })
+                .is_err()
+            {
+                self.draft_estimating = false;
+                self.action_error = Some(self.strings.history_error().into());
+            }
+        }
+    }
+
+    fn open_history(&mut self) {
+        if self.startup_gate == StartupGate::Recovery(RecoveryReason::ReadOnly) {
+            return;
+        }
+        let runtime = self.runtime.clone();
+        let strings = self.strings;
+        let worker = std::thread::Builder::new()
+            .name("clipmini-storage".into())
+            .spawn(move || {
+                let event = match storage::load_or_create_history() {
+                    Ok(history) => {
+                        history.set_max_age_days(0);
+                        runtime.install_history(history);
+                        UiEvent::StorageReady
+                    }
+                    Err(error) => UiEvent::StorageError {
+                        kind: error.kind(),
+                        message: strings.storage_error(error),
+                    },
+                };
+                runtime.ui.send(event);
+            });
+        if worker.is_err() {
+            self.storage_error = Some(strings.storage_error(storage::HistoryOpenError::Worker));
+        }
+    }
+
+    fn retry_history(&mut self) {
+        if self.storage_error.take().is_some() {
+            self.storage_error_kind = None;
+            self.open_history();
+        }
+    }
+
+    fn rebuild_history(&mut self) {
+        if self.history_ready
+            || self.storage_error_kind != Some(HistoryOpenErrorKind::IncompleteStorage)
+            || self.startup_gate != StartupGate::Recovery(RecoveryReason::IncompleteStorage)
+            || !process::confirm_dialog(
+                self.strings.rebuild_history(),
+                self.strings.rebuild_warning(),
+            )
+        {
+            return;
+        }
+        let Some(dir) = storage::data_dir() else {
+            return;
+        };
+        match storage::rebuild_incomplete(&dir) {
+            Ok(()) => self.retry_history(),
+            Err(e) => self.storage_error = Some(e.to_string()),
+        }
+    }
+
+    fn show_settings(&mut self, context: &ApplicationContext<Self>) {
+        self.settings_open = true;
+        self.probe_installation();
+        context.show_window("settings");
+    }
+
+    fn probe_installation(&mut self) {
+        if self.probe_busy {
+            return;
+        }
+        let tx = self.tx.clone();
+        self.probe_busy = update::spawn_probe(move |probe| {
+            tx.send(UiEvent::InstallProbeReady(probe));
+        })
+        .is_ok();
+        if !self.probe_busy {
+            self.install_probe = Some(update::InstallProbe {
+                mode: update::UpdateMode::Manual {
+                    reason: "Probe unavailable".into(),
+                },
+                legacy_uninstaller: false,
+            });
+        }
+    }
+
+    fn update_state(&self) -> UpdateUiState {
+        UpdateUiState::derive(
+            self.update_outcome.as_ref(),
+            self.install_probe.as_ref().map(|p| &p.mode),
+            self.update_busy && self.update_release.is_none(),
+            self.update_release
+                .as_ref()
+                .is_some_and(update::ReleaseInfo::failed_install),
+        )
+    }
+
     fn check_for_updates(&mut self, manual: bool) {
-        if self.update_busy || self.settings_error.is_some() {
+        if self.update_busy || !self.ready() {
             return;
         }
         let mut settings = self.settings();
@@ -1357,42 +1894,67 @@ impl RootApp {
             return;
         }
         settings.last_update_check_ms = Some(now);
-        self.runtime.update_settings(settings.clone());
-        self.persist_settings(&settings);
+        self.runtime.update_preferences(settings);
+        self.persist_settings();
         self.update_status = self.strings.checking_updates().to_string();
         self.update_error = None;
         self.update_release = None;
+        self.update_outcome = None;
         self.update_busy = true;
-        platform::update::spawn_check(Arc::clone(&self.runtime));
+        self.probe_installation();
+        update::spawn_check(self.runtime.clone());
+    }
+
+    fn recording_block(&self) -> Option<&'static str> {
+        if self.startup_gate != StartupGate::Ready {
+            return Some(self.strings.recovery_protected());
+        }
+        if self.runtime.session_listener_failed.load(Ordering::Acquire) {
+            return Some(self.strings.session_listener_failed());
+        }
+        if !self.history_ready {
+            return Some(self.strings.storage_unavailable());
+        }
+        if !self.runtime.capture_enabled.load(Ordering::Acquire) {
+            return Some(self.strings.recording_disabled());
+        }
+        None
     }
 
     fn pause_resume(&mut self) {
-        let mut settings = self.settings();
-        settings.paused = !settings.paused;
-        settings.pause_until_ms = None;
-        self.runtime.update_settings(settings.clone());
-        self.runtime.set_paused(settings.paused);
-        self.persist_settings(&settings);
-        self.set_transient_status(if settings.paused {
+        if let Some(reason) = self.recording_block() {
+            self.shortcut_feedback(reason);
+            return;
+        }
+        let paused = !self.settings().paused;
+        self.set_pause(paused, None);
+        self.shortcut_feedback(if paused {
             self.strings.paused()
         } else {
             self.strings.resumed()
         });
     }
 
+    fn set_pause(&mut self, paused: bool, until: Option<i64>) {
+        let mut settings = self.settings();
+        settings.paused = paused;
+        settings.pause_until_ms = until;
+        self.runtime.update_preferences(settings);
+        self.runtime.set_paused(paused);
+        self.persist_settings();
+    }
+
     fn skip_next(&mut self) {
-        let armed = {
-            let mut coord = self.runtime.coord.lock().unwrap_or_else(|e| e.into_inner());
-            coord.skip_once = !coord.skip_once;
-            if coord.skip_once
-                && let Some(sequence) = platform::clipboard::sequence()
-            {
-                coord.last_seen = sequence;
-                coord.baseline_ready = true;
-            }
-            coord.skip_once
-        };
-        self.set_transient_status(if armed {
+        if let Some(reason) = self.recording_block() {
+            self.shortcut_feedback(reason);
+            return;
+        }
+        if self.settings().paused {
+            self.shortcut_feedback(self.strings.skip_while_paused());
+            return;
+        }
+        let armed = self.runtime.toggle_skip_once();
+        self.shortcut_feedback(if armed {
             self.strings.skip_armed()
         } else {
             self.strings.skip_canceled()
@@ -1400,59 +1962,33 @@ impl RootApp {
     }
 
     fn pause_minutes(&mut self, minutes: u64) {
-        let mut settings = self.settings();
+        if let Some(reason) = self.recording_block() {
+            self.shortcut_feedback(reason);
+            return;
+        }
         let until = now_millis() + Duration::from_secs(minutes * 60).as_millis() as i64;
-        settings.paused = true;
-        settings.pause_until_ms = Some(until);
-        self.runtime.update_settings(settings.clone());
-        self.runtime.set_paused(true);
-        self.persist_settings(&settings);
+        self.set_pause(true, Some(until));
         let local = platform::time::local_system_time(until);
-        let label = format!("{:02}:{:02}", local.wHour, local.wMinute);
-        self.set_transient_status(self.strings.paused_until(&label));
+        self.shortcut_feedback(
+            self.strings
+                .paused_until(&format!("{:02}:{:02}", local.wHour, local.wMinute)),
+        );
     }
 
-    fn persist_settings(&mut self, settings: &Settings) {
-        if self.settings_error.is_none() {
-            self.settings_unsaved = runtime::save_settings_file(settings).is_err();
+    fn persist_settings(&mut self) {
+        if !self.ready() {
+            return;
         }
-    }
-
-    fn open_history(&mut self) {
-        let runtime = Arc::clone(&self.runtime);
-        let strings = self.strings;
-        let worker = std::thread::Builder::new()
-            .name("clipmini-storage".into())
-            .spawn(move || {
-                let event = match platform::storage::load_or_create_history() {
-                    Ok(history) => {
-                        runtime.install_history(history);
-                        UiEvent::StorageReady
-                    }
-                    Err(error) => UiEvent::StorageError(strings.storage_error(error)),
-                };
-                runtime.ui.send(event);
-            });
-        if worker.is_err() {
-            self.storage_error =
-                Some(strings.storage_error(platform::storage::HistoryOpenError::Worker));
+        self.settings_commit_version += 1;
+        let version = self.settings_commit_version;
+        // The same FIFO owns the confirmed policy commit. Sample the latest fields on
+        // the writer, including changes made while a confirmation was open.
+        if !self.runtime.enqueue_history_write(move |runtime| {
+            let success = runtime::save_settings_file(&runtime.settings()).is_ok();
+            runtime.ui.send(UiEvent::SettingsSaved { version, success });
+        }) {
+            self.settings_unsaved = true;
         }
-    }
-
-    fn retry_history(&mut self) {
-        // Taking the error disables both retry entry points until this attempt finishes.
-        if self.storage_error.take().is_some() {
-            self.runtime.reset_baseline();
-            self.open_history();
-        }
-    }
-
-    fn history_for_edit(&mut self) -> Option<Arc<clipmini::History>> {
-        let history = self.runtime.history();
-        if history.is_none() {
-            self.action_error = Some(self.strings.storage_unavailable().to_owned());
-        }
-        history
     }
 
     fn has_capture_error(&self) -> bool {
@@ -1463,6 +1999,9 @@ impl RootApp {
     }
 
     fn pending_error(&self) -> Option<String> {
+        if self.runtime.session_listener_failed.load(Ordering::Acquire) {
+            return Some(self.strings.session_listener_failed().into());
+        }
         if self.settings_unsaved {
             return Some(
                 self.strings
@@ -1496,7 +2035,7 @@ impl RootApp {
             return;
         }
         if self.settings_unsaved {
-            self.persist_settings(&self.settings());
+            self.persist_settings();
         }
         if self.cleanup_failed {
             self.prune_history();
@@ -1504,104 +2043,161 @@ impl RootApp {
     }
 
     fn prune_history(&mut self) {
+        if !self.ready() || self.prune_busy {
+            return;
+        }
         let Some(history) = self.runtime.history() else {
             return;
         };
-        self.cleanup_failed = history.prune(&self.runtime.retention()).is_err();
-        self.refresh_usage();
-        if self.cleanup_failed {
-            self.next_expiration = Some(now_millis() + 30_000);
-        } else {
-            self.runtime.invalidate();
-            self.reconcile_history();
+        self.next_expiration = None;
+        self.prune_busy = self.runtime.enqueue_history_write(move |runtime| {
+            let (policy, epoch) = runtime.retention_policy();
+            let result = history.prune_with_policy(
+                &policy,
+                || {
+                    !runtime.stopped.load(Ordering::Acquire)
+                        && runtime.retention_policy().1 == epoch
+                },
+                |ids| runtime.cancel_tasks_for_ids(ids),
+            );
+            finish_prune(runtime, &history, HistoryWrite::Prune, result);
+        });
+        if !self.prune_busy {
+            self.cleanup_failed = true;
         }
     }
 
-    fn confirm_capacity(&mut self, settings: &Settings, previous: &Settings) -> bool {
-        let Some(limit) = settings.retention.max_bytes else {
-            return true;
-        };
-        if previous.retention.max_bytes.is_some_and(|old| limit >= old) {
-            return true;
+    fn estimate_retention(&mut self, settings: Settings) {
+        if self.retention_pending.is_some() || self.draft_estimating {
+            return;
         }
         let Some(history) = self.runtime.history() else {
-            self.action_error = Some(self.strings.storage_unavailable().to_owned());
-            return false;
+            self.settings_revision += 1;
+            return;
         };
-        let Ok(count) = history.prune_count(&settings.retention.retention()) else {
-            self.action_error = Some(self.strings.history_error().to_owned());
-            return false;
-        };
-        if count == 0 {
-            return true;
+        let policy = settings.retention.retention();
+        self.retention_pending = Some(settings);
+        let tx = self.tx.clone();
+        if std::thread::Builder::new()
+            .name("clipmini-estimate".into())
+            .spawn(move || {
+                tx.send(UiEvent::RetentionEstimated(
+                    history.prune_estimate(&policy).map_err(|e| e.to_string()),
+                ));
+            })
+            .is_err()
+        {
+            self.tx.send(UiEvent::RetentionEstimated(Err(self
+                .strings
+                .history_error()
+                .into())));
         }
-        let message = if self.strings.zh() {
-            format!("按新上限预计删除 {count} 条最早的记录。确定继续？")
-        } else {
-            format!("The new limit would remove approximately {count} oldest entries. Continue?")
+    }
+
+    fn retention_estimated(
+        &mut self,
+        estimate: Result<PruneEstimate, String>,
+        context: &ApplicationContext<Self>,
+    ) {
+        let Some(settings) = self.retention_pending.take() else {
+            return;
         };
-        platform::process::confirm_dialog(
-            self.strings.t("调整历史容量", "Change History Limit"),
-            &message,
-        )
+        self.settings_revision += 1;
+        if self.startup_gate == StartupGate::PendingPreflight {
+            if estimate.is_ok_and(|plan| plan.total() == 0) {
+                self.exit_startup_gate_to_ready(context);
+            } else {
+                self.enter_recovery(RecoveryReason::Retention, context);
+            }
+            self.reconcile_history();
+            return;
+        }
+        let plan = match estimate {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.action_error = Some(error);
+                return;
+            }
+        };
+        if plan.total() > 0
+            && !process::confirm_dialog(
+                self.strings.t("调整历史保留规则", "Change retention"),
+                &self.strings.retention_confirmation(&plan),
+            )
+        {
+            return;
+        }
+        let Some(history) = self.runtime.history() else {
+            return;
+        };
+        let recovery = !self.ready();
+        self.retention_pending = Some(settings.clone());
+        self.settings_commit_version += 1;
+        if !self.runtime.enqueue_history_write(move |runtime| {
+            let result = commit_retention(
+                runtime,
+                &history,
+                settings,
+                recovery,
+                &plan.ids,
+                runtime::save_settings_file,
+            );
+            if let Ok(PruneOutcome::NeedsConfirmation(next)) = result {
+                runtime.ui.send(UiEvent::RetentionEstimated(Ok(next)));
+            } else {
+                finish_prune(runtime, &history, HistoryWrite::Retention, result);
+            }
+        }) {
+            self.retention_pending = None;
+            self.action_error = Some(self.strings.history_error().into());
+        }
     }
 
     fn offer_excluded_cleanup(&mut self, source: &str) {
-        let Some(history) = self.runtime.history() else {
-            return;
-        };
-        let Ok(rows) = history.summaries(SNAPSHOT_LIMIT, 0) else {
-            self.action_error = Some(self.strings.history_error().to_owned());
-            return;
-        };
-        let filter = Settings {
-            excluded_apps: vec![source.to_owned()],
-            ..Settings::default()
-        };
-        let ids: Vec<_> = rows
-            .iter()
-            .filter(|row| filter.excludes_app(row.source_app.as_deref()))
-            .map(|row| row.id)
-            .collect();
-        if ids.is_empty() {
-            return;
-        }
-        let count = ids.len();
-        let message = if self.strings.zh() {
-            format!("已排除 {source}。同时删除该来源的 {count} 条历史记录？")
-        } else {
-            format!("Excluded {source}. Also delete the {count} existing entries from this app?")
-        };
-        let now = now_millis();
-        if platform::process::confirm_dialog(
-            self.strings.t("清理旧记录", "Remove Existing Entries"),
-            &message,
-        ) {
-            self.delete_confirmed(&ids, i64::MIN, now);
-        }
+        self.begin_cleanup(CleanupScope::Source(source.into()));
     }
 
     fn toggle_previews(&mut self) {
+        if !self.ready() {
+            return;
+        }
         let mut settings = self.settings();
         settings.hide_previews = !settings.hide_previews;
         self.save_settings(settings);
     }
 
     fn skip_armed(&self) -> bool {
-        self.runtime
-            .coord
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .skip_once
+        self.runtime.skip_once_atomic.load(Ordering::Acquire)
+    }
+
+    fn settings_editable(&self) -> bool {
+        self.startup_gate.editable(
+            self.history_ready,
+            self.recovery_draft.is_some(),
+            self.retention_pending.is_some() || self.draft_estimating,
+        )
     }
 
     fn save_settings(&mut self, mut settings: Settings) {
-        let previous = self.settings();
-        if self.settings_error.is_some() {
-            settings.capture_enabled = self.runtime.capture_enabled.load(Ordering::SeqCst);
-        }
-        if !self.confirm_capacity(&settings, &previous) {
+        if !self.ready() {
+            if self.settings_editable() {
+                self.recovery_draft = Some(settings);
+            }
             return;
+        }
+        let previous = self.settings();
+        if settings.retention != previous.retention {
+            if self.retention_pending.is_none() {
+                self.estimate_retention(settings.clone());
+            }
+            settings.retention.clone_from(&previous.retention);
+            if settings == previous {
+                return;
+            }
+        }
+        if settings.capture_enabled && !previous.capture_enabled {
+            settings.paused = false;
+            settings.pause_until_ms = None;
         }
         let inactive = self.hotkeys.inactive(&settings.shortcuts);
         let mut recovered_inactive = false;
@@ -1636,15 +2232,14 @@ impl RootApp {
         {
             self.action_error = None;
         }
-        self.runtime.update_settings(settings.clone());
-        if self.settings_error.is_none() && settings.capture_enabled != previous.capture_enabled {
+        self.runtime.update_preferences(settings.clone());
+        if settings.capture_enabled != previous.capture_enabled {
             self.runtime.set_capture_enabled(settings.capture_enabled);
         }
         if settings.paused != previous.paused {
             self.runtime.set_paused(settings.paused);
         }
-        if settings.excluded_apps != previous.excluded_apps
-            || settings.excluded_file_types != previous.excluded_file_types
+        if settings.excluded_file_types != previous.excluded_file_types
             || settings.max_entry_mib != previous.max_entry_mib
             || settings.table_mode != previous.table_mode
         {
@@ -1657,19 +2252,13 @@ impl RootApp {
         if settings.font_family != previous.font_family || settings.theme != previous.theme {
             self.visual_epoch = self.visual_epoch.wrapping_add(1);
         }
-        self.persist_settings(&settings);
-        if self.settings_error.is_none() && settings.retention != previous.retention {
-            self.prune_history();
-        }
+        self.persist_settings();
         for source in settings.excluded_apps.iter().filter(|source| {
             !previous
                 .excluded_apps
                 .iter()
                 .any(|item| item.eq_ignore_ascii_case(source))
         }) {
-            if let Some(history) = self.runtime.history() {
-                history.discard_undo();
-            }
             self.offer_excluded_cleanup(source);
         }
         ui::font::set_family(settings.font_family.clone());
@@ -1689,8 +2278,10 @@ impl RootApp {
         if self.searching || !platform::panel_keys::can_use_rows() {
             return;
         }
-        if text_only && !row.has_text() {
-            self.set_transient_status(self.strings.paste_no_text());
+        if text_only && !row.can_extract_text() {
+            let target = self.panel_target.clone();
+            self.begin_feedback(target.as_ref());
+            self.feedback(self.strings.paste_no_text().into(), None, true);
             return;
         }
         self.replay_entry(row.summary.id, text_only, copy_only);
@@ -1700,41 +2291,166 @@ impl RootApp {
         take_paste_error(self.strings, &mut self.action_error);
     }
 
-    fn replay_entry(&mut self, id: i64, text_only: bool, copy_only: bool) {
+    fn interactive_own(&self) -> bool {
+        process::foreground_is_interactive_own(&[
+            toast::hwnd().unwrap_or_default(),
+            self.hover_hwnd.get(),
+        ])
+    }
+
+    fn expire_guidance(&mut self) {
+        if self.toast_expected_sequence.take().is_some() {
+            self.runtime.watch_manual_paste(None);
+            toast::hide();
+            self.status = None;
+            self.status_until = None;
+        }
+    }
+
+    fn begin_feedback(&mut self, target: Option<&config::TargetSnapshot>) {
+        self.feedback_seq += 1;
+        self.expire_guidance();
+        toast::hide();
         self.clear_paste_error();
-        let Some(task) = PasteTask::new(&self.runtime) else {
-            self.action_error = Some(self.strings.paste_failed().to_owned());
-            return;
+        self.feedback_monitor = match target {
+            Some(target) => process::work_area(Some(target)),
+            None => process::cursor_point()
+                .and_then(|(x, y)| process::monitor_work_at(x, y))
+                .unwrap_or_else(|| process::work_area(None)),
         };
-        let explicit_copy = copy_only;
-        let target = self.panel_target.clone().filter(|_| !copy_only);
-        let copy_only = copy_only || target.is_none();
-        if !platform::process::foreground_is_own()
-            && target
-                .as_ref()
-                .is_some_and(|target| !platform::process::is_foreground(target))
-        {
-            self.set_transient_status(self.strings.paste_target_changed());
+    }
+
+    fn shortcut_feedback(&mut self, message: impl Into<String>) {
+        let target = process::foreground_target();
+        self.begin_feedback(target.as_ref());
+        self.feedback(message.into(), None, self.panel_open);
+    }
+
+    fn feedback(&mut self, text: String, expected: Option<u32>, inline: bool) {
+        let duration = if expected.is_some() || is_paste_message(self.strings, &text) {
+            config::PASTE_ERROR_DURATION
+        } else {
+            STATUS_TRANSIENT_DURATION
+        };
+        self.feedback_for(text, expected, inline, duration);
+    }
+
+    fn feedback_for(
+        &mut self,
+        text: String,
+        expected: Option<u32>,
+        inline: bool,
+        duration: Duration,
+    ) {
+        if expected.is_some() && expected != platform::clipboard::sequence() {
             return;
         }
-        self.close_panel(true);
-        let runtime = Arc::clone(&self.runtime);
-        let tx = self.tx.clone();
-        let spawned = std::thread::Builder::new()
+        self.set_transient_status(text.clone());
+        self.toast_expected_sequence = expected;
+        self.runtime.watch_manual_paste(expected);
+        self.status_until = Some(now_millis() + duration.as_millis() as i64);
+        if !inline {
+            let (monitor_work_area, dpi) = self.feedback_monitor;
+            let _ = toast::show(toast::ToastSpec {
+                text,
+                monitor_work_area,
+                dpi,
+                dark: self.settings().theme != config::AppTheme::Light,
+                high_contrast: toast::high_contrast(),
+                duration_ms: duration.as_millis() as u32,
+                expected_sequence: expected,
+            });
+        }
+    }
+
+    fn copy_feedback(
+        &mut self,
+        outcome: PasteOutcome,
+        explicit: bool,
+        written: Option<u32>,
+        inline: bool,
+    ) {
+        if explicit {
+            self.feedback(self.strings.copied().into(), None, inline);
+        } else if let Some(sequence) = written {
+            let message = if outcome == PasteOutcome::CopiedElevation {
+                self.strings.paste_requires_elevation()
+            } else {
+                self.strings.paste_copied()
+            };
+            self.feedback(message.into(), Some(sequence), inline);
+        }
+    }
+
+    fn sync_failure(&mut self, outcome: PasteOutcome) {
+        if let Some(message) = paste_failure_message(self.strings, outcome) {
+            self.action_error = Some(message.into());
+            self.feedback(
+                message.into(),
+                None,
+                self.panel_open || self.ocr_open || self.compose_open,
+            );
+        }
+    }
+
+    fn submit_paste(
+        &mut self,
+        task: PasteTask,
+        explicit_copy: bool,
+        work: impl FnOnce(&Runtime, PasteTask) -> platform::paste::ReplayReport + Send + 'static,
+    ) -> Option<u64> {
+        let feedback_seq = self.feedback_seq;
+        let runtime = self.runtime.clone();
+        let serial = task.serial;
+        let worker = std::thread::Builder::new()
             .name("clipmini-paste".into())
             .spawn(move || {
-                let outcome =
-                    platform::paste::run(&runtime, id, text_only, copy_only, target.as_ref(), task)
-                        .map_or_else(|error| error, |(outcome, _)| outcome);
-                let _ = tx.send(UiEvent::PasteOutcome {
-                    task: task.serial,
-                    outcome,
+                let report = work(&runtime, task);
+                runtime.ui.send(UiEvent::PasteOutcome {
+                    feedback_seq,
+                    task: serial,
+                    outcome: report.outcome,
+                    written_sequence: report.written_sequence,
                     explicit_copy,
                 });
             });
-        if spawned.is_err() {
-            self.action_error = Some(self.strings.paste_failed().to_owned());
+        if worker.is_err() {
+            self.runtime.unregister_task(serial);
+            self.sync_failure(PasteOutcome::Failed);
+            None
+        } else {
+            Some(serial)
         }
+    }
+
+    fn replay_entry(&mut self, id: i64, text_only: bool, copy_only: bool) {
+        let target = self.panel_target.clone();
+        self.begin_feedback(target.as_ref());
+        let Some(task) = PasteTask::for_sources(&self.runtime, &[id]) else {
+            self.sync_failure(PasteOutcome::Failed);
+            return;
+        };
+        let target = target.filter(|_| !copy_only);
+        if !self.interactive_own()
+            && target
+                .as_ref()
+                .is_some_and(|target| !process::is_foreground(target))
+        {
+            self.runtime.unregister_task(task.serial);
+            self.sync_failure(PasteOutcome::CancelTargetChanged);
+            return;
+        }
+        self.close_panel(true);
+        self.submit_paste(task, copy_only, move |runtime, task| {
+            platform::paste::run_report(
+                runtime,
+                id,
+                text_only,
+                copy_only || target.is_none(),
+                target.as_ref(),
+                task,
+            )
+        });
     }
 
     fn copy(&mut self, index: usize, context: &ApplicationContext<Self>) {
@@ -1818,6 +2534,8 @@ impl RootApp {
                 .to_string()
         };
         self.quicklook = Some(QuickLookState {
+            doc: None,
+            grid: None,
             loaded: false,
             id: row.summary.id,
             preview,
@@ -1836,46 +2554,65 @@ impl RootApp {
         let tx = self.tx.clone();
         let tokens = Arc::clone(&self.quicklook_token);
         let strings = self.strings;
-        std::thread::Builder::new()
-            .name("clipmini-quicklook".into())
-            .spawn(move || {
-                let Ok(Some(capture)) = history.load(id) else {
-                    return;
-                };
-                let payload = if kind == RowKind::Image {
-                    capture
-                        .representations
-                        .iter()
-                        .find(|rep| rep.uti == clipmini::UTI_PNG)
-                        .map(|rep| {
-                            if let Some(preview) = platform::image::preview_png(&rep.data) {
-                                QuickLookPayload::Image(preview)
-                            } else {
-                                QuickLookPayload::Text(
-                                    strings
-                                        .t("图片过大，无法预览", "Image is too large to preview")
-                                        .to_owned(),
-                                )
-                            }
-                        })
-                        .unwrap_or(QuickLookPayload::Text(String::new()))
-                } else {
-                    let text = capture_text(&capture).unwrap_or_default();
-                    if kind == RowKind::Table {
-                        QuickLookPayload::Table(text)
-                    } else {
-                        QuickLookPayload::Text(text)
-                    }
-                };
-                if tokens.load(Ordering::SeqCst) == token {
-                    let _ = tx.send(UiEvent::QuickLookReady {
-                        id,
-                        token,
-                        preview: payload,
-                    });
-                }
-            })
-            .ok();
+        let work = Box::new(move || {
+            let cancel = || tokens.load(Ordering::Acquire) != token;
+            if cancel() {
+                return;
+            }
+            let preview = match history.load(id) {
+                Ok(Some(capture)) if !cancel() => build_preview(capture, kind, strings, cancel),
+                _ => None,
+            };
+            if !cancel() {
+                tx.send(UiEvent::QuickLookReady {
+                    id,
+                    token,
+                    preview: preview.unwrap_or_else(|| {
+                        QuickLookPayload::Failed(strings.history_error().into())
+                    }),
+                });
+            }
+        });
+        if !submit_latest(&mut self.quicklook_worker, "clipmini-quicklook", work) {
+            self.quicklook_error = Some(self.strings.history_error().into());
+        }
+    }
+
+    fn handle_frozen_key(
+        &mut self,
+        event: platform::panel_keys::FrozenPanelKey,
+        context: &ApplicationContext<Self>,
+    ) {
+        let snapshot = event.snapshot;
+        if !self.panel_open || snapshot.panel_generation != self.panel_generation {
+            return;
+        }
+        let batch =
+            snapshot.checked_ids.len() >= 2 && matches!(event.key, events::PanelKey::Actions);
+        if snapshot.checked_generation != self.checked_generation
+            || snapshot.checked_ids != self.checked_ids
+        {
+            if batch {
+                self.batch_feedback = Some(self.strings.selection_changed().into());
+            }
+            return;
+        }
+        if !batch {
+            if self.list_generation != snapshot.list_generation || self.searching {
+                return;
+            }
+            let Some(index) = self
+                .rows
+                .iter()
+                .position(|r| Some(r.summary.id) == event.row_id)
+            else {
+                return;
+            };
+            if !matches!(event.key, events::PanelKey::Digit(..)) {
+                self.selected = Some(index);
+            }
+        }
+        self.handle_panel_key(snapshot.panel_generation, event.key, context);
     }
 
     fn handle_panel_key(
@@ -1920,22 +2657,54 @@ impl RootApp {
             }
             PanelKey::Settings => {
                 self.close_panel(true);
-                self.settings_open = true;
-                context.show_window("settings");
+                self.show_settings(context);
             }
         }
     }
 
-    fn open_compose(&mut self, context: &ApplicationContext<Self>) {
-        let (entries, skipped) =
-            match core::compose::selection(&self.rows, &self.checked, self.strings.zh()) {
-                Ok(entries) => entries,
-                Err(message) => {
-                    self.set_transient_status(message);
-                    return;
-                }
-            };
-        self.compose_skipped_images = skipped;
+    fn batch_target(&self) -> BatchTarget {
+        BatchTarget {
+            panel_generation: self.panel_generation,
+            checked_generation: self.checked_generation,
+            checked_ids: self.checked_ids.clone(),
+        }
+    }
+
+    fn check_batch(&mut self, target: &BatchTarget) -> bool {
+        if !self.panel_open || target.panel_generation != self.panel_generation {
+            return false;
+        }
+        if target != &self.batch_target() {
+            self.batch_feedback = Some(self.strings.selection_changed().into());
+            return false;
+        }
+        true
+    }
+
+    fn open_compose(&mut self, _context: &ApplicationContext<Self>) {
+        let Some(history) = self.runtime.history() else {
+            return;
+        };
+        let items = self.checked.clone();
+        let target = self.batch_target();
+        self.batch_request += 1;
+        let request = self.batch_request;
+        let tx = self.tx.clone();
+        let work = Box::new(move || {
+            let result = compose_preflight(&history, items, &target.checked_ids);
+            tx.send(UiEvent::ComposePreflight {
+                request,
+                target,
+                result,
+            });
+        });
+        if !submit_latest(&mut self.batch_worker, "clipmini-selection", work) {
+            self.batch_feedback = Some(self.strings.history_error().into());
+        }
+    }
+
+    fn show_compose(&mut self, entries: Vec<ComposeEntry>, context: &ApplicationContext<Self>) {
+        self.compose_skipped_images = self.checked.len() - entries.len();
         self.compose_entries = Rc::new(entries);
         self.compose_order = MergeOrder::Selection;
         self.compose_separator = Separator::Newline;
@@ -1948,6 +2717,7 @@ impl RootApp {
     }
 
     fn cancel_text_paste(&self, serial: u64) {
+        self.runtime.unregister_task(serial);
         let _ = self.runtime.paste_serial.compare_exchange(
             serial,
             serial.wrapping_add(1),
@@ -1992,168 +2762,241 @@ impl RootApp {
     }
 
     fn paste_current_text(&mut self) {
-        self.clear_paste_error();
-        let Some(target) = platform::process::foreground_target()
-            .filter(|target| target.pid != self.runtime.own_pid)
-        else {
-            self.action_error = Some(self.strings.paste_target_changed().to_owned());
+        let target =
+            process::foreground_target().filter(|target| target.pid != self.runtime.own_pid);
+        self.begin_feedback(target.as_ref());
+        let Some(target) = target else {
+            self.sync_failure(PasteOutcome::CancelTargetChanged);
             return;
         };
         let Some(task) = PasteTask::new(&self.runtime) else {
-            self.action_error = Some(self.strings.paste_failed().to_owned());
+            self.sync_failure(PasteOutcome::Failed);
             return;
         };
-        let runtime = Arc::clone(&self.runtime);
-        let worker = std::thread::Builder::new()
-            .name("clipmini-plain-text".into())
-            .spawn(move || {
-                let outcome = platform::paste::paste_current_plain_text(&runtime, &target, task)
-                    .map_or_else(|error| error, |(outcome, _)| outcome);
-                runtime.ui.send(UiEvent::PasteOutcome {
-                    task: task.serial,
-                    outcome,
-                    explicit_copy: false,
-                });
-            });
-        if worker.is_err() {
-            self.action_error = Some(self.strings.paste_failed().to_owned());
-        }
+        self.submit_paste(task, false, move |runtime, task| {
+            platform::paste::paste_current_plain_text_report(runtime, &target, task)
+        });
     }
 
-    fn copy_text(&mut self, text: &str) -> Option<u64> {
-        self.clear_paste_error();
-        let Some(task) = PasteTask::new(&self.runtime) else {
-            self.action_error = Some(self.strings.copy_failed().to_owned());
-            return None;
+    fn text_task(&mut self, ids: &[i64]) -> Option<PasteTask> {
+        let task = PasteTask::for_sources(&self.runtime, ids);
+        if task.is_none() {
+            self.sync_failure(PasteOutcome::Failed);
+        }
+        task
+    }
+
+    fn copy_ocr(&mut self, text: String) -> Option<u64> {
+        self.begin_feedback(None);
+        let task = self.text_task(&[self.ocr_id])?;
+        self.submit_paste(task, true, move |runtime, task| {
+            platform::paste::write_text_report(runtime, &text, None, task)
+        })
+    }
+
+    fn submit_compose(&mut self, origin: Option<isize>, request: ComposeRequest) {
+        let target = origin.and(self.compose_target.clone());
+        self.begin_feedback(target.as_ref());
+        let Some(task) = self.text_task(&request.ids) else {
+            return;
         };
-        let serial = task.serial;
-        let runtime = Arc::clone(&self.runtime);
-        let tx = self.tx.clone();
-        let text = text.to_owned();
-        let spawned = std::thread::Builder::new()
-            .name("clipmini-copy-text".into())
-            .spawn(move || {
-                let outcome = platform::paste::write_text(&runtime, &text, None, task)
-                    .map_or_else(|error| error, |(outcome, _)| outcome);
-                let _ = tx.send(UiEvent::PasteOutcome {
-                    task: task.serial,
-                    outcome,
-                    explicit_copy: true,
-                });
-            });
-        if spawned.is_err() {
-            self.action_error = Some(self.strings.copy_failed().to_owned());
-            None
-        } else {
-            Some(serial)
+        if !self.prepare_text_target(task, origin.unwrap_or_default(), target.as_ref()) {
+            return;
         }
+        if let Some(target) = target.as_ref() {
+            process::settle_restored_focus(target);
+        }
+        self.compose_task = self.submit_paste(task, origin.is_none(), move |runtime, task| {
+            compose_report(runtime, task, request, target.as_ref())
+        });
     }
 
-    fn paste_plain_text_to(
+    fn prepare_text_target(
         &mut self,
-        text: String,
-        target: Option<config::TargetSnapshot>,
-        source: TextSource,
-    ) {
-        self.clear_paste_error();
-        // Hand off while the initiating window still owns the foreground.
-        // Editors stay mounted with their draft until delivery is confirmed.
-        let origin = match source {
-            TextSource::Compose(hwnd) => hwnd,
-            TextSource::Ocr => self.ocr_hwnd.get(),
-            TextSource::QuickLook => self.quicklook_hwnd.get(),
-        };
-        if let Some(target) = target.as_ref()
-            && !platform::process::is_foreground(target)
-            && (origin == 0
-                || platform::process::root_hwnd(origin) != platform::process::foreground_hwnd())
+        task: PasteTask,
+        origin: isize,
+        target: Option<&config::TargetSnapshot>,
+    ) -> bool {
+        let Some(target) = target else { return true };
+        if !process::is_foreground(target)
+            && (origin == 0 || process::root_hwnd(origin) != process::foreground_hwnd())
         {
-            self.action_error = Some(self.strings.paste_target_changed().to_owned());
+            self.runtime.unregister_task(task.serial);
+            self.sync_failure(PasteOutcome::CancelTargetChanged);
+            return false;
+        }
+        if !process::hand_off_foreground(target) {
+            self.runtime.unregister_task(task.serial);
+            self.sync_failure(if process::is_alive(target) {
+                PasteOutcome::CancelTargetChanged
+            } else {
+                PasteOutcome::CancelTargetExited
+            });
+            return false;
+        }
+        true
+    }
+
+    fn paste_ocr(&mut self, text: String) {
+        let target = self.ocr_target.clone();
+        self.begin_feedback(target.as_ref());
+        let Some(task) = self.text_task(&[self.ocr_id]) else {
+            return;
+        };
+        if !self.prepare_text_target(task, self.ocr_hwnd.get(), target.as_ref()) {
             return;
         }
-        let Some(task) = PasteTask::new(&self.runtime) else {
-            self.action_error = Some(self.strings.paste_failed().to_owned());
+        self.close_panel(false);
+        if let Some(target) = target.as_ref() {
+            process::settle_restored_focus(target);
+        }
+        let serial = self.submit_paste(task, false, move |runtime, task| {
+            platform::paste::write_text_report(runtime, &text, target.as_ref(), task)
+        });
+        self.ocr_paste_task = serial;
+        self.ocr_busy = serial.is_some();
+    }
+
+    fn export_selection(&mut self, id: i64, paste: bool, selection: Selection) {
+        if !self
+            .quicklook
+            .as_ref()
+            .is_some_and(|state| state.id == id && state.loaded)
+        {
+            return;
+        }
+        let target = self.panel_target.clone();
+        self.begin_feedback(target.as_ref());
+        self.quicklook_copied_until = None;
+        self.quicklook_error = None;
+        let Some(task) = self.text_task(&[id]) else {
+            self.quicklook_error = self.action_error.clone();
             return;
         };
-        if source == TextSource::QuickLook {
-            self.close_panel(true);
-        } else {
-            if let Some(target) = target.as_ref()
-                && !platform::process::hand_off_foreground(target)
+        let target = target.filter(|_| paste);
+        if paste {
+            if !self.interactive_own()
+                && target.as_ref().is_some_and(|t| !process::is_foreground(t))
             {
-                self.action_error = Some(
-                    if platform::process::is_alive(target) {
-                        self.strings.paste_target_changed()
-                    } else {
-                        self.strings.paste_target_exited()
-                    }
-                    .to_owned(),
-                );
+                self.runtime.unregister_task(task.serial);
+                self.sync_failure(PasteOutcome::CancelTargetChanged);
+                self.quicklook_error = self.action_error.clone();
                 return;
             }
-            if source == TextSource::Ocr {
-                self.close_panel(false);
-            }
-            if let Some(target) = target.as_ref() {
-                platform::process::settle_restored_focus(target);
-            }
+            self.close_panel(true);
         }
-        let runtime = Arc::clone(&self.runtime);
-        let tx = self.tx.clone();
-        let spawned = std::thread::Builder::new()
-            .name("clipmini-text-paste".into())
-            .spawn(move || {
-                let outcome = platform::paste::write_text(&runtime, &text, target.as_ref(), task)
-                    .map_or_else(|error| error, |(outcome, _)| outcome);
-                let _ = tx.send(UiEvent::PasteOutcome {
-                    task: task.serial,
-                    outcome,
-                    explicit_copy: false,
-                });
-            });
-        if spawned.is_err() {
-            self.action_error = Some(self.strings.paste_failed().to_owned());
-        } else if matches!(source, TextSource::Compose(_)) {
-            self.compose_task = Some(task.serial);
-        } else if source == TextSource::Ocr {
-            self.ocr_paste_task = Some(task.serial);
-            self.ocr_busy = true;
+        let serial = self.submit_paste(task, !paste, move |runtime, task| {
+            let failed = platform::paste::ReplayReport {
+                outcome: PasteOutcome::Failed,
+                written_sequence: None,
+            };
+            if !task.current(runtime) {
+                return platform::paste::ReplayReport {
+                    outcome: PasteOutcome::CancelStale,
+                    written_sequence: None,
+                };
+            }
+            match selection {
+                Selection::Slice(slice) => {
+                    let Some(text) = slice.materialize() else {
+                        return failed;
+                    };
+                    platform::paste::write_text_report(runtime, &text, target.as_ref(), task)
+                }
+                Selection::Image([x, y, width, height]) => {
+                    let Some(data) = runtime
+                        .history()
+                        .and_then(|history| history.load(id).ok().flatten())
+                        .and_then(|capture| {
+                            capture
+                                .representations
+                                .into_iter()
+                                .find(|rep| rep.uti == clipmini::UTI_PNG)
+                        })
+                        .and_then(|rep| {
+                            platform::image::crop_preview_png(&rep.data, x, y, width, height)
+                        })
+                    else {
+                        return failed;
+                    };
+                    platform::paste::paste_image(
+                        runtime,
+                        clipmini::Representation {
+                            uti: clipmini::UTI_PNG.into(),
+                            data,
+                        },
+                        target.as_ref(),
+                        task,
+                    )
+                }
+            }
+        });
+        if !paste {
+            self.quicklook_copy_task = serial;
+            if serial.is_none() {
+                self.quicklook_error = self.action_error.clone();
+            }
         }
     }
 
     fn toggle_checked(&mut self, index: usize) {
-        let Some(row) = self.rows.get(index).cloned() else {
+        let Some(row) = self.rows.get(index) else {
             return;
         };
-        if let Some(position) = self.checked.iter().position(|id| *id == row.summary.id) {
+        if let Some(position) = self
+            .checked
+            .iter()
+            .position(|item| item.id == row.summary.id)
+        {
             self.checked.remove(position);
         } else {
-            self.checked.push(row.summary.id);
+            self.checked.push(CheckedItem::from(row));
         }
+        self.checked_changed();
     }
 
     fn start_sequence(&mut self, _context: &ApplicationContext<Self>) {
-        self.clear_paste_error();
-        let ids = self.checked.clone();
-        if ids.len() < 2 {
-            self.set_transient_status(self.strings.select_items_first());
+        let Some(history) = self.runtime.history() else {
+            return;
+        };
+        let target = self.batch_target();
+        self.batch_request += 1;
+        let request = self.batch_request;
+        if target.checked_ids.len() < 2 {
+            self.batch_feedback = Some(self.strings.select_items_first().into());
             return;
         }
+        let tx = self.tx.clone();
+        let work = Box::new(move || {
+            let valid = history.contains_all(&target.checked_ids).unwrap_or(false);
+            tx.send(UiEvent::SequenceReady {
+                target,
+                valid,
+                request,
+            });
+        });
+        if !submit_latest(&mut self.batch_worker, "clipmini-selection", work) {
+            self.batch_feedback = Some(self.strings.history_error().into());
+        }
+    }
+
+    fn begin_sequence(&mut self) {
         let target = self.panel_target.clone();
-        let Some(target) = target.filter(platform::process::is_alive) else {
-            self.set_transient_status(self.strings.paste_target_exited());
+        self.begin_feedback(target.as_ref());
+        let Some(target) = target.filter(process::is_alive) else {
+            self.sync_failure(PasteOutcome::CancelTargetExited);
             return;
         };
-        let Some(task) = PasteTask::new(&self.runtime) else {
-            self.action_error = Some(self.strings.paste_failed().to_owned());
-            return;
-        };
-        if !platform::process::foreground_is_own() && !platform::process::is_foreground(&target) {
-            self.set_transient_status(self.strings.paste_target_changed());
+        if !self.interactive_own() && !process::is_foreground(&target) {
+            self.sync_failure(PasteOutcome::CancelTargetChanged);
             return;
         }
+        let Some(task) = PasteTask::for_sources(&self.runtime, &self.checked_ids) else {
+            self.sync_failure(PasteOutcome::Failed);
+            return;
+        };
         self.sequence = Some(SequenceState {
-            ids,
+            items: std::mem::take(&mut self.checked),
             item: 0,
             target,
             copied_current: false,
@@ -2164,6 +3007,12 @@ impl RootApp {
         self.send_sequence_current(false);
     }
 
+    fn end_sequence(&mut self) {
+        if let Some(sequence) = self.sequence.take() {
+            self.runtime.unregister_task(sequence.task.serial);
+        }
+    }
+
     fn check_sequence(&mut self) {
         let invalid = if let Some(sequence) = self.sequence.as_ref() {
             if sequence.sending_item.is_some() {
@@ -2172,8 +3021,7 @@ impl RootApp {
                 let foreground_allowed = platform::process::is_foreground(&sequence.target)
                     || (platform::process::is_alive(&sequence.target)
                         && (platform::process::foreground_is_tray()
-                            || (platform::process::foreground_is_own()
-                                && !self.standalone_window_open())));
+                            || (self.interactive_own() && !self.standalone_window_open())));
                 !sequence.task.current(&self.runtime)
                     || !foreground_allowed
                     || platform::clipboard::sequence() != Some(sequence.task.expected)
@@ -2182,26 +3030,30 @@ impl RootApp {
             false
         };
         if invalid {
-            self.sequence = None;
+            self.end_sequence();
             self.set_transient_status(self.strings.t("逐项粘贴已停止", "Sequential paste stopped"));
         }
     }
 
     fn send_sequence_current(&mut self, force_copy: bool) {
-        self.clear_paste_error();
+        let Some(target) = self.sequence.as_ref().map(|s| s.target.clone()) else {
+            return;
+        };
+        self.begin_feedback(Some(&target));
+        let feedback_seq = self.feedback_seq;
         let Some(sequence) = self.sequence.as_mut() else {
             return;
         };
         if sequence.sending_item.is_some() {
             return;
         }
-        let Some(&id) = sequence.ids.get(sequence.item) else {
-            self.sequence = None;
+        let Some(id) = sequence.items.get(sequence.item).map(|item| item.id) else {
+            self.end_sequence();
             return;
         };
         if !platform::process::is_alive(&sequence.target) {
-            self.sequence = None;
-            self.set_transient_status(self.strings.paste_target_exited());
+            self.end_sequence();
+            self.sync_failure(PasteOutcome::CancelTargetExited);
             return;
         }
         let item = sequence.item;
@@ -2214,40 +3066,49 @@ impl RootApp {
         let spawned = std::thread::Builder::new()
             .name("clipmini-paste-sequence".into())
             .spawn(move || {
-                let result =
-                    platform::paste::run(&runtime, id, false, copy_only, Some(&target), task);
-                let (outcome, written_sequence) = match result {
-                    Ok((outcome, sequence)) => (outcome, Some(sequence)),
-                    Err(error) => (error, None),
-                };
+                let platform::paste::ReplayReport {
+                    outcome,
+                    written_sequence,
+                } = platform::paste::run_report(
+                    &runtime,
+                    id,
+                    false,
+                    copy_only,
+                    Some(&target),
+                    task,
+                );
                 let _ = tx.send(UiEvent::SequenceOutcome {
+                    feedback_seq,
                     task: task.serial,
                     written_sequence,
+                    intent: if copy_only {
+                        SequenceStepIntent::ExplicitCopy
+                    } else {
+                        SequenceStepIntent::AutomaticPaste
+                    },
                     item,
                     outcome,
                 });
             });
         if spawned.is_err() {
-            self.sequence = None;
-            self.action_error = Some(self.strings.paste_failed().to_owned());
+            self.end_sequence();
+            self.sync_failure(PasteOutcome::Failed);
         }
     }
 
-    fn sequence_snippet(&self, id: i64) -> String {
+    fn sequence_snippet(&self, row: &CheckedItem) -> String {
         if self.settings().hide_previews {
             return String::new();
         }
-        let Some(row) = self.rows.iter().find(|row| row.summary.id == id) else {
-            return String::new();
-        };
-        let text = row
-            .summary
-            .summary
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let text = row.summary.split_whitespace().collect::<Vec<_>>().join(" ");
         if text.is_empty() {
-            return row.mode_label(self.strings);
+            return match row.kind {
+                RowKind::Image => self.strings.hover_image_note(),
+                RowKind::Rich => self.strings.hover_rich_title(),
+                RowKind::Table => self.strings.t("表格", "Table"),
+                RowKind::Text => self.strings.hover_text_title(),
+            }
+            .into();
         }
         match text.char_indices().nth(36) {
             Some((end, _)) => format!("{}…", &text[..end]),
@@ -2264,11 +3125,11 @@ impl RootApp {
             if sequence.sending_item.is_some() {
                 return;
             }
-            let total = sequence.ids.len();
+            let total = sequence.items.len();
             let item = sequence.item;
             let item_label = |action: &str, index: usize| {
                 let mut label = format!("{action}  {} / {total}", index + 1);
-                let snippet = self.sequence_snippet(sequence.ids[index]);
+                let snippet = self.sequence_snippet(&sequence.items[index]);
                 if !snippet.is_empty() {
                     label.push_str(" — ");
                     label.push_str(&snippet);
@@ -2316,7 +3177,34 @@ impl RootApp {
                 enabled: true,
                 command: Some(SEQ_STOP),
             });
-            match platform::sequence_menu::show(&entries, &sequence.target) {
+            let target = sequence.target.clone();
+            let suspended = self
+                .toast_expected_sequence
+                .zip(self.status.clone())
+                .zip(self.status_until);
+            let command =
+                platform::sequence_menu::show_with_visibility(&entries, &target, |visible| {
+                    if visible {
+                        self.expire_guidance();
+                    }
+                });
+            let now = now_millis();
+            if command.is_none()
+                && let Some(((seq, text), until)) = suspended
+                && until > now
+            {
+                self.feedback_for(
+                    text,
+                    Some(seq),
+                    false,
+                    Duration::from_millis((until - now) as u64),
+                );
+            }
+            self.check_sequence();
+            if self.sequence.is_none() {
+                return;
+            }
+            match command {
                 Some(SEQ_COPY_NEXT) => {
                     let force_copy = if let Some(sequence) = self.sequence.as_mut() {
                         if !sequence.can_copy_next() {
@@ -2351,7 +3239,7 @@ impl RootApp {
                         .as_mut()
                         .is_none_or(|sequence| !sequence.advance(true));
                     if finished {
-                        self.sequence = None;
+                        self.end_sequence();
                         self.set_transient_status(
                             self.strings
                                 .t("逐项粘贴已结束", "Sequential paste finished"),
@@ -2361,7 +3249,7 @@ impl RootApp {
                     continue;
                 }
                 Some(SEQ_STOP) => {
-                    self.sequence = None;
+                    self.end_sequence();
                     self.set_transient_status(
                         self.strings.t("逐项粘贴已停止", "Sequential paste stopped"),
                     );
@@ -2383,13 +3271,28 @@ impl RootApp {
             }
         }
         Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| !removed.contains(id));
-        self.checked.retain(|id| !removed.contains(id));
+        self.runtime.cancel_tasks_for_ids(ids);
+        let previous = self.checked.len();
+        self.checked.retain(|item| !removed.contains(&item.id));
+        if self.checked.len() != previous {
+            self.checked_changed();
+            self.batch_feedback = Some(self.strings.selection_changed().into());
+        }
+        if self.details_id.is_some_and(|id| removed.contains(&id)) {
+            self.clear_details();
+        }
+        if self
+            .hover_target
+            .is_some_and(|(id, ..)| removed.contains(&id))
+        {
+            self.close_hover();
+        }
         if self
             .sequence
             .as_ref()
-            .is_some_and(|sequence| sequence.ids.iter().any(|id| removed.contains(id)))
+            .is_some_and(|sequence| sequence.items.iter().any(|item| removed.contains(&item.id)))
         {
-            self.sequence = None;
+            self.end_sequence();
         }
         if self
             .quicklook
@@ -2418,77 +3321,116 @@ impl RootApp {
         }
     }
 
-    fn delete(&mut self, index: usize) {
-        let Some(history) = self.history_for_edit() else {
-            return;
-        };
-        let Some(row) = self.rows.get(index).cloned() else {
-            return;
-        };
-        self.close_hover();
-        platform::panel_keys::set_details(false);
+    fn clear_details(&mut self) {
+        self.details_id = None;
         self.details = None;
-        if history.delete_with_undo(row.summary.id).is_ok() {
-            if !self.session_active() {
-                history.discard_undo();
+        self.details_token.fetch_add(1, Ordering::AcqRel);
+        platform::panel_keys::set_details(false);
+    }
+
+    fn finish_history_deletion(&mut self, commit: HistoryCommit) {
+        if let Some(usage) = commit.usage_snapshot {
+            self.next_expiration = usage.next_expiration;
+            self.usage_text = self.strings.usage_summary(usage.entries, usage.bytes);
+            if let Some(bytes) = commit.database_size {
+                let label = self.strings.t("数据库文件", "Database files");
+                self.usage_text
+                    .push_str(&format!(" · {label} {:.1} MiB", bytes as f64 / 1_048_576.0));
             }
-            self.forget_ids(&[row.summary.id]);
-            self.runtime.invalidate();
-            self.refresh_usage();
-            if self.query.trim().is_empty() {
-                self.reload_rows();
-                self.selected = (!self.rows.is_empty()).then(|| index.min(self.rows.len() - 1));
-            } else {
-                self.start_search();
-            }
-            self.set_transient_status(self.strings.deleted());
         } else {
-            self.action_error = Some(self.strings.history_error().to_owned());
+            self.next_expiration = Some(now_millis() + 30_000);
+        }
+        if commit.deleted_ids.is_empty() {
+            return;
+        }
+        self.forget_ids(&commit.deleted_ids);
+        self.sources_dirty = true;
+        if !self.panel_open {
+            return;
+        }
+        let removed: std::collections::HashSet<_> = commit.deleted_ids.into_iter().collect();
+        let selected = self
+            .selected
+            .and_then(|i| self.rows.get(i))
+            .map(|r| r.summary.id);
+        let old_len = self.rows.len();
+        Rc::make_mut(&mut self.rows).retain(|r| !removed.contains(&r.summary.id));
+        if old_len != self.rows.len() {
+            platform::panel_keys::rows_ready(false);
+            self.close_hover();
+            self.selected = selected
+                .and_then(|id| self.rows.iter().position(|r| r.summary.id == id))
+                .or_else(|| {
+                    (!self.rows.is_empty())
+                        .then(|| self.selected.unwrap_or(0).min(self.rows.len() - 1))
+                });
+            // Keep numbered slots stable until an explicit search or refresh.
+            self.list_generation += 1;
+            self.request_thumbnails();
         }
     }
 
-    fn session_active(&self) -> bool {
-        self.runtime.session_active.load(Ordering::SeqCst)
-            && !self.runtime.locked.load(Ordering::SeqCst)
+    fn delete(&mut self, index: usize) {
+        if !self.ready() {
+            return;
+        }
+        let Some(id) = self.rows.get(index).map(|row| row.summary.id) else {
+            return;
+        };
+        let Some(history) = self.runtime.history() else {
+            return;
+        };
+        let runtime = self.runtime.clone();
+        self.runtime.enqueue_delete(id, move |outcome| {
+            let result = match outcome {
+                Ok(Some(DeleteOutcome::Deleted | DeleteOutcome::AlreadyMissing)) => {
+                    Ok(history_commit(&history, vec![id]))
+                }
+                Ok(None) => return,
+                Err(error) => Err(error.to_string()),
+            };
+            runtime.ui.send(UiEvent::HistoryWriteFinished {
+                version: runtime.history_version.load(Ordering::Acquire),
+                operation: HistoryWrite::Delete,
+                result,
+            });
+        });
     }
 
     fn can_undo(&self) -> bool {
-        self.session_active()
+        self.ready()
             && self
                 .runtime
-                .history()
-                .is_some_and(|history| history.undo_available())
+                .undo_allowed(self.runtime.session_epoch.load(Ordering::Acquire))
+            && self.runtime.history().is_some_and(|h| h.undo_available())
     }
 
     fn undo_delete(&mut self) {
-        let Some(history) = self.history_for_edit() else {
+        if !self.can_undo() {
+            return;
+        }
+        let Some(history) = self.runtime.history() else {
             return;
         };
-        if !self.session_active() {
-            history.discard_undo();
-            return;
-        }
-        match history.undo_delete(&self.runtime.retention()) {
-            Ok(true) => {
-                self.runtime.invalidate();
-                self.refresh_usage();
-                if self.panel_open {
-                    self.start_search();
-                }
-                self.set_transient_status(self.strings.t("已撤销删除", "Deletion undone"));
-            }
-            Ok(false) => self.set_transient_status(self.strings.t(
-                "撤销已过期或超出保留限制",
-                "Undo expired or exceeds retention limits",
-            )),
-            Err(_) => self.action_error = Some(self.strings.history_error().to_owned()),
-        }
+        let runtime = self.runtime.clone();
+        self.runtime.enqueue_undo(move |outcome| {
+            let restored = matches!(outcome, Ok(true));
+            let result = outcome
+                .map(|_| history_commit(&history, Vec::new()))
+                .map_err(|e| e.to_string());
+            runtime.ui.send(UiEvent::HistoryWriteFinished {
+                version: runtime.history_version.load(Ordering::Acquire),
+                operation: HistoryWrite::Undo { restored },
+                result,
+            });
+        });
     }
 
     fn shutdown_and_exit(&mut self, context: &ApplicationContext<Self>) {
         if let Some(history) = self.runtime.history() {
             history.discard_undo();
         }
+        toast::shutdown();
         self.runtime.shutdown();
         platform::panel_keys::uninstall();
         context.exit();
@@ -2507,118 +3449,198 @@ impl RootApp {
             Some("recover") => self.retry_settings(),
             Some("retryHistory") => self.retry_history(),
             Some("settings" | "hotkeySettings") => {
-                self.settings_open = true;
-                context.show_window("settings");
+                self.show_settings(context);
             }
             Some("clearHour") => self.clear_since(now_millis() - 3_600_000, true),
             Some("clearToday") => {
                 let start = platform::time::start_of_day(now_millis());
                 self.clear_since(start, false);
             }
-            Some("clearAll") => {
-                if platform::process::confirm_dialog(
-                    self.strings.clear_title(),
-                    self.strings.clear_message(),
-                ) {
-                    self.clear_all();
-                }
-            }
+            Some("clearAll") => self.clear_all(),
             Some("quit") => self.shutdown_and_exit(context),
             _ => {}
         }
     }
 
     fn clear_since(&mut self, start: i64, last_hour: bool) {
-        let now = now_millis();
-        let Some(history) = self.history_for_edit() else {
-            return;
-        };
-        let Ok(summaries) = history.summaries(SNAPSHOT_LIMIT, 0) else {
-            self.action_error = Some(self.strings.history_error().to_owned());
-            return;
-        };
-        let ids: Vec<i64> = summaries
-            .iter()
-            .filter(|summary| (start..=now).contains(&summary.created_at))
-            .map(|summary| summary.id)
-            .collect();
-        if ids.is_empty() {
-            history.discard_undo();
-            self.set_transient_status(
-                self.strings
-                    .t("该时间段没有复制记录", "No entries in that time range"),
-            );
-            return;
-        }
-        let title = if last_hour {
-            self.strings.t("清理最近一小时？", "Clear last hour?")
-        } else {
-            self.strings.t("清理今天？", "Clear today?")
-        };
-        let count = ids.len();
-        let message = if self.strings.zh() {
-            format!("将删除这 {count} 条记录，删除后无法恢复。")
-        } else if count == 1 {
-            "Delete 1 entry? This cannot be undone.".to_owned()
-        } else {
-            format!("Delete {count} entries? This cannot be undone.")
-        };
-        if !platform::process::confirm_dialog(title, &message) {
-            return;
-        }
-        self.delete_confirmed(&ids, start, now);
-    }
-
-    fn delete_confirmed(&mut self, ids: &[i64], start: i64, end: i64) {
-        let Some(history) = self.history_for_edit() else {
-            return;
-        };
-        match self
-            .runtime
-            .with_history_clear(|| history.delete_ids(ids, start, end))
-        {
-            Ok(deleted) => {
-                self.forget_ids(&deleted);
-                self.set_transient_status(self.strings.history_cleared());
-            }
-            Err(_) => self.action_error = Some(self.strings.history_error().to_owned()),
-        }
-        self.refresh_usage();
-        self.start_search();
+        self.begin_cleanup(CleanupScope::Time {
+            start,
+            end: now_millis(),
+            last_hour,
+        });
     }
 
     fn clear_all(&mut self) {
-        let Some(history) = self.history_for_edit() else {
+        self.begin_cleanup(CleanupScope::All);
+    }
+
+    fn begin_cleanup(&mut self, scope: CleanupScope) {
+        let session = self.runtime.session_epoch.load(Ordering::Acquire);
+        if !self.ready() || self.pending_cleanup.is_some() || !self.runtime.undo_allowed(session) {
+            return;
+        }
+        let Some(history) = self.runtime.history() else {
             return;
         };
-        if self.runtime.with_history_clear(|| history.clear()).is_ok() {
-            if let Some(queue) = self.thumbnails.as_ref() {
-                queue.clear();
+        self.pending_cleanup = Some(PendingCleanup {
+            scope: scope.clone(),
+            session,
+            undo_gen: history.undo_gen(),
+            freeze: self.runtime.freeze_cleanup(),
+        });
+        let tx = self.tx.clone();
+        let strings = self.strings;
+        let cutoff = self.runtime.capture_cutoff();
+        if std::thread::Builder::new()
+            .name("clipmini-cleanup-plan".into())
+            .spawn(move || {
+                if let Some(done) = cutoff {
+                    let _ = done.recv();
+                }
+                let result = cleanup_candidates(&history, &scope)
+                    .map(|snapshot| {
+                        let (title, message) = cleanup_prompt(strings, &scope, &snapshot);
+                        CleanupPlan {
+                            snapshot,
+                            title,
+                            message,
+                        }
+                    })
+                    .map_err(|e| e.to_string());
+                tx.send(UiEvent::CleanupReady(result));
+            })
+            .is_err()
+        {
+            self.pending_cleanup = None;
+            self.action_error = Some(self.strings.history_error().into());
+        }
+    }
+
+    fn confirm_cleanup(&mut self, result: Result<CleanupPlan, String>) {
+        let Some(PendingCleanup {
+            scope,
+            session,
+            undo_gen,
+            freeze,
+        }) = self.pending_cleanup.take()
+        else {
+            return;
+        };
+        let CleanupPlan {
+            snapshot,
+            title,
+            message,
+        } = match result {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.action_error = Some(error);
+                return;
             }
-            self.row_thumbnails = Rc::default();
-            self.thumbnail_token.fetch_add(1, Ordering::SeqCst);
-            self.sequence = None;
-            self.close_quicklook();
-            self.close_hover();
-            self.cancel_compose();
-            self.close_ocr(true);
-            self.details = None;
-            platform::panel_keys::set_details(false);
-            self.details_token.fetch_add(1, Ordering::SeqCst);
-            self.search_token.fetch_add(1, Ordering::SeqCst);
-            self.refresh_usage();
-            self.searching = false;
-            self.search_failed = false;
-            self.rows = Rc::default();
-            self.sources = Rc::default();
-            self.checked.clear();
-            self.selected = None;
-            self.assign_numbers();
-            self.set_transient_status(self.strings.history_cleared());
-        } else {
-            self.refresh_usage();
-            self.start_search();
-            self.action_error = Some(self.strings.history_error().to_owned());
+        };
+        if !self.runtime.session_current(session) {
+            return;
+        }
+        if snapshot.is_empty() {
+            self.set_transient_status(self.strings.t("没有匹配的记录", "No matching entries"));
+            return;
+        }
+        if !process::confirm_dialog(title, &message) {
+            return;
+        }
+        let Some(history) = self.runtime.history() else {
+            return;
+        };
+        if !self.runtime.enqueue_history_write(move |runtime| {
+            let all = matches!(scope, CleanupScope::All);
+            let result =
+                runtime.cleanup_checked(&snapshot, all, session, undo_gen, &runtime.stopped);
+            drop(freeze);
+            let result = match result {
+                Ok(Some(ids)) => Ok(history_commit(&history, ids)),
+                Ok(None) => return,
+                Err(error) => Err(error.to_string()),
+            };
+            runtime.ui.send(UiEvent::HistoryWriteFinished {
+                version: runtime.history_version.load(Ordering::Acquire),
+                operation: HistoryWrite::Cleanup,
+                result,
+            });
+        }) {
+            self.action_error = Some(self.strings.history_error().into());
+        }
+    }
+
+    fn history_finished(
+        &mut self,
+        version: u64,
+        operation: HistoryWrite,
+        result: Result<HistoryCommit, String>,
+        context: &ApplicationContext<Self>,
+    ) {
+        if matches!(operation, HistoryWrite::Reconcile)
+            && version != self.runtime.history_version.load(Ordering::Acquire)
+        {
+            self.reconcile_history();
+            return;
+        }
+        if matches!(operation, HistoryWrite::Prune) {
+            self.prune_busy = false;
+            self.cleanup_failed = result.is_err();
+            if self.cleanup_failed {
+                self.next_expiration = Some(now_millis() + 30_000);
+            }
+        }
+        if matches!(operation, HistoryWrite::Retention) {
+            self.retention_pending = None;
+            self.settings_revision += 1;
+        }
+        let commit = match result {
+            Ok(commit) => commit,
+            Err(error) => {
+                self.action_error = Some(error);
+                return;
+            }
+        };
+        self.finish_history_deletion(commit);
+        match operation {
+            HistoryWrite::Delete => self.set_transient_status(self.strings.deleted()),
+            HistoryWrite::Cleanup => self.set_transient_status(self.strings.history_cleared()),
+            HistoryWrite::Undo { restored: true } => {
+                self.sources_dirty = true;
+                self.reconcile_history();
+                if self.panel_open && !self.searching {
+                    self.start_search();
+                }
+                self.set_transient_status(self.strings.t("已撤销删除", "Deletion undone"));
+            }
+            HistoryWrite::Undo { restored: false } => self.set_transient_status(self.strings.t(
+                "撤销已过期或超出保留限制",
+                "Undo expired or exceeds retention limits",
+            )),
+            HistoryWrite::Retention => {
+                self.settings_unsaved = false;
+                if matches!(self.startup_gate, StartupGate::Recovery(_)) {
+                    let Some(dir) = storage::data_dir() else {
+                        return;
+                    };
+                    if let Err(error) = storage::clear_recovery_pending(&dir) {
+                        self.settings_error = Some(error.to_string());
+                        if let Some(history) = self.runtime.history() {
+                            history.set_max_age_days(0);
+                        }
+                        return;
+                    }
+                    let settings = self.settings();
+                    ui::font::set_family(settings.font_family);
+                    ui::theme::set(settings.theme);
+                    self.visual_epoch += 1;
+                    self.exit_startup_gate_to_ready(context);
+                }
+                if self.panel_open {
+                    self.start_search();
+                }
+            }
+            HistoryWrite::Reconcile | HistoryWrite::Prune => {}
         }
     }
 
@@ -2629,10 +3651,10 @@ impl RootApp {
                 self.close_hover();
                 let position = PanelPosition { x, y };
                 let mut settings = self.settings();
-                if settings.panel_position != Some(position) {
+                if self.ready() && settings.panel_position != Some(position) {
                     settings.panel_position = Some(position);
-                    self.runtime.update_settings(settings.clone());
-                    self.persist_settings(&settings);
+                    self.runtime.update_preferences(settings);
+                    self.persist_settings();
                 }
             }
             UiEvent::PanelDeactivated {
@@ -2646,7 +3668,7 @@ impl RootApp {
                     && (hid
                         || (platform::panel_keys::ready_for()
                             .is_some_and(|age| age >= Duration::from_millis(150))
-                            && !platform::process::foreground_is_own()
+                            && !self.interactive_own()
                             && !platform::process::menu_active()))
                 {
                     self.dismiss_panel();
@@ -2655,32 +3677,117 @@ impl RootApp {
             UiEvent::PanelKey { generation, key } => {
                 self.handle_panel_key(generation, key, context)
             }
+            UiEvent::FrozenPanelKey(event) => self.handle_frozen_key(event, context),
             UiEvent::StorageReady => {
                 self.history_ready = true;
                 self.storage_error = None;
+                self.storage_error_kind = None;
                 if self.action_error.as_deref() == Some(self.strings.storage_unavailable()) {
                     self.action_error = None;
                 }
                 if let Some(history) = self.runtime.history() {
-                    if self.settings_error.is_none() {
-                        self.prune_history();
-                    }
                     self.thumbnails = Some(core::thumbnail::ThumbnailQueue::new(
                         history,
                         self.tx.clone(),
                     ));
                 }
-                if self.settings_error.is_some() {
-                    self.refresh_usage();
+                match self.startup_gate {
+                    StartupGate::Ready => {
+                        self.exit_startup_gate_to_ready(context);
+                        self.prune_history();
+                    }
+                    StartupGate::PendingPreflight => self.estimate_retention(self.settings()),
+                    StartupGate::Recovery(reason) => {
+                        if reason == RecoveryReason::IncompleteStorage {
+                            self.startup_gate = StartupGate::Recovery(RecoveryReason::Retention);
+                            self.settings_revision += 1;
+                        }
+                        self.reconcile_history();
+                    }
                 }
-                self.runtime.start_capture();
             }
-            UiEvent::StorageError(error) => self.storage_error = Some(error),
-            UiEvent::Captured => {
+            UiEvent::StorageError { kind, message } => {
+                self.storage_error_kind = Some(kind);
+                self.storage_error = Some(message);
+                if kind == HistoryOpenErrorKind::IncompleteStorage {
+                    self.enter_recovery(RecoveryReason::IncompleteStorage, context);
+                } else {
+                    self.show_settings(context);
+                }
+            }
+            UiEvent::SettingsSaved { version, success } => {
+                if version == self.settings_commit_version {
+                    self.settings_unsaved = !success;
+                }
+            }
+            UiEvent::DraftEstimated { version, estimate } => {
+                self.draft_estimating = false;
+                if version == self.settings_revision {
+                    self.settings_error = match estimate {
+                        Ok(plan) if plan.total() > 0 => {
+                            Some(self.strings.retention_confirmation(&plan))
+                        }
+                        Ok(_) => None,
+                        Err(message) => Some(message),
+                    };
+                }
+            }
+            UiEvent::RetentionEstimated(estimate) => self.retention_estimated(estimate, context),
+            UiEvent::HistoryWriteFinished {
+                version,
+                operation,
+                result,
+            } => self.history_finished(version, operation, result, context),
+            UiEvent::CleanupReady(result) => self.confirm_cleanup(result),
+            UiEvent::CleanupQueueOverflow => {
+                self.set_transient_status(self.strings.cleanup_queue_overflow())
+            }
+            UiEvent::SequenceReady {
+                target,
+                valid,
+                request,
+            } => {
+                if request != self.batch_request || !self.check_batch(&target) {
+                    return;
+                }
+                if valid {
+                    self.begin_sequence();
+                } else {
+                    self.batch_feedback = Some(self.strings.selection_changed().into());
+                }
+            }
+            UiEvent::ComposePreflight {
+                request,
+                target,
+                result,
+            } => {
+                if request != self.batch_request || !self.check_batch(&target) {
+                    return;
+                }
+                match result {
+                    Ok(entries) => self.show_compose(entries, context),
+                    Err(ComposeError::NoExtractableText) => {
+                        self.batch_feedback = Some(self.strings.merge_too_few().into())
+                    }
+                    Err(error) => {
+                        self.batch_feedback = Some(self.strings.compose_error(error).into())
+                    }
+                }
+            }
+            UiEvent::Captured {
+                initial_sequence,
+                sequence,
+                id,
+            } => {
                 if self.has_capture_error() {
                     self.action_error = None;
                 }
-                self.refresh_usage();
+                self.sources_dirty = true;
+                if matches_opening_capture(self.opening_capture, initial_sequence, sequence) {
+                    self.opening_capture = None;
+                    self.panel_max_id = self.panel_max_id.max(Some(id));
+                    self.start_search();
+                }
                 self.reconcile_history();
             }
             UiEvent::CaptureProblem(CaptureProblem::TooLarge) => {
@@ -2698,11 +3805,12 @@ impl RootApp {
             UiEvent::CaptureSlow => {
                 self.set_transient_status(self.strings.reading_slow());
             }
-            UiEvent::CaptureFinished => {}
             UiEvent::SkippedCopy => {
                 self.set_transient_status(self.strings.t("已跳过一次复制", "Skipped one copy"));
             }
             UiEvent::SequenceOutcome {
+                intent,
+                feedback_seq,
                 written_sequence,
                 task,
                 item,
@@ -2718,7 +3826,7 @@ impl RootApp {
                 if let Some(written) = written_sequence {
                     sequence.task.expected = written;
                 }
-                let total = sequence.ids.len();
+                let total = sequence.items.len();
                 let finished = match outcome {
                     PasteOutcome::Pasted => {
                         sequence.copied_current = false;
@@ -2731,21 +3839,34 @@ impl RootApp {
                     other => {
                         let message = paste_failure_message(self.strings, other)
                             .expect("successful sequence outcomes handled above");
-                        self.sequence = None;
-                        self.set_transient_status(message);
+                        self.end_sequence();
+                        if feedback_seq == self.feedback_seq {
+                            self.feedback(message.into(), None, false);
+                        }
                         return;
                     }
                 };
                 if finished {
-                    self.sequence = None;
+                    self.end_sequence();
+                }
+                if feedback_seq != self.feedback_seq {
+                    return;
+                }
+                if finished {
                     self.set_transient_status(
                         self.strings
                             .t("逐项粘贴已结束", "Sequential paste finished"),
                     );
-                } else if matches!(outcome, PasteOutcome::CopiedElevation) {
-                    self.set_transient_status(self.strings.paste_requires_elevation());
-                } else if matches!(outcome, PasteOutcome::Copied) {
-                    self.set_transient_status(self.strings.paste_copied());
+                } else if matches!(
+                    outcome,
+                    PasteOutcome::CopiedElevation | PasteOutcome::Copied
+                ) {
+                    self.copy_feedback(
+                        outcome,
+                        intent == SequenceStepIntent::ExplicitCopy,
+                        written_sequence,
+                        false,
+                    );
                 } else if let Some(sequence) = self.sequence.as_ref() {
                     let binding = self
                         .hotkeys
@@ -2766,27 +3887,34 @@ impl RootApp {
                 }
             }
             UiEvent::PasteOutcome {
+                written_sequence,
+                feedback_seq,
                 task,
                 outcome,
                 explicit_copy,
             } => {
-                let current = task == self.runtime.paste_serial.load(Ordering::SeqCst);
+                let current = task == self.runtime.paste_serial.load(Ordering::SeqCst)
+                    && self.runtime.task_current(task);
+                self.runtime.unregister_task(task);
+                let inline = self.ocr_copy_task == Some(task)
+                    || self.quicklook_copy_task == Some(task)
+                    || ((self.ocr_paste_task == Some(task) || self.compose_task == Some(task))
+                        && !paste_outcome_succeeded(outcome));
                 let succeeded = paste_outcome_succeeded(outcome);
                 let delivered = current && succeeded;
+                let failure = if explicit_copy && outcome == PasteOutcome::Failed {
+                    Some(self.strings.copy_failed())
+                } else {
+                    paste_failure_message(self.strings, outcome)
+                };
                 if self.ocr_paste_task == Some(task) {
                     self.ocr_paste_task = None;
                     self.ocr_busy = false;
                     if delivered {
                         self.close_ocr(true);
                     } else if self.ocr_open {
-                        self.ocr_error = Some(
-                            self.strings
-                                .t(
-                                    "粘贴未完成，可重试或复制编辑后的文字。",
-                                    "Paste did not complete. Retry or copy your edited text.",
-                                )
-                                .to_owned(),
-                        );
+                        self.ocr_error =
+                            Some(failure.unwrap_or(self.strings.paste_stale()).to_owned());
                         if current
                             && self
                                 .ocr_target
@@ -2797,11 +3925,6 @@ impl RootApp {
                         }
                     }
                 }
-                let failure = if explicit_copy && outcome == PasteOutcome::Failed {
-                    Some(self.strings.copy_failed())
-                } else {
-                    paste_failure_message(self.strings, outcome)
-                };
                 if self.compose_task == Some(task) {
                     self.compose_task = None;
                     if delivered {
@@ -2826,7 +3949,8 @@ impl RootApp {
                         self.ocr_copied_until =
                             Some(now_millis() + STATUS_TRANSIENT_DURATION.as_millis() as i64);
                     } else if self.ocr_open {
-                        self.ocr_error = Some(self.strings.copy_failed().to_owned());
+                        self.ocr_error =
+                            Some(failure.unwrap_or(self.strings.copy_failed()).to_owned());
                     }
                 }
                 if self.quicklook_copy_task == Some(task) {
@@ -2840,78 +3964,41 @@ impl RootApp {
                             Some(failure.unwrap_or(self.strings.copy_failed()).to_owned());
                     }
                 }
-                if !current {
+                if !current || feedback_seq != self.feedback_seq {
                     return;
                 }
                 clear_paste_error_for_outcome(self.strings, &mut self.action_error, outcome);
                 if let Some(message) = failure {
-                    if matches!(
-                        outcome,
-                        PasteOutcome::NoClipboardText
-                            | PasteOutcome::TargetExcluded
-                            | PasteOutcome::ClipboardProtected
-                    ) {
-                        self.set_transient_status(message);
-                    } else {
-                        self.action_error = Some(message.to_owned());
+                    self.feedback(message.to_owned(), None, inline || self.panel_open);
+                } else if matches!(
+                    outcome,
+                    PasteOutcome::Copied | PasteOutcome::CopiedElevation
+                ) {
+                    self.copy_feedback(outcome, explicit_copy, written_sequence, inline);
+                }
+            }
+            UiEvent::SearchRefreshed { key, result } => {
+                if !self.accept_search(&key, false) {
+                    return;
+                }
+                match result {
+                    Ok(snapshot) => self.finish_search(snapshot),
+                    Err(_) => self.fail_search(SearchFailure::Search),
+                }
+            }
+            UiEvent::LiteralMigrationReady { key, result } => {
+                if !self.accept_search(&key, true) {
+                    return;
+                }
+                match result {
+                    Ok(snapshot) => {
+                        self.panel_max_id = Some(snapshot.bound);
+                        self.sources = Rc::new(snapshot.sources.unwrap_or_default());
+                        self.sources_dirty = false;
+                        self.set_literal(true);
                     }
-                } else if outcome == PasteOutcome::Copied {
-                    self.set_transient_status(if explicit_copy {
-                        self.strings.copied()
-                    } else {
-                        self.strings.paste_copied()
-                    });
-                } else if outcome == PasteOutcome::CopiedElevation {
-                    self.set_transient_status(self.strings.paste_requires_elevation());
+                    Err(_) => self.fail_search(SearchFailure::LiteralMigration),
                 }
-            }
-            UiEvent::SearchReady {
-                token,
-                version,
-                query,
-                rows,
-            } => {
-                if token != self.search_token.load(Ordering::SeqCst)
-                    || version != self.runtime.history_version.load(Ordering::SeqCst)
-                    || query != self.query.trim()
-                {
-                    return;
-                }
-                self.searching = false;
-                self.search_failed = false;
-                let strings = self.strings;
-                self.rows = rows
-                    .into_iter()
-                    .map(|result| row_from_result(result, strings))
-                    .collect::<Vec<_>>()
-                    .into();
-                self.selected = (!self.rows.is_empty()).then_some(0);
-                self.checked.clear();
-                let visible: std::collections::HashSet<i64> =
-                    self.rows.iter().map(|row| row.summary.id).collect();
-                Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| visible.contains(id));
-                if self.status_until.is_none() {
-                    self.status = None;
-                }
-                self.request_thumbnails();
-                self.assign_numbers();
-            }
-            UiEvent::SearchFailed {
-                token,
-                version,
-                query,
-            } => {
-                if token != self.search_token.load(Ordering::SeqCst)
-                    || version != self.runtime.history_version.load(Ordering::SeqCst)
-                    || query != self.query.trim()
-                {
-                    return;
-                }
-                self.searching = false;
-                self.rows = Rc::default();
-                self.selected = None;
-                self.search_failed = true;
-                self.assign_numbers();
             }
             UiEvent::QuickLookReady { id, token, preview } => {
                 if token != self.quicklook_token.load(Ordering::SeqCst) {
@@ -2924,23 +4011,59 @@ impl RootApp {
                     return;
                 }
                 state.loaded = true;
-                let preview = match preview {
-                    QuickLookPayload::Text(text) => ui::quicklook::Preview::Text(text),
+                state.preview = Rc::new(match preview {
+                    QuickLookPayload::Document { doc, grid, table } => {
+                        state.title = doc.title.clone();
+                        state.doc = Some(doc);
+                        state.grid = grid;
+                        if table && state.grid.is_some() {
+                            ui::quicklook::Preview::Table(String::new())
+                        } else {
+                            ui::quicklook::Preview::Text(String::new())
+                        }
+                    }
                     QuickLookPayload::Image(data) => ui::quicklook::Preview::Image(data),
-                    QuickLookPayload::Table(text) => ui::quicklook::Preview::Table(text),
-                };
-                state.title = match &preview {
-                    ui::quicklook::Preview::Text(text) => {
-                        text.lines().next().unwrap_or("Clipmini").to_string()
+                    QuickLookPayload::Failed(message) => {
+                        state.loaded = false;
+                        ui::quicklook::Preview::Text(message)
                     }
-                    ui::quicklook::Preview::Table(text) => {
-                        text.lines().next().unwrap_or("Clipmini").to_string()
-                    }
-                    ui::quicklook::Preview::Image(_) => self.strings.hover_image_note().to_string(),
-                };
-                state.preview = Rc::new(preview);
+                });
             }
-            UiEvent::HoverReady { id, token, image } => {
+            UiEvent::HoverReady {
+                id,
+                token,
+                payload: HoverPayload::Text(text),
+            } => {
+                if token != self.hover_token.load(Ordering::Acquire) {
+                    return;
+                }
+                let Some(hover) = self.hover.as_ref().filter(|h| h.id == id) else {
+                    return;
+                };
+                let layout = ui::hover::hover_text_layout(
+                    text.as_deref().unwrap_or_default(),
+                    true,
+                    hover.scale,
+                    |w, h| {
+                        let position = self.hover_geometry(hover.row_top, w, h);
+                        (position, self.hover_indicator_side(position, w))
+                    },
+                );
+                if let Some(hover) = self.hover.as_mut() {
+                    hover.summary = layout.summary;
+                    hover.loaded = layout.loaded;
+                    hover.excerpt = layout.excerpt;
+                    hover.width = layout.width;
+                    hover.height = layout.height;
+                    hover.position = layout.position;
+                    hover.indicator_side = layout.indicator_side;
+                }
+            }
+            UiEvent::HoverReady {
+                id,
+                token,
+                payload: HoverPayload::Image(image),
+            } => {
                 if token != self.hover_token.load(Ordering::SeqCst) {
                     return;
                 }
@@ -2951,8 +4074,11 @@ impl RootApp {
                     }
                 }
             }
-            UiEvent::DetailsReady { token, text } => {
-                if token != self.details_token.load(Ordering::SeqCst) || !self.panel_open {
+            UiEvent::DetailsReady { id, token, text } => {
+                if self.details_id != Some(id)
+                    || token != self.details_token.load(Ordering::SeqCst)
+                    || !self.panel_open
+                {
                     return;
                 }
                 match text {
@@ -2968,8 +4094,7 @@ impl RootApp {
                     let hover_thumb = match image {
                         Some(image) => {
                             let thumb = Rc::new(image);
-                            Rc::make_mut(&mut self.row_thumbnails)
-                                .insert(id, Rc::clone(&thumb));
+                            Rc::make_mut(&mut self.row_thumbnails).insert(id, Rc::clone(&thumb));
                             Some(thumb)
                         }
                         None => {
@@ -3057,9 +4182,29 @@ impl RootApp {
                     self.update_error = Some(self.update_status.clone());
                 }
             }
-            UiEvent::UpdateAvailable(release) => {
-                self.update_release = release;
+            UiEvent::InstallProbeReady(probe) => {
+                self.install_probe = Some(probe);
+                self.probe_busy = false;
+            }
+            UiEvent::UpdateChecked(outcome) => {
                 self.update_busy = false;
+                self.update_release = match &outcome {
+                    UpdateCheckOutcome::Available(release) => Some(release.clone()),
+                    _ => None,
+                };
+                self.update_outcome = Some(outcome);
+                self.update_status = match self.update_outcome.as_ref() {
+                    Some(UpdateCheckOutcome::Failed { stage, message }) => {
+                        let error = format!("{stage} · {message}");
+                        self.update_error = Some(error.clone());
+                        error
+                    }
+                    Some(UpdateCheckOutcome::Available(release)) => self
+                        .strings
+                        .settings_with_update(&release.version.to_string()),
+                    _ => self.strings.update_state(self.update_state()).into(),
+                };
+                self.set_transient_status(self.update_status.clone());
             }
             UiEvent::UpdateInstalled => {
                 self.update_busy = false;
@@ -3134,28 +4279,34 @@ impl RootApp {
             hide_previews: settings.hide_previews,
             can_undo: self.can_undo(),
             shortcuts: self.hotkeys.bindings(),
-            checked: Rc::new(self.checked.iter().copied().collect()),
+            list_generation: self.list_generation,
+            checked_generation: self.checked_generation,
+            checked_ids: self.checked_ids.clone(),
+            batch_feedback: self.batch_feedback.clone(),
+            literal_search: self.literal_search,
+            filters: if self.literal_search {
+                self.literal_filters.clone()
+            } else {
+                Filters::parse_query_with_sources(&self.query, &self.sources).1
+            },
             filters_open: self.filters_open,
             quicklook_open: self.quicklook.is_some(),
             selected: self.selected,
             query: self.query.clone(),
-            search_failed: self.search_failed,
+            search_failure: self.search_failure,
+            searching: self.searching,
             status: if self.searching && self.rows.is_empty() {
                 Some(self.strings.searching().to_string())
             } else if self.status.is_some() {
                 self.status.clone()
             } else if let Some(error) = self.pending_error() {
                 Some(error)
+            } else if let Some(reason) = self.recording_block() {
+                Some(reason.into())
             } else if settings.paused {
                 Some(self.strings.paused().to_string())
             } else if self.skip_armed() {
                 Some(self.strings.skip_armed().to_string())
-            } else if !settings.capture_enabled {
-                Some(
-                    self.strings
-                        .t("已关闭记录", "Recording disabled")
-                        .to_owned(),
-                )
             } else {
                 None
             },
@@ -3178,42 +4329,19 @@ impl RootApp {
 }
 
 impl Application for RootApp {
-    type Input = ();
+    type Input = bool;
     type Message = RootMsg;
 
-    fn create(_input: &(), context: &ApplicationContext<Self>) -> Self {
+    fn create(readonly: &bool, context: &ApplicationContext<Self>) -> Self {
         let (raw_tx, rx) = mpsc::channel();
         let tx = UiSender::new(raw_tx);
-        use platform::storage::SettingsLoad;
-        let (settings, settings_error) = match platform::storage::load_settings() {
-            SettingsLoad::Loaded(mut settings) => {
-                if !settings.has_seen_onboarding {
-                    settings.capture_enabled = false;
-                }
-                (*settings, None)
-            }
-            SettingsLoad::Missing => (
-                Settings {
-                    capture_enabled: false,
-                    ..Settings::default()
-                },
-                None,
-            ),
-            SettingsLoad::Failed(error) => (
-                Settings {
-                    capture_enabled: false,
-                    paused: true,
-                    auto_check_updates: false,
-                    has_seen_onboarding: true,
-                    ..Settings::default()
-                },
-                Some(error),
-            ),
-        };
+        let (settings, startup_gate, settings_error) = read_startup(*readonly);
+        let (notify, notifications) = mpsc::channel();
         ui::font::set_family(settings.font_family.clone());
         ui::theme::set(settings.theme);
         let strings = Strings::new(platform::time::preferred_chinese());
         let runtime = Runtime::new(settings.clone(), tx.clone());
+        runtime.capture_enabled.store(false, Ordering::Release);
         let hotkeys = Hotkeys::new(tx.clone());
         let mut app = Self {
             runtime: Arc::clone(&runtime),
@@ -3243,7 +4371,16 @@ impl Application for RootApp {
             ocr_target: None,
             rows: Rc::default(),
             sources: Rc::default(),
-            panel_max_id: i64::MAX,
+            panel_max_id: None,
+            opening_capture: None,
+            sources_dirty: true,
+            literal_search: false,
+            literal_filters: Filters::default(),
+            list_generation: 0,
+            checked_generation: 0,
+            checked_ids: Arc::default(),
+            batch_feedback: None,
+            details_id: None,
             numbered_ids: Vec::new(),
             checked: Vec::new(),
             filters_open: false,
@@ -3252,6 +4389,27 @@ impl Application for RootApp {
             status: None,
             status_until: None,
             history_ready: false,
+            startup_gate,
+            settings_revision: 0,
+            settings_commit_version: 0,
+            recovery_draft: None,
+            retention_pending: None,
+            draft_estimating: false,
+            pending_cleanup: None,
+            prune_busy: false,
+            storage_error_kind: None,
+            notifications,
+            feedback_seq: 0,
+            feedback_monitor: ([0; 4], 96),
+            toast_expected_sequence: None,
+            sequence_menu_pending: false,
+            probe_busy: false,
+            install_probe: None,
+            update_outcome: None,
+            quicklook_worker: None,
+            reconcile_worker: None,
+            batch_worker: None,
+            batch_request: 0,
             storage_error: None,
             settings_error,
             settings_unsaved: false,
@@ -3268,7 +4426,7 @@ impl Application for RootApp {
             searches: None,
             hover_images: None,
             searching: false,
-            search_failed: false,
+            search_failure: None,
             update_status: String::new(),
             update_release: None,
             update_busy: false,
@@ -3302,38 +4460,39 @@ impl Application for RootApp {
             compose_transform: None,
             strings,
         };
-        for action in Shortcut::ALL {
-            // Inactive configured bindings remain visible in the tray and Settings.
-            let _ = app.hotkeys.register(action, settings.shortcut(action));
-        }
-        platform::session::start(Arc::clone(&runtime));
-        platform::panel_keys::install(tx.clone());
+        session::start_with_notifications(Arc::clone(&runtime), notify);
+        let key_sender = tx.clone();
+        platform::panel_keys::install_with_snapshot(tx.clone(), move |event| {
+            key_sender.send(UiEvent::FrozenPanelKey(event))
+        });
         if let Some(instance) = INSTANCE.get() {
             let tx = tx.clone();
             instance.on_open(move || {
                 let _ = tx.send(UiEvent::OpenRequested);
             });
         }
-        if app.settings_error.is_some() {
-            app.settings_open = true;
-            context.show_window("settings");
+        if let StartupGate::Recovery(reason) = startup_gate {
+            app.enter_recovery(reason, context);
         }
-        app.check_for_updates(false);
         let sender = context.sender();
         app.ticker = Ticker::new(UI_TICK_INTERVAL, move || {
             let _ = sender.send(RootMsg::Tick);
         });
-        if !settings.has_seen_onboarding {
-            app.onboarding_open = true;
-            context.show_window("onboarding");
+        if !matches!(
+            startup_gate,
+            StartupGate::Recovery(RecoveryReason::ReadOnly | RecoveryReason::IncompleteStorage)
+        ) {
+            app.open_history();
         }
-        app.open_history();
         app
     }
 
     fn update(&mut self, message: RootMsg, context: &ApplicationContext<Self>) {
         match message {
             RootMsg::Tick => {
+                if std::mem::take(&mut self.sequence_menu_pending) {
+                    self.show_sequence_menu();
+                }
                 let _ = platform::process::remember_external_foreground();
                 if self.panel_open
                     && platform::panel_keys::current(self.panel_generation)
@@ -3341,16 +4500,45 @@ impl Application for RootApp {
                 {
                     platform::process::enforce_tool_window(self.panel_hwnd.get());
                 }
+                while let Ok(event) = self.notifications.try_recv() {
+                    match event {
+                        session::Notification::ListenerFailed => {
+                            self.shortcut_feedback(self.strings.session_listener_failed())
+                        }
+                        session::Notification::ManualPasteExpired(seq)
+                            if self.toast_expected_sequence == Some(seq) =>
+                        {
+                            self.expire_guidance()
+                        }
+                        _ => {}
+                    }
+                }
+                if self.toast_expected_sequence.is_some()
+                    && (self.toast_expected_sequence != platform::clipboard::sequence()
+                        || self
+                            .status_until
+                            .is_none_or(|deadline| deadline <= now_millis()))
+                {
+                    self.expire_guidance();
+                }
                 while let Ok(event) = self.rx.try_recv() {
                     self.handle_event(event, context);
                 }
+                if self
+                    .opening_capture
+                    .is_some_and(|(_, deadline)| Instant::now() >= deadline)
+                {
+                    self.opening_capture = None;
+                    self.start_search();
+                }
                 let settings = self.settings();
-                if settings.paused
+                if self.ready()
+                    && settings.paused
                     && settings
                         .pause_until_ms
                         .is_some_and(|until| now_millis() >= until)
                 {
-                    self.pause_resume();
+                    self.set_pause(false, None);
                 }
                 if self
                     .ocr_copied_until
@@ -3364,7 +4552,7 @@ impl Application for RootApp {
                 {
                     self.quicklook_copied_until = None;
                 }
-                if self.settings_error.is_none()
+                if self.ready()
                     && self
                         .next_expiration
                         .is_some_and(|deadline| deadline <= now_millis())
@@ -3381,7 +4569,7 @@ impl Application for RootApp {
                         || !platform::process::visible(self.panel_hwnd.get())
                     {
                         self.dismiss_panel();
-                    } else if platform::process::foreground_is_own() {
+                    } else if self.interactive_own() {
                         self.panel_focus_seen = true;
                     } else if platform::panel_keys::ready_for().is_some_and(|age| {
                         age >= Duration::from_millis(if self.panel_focus_seen { 150 } else { 600 })
@@ -3433,7 +4621,27 @@ impl Application for RootApp {
             }
             RootMsg::TogglePanel => self.toggle_panel(context, true),
             RootMsg::Panel(_) if !self.panel_open => return,
+            RootMsg::Panel(ref event)
+                if !event.is_current(
+                    self.panel_generation,
+                    self.list_generation,
+                    &self.rows,
+                    self.checked_generation,
+                    &self.checked_ids,
+                ) =>
+            {
+                if matches!(
+                    event,
+                    PanelEvent::Sequence(_)
+                        | PanelEvent::Compose(_)
+                        | PanelEvent::ClearSelection(_)
+                ) {
+                    self.batch_feedback = Some(self.strings.selection_changed().into());
+                }
+                return;
+            }
             RootMsg::Panel(event) => match event {
+                PanelEvent::SetLiteralSearch(enabled) => self.set_literal(enabled),
                 PanelEvent::Viewport(first) => {
                     // The saved row position is stale even after a sub-row scroll.
                     self.close_hover();
@@ -3447,18 +4655,16 @@ impl Application for RootApp {
                     self.panel_focus_serial = self.panel_focus_serial.wrapping_add(1);
                 }
                 PanelEvent::Query(query) => {
-                    if query != self.query || self.search_failed {
+                    if query != self.query || self.search_failure.is_some() {
                         self.query = query;
-                        self.close_hover();
-                        if self.quicklook.is_some() {
-                            self.close_quicklook();
-                        }
                         self.start_search();
                     } else if !self.searching {
-                        platform::panel_keys::rows_ready(true);
+                        // A coalesced edit can return to the committed query.
+                        self.list_generation += 1;
                     }
                 }
-                PanelEvent::Select(index) | PanelEvent::Navigate(index) => {
+                PanelEvent::Select(target) | PanelEvent::Navigate(target) => {
+                    let index = target.index;
                     if matches!(event, PanelEvent::Navigate(_)) {
                         self.navigation_serial = self.navigation_serial.wrapping_add(1);
                     }
@@ -3468,31 +4674,31 @@ impl Application for RootApp {
                         self.open_quicklook(index, context, false);
                     }
                 }
-                PanelEvent::Toggle(index) => self.toggle_checked(index),
+                PanelEvent::Toggle(target) => self.toggle_checked(target.index),
                 PanelEvent::ToggleFilters => {
                     self.filters_open = !self.filters_open;
                     self.close_hover();
                 }
                 PanelEvent::SetFilter(filter) => self.apply_filter(&filter),
-                PanelEvent::Sequence => self.start_sequence(context),
-                PanelEvent::Compose => self.open_compose(context),
-                PanelEvent::ClearSelection => {
+                PanelEvent::Sequence(_) => self.start_sequence(context),
+                PanelEvent::Compose(_) => self.open_compose(context),
+                PanelEvent::ClearSelection(_) => {
                     self.checked.clear();
+                    self.checked_changed();
                     self.panel_focus_serial = self.panel_focus_serial.wrapping_add(1);
                 }
-                PanelEvent::Paste(index, plain) => self.paste(index, plain, false, context),
+                PanelEvent::Paste(target, plain) => self.paste(target.index, plain, false, context),
                 PanelEvent::Escape => self.escape_panel(context),
                 PanelEvent::Settings => {
                     self.close_panel(true);
-                    self.settings_open = true;
-                    context.show_window("settings");
+                    self.show_settings(context);
                 }
                 PanelEvent::Filters => {
                     self.filters_open = !self.filters_open;
                     self.close_hover();
                 }
-                PanelEvent::OpenActions => self.open_actions(context),
-                PanelEvent::Action(key) => {
+                PanelEvent::OpenActions(_) => self.open_actions(context),
+                PanelEvent::Action(_, key) => {
                     self.handle_action_key(&key, context);
                     if self.panel_open
                         && self.details.is_none()
@@ -3504,53 +4710,55 @@ impl Application for RootApp {
                     }
                 }
                 PanelEvent::CloseHover => self.close_hover(),
-                PanelEvent::RowContext(index) => {
-                    self.selected = Some(index);
+                PanelEvent::RowContext(target) => {
+                    self.selected = Some(target.index);
                     self.close_hover();
                 }
-                PanelEvent::RowHover(index, row_top) => {
+                PanelEvent::RowHover(target, row_top) => {
                     if self.details.is_none() && !platform::process::menu_active() {
-                        self.hover_enter(index, row_top);
+                        self.hover_enter(target.index, row_top);
                     }
                 }
-                PanelEvent::RowLeave(index) => self.hover_leave(index),
+                PanelEvent::RowLeave(target) => self.hover_leave(target.index),
                 PanelEvent::CloseDetails => {
-                    platform::panel_keys::set_details(false);
-                    self.details = None;
+                    self.clear_details();
                     self.panel_focus_serial = self.panel_focus_serial.wrapping_add(1);
                 }
-                PanelEvent::QuickLook(index) => self.toggle_quicklook(index, context),
-                PanelEvent::QuickLookHover(index) => {
-                    let pending = self.hover_target.filter(|(id, target, _)| {
-                        self.rows
-                            .get(*target)
-                            .is_some_and(|row| row.summary.id == *id)
-                    });
-                    let index = if let Some(hover) = &self.hover {
-                        // Space during the switch delay should open the row under the pointer.
-                        let pointed = pending.map_or(hover.index, |(_, target, _)| target);
-                        self.selected = Some(pointed);
-                        pointed
-                    } else {
-                        index
-                    };
-                    self.toggle_quicklook(index, context);
+                PanelEvent::QuickLook(target) => self.toggle_quicklook(target.index, context),
+                PanelEvent::QuickLookHover {
+                    sync_pointed_row_id,
+                    ..
+                } => {
+                    let pointed = sync_pointed_row_id
+                        .filter(|_| !self.settings().hide_previews)
+                        .and_then(|id| self.rows.iter().position(|row| row.summary.id == id));
+                    if let Some(index) = pointed.or(self.selected) {
+                        self.selected = Some(index);
+                        self.toggle_quicklook(index, context);
+                    }
                 }
-                PanelEvent::Delete(index) => self.delete(index),
+                PanelEvent::Delete(target) => self.delete(target.index),
             },
             RootMsg::Tray(key) => self.tray(key, context),
             RootMsg::OpenDataDir => platform::storage::open_data_dir(),
             RootMsg::RetrySettings => self.retry_settings(),
             RootMsg::RetryHistory => self.retry_history(),
             RootMsg::SaveRecoveredSettings => {
-                let settings = self.settings();
-                self.settings_error = runtime::save_settings_file(&settings).err();
-                if self.settings_error.is_none() {
-                    self.runtime.set_capture_enabled(settings.capture_enabled);
-                    self.runtime.set_paused(settings.paused);
-                    self.next_expiration = Some(now_millis());
+                if matches!(
+                    self.startup_gate,
+                    StartupGate::Recovery(
+                        RecoveryReason::MissingSettings
+                            | RecoveryReason::DamagedSettings
+                            | RecoveryReason::Retention
+                    )
+                ) && let Some(draft) = self.recovery_draft.clone()
+                {
+                    self.estimate_retention(draft);
                 }
             }
+            RootMsg::ReloadSettings => self.reload_settings(),
+            RootMsg::RebuildHistory => self.rebuild_history(),
+            RootMsg::CleanupSource(source) => self.offer_excluded_cleanup(&source),
             RootMsg::CloseSettings => self.settings_open = false,
             RootMsg::CloseQuickLook => {
                 if self.quicklook.is_none() {
@@ -3573,121 +4781,19 @@ impl Application for RootApp {
                     self.open_quicklook(next, context, false);
                 }
             }
-            RootMsg::QuickLookCopy((id, text)) => {
-                let Some((current_id, loaded)) = self
-                    .quicklook
-                    .as_ref()
-                    .map(|state| (state.id, state.loaded))
-                else {
-                    return;
-                };
-                if id != current_id {
-                    return;
-                }
-                if let Some(text) = text {
-                    if loaded {
-                        self.quicklook_error = None;
-                        self.quicklook_copied_until = None;
-                        match self.copy_text(&text) {
-                            Some(serial) => self.quicklook_copy_task = Some(serial),
-                            None => {
-                                self.quicklook_error = Some(self.strings.copy_failed().to_owned());
-                            }
-                        }
-                    }
-                } else {
-                    self.replay_entry(id, false, true);
+            RootMsg::QuickLookCopy(id) | RootMsg::QuickLookPaste(id) => {
+                if self.quicklook.as_ref().is_some_and(|state| state.id == id) {
+                    self.replay_entry(id, false, matches!(message, RootMsg::QuickLookCopy(_)));
                 }
             }
             RootMsg::QuickLookCopyImage((id, rect)) => {
-                let Some((current_id, loaded)) = self
-                    .quicklook
-                    .as_ref()
-                    .map(|state| (state.id, state.loaded))
-                else {
-                    return;
-                };
-                if id != current_id || !loaded {
-                    return;
-                }
-                self.clear_paste_error();
-                self.quicklook_error = None;
-                self.quicklook_copied_until = None;
-                let Some(history) = self.runtime.history() else {
-                    let message = self.strings.storage_unavailable();
-                    self.set_transient_status(message);
-                    self.quicklook_error = Some(message.to_owned());
-                    return;
-                };
-                let Some(task) = PasteTask::new(&self.runtime) else {
-                    let message = self.strings.copy_failed().to_owned();
-                    self.action_error = Some(message.clone());
-                    self.quicklook_error = Some(message);
-                    return;
-                };
-                let serial = task.serial;
-                let runtime = Arc::clone(&self.runtime);
-                let spawned = std::thread::Builder::new()
-                    .name("clipmini-copy-crop".into())
-                    .spawn(move || {
-                        let cropped = history
-                            .load(id)
-                            .ok()
-                            .flatten()
-                            .and_then(|capture| {
-                                capture
-                                    .representations
-                                    .into_iter()
-                                    .find(|rep| rep.uti == clipmini::UTI_PNG)
-                            })
-                            .and_then(|rep| {
-                                platform::image::crop_preview_png(
-                                    &rep.data, rect[0], rect[1], rect[2], rect[3],
-                                )
-                            });
-                        let outcome = cropped
-                            .ok_or(PasteOutcome::Failed)
-                            .and_then(|data| {
-                                platform::paste::copy_image(
-                                    &runtime,
-                                    clipmini::Representation {
-                                        uti: clipmini::UTI_PNG.to_string(),
-                                        data,
-                                    },
-                                    task,
-                                )
-                            })
-                            .map_or_else(|error| error, |(outcome, _)| outcome);
-                        let _ = runtime.ui.send(UiEvent::PasteOutcome {
-                            task: task.serial,
-                            outcome,
-                            explicit_copy: true,
-                        });
-                    });
-                if spawned.is_ok() {
-                    self.quicklook_copy_task = Some(serial);
-                } else {
-                    let message = self.strings.copy_failed().to_owned();
-                    self.action_error = Some(message.clone());
-                    self.quicklook_error = Some(message);
-                }
+                self.export_selection(id, false, Selection::Image(rect))
             }
-            RootMsg::QuickLookPaste(id) => {
-                if self.quicklook.as_ref().is_none_or(|state| state.id != id) {
-                    return;
-                }
-                if let Some(index) = self.rows.iter().position(|row| row.summary.id == id) {
-                    // Let close_panel(true) restore target focus before hiding
-                    // Quick Look and the panel so foreground is handed off cleanly.
-                    self.paste(index, false, false, context);
-                }
+            RootMsg::QuickLookPasteImage((id, rect)) => {
+                self.export_selection(id, true, Selection::Image(rect))
             }
-            RootMsg::QuickLookPasteText((id, text)) => {
-                if self.quicklook.as_ref().is_none_or(|state| state.id != id) {
-                    return;
-                }
-                let target = self.panel_target.clone();
-                self.paste_plain_text_to(text, target, TextSource::QuickLook);
+            RootMsg::ExportSlice(action) => {
+                self.export_selection(action.id, action.paste, Selection::Slice(action.slice))
             }
             RootMsg::QuickLookOcr((id, selection)) => {
                 if self.quicklook.as_ref().is_none_or(|state| state.id != id) {
@@ -3713,23 +4819,10 @@ impl Application for RootApp {
                     self.compose_transform = transform;
                 }
             }
-            RootMsg::ComposeCopy(text) => {
+            RootMsg::ComposeSubmit((origin, request)) => {
                 if self.compose_open && self.compose_task.is_none() {
                     self.compose_error = None;
-                    self.compose_task = self.copy_text(&text);
-                    if self.compose_task.is_none() {
-                        self.compose_error = Some(self.strings.copy_failed().to_owned());
-                    }
-                }
-            }
-            RootMsg::ComposePaste((hwnd, text)) => {
-                if self.compose_open && self.compose_task.is_none() {
-                    self.compose_error = None;
-                    self.paste_plain_text_to(
-                        text,
-                        self.compose_target.clone(),
-                        TextSource::Compose(hwnd),
-                    );
+                    self.submit_compose(origin, request);
                     if self.compose_task.is_none() {
                         self.compose_error.clone_from(&self.action_error);
                     }
@@ -3758,7 +4851,7 @@ impl Application for RootApp {
                 if self.ocr_open && !self.ocr_busy && self.ocr_copy_task.is_none() {
                     self.ocr_error = None;
                     self.ocr_copied_until = None;
-                    match self.copy_text(&text) {
+                    match self.copy_ocr(text) {
                         Some(serial) => self.ocr_copy_task = Some(serial),
                         None => {
                             self.ocr_error = Some(self.strings.copy_failed().to_owned());
@@ -3776,12 +4869,18 @@ impl Application for RootApp {
                 self.ocr_error = None;
                 self.ocr_copied_until = None;
                 self.ocr_text = Rc::from(text.as_str());
-                self.paste_plain_text_to(text, self.ocr_target.clone(), TextSource::Ocr);
+                self.paste_ocr(text);
                 if self.ocr_paste_task.is_none() {
                     self.ocr_error.clone_from(&self.action_error);
                 }
             }
-            RootMsg::SettingsChanged(settings) => self.save_settings(*settings),
+            RootMsg::SettingsChanged(base, next) => {
+                let latest = self
+                    .recovery_draft
+                    .clone()
+                    .unwrap_or_else(|| self.settings());
+                self.save_settings(merge_settings(latest, &base, *next));
+            }
             RootMsg::ClearHistory => self.clear_all(),
             RootMsg::CheckUpdates => self.check_for_updates(true),
             RootMsg::InstallUpdate => {
@@ -3797,6 +4896,9 @@ impl Application for RootApp {
                     }
                     return;
                 }
+                if !self.ready() || self.update_state() != UpdateUiState::Installable {
+                    return;
+                }
                 self.update_error = None;
                 self.update_busy = true;
                 self.update_status = self
@@ -3805,12 +4907,12 @@ impl Application for RootApp {
                     .to_string();
                 platform::update::spawn_install(Arc::clone(&self.runtime), release);
             }
-            RootMsg::OnboardingDone(enable) => {
+            RootMsg::OnboardingDone(outcome) => {
+                if !self.onboarding_open || !self.ready() {
+                    return;
+                }
                 self.onboarding_open = false;
-                let mut settings = self.settings();
-                settings.has_seen_onboarding = true;
-                settings.capture_enabled = enable;
-                self.save_settings(settings);
+                self.save_settings(onboarding_result(self.settings(), outcome));
             }
         }
         // Let compose and OCR read their errors before moving a visible paste failure to the footer.
@@ -3825,31 +4927,34 @@ impl Application for RootApp {
         if !self.panel_open && self.sequence.is_none() && !self.rows.is_empty() {
             self.rows = Rc::default();
         }
-        let interval = if self.panel_open || self.sequence.is_some() {
-            UI_TICK_INTERVAL
-        } else {
-            let now = now_millis();
-            let settings = self.settings();
-            let update = if self.update_busy || self.settings_error.is_some() {
-                None
+        let interval =
+            if self.panel_open || self.sequence.is_some() || self.toast_expected_sequence.is_some()
+            {
+                UI_TICK_INTERVAL
             } else {
-                update_deadline(&settings, now)
+                let now = now_millis();
+                let settings = self.settings();
+                let update = if self.update_busy || !self.ready() {
+                    None
+                } else {
+                    update_deadline(&settings, now)
+                };
+                idle_interval(
+                    now,
+                    [
+                        self.status_until
+                            .into_iter()
+                            .chain(self.ocr_copied_until)
+                            .chain(self.quicklook_copied_until)
+                            .min(),
+                        self.next_expiration.filter(|_| self.ready()),
+                        settings
+                            .pause_until_ms
+                            .filter(|_| self.ready() && settings.paused),
+                        update,
+                    ],
+                )
             };
-            idle_interval(
-                now,
-                [
-                    self.status_until
-                        .into_iter()
-                        .chain(self.ocr_copied_until)
-                        .chain(self.quicklook_copied_until)
-                        .min(),
-                    self.next_expiration
-                        .filter(|_| self.settings_error.is_none()),
-                    settings.pause_until_ms.filter(|_| settings.paused),
-                    update,
-                ],
-            )
-        };
         let interval = if self.can_undo() {
             interval.min(Duration::from_millis(250))
         } else {
@@ -3860,7 +4965,7 @@ impl Application for RootApp {
         }
     }
 
-    fn view(&self, _input: &(), context: &ApplicationViewContext<Self>) -> ApplicationView {
+    fn view(&self, _input: &bool, context: &ApplicationViewContext<Self>) -> ApplicationView {
         let icon = icon_path();
         let strings = self.strings;
         let settings = self.settings();
@@ -3888,6 +4993,14 @@ impl Application for RootApp {
                     strings.hotkey_inactive()
                 )
             });
+        let available = self.recording_block().is_none();
+        let item = |key: &'static str, label: String, enabled: bool| {
+            if enabled {
+                MenuItem::item(key, label)
+            } else {
+                MenuItem::disabled(key, label)
+            }
+        };
         let mut items = vec![
             MenuItem::item("open", strings.open_history()),
             MenuItem::item(
@@ -3899,17 +5012,19 @@ impl Application for RootApp {
                 },
             ),
             MenuItem::separator("sep1"),
-            MenuItem::item("pause", pause_label),
-            MenuItem::item("pause5", strings.pause_for(5)),
-            MenuItem::item("pause15", strings.pause_for(15)),
-            MenuItem::item("pause60", strings.pause_for(60)),
-            MenuItem::item(
+            item("pause", pause_label.into(), available),
+            item("pause5", strings.pause_for(5), available),
+            item("pause15", strings.pause_for(15), available),
+            item("pause60", strings.pause_for(60), available),
+            item(
                 "skip",
                 if skip_armed {
                     strings.t("取消跳过下次复制", "Cancel Skip Next Copy")
                 } else {
                     strings.skip_next()
-                },
+                }
+                .into(),
+                available && !paused,
             ),
             MenuItem::separator("sep2"),
             MenuItem::item("settings", settings_label),
@@ -3953,10 +5068,16 @@ impl Application for RootApp {
             );
         }
         let menu = Menu::new(items, context.callback(RootMsg::Tray));
-        let tooltip = if let Some(text) = self.status.as_deref().filter(|_| !self.panel_open) {
+        let tooltip = if let Some(text) = self
+            .status
+            .as_deref()
+            .filter(|_| !self.panel_open && !self.sequence_menu_pending)
+        {
             format!("Clipmini — {text}")
         } else if let Some(text) = self.storage_error.as_ref().or(error.as_ref()) {
             format!("Clipmini — {text}")
+        } else if let Some(reason) = self.recording_block() {
+            format!("Clipmini — {reason}")
         } else if let Some(warning) = &hotkey_warning {
             format!("Clipmini — {warning}")
         } else if paused {
@@ -3975,9 +5096,17 @@ impl Application for RootApp {
             view = view.window::<Panel>("panel", self.panel_input(context));
         }
         if self.settings_open {
+            let settings = self.recovery_draft.clone().unwrap_or(settings);
+            let base = Box::new(settings.clone());
             view = view.window::<ui::settings::SettingsWindow>(
                 "settings",
                 ui::settings::SettingsInput {
+                    recovery: self.startup_gate.reason(),
+                    settings_revision: self.settings_revision,
+                    editable: self.settings_editable(),
+                    retention_busy: self.retention_pending.is_some() || self.draft_estimating,
+                    on_reload_settings: context.callback(|_| RootMsg::ReloadSettings),
+                    on_rebuild_history: context.callback(|_| RootMsg::RebuildHistory),
                     load_error: self.settings_error.clone(),
                     storage_error: self.storage_error.clone(),
                     on_retry_history: context.callback(|_| RootMsg::RetryHistory),
@@ -3988,18 +5117,20 @@ impl Application for RootApp {
                     on_recover: context.callback(|_| RootMsg::SaveRecoveredSettings),
                     settings,
                     strings,
-                    on_event: context.callback(RootMsg::SettingsChanged),
+                    on_event: context
+                        .callback(move |next| RootMsg::SettingsChanged(base.clone(), next)),
+                    on_cleanup_source: context.callback(RootMsg::CleanupSource),
                     on_close: context.callback(|_| RootMsg::CloseSettings),
                     on_open_dir: context.callback(|_| RootMsg::OpenDataDir),
                     on_clear: context.callback(|_| RootMsg::ClearHistory),
                     on_check_updates: context.callback(|_| RootMsg::CheckUpdates),
                     on_install_update: context.callback(|_| RootMsg::InstallUpdate),
-                    update_available: self.update_release.as_ref().is_some_and(|release| {
-                        release.download_url.is_some()
-                            && release.checksums_url.is_some()
-                            && !release.invalid_checksums
-                    }),
-                    update_busy: self.update_busy,
+                    update_state: self.update_state(),
+                    update_release: self.update_release.clone(),
+                    legacy_uninstaller: self
+                        .install_probe
+                        .as_ref()
+                        .is_some_and(|probe| probe.legacy_uninstaller),
                     can_cancel_install: platform::update::can_cancel_install(),
                     update_status: self.update_status.clone(),
                     usage: if self.storage_error.is_some() {
@@ -4013,7 +5144,7 @@ impl Application for RootApp {
             );
         }
         if self.onboarding_open {
-            view = view.window::<ui::onboarding::OnboardingWindow>(
+            view = view.window::<ui::onboarding::OnboardingWindow<OnboardingOutcome>>(
                 "onboarding",
                 ui::onboarding::OnboardingInput {
                     strings,
@@ -4040,8 +5171,7 @@ impl Application for RootApp {
                     on_order: context.callback(RootMsg::ComposeOrder),
                     on_separator: context.callback(RootMsg::ComposeSeparator),
                     on_transform: context.callback(RootMsg::ComposeTransform),
-                    on_copy: context.callback(RootMsg::ComposeCopy),
-                    on_paste: context.callback(RootMsg::ComposePaste),
+                    on_submit: context.callback(RootMsg::ComposeSubmit),
                     on_cancel: context.callback(|_| RootMsg::CloseCompose),
                     visual_epoch: self.visual_epoch,
                 },
@@ -4099,6 +5229,8 @@ impl Application for RootApp {
                     id: quicklook.id,
                     loaded: quicklook.loaded,
                     preview: Rc::clone(&quicklook.preview),
+                    doc: quicklook.doc.clone(),
+                    grid: quicklook.grid.clone(),
                     title: quicklook.title.clone(),
                     strings,
                     position: quicklook.position,
@@ -4107,8 +5239,10 @@ impl Application for RootApp {
                     on_close: context.callback(|_| RootMsg::CloseQuickLook),
                     on_copy: context.callback(RootMsg::QuickLookCopy),
                     on_copy_image_selection: context.callback(RootMsg::QuickLookCopyImage),
+                    on_paste_image: context.callback(RootMsg::QuickLookPasteImage),
+                    on_export_slice: context.callback(RootMsg::ExportSlice),
                     on_paste: context.callback(RootMsg::QuickLookPaste),
-                    on_paste_text: context.callback(RootMsg::QuickLookPasteText),
+
                     on_ocr: context.callback(RootMsg::QuickLookOcr),
                     on_navigate: context.callback(RootMsg::QuickLookNavigate),
                     feedback: if let Some(error) = &self.quicklook_error {
@@ -4284,29 +5418,171 @@ fn hover_text_metrics(text: &str, excerpt: bool, scale: f64) -> (f64, f64) {
     )
 }
 
-fn capture_text(capture: &clipmini::Capture) -> Option<String> {
-    if let Some(text) = capture
-        .representations
-        .iter()
-        .find(|rep| rep.uti == clipmini::UTI_UTF16_PLAIN_TEXT)
-        .and_then(decode_representations)
-    {
-        return Some(text);
+fn search_snapshot(
+    history: &clipmini::History,
+    key: &SearchRequestKey,
+    refresh: bool,
+    cached: &[String],
+    current: impl Fn() -> bool,
+) -> clipmini::Result<Option<HistorySnapshot<SearchResult>>> {
+    let mut sources = None;
+    if !filters::has_active_query_or_filters(&key.query, &key.filters) {
+        history
+            .summaries_snapshot(SNAPSHOT_LIMIT, key.max_id)
+            .map(|snapshot| {
+                Some(HistorySnapshot {
+                    bound: snapshot.bound,
+                    sources: snapshot
+                        .sources
+                        .map(|raw| process::normalize_source_candidates(&raw)),
+                    rows: snapshot
+                        .rows
+                        .into_iter()
+                        .map(|summary| SearchResult { summary, hit: None })
+                        .collect(),
+                })
+            })
+    } else {
+        let now = now_millis();
+        match history.search_in_snapshot(
+            SNAPSHOT_LIMIT,
+            key.max_id,
+            refresh,
+            |raw| {
+                sources = raw.map(process::normalize_source_candidates);
+                let (text, filters) = if key.literal_search {
+                    (key.query.clone(), key.filters.clone())
+                } else {
+                    Filters::parse_query_with_sources(
+                        &key.query,
+                        sources.as_deref().unwrap_or(cached),
+                    )
+                };
+                (text, move |entry: &clipmini::EntrySummary| {
+                    filters.matches(entry, now)
+                })
+            },
+            Some(&mut |source| {
+                process::app_name(std::path::Path::new(source)).or_else(|| Some(source.to_owned()))
+            }),
+            current,
+        ) {
+            Ok(Some(mut snapshot)) => {
+                snapshot.sources = sources;
+                Ok(Some(snapshot))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
-    if let Some(text) = capture
-        .representations
-        .iter()
-        .find(|rep| clipmini::is_plain_text_uti(&rep.uti))
-        .and_then(decode_representations)
-    {
-        return Some(text);
+}
+
+fn build_preview(
+    capture: clipmini::Capture,
+    kind: RowKind,
+    strings: Strings,
+    cancel: impl Fn() -> bool,
+) -> Option<QuickLookPayload> {
+    if kind == RowKind::Image {
+        let png = capture
+            .representations
+            .iter()
+            .find(|r| r.uti == clipmini::UTI_PNG)?;
+        return Some(
+            platform::image::preview_png(&png.data)
+                .map(QuickLookPayload::Image)
+                .unwrap_or_else(|| {
+                    QuickLookPayload::Failed(
+                        strings
+                            .t("图片过大，无法预览", "Image is too large to preview")
+                            .into(),
+                    )
+                }),
+        );
     }
-    capture
-        .representations
-        .iter()
-        .find(|rep| rep.uti == clipmini::UTI_WINDOWS_CF_HTML || rep.uti == clipmini::UTI_HTML)
-        .map(|rep| platform::formats::plain_text(&rep.data))
-        .filter(|text| !text.is_empty())
+    let text = match platform::formats::preview_text(capture) {
+        RichTextExtract::Text(text) => text,
+        result => {
+            return Some(QuickLookPayload::Failed(
+                strings.rich_text_failure(&result)?.into(),
+            ));
+        }
+    };
+    if cancel() {
+        return None;
+    }
+    let doc = Arc::new(TextDocument::build(text, &cancel)?);
+    let grid = GridIndex::build(doc.clone(), &cancel).map(Arc::new);
+    Some(QuickLookPayload::Document {
+        doc,
+        grid,
+        table: kind == RowKind::Table,
+    })
+}
+
+fn compose_report(
+    runtime: &Runtime,
+    task: PasteTask,
+    request: ComposeRequest,
+    target: Option<&config::TargetSnapshot>,
+) -> platform::paste::ReplayReport {
+    let result = runtime
+        .history()
+        .ok_or(ComposeError::Unreadable)
+        .and_then(|history| request.load(&history, false, || !task.current(runtime)));
+    match result {
+        Ok(output) => platform::paste::write_text_report(runtime, &output.text, target, task),
+        Err(error) => platform::paste::ReplayReport {
+            outcome: if error == ComposeError::Cancelled {
+                PasteOutcome::CancelStale
+            } else {
+                PasteOutcome::Failed
+            },
+            written_sequence: None,
+        },
+    }
+}
+
+fn compose_preflight(
+    history: &clipmini::History,
+    items: Vec<CheckedItem>,
+    ids: &[i64],
+) -> Result<Vec<ComposeEntry>, ComposeError> {
+    if !history
+        .contains_all(ids)
+        .map_err(|_| ComposeError::Unreadable)?
+    {
+        return Err(ComposeError::Missing);
+    }
+    let mut entries = Vec::new();
+    for mut item in items {
+        if item.kind == RowKind::Image {
+            continue;
+        }
+        if item.kind == RowKind::Rich && !item.has_text {
+            let capture = history
+                .load(item.id)
+                .map_err(|_| ComposeError::Unreadable)?
+                .ok_or(ComposeError::Missing)?;
+            match capture_text_result(&capture) {
+                RichTextExtract::Text(text) if !text.is_empty() => {
+                    item.summary = text.trim_start().chars().take(SUMMARY_MAX_CHARS).collect();
+                }
+                RichTextExtract::TooLarge => return Err(ComposeError::TooLarge),
+                RichTextExtract::Malformed => return Err(ComposeError::Unreadable),
+                _ => continue,
+            }
+        }
+        entries.push(ComposeEntry {
+            id: item.id,
+            text: item.summary,
+            copied_at: item.created_at,
+        });
+    }
+    if entries.len() < 2 {
+        return Err(ComposeError::NoExtractableText);
+    }
+    Ok(entries)
 }
 
 fn format_size(bytes: usize) -> String {
@@ -4366,7 +5642,7 @@ fn details_text(
                     "characters"
                 };
                 lines.push(format!("{count} {unit}"));
-                if let Some(table) = clipmini::table::Table::parse(&text) {
+                if let Some(table) = clipmini::table::Table::parse_preserving_bom(&text) {
                     let rows = table.rows();
                     let cols = table.cols();
                     lines.push(if strings.zh() {
@@ -4410,40 +5686,11 @@ fn is_hotkey_unavailable_message(strings: Strings, text: &str) -> bool {
     text.ends_with(&strings.hotkey_unavailable(""))
 }
 
-fn is_paste_message(strings: Strings, text: &str) -> bool {
-    [
-        strings.paste_failed(),
-        strings.copy_failed(),
-        strings.paste_copied(),
-        strings.paste_requires_elevation(),
-        strings.paste_stale(),
-        strings.paste_clipboard_changed(),
-        strings.paste_target_changed(),
-        strings.paste_target_exited(),
-        strings.paste_modifiers_held(),
-    ]
-    .contains(&text)
-}
-
 fn paste_outcome_succeeded(outcome: PasteOutcome) -> bool {
     matches!(
         outcome,
         PasteOutcome::Copied | PasteOutcome::Pasted | PasteOutcome::CopiedElevation
     )
-}
-
-fn paste_failure_message(strings: Strings, outcome: PasteOutcome) -> Option<&'static str> {
-    match outcome {
-        PasteOutcome::Pasted | PasteOutcome::Copied | PasteOutcome::CopiedElevation => None,
-        PasteOutcome::CancelStale => Some(strings.paste_stale()),
-        PasteOutcome::CancelClipboardChanged => Some(strings.paste_clipboard_changed()),
-        PasteOutcome::CancelTargetChanged => Some(strings.paste_target_changed()),
-        PasteOutcome::CancelTargetExited => Some(strings.paste_target_exited()),
-        PasteOutcome::NoClipboardText => Some(strings.clipboard_no_text()),
-        PasteOutcome::TargetExcluded => Some(strings.target_excluded()),
-        PasteOutcome::ClipboardProtected => Some(strings.clipboard_protected()),
-        PasteOutcome::Failed => Some(strings.paste_failed()),
-    }
 }
 
 fn refresh_status(
@@ -4553,15 +5800,444 @@ fn main() {
     if let Some(code) = platform::update::run_helper_if_requested() {
         std::process::exit(code);
     }
-    let Some(instance) = platform::single_instance::acquire() else {
-        return;
+    use platform::single_instance::InstanceResult;
+    let (instance, readonly) = match platform::single_instance::acquire_checked() {
+        InstanceResult::Acquired(instance) => (instance, false),
+        InstanceResult::ReadOnlyDataDir(instance) => (instance, true),
+        InstanceResult::AlreadyRunningHere => return,
+        result => {
+            use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
+            let strings = Strings::new(platform::time::preferred_chinese());
+            let message = if matches!(result, InstanceResult::AlreadyRunningOtherSession) {
+                strings.t(
+                    "另一个会话正在运行 Clipmini，请先退出该会话中的应用。",
+                    "Clipmini is running in another session. Quit that instance first.",
+                )
+            } else {
+                strings.t(
+                    "无法独占数据目录。",
+                    "Cannot acquire exclusive access to the data folder.",
+                )
+            };
+            unsafe {
+                MessageBoxW(
+                    None,
+                    &windows::core::HSTRING::from(message),
+                    windows::core::w!("Clipmini"),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+            return;
+        }
     };
     let _ = INSTANCE.set(Arc::new(instance));
-    App::run_application::<RootApp>(()).unwrap();
+    App::run_application::<RootApp>(readonly).unwrap();
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use clipmini::{Capture, History, Representation, SaveMode, UTI_RTF, UTI_UTF8_PLAIN_TEXT};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("clipmini-root-{}", getrandom::u64().unwrap()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn history(&self) -> History {
+            History::open(&self.0.join("history.db"), [23; 32]).unwrap()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn sample(uti: &str, text: &str) -> Capture {
+        Capture {
+            created_at: now_millis(),
+            source_app: Some(r"D:\Apps\Éditeur Pro.exe".into()),
+            mode: SaveMode::Standard,
+            representations: vec![Representation {
+                uti: uti.into(),
+                data: text.as_bytes().to_vec(),
+            }],
+        }
+    }
+
+    fn insert(history: &History, uti: &str, text: &str) -> i64 {
+        history
+            .save(
+                sample(uti, text),
+                &Default::default(),
+                0,
+                &AtomicU64::new(0),
+            )
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn settings_require_storage_or_an_idle_recovery_draft() {
+        let recovery = StartupGate::Recovery(RecoveryReason::DamagedSettings);
+        assert!(!StartupGate::Ready.editable(false, false, false));
+        assert!(StartupGate::Ready.editable(true, false, true));
+        assert!(!recovery.editable(true, false, false));
+        assert!(!recovery.editable(true, true, true));
+        assert!(recovery.editable(true, true, false));
+        assert!(!StartupGate::Recovery(RecoveryReason::ReadOnly).editable(true, true, false));
+    }
+
+    #[test]
+    fn startup_checks_raw_authorization_retention_and_orphans_without_writes() {
+        use StartupGate::*;
+        let dir = TempDir::new();
+        let path = dir.0.join("settings.json");
+        let load = |pending, readonly| {
+            startup_settings(
+                storage::read_settings(Some(&path)),
+                storage::inspect_storage_files(&dir.0),
+                pending,
+                readonly,
+            )
+        };
+        let (settings, gate, _) = load(false, false);
+        assert_eq!(gate, Ready);
+        assert!(!settings.capture_enabled && !path.exists());
+        std::fs::write(dir.0.join("history.key"), b"keep").unwrap();
+        assert_eq!(
+            load(false, false).1,
+            Recovery(RecoveryReason::MissingSettings)
+        );
+        for (raw, enabled, expected) in [
+            ("{", false, Recovery(RecoveryReason::DamagedSettings)),
+            (
+                r#"{"capture_enabled":false,"retention":{"max_bytes":0}}"#,
+                false,
+                Recovery(RecoveryReason::DamagedSettings),
+            ),
+            ("{}", false, PendingPreflight),
+            (
+                r#"{"capture_enabled":true,"retention":{"max_entries":10000,"max_age_days":0}}"#,
+                true,
+                PendingPreflight,
+            ),
+            (
+                r#"{"capture_enabled":false,"retention":{"max_entries":0,"max_age_days":0}}"#,
+                false,
+                Ready,
+            ),
+            (
+                r#"{"capture_enabled":true,"retention":{"max_entries":0,"max_age_days":0}}"#,
+                true,
+                Ready,
+            ),
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            let (settings, gate, _) = load(false, false);
+            assert_eq!((gate, settings.capture_enabled), (expected, enabled));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+        assert_eq!(load(true, false).1, Recovery(RecoveryReason::Retention));
+        std::fs::write(dir.0.join("history.db-wal"), b"orphan").unwrap();
+        assert_eq!(
+            load(false, false).1,
+            Recovery(RecoveryReason::IncompleteStorage)
+        );
+        assert_eq!(load(true, true).1, Recovery(RecoveryReason::ReadOnly));
+        assert!(!dir.0.join("history.db").exists());
+        assert_eq!(std::fs::read(dir.0.join("history.key")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn onboarding_dismissal_and_queued_edits_preserve_current_preferences() {
+        for enabled in [false, true] {
+            let latest = Settings {
+                capture_enabled: enabled,
+                paused: true,
+                last_update_check_ms: Some(123),
+                ..Default::default()
+            };
+            let mut edit = Settings::default();
+            edit.excluded_apps.push("editor.exe".into());
+            let merged = merge_settings(latest, &Settings::default(), edit);
+            assert!(merged.paused && merged.last_update_check_ms == Some(123));
+            assert_eq!(merged.excluded_apps, ["editor.exe"]);
+            for (choice, expected) in [
+                (OnboardingOutcome::Enable, true),
+                (OnboardingOutcome::Decline, false),
+                (OnboardingOutcome::Dismissed, enabled),
+            ] {
+                let saved = onboarding_result(merged.clone(), choice);
+                assert!(saved.has_seen_onboarding);
+                assert_eq!(saved.capture_enabled, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn retention_rechecks_new_candidates_and_merges_privacy_during_persistence() {
+        let dir = TempDir::new();
+        let history = dir.history();
+        let runtime = Runtime::new(Settings::default(), UiSender::new(mpsc::channel().0));
+        let mut proposal = runtime.settings();
+        proposal.retention.max_entries = 1;
+        insert(&history, UTI_UTF8_PLAIN_TEXT, "a");
+        insert(&history, UTI_UTF8_PLAIN_TEXT, "b");
+        let first = history
+            .prune_estimate(&proposal.retention.retention())
+            .unwrap();
+        let newest = insert(&history, UTI_UTF8_PLAIN_TEXT, "c");
+        let PruneOutcome::NeedsConfirmation(actual) = commit_retention(
+            &runtime,
+            &history,
+            proposal.clone(),
+            false,
+            &first.ids,
+            |_| panic!("unconfirmed plan"),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(actual.total(), 2);
+        let original = runtime.retention_policy();
+        let cancelled = runtime.register_task(99, &actual.ids);
+        assert!(
+            commit_retention(
+                &runtime,
+                &history,
+                proposal.clone(),
+                false,
+                &actual.ids,
+                |_| Err("disk full".into())
+            )
+            .is_err()
+        );
+        assert_eq!(runtime.retention_policy(), original);
+        assert!(!cancelled.load(Ordering::Acquire));
+        assert_eq!(history.existing_ids().unwrap().len(), 3);
+        runtime.set_capture_enabled(false);
+        let result = commit_retention(
+            &runtime,
+            &history,
+            proposal.clone(),
+            false,
+            &actual.ids,
+            |disk| {
+                assert!(!disk.capture_enabled);
+                assert_eq!(disk.retention, proposal.retention);
+                let mut latest = runtime.settings();
+                latest.excluded_apps.push("browser.exe".into());
+                runtime.update_preferences(latest);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, PruneOutcome::Applied(_)));
+        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(runtime.settings().excluded_apps, ["browser.exe"]);
+        assert_eq!(runtime.settings().retention, proposal.retention);
+        assert_eq!(history.existing_ids().unwrap(), [newest]);
+    }
+
+    #[test]
+    fn undo_refresh_resolves_multiword_sources_and_keeps_the_panel_bound() {
+        let dir = TempDir::new();
+        let history = dir.history();
+        let id = insert(&history, UTI_UTF8_PLAIN_TEXT, "#text  exact");
+        history.delete_with_undo_checked(id).unwrap();
+        let runtime = Runtime::new(Settings::default(), UiSender::new(mpsc::channel().0));
+        runtime.install_history(history);
+        runtime.listener_status(true);
+        let history = runtime.history().unwrap();
+        let mut key = SearchRequestKey {
+            panel_generation: 1,
+            token: 1,
+            version: 0,
+            max_id: runtime.high_water_id(),
+            query: String::new(),
+            literal_search: false,
+            filters: Filters::default(),
+        };
+        assert_eq!(key.max_id, Some(id));
+        let query = |key: &SearchRequestKey| {
+            search_snapshot(&history, key, true, &[], || true)
+                .unwrap()
+                .unwrap()
+        };
+        assert!(query(&key).rows.is_empty());
+        insert(&history, UTI_UTF8_PLAIN_TEXT, "later exact");
+        assert!(runtime.undo_checked(history.undo_gen(), 0).unwrap());
+        assert_eq!(query(&key).rows[0].summary.id, id);
+        key.query = "@Éditeur Pro exact".into();
+        let results = query(&key);
+        assert_eq!(results.rows.len(), 1);
+        assert_eq!(results.rows[0].summary.id, id);
+        let sources = results.sources.unwrap();
+        key.literal_search = true;
+        (key.query, key.filters) = filters::syntax_to_literal("@Éditeur Pro", &sources);
+        assert!(key.query.is_empty() && !key.filters.is_empty());
+        assert_eq!(query(&key).rows.len(), 1);
+        key.query = "#text  exact".into();
+        assert_eq!(query(&key).rows.len(), 1);
+    }
+
+    #[test]
+    fn panel_wait_matches_both_delayed_render_sequences_and_ignores_later_copies() {
+        let waiting = Some((100, Instant::now()));
+        assert!(matches_opening_capture(waiting, 100, 101));
+        assert!(matches_opening_capture(waiting, 99, 100));
+        assert!(!matches_opening_capture(waiting, 101, 102));
+        assert!(!matches_opening_capture(None, 100, 101));
+    }
+
+    #[test]
+    fn cancelled_compose_uses_the_original_registered_sources() {
+        let dir = TempDir::new();
+        let runtime = Runtime::new(Settings::default(), UiSender::new(mpsc::channel().0));
+        let history = dir.history();
+        let id = insert(&history, UTI_UTF8_PLAIN_TEXT, "text");
+        runtime.install_history(history);
+        let request = ComposeRequest {
+            ids: vec![id],
+            separator: String::new(),
+            transform: None,
+        };
+        let task = PasteTask {
+            serial: runtime.begin_paste(&request.ids, None),
+            epoch: 0,
+            expected: 42,
+        };
+        runtime.cancel_tasks_for_ids(&[id]);
+        let report = compose_report(&runtime, task, request, None);
+        assert_eq!(report.outcome, PasteOutcome::CancelStale);
+        assert_eq!(report.written_sequence, None);
+    }
+
+    #[test]
+    fn native_preview_reuses_utf8_beyond_the_rich_output_limit() {
+        let mut capture = sample(UTI_UTF8_PLAIN_TEXT, "");
+        let bytes = &mut capture.representations[0].data;
+        bytes.resize(
+            clipmini::constants::MAX_TEXT_OUTPUT_BYTES as usize + 1,
+            b'x',
+        );
+        let allocation = bytes.as_ptr();
+        let Some(QuickLookPayload::Document { doc, .. }) =
+            build_preview(capture, RowKind::Text, Strings::new(false), || false)
+        else {
+            panic!()
+        };
+        let text = doc.text();
+        assert_eq!(text.as_ptr(), allocation);
+        assert_eq!(
+            text.len(),
+            clipmini::constants::MAX_TEXT_OUTPUT_BYTES as usize + 1
+        );
+    }
+
+    #[test]
+    fn cleanup_and_compose_use_ordered_ids_independently_of_visible_rows() {
+        let dir = TempDir::new();
+        let history = dir.history();
+        let text = insert(&history, UTI_UTF8_PLAIN_TEXT, "plain");
+        let picture = insert(&history, UTI_RTF, r"{\rtf1 {\pict abc}\par}");
+        let rich = insert(&history, UTI_RTF, r"{\rtf1 hello}");
+        let checked = |id| CheckedItem {
+            id,
+            kind: if id == text {
+                RowKind::Text
+            } else {
+                RowKind::Rich
+            },
+            has_text: id == text,
+            summary: String::new(),
+            created_at: 0,
+        };
+        let select = |ids: &[i64]| {
+            compose_preflight(&history, ids.iter().copied().map(checked).collect(), ids)
+        };
+        assert_eq!(
+            select(&[text, picture]).unwrap_err(),
+            ComposeError::NoExtractableText
+        );
+        assert_eq!(
+            select(&[rich, picture, text])
+                .unwrap()
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>(),
+            [rich, text]
+        );
+        let scope = CleanupScope::Source("Éditeur Pro".into());
+        let matches = cleanup_candidates(&history, &scope).unwrap();
+        assert_eq!(matches.len(), 3);
+        let (_, message) = cleanup_prompt(Strings::new(false), &scope, &matches);
+        assert_eq!(message.matches(r"D:\Apps\Éditeur Pro.exe").count(), 1);
+        let html = insert(
+            &history,
+            clipmini::UTI_HTML,
+            &format!("<br><p>{}</p>", "好".repeat(700)),
+        );
+        let entries = select(&[rich, html]).unwrap();
+        assert_eq!(entries[0].text, "hello");
+        assert_eq!(entries[1].text, "好".repeat(SUMMARY_MAX_CHARS));
+        history.delete_with_undo_checked(rich).unwrap();
+        assert_eq!(select(&[rich, text]).unwrap_err(), ComposeError::Missing);
+    }
+
+    #[test]
+    fn quicklook_exports_bom_from_shared_grid_and_handles_nontext_rtf() {
+        let strings = Strings::new(false);
+        let dir = TempDir::new();
+        let history = dir.history();
+        for head in ['\u{feff}', '\u{fffe}'] {
+            let mut capture = sample(clipmini::UTI_UTF16_PLAIN_TEXT, "");
+            capture.representations[0] =
+                platform::clipboard::stored_native_text(&format!("{head}a\tb\nc\td"));
+            let id = history
+                .save(capture, &Default::default(), 0, &AtomicU64::new(0))
+                .unwrap()
+                .unwrap();
+            let capture = history.load(id).unwrap().unwrap();
+            let Some(QuickLookPayload::Document {
+                doc,
+                grid: Some(_),
+                table: true,
+            }) = build_preview(capture, RowKind::Table, strings, || false)
+            else {
+                panic!()
+            };
+            let slice = ui::quicklook::ExportSlice::Grid {
+                doc,
+                rows: 0..1,
+                cols: 0..1,
+            };
+            assert_eq!(slice.materialize(), Some(format!("{head}a")));
+        }
+        let picture = sample(UTI_RTF, r"{\rtf1 {\pict abc}}");
+        assert!(matches!(
+            build_preview(picture, RowKind::Rich, strings, || false),
+            Some(QuickLookPayload::Failed(_))
+        ));
+        assert!(
+            build_preview(
+                sample(UTI_UTF8_PLAIN_TEXT, "old"),
+                RowKind::Text,
+                strings,
+                || true
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn window_close_uses_latest_callback_once_even_after_input_refresh() {
         use super::{Callback, Cell, Rc, WindowClose};
@@ -4853,7 +6529,15 @@ mod tests {
     #[test]
     fn sequence_advance_resets_manual_copy_and_clamps_back() {
         let mut sequence = super::SequenceState {
-            ids: vec![1, 2, 3],
+            items: (1..=3)
+                .map(|id| super::CheckedItem {
+                    id,
+                    kind: super::RowKind::Text,
+                    has_text: true,
+                    summary: String::new(),
+                    created_at: 0,
+                })
+                .collect(),
             item: 0,
             target: crate::config::TargetSnapshot {
                 pid: 1,

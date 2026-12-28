@@ -58,7 +58,14 @@ fn create_menu_owner(x: i32, y: i32) -> Option<HWND> {
     }
 }
 
-pub fn show(entries: &[Entry], target: &TargetSnapshot) -> Option<u32> {
+/// Called synchronously with true before entering the modal loop and false
+/// on return, including cancellation. Re-check the clipboard before restoring
+/// any suspended HUD or tray guidance.
+pub fn show_with_visibility(
+    entries: &[Entry],
+    target: &TargetSnapshot,
+    mut visible: impl FnMut(bool),
+) -> Option<u32> {
     unsafe {
         let mut point = POINT::default();
         let _ = GetCursorPos(&mut point);
@@ -87,6 +94,7 @@ pub fn show(entries: &[Entry], target: &TargetSnapshot) -> Option<u32> {
                 }
             }
         }
+        visible(true);
         let _ = SetForegroundWindow(owner);
         let selected = TrackPopupMenuEx(
             menu,
@@ -96,6 +104,7 @@ pub fn show(entries: &[Entry], target: &TargetSnapshot) -> Option<u32> {
             owner,
             None,
         );
+        visible(false);
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         // A click outside the menu can activate another app. Only the menu

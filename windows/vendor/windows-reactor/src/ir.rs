@@ -104,6 +104,7 @@ pub enum ValueType {
     OptionalF64,
     OptionalTimeSpan,
     PointerEventInfo,
+    PointerWheelEventInfo,
     ResourceOverrides,
     RichText,
     Selection,
@@ -390,6 +391,10 @@ fn validate_object(
                     EventValue::NavigationViewDisplayMode(_)
                 )
                 | (ValueType::PointerEventInfo, EventValue::PointerEventInfo(_))
+                | (
+                    ValueType::PointerWheelEventInfo,
+                    EventValue::PointerWheelEventInfo(_)
+                )
                 | (ValueType::KeyEventInfo, EventValue::KeyEventInfo(_))
                 | (ValueType::Index, EventValue::Index(_))
                 | (ValueType::Selection, EventValue::Selection(_))

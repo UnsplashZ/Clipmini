@@ -33,8 +33,7 @@ pub struct ComposeInput {
     pub on_order: Callback<MergeOrder>,
     pub on_separator: Callback<Separator>,
     pub on_transform: Callback<Option<Transform>>,
-    pub on_copy: Callback<String>,
-    pub on_paste: Callback<(isize, String)>,
+    pub on_submit: Callback<(Option<isize>, ComposeRequest)>,
     pub on_cancel: Callback<()>,
     pub visual_epoch: u64,
 }
@@ -55,8 +54,7 @@ impl PartialEq for ComposeInput {
             && self.on_order == other.on_order
             && self.on_separator == other.on_separator
             && self.on_transform == other.on_transform
-            && self.on_copy == other.on_copy
-            && self.on_paste == other.on_paste
+            && self.on_submit == other.on_submit
             && self.on_cancel == other.on_cancel
             && self.visual_epoch == other.visual_epoch
     }
@@ -84,18 +82,11 @@ pub enum ComposeMessage {
     Separator(Separator),
     Transform(Option<Transform>),
     Custom(String),
-    Ready(ComposeAction, Result<ComposePreview, ComposeError>),
+    Ready(Result<ComposePreview, ComposeError>),
     Copy,
     Paste,
     Cancel,
     Noop,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ComposeAction {
-    Preview,
-    Copy,
-    Paste,
 }
 
 impl ComposeInput {
@@ -116,7 +107,7 @@ impl ComposeWindow {
         }
     }
 
-    fn start(&mut self, action: ComposeAction, context: &ComponentContext<Self>) {
+    fn start_preview(&mut self, context: &ComponentContext<Self>) {
         // A cancelled transform may still be finishing. Don't allocate another
         // full merge buffer for each edit to a custom separator.
         static WORKER: Mutex<()> = Mutex::new(());
@@ -125,10 +116,8 @@ impl ComposeWindow {
         let history = Arc::clone(&context.input().history);
         self.task = Some(context.spawn_background(move |token| {
             let _guard = WORKER.lock().unwrap_or_else(|error| error.into_inner());
-            let result = request.load(&history, action == ComposeAction::Preview, || {
-                token.is_cancelled()
-            });
-            ComposeMessage::Ready(action, result)
+            let result = request.load(&history, true, || token.is_cancelled());
+            ComposeMessage::Ready(result)
         }));
     }
 
@@ -154,7 +143,7 @@ impl Component for ComposeWindow {
             preview: None,
             on_cancel: crate::WindowClose::new(&input.on_cancel),
         };
-        window.start(ComposeAction::Preview, context);
+        window.start_preview(context);
         window
     }
 
@@ -167,7 +156,7 @@ impl Component for ComposeWindow {
         if self.request != request {
             self.request = request;
             self.preview = None;
-            self.start(ComposeAction::Preview, context);
+            self.start_preview(context);
         }
     }
 
@@ -183,20 +172,14 @@ impl Component for ComposeWindow {
                 input.on_separator.call(Separator::Custom(text));
             }
             ComposeMessage::Copy if self.can_submit() && !input.submitting => {
-                self.start(ComposeAction::Copy, context)
+                input.on_submit.call((None, self.request.clone()))
             }
-            ComposeMessage::Paste if self.can_submit() && !input.submitting => {
-                self.start(ComposeAction::Paste, context)
-            }
-            ComposeMessage::Ready(action, result) => {
+            ComposeMessage::Paste if self.can_submit() && !input.submitting => input
+                .on_submit
+                .call((Some(self.hwnd), self.request.clone())),
+            ComposeMessage::Ready(result) => {
                 self.task = None;
-                match (action, result) {
-                    (ComposeAction::Copy, Ok(output)) => input.on_copy.call(output.text),
-                    (ComposeAction::Paste, Ok(output)) => {
-                        input.on_paste.call((self.hwnd, output.text))
-                    }
-                    (_, result) => self.preview = Some(result),
-                }
+                self.preview = Some(result);
             }
             ComposeMessage::Cancel => {
                 self.cancel_task();
@@ -224,11 +207,8 @@ impl Component for ComposeWindow {
             _ => "",
         };
         let status = match &self.preview {
-            Some(Err(ComposeError::Transform(clipmini::transform::INVALID_TABLE))) => {
-                strings.invalid_table().to_owned()
-            }
-            Some(Err(error)) => error.message(zh).to_owned(),
-            Some(Ok(preview)) if self.task.is_none() => status_text(strings, preview),
+            Some(Err(error)) => strings.compose_error(*error).to_owned(),
+            Some(Ok(preview)) if !input.submitting => status_text(strings, preview),
             Some(Ok(_)) => strings
                 .t("正在生成完整文本…", "Preparing full text…")
                 .to_owned(),
@@ -478,4 +458,34 @@ fn truncate(text: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_preview_blocks_both_submission_paths() {
+        let mut window = ComposeWindow {
+            hwnd: 0,
+            custom: String::new(),
+            request: ComposeRequest::new(&[], MergeOrder::Selection, "", None),
+            task: None,
+            preview: None,
+            on_cancel: crate::WindowClose(None),
+        };
+        for error in [ComposeError::ContainsNull, ComposeError::NoExtractableText] {
+            window.preview = Some(Err(error));
+            assert!(!window.can_submit());
+            for zh in [false, true] {
+                assert_eq!(Strings::new(zh).compose_error(error), error.message(zh));
+            }
+        }
+        window.preview = Some(Ok(ComposePreview {
+            text: "ok".into(),
+            bytes: 2,
+            truncated: false,
+        }));
+        assert!(window.can_submit());
+    }
 }

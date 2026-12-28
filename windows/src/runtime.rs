@@ -1,7 +1,9 @@
 //! Shared application runtime and clipboard capture workers.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use clipmini::history::{CleanupCandidate, DeleteOutcome, SaveOutcome};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -14,6 +16,13 @@ use crate::config::{
 };
 use crate::events::{UiEvent, UiSender};
 use crate::platform::{clipboard, process, session, storage};
+
+#[cfg(not(test))]
+use crate::platform::clipboard::sequence as clipboard_sequence;
+#[cfg(test)]
+fn clipboard_sequence() -> Option<u32> {
+    Some(0)
+}
 
 const LISTENER_WATCHDOG: Duration = Duration::from_millis(250);
 const CAPTURE_RETRY_MS: [u64; 4] = [40, 80, 160, 320];
@@ -29,6 +38,7 @@ pub struct Coord {
     disconnected: bool,
     suspended: bool,
     in_flight: Vec<u32>,
+    capture_batch: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,6 +56,13 @@ enum NotificationClass {
 }
 
 impl Coord {
+    fn capture_ticket(&mut self) -> mpsc::Sender<()> {
+        self.capture_batch
+            .get_or_insert_with(mpsc::channel)
+            .0
+            .clone()
+    }
+
     fn baseline(&mut self, sequence: Option<u32>) {
         self.last_seen = sequence.unwrap_or_default();
         self.baseline_ready = sequence.is_some();
@@ -153,11 +170,129 @@ impl CheckpointState {
     }
 }
 
+const MAX_BUFFERED: usize = 32;
+const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
+
+struct Snapshot {
+    job: CaptureJob,
+    result: clipboard::CaptureResult,
+}
+
+impl Snapshot {
+    fn bytes(&self) -> usize {
+        match &self.result {
+            clipboard::CaptureResult::Captured { capture, .. } => capture
+                .representations
+                .iter()
+                .map(|rep| rep.data.capacity())
+                .sum(),
+            clipboard::CaptureResult::Image { image, .. } => image.bytes(),
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Backlog {
+    entries: VecDeque<Snapshot>,
+    bytes: usize,
+    clear_in_progress: usize,
+}
+
+impl Backlog {
+    fn push(&mut self, snapshot: Snapshot) -> bool {
+        let bytes = self.bytes.saturating_add(snapshot.bytes());
+        if self.entries.len() >= MAX_BUFFERED
+            || (self.clear_in_progress != 0 && bytes > MAX_BUFFERED_BYTES)
+        {
+            return false;
+        }
+        self.entries.push_back(snapshot);
+        self.bytes = bytes;
+        true
+    }
+
+    fn pop(&mut self) -> Option<Snapshot> {
+        if self.clear_in_progress != 0 {
+            return None;
+        }
+        let entry = self.entries.pop_front()?;
+        self.bytes -= entry.bytes();
+        Some(entry)
+    }
+}
+
+#[derive(Default)]
+struct Snapshots {
+    backlog: Mutex<Backlog>,
+    ready: Condvar,
+}
+
+struct ActiveTask {
+    source_ids: Vec<i64>,
+    cancelled: Arc<AtomicBool>,
+    cleanup_epoch: u64,
+    owner: Option<clipboard::InitialOwnerEvidence>,
+}
+
+#[derive(Default)]
+struct Tasks {
+    active: HashMap<u64, ActiveTask>,
+    paste: Option<u64>,
+}
+
+#[must_use]
+pub struct CleanupFreeze(Arc<AtomicU64>);
+
+impl Drop for CleanupFreeze {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ClearGuard<'a>(&'a Runtime);
+
+impl Drop for ClearGuard<'_> {
+    fn drop(&mut self) {
+        let runtime = self.0;
+        let mut backlog = runtime
+            .snapshots
+            .backlog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        backlog.clear_in_progress -= 1;
+        runtime.history_version.fetch_add(1, Ordering::SeqCst);
+        runtime.snapshots.ready.notify_all();
+    }
+}
+
+type HistoryWrite = Box<dyn FnOnce(&Runtime) + Send>;
+
+#[derive(Default)]
+struct HistoryQueue {
+    tx: Option<std::sync::mpsc::Sender<HistoryWrite>>,
+    worker: Option<thread::JoinHandle<()>>,
+    deleting: HashSet<i64>,
+}
+
 pub struct Runtime {
     pub settings: RwLock<Settings>,
     pub ui: UiSender,
     history: RwLock<Option<Arc<History>>>,
     pub coord: Mutex<Coord>,
+    history_queue: Mutex<HistoryQueue>,
+    policy: Mutex<(Retention, u64)>,
+    pub history_high_water_id: AtomicI64,
+    pub cleanup_epoch: AtomicU64,
+    pub session_epoch: AtomicU64,
+    pub session_listener_ready: AtomicBool,
+    pub session_listener_failed: AtomicBool,
+    pub(crate) session_notifications: OnceLock<std::sync::mpsc::Sender<session::Notification>>,
+    pub manual_paste_watch_seq: AtomicU64,
+    pub skip_once_atomic: AtomicBool,
+    tasks: Mutex<Tasks>,
+    snapshots: Snapshots,
+    cleanup_freezes: Arc<AtomicU64>,
     pub capture_epoch: AtomicU64,
     pub paste_epoch: AtomicU64,
     pub history_version: AtomicU64,
@@ -169,6 +304,7 @@ pub struct Runtime {
     pub capture_enabled: AtomicBool,
     pub stopped: AtomicBool,
     pub capture_busy: AtomicBool,
+    pending_save: AtomicU32,
     pub capture_started_ms: AtomicU64,
     pub slow_reported: AtomicBool,
     pub own_pid: u32,
@@ -181,18 +317,25 @@ pub struct Runtime {
 
 #[derive(Clone)]
 struct CaptureJob {
+    initial_sequence: u32,
     sequence: u32,
+    // Held through read, off-board conversion and save, including every early exit.
+    ticket: Option<mpsc::Sender<()>>,
     epoch: u64,
     source: Option<FrontmostApp>,
+    owner: clipboard::InitialOwnerEvidence,
     generation: u64,
 }
 
 impl CaptureJob {
     fn new(sequence: u32, epoch: u64, target: Option<&TargetSnapshot>) -> Self {
         Self {
+            initial_sequence: sequence,
             sequence,
+            ticket: None,
             epoch,
             source: target.map(FrontmostApp::from),
+            owner: clipboard::InitialOwnerEvidence::NoOwner,
             generation: 0,
         }
     }
@@ -208,7 +351,7 @@ impl CaptureJob {
     }
 
     fn current(&self, runtime: &Runtime) -> bool {
-        self.still_valid(runtime) && self.sequence_matches(clipboard::sequence())
+        self.still_valid(runtime) && self.sequence_matches(clipboard_sequence())
     }
 }
 
@@ -269,9 +412,22 @@ impl Runtime {
     pub fn new(settings: Settings, ui: UiSender) -> Arc<Self> {
         let paused = settings.paused;
         let capture_enabled = settings.capture_enabled;
-        let initial = clipboard::sequence();
+        let initial = clipboard_sequence();
         let baseline_ready = initial.is_some();
         Arc::new(Self {
+            history_queue: Mutex::default(),
+            policy: Mutex::new((settings.retention.retention(), 0)),
+            history_high_water_id: AtomicI64::new(-1),
+            cleanup_epoch: AtomicU64::new(0),
+            session_epoch: AtomicU64::new(0),
+            session_listener_ready: AtomicBool::new(false),
+            session_listener_failed: AtomicBool::new(false),
+            session_notifications: OnceLock::new(),
+            manual_paste_watch_seq: AtomicU64::new(0),
+            skip_once_atomic: AtomicBool::new(false),
+            tasks: Mutex::default(),
+            snapshots: Snapshots::default(),
+            cleanup_freezes: Arc::default(),
             settings: RwLock::new(settings),
             ui,
             history: RwLock::new(None),
@@ -291,6 +447,7 @@ impl Runtime {
             capture_enabled: AtomicBool::new(capture_enabled),
             stopped: AtomicBool::new(false),
             capture_busy: AtomicBool::new(false),
+            pending_save: AtomicU32::new(0),
             capture_started_ms: AtomicU64::new(0),
             slow_reported: AtomicBool::new(false),
             own_pid: process::own_pid(),
@@ -310,6 +467,9 @@ impl Runtime {
     }
 
     pub fn install_history(&self, history: History) {
+        if let Ok(id) = history.current_high_water_id() {
+            self.note_history_id(id);
+        }
         *self.history.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(history));
     }
 
@@ -320,16 +480,327 @@ impl Runtime {
             .clone()
     }
 
-    pub fn update_settings(&self, settings: Settings) {
-        *self.settings.write().unwrap_or_else(|e| e.into_inner()) = settings;
+    // UI edits never replace a policy published concurrently by the writer.
+    pub fn update_preferences(&self, mut settings: Settings) {
+        let mut current = self.settings.write().unwrap_or_else(|e| e.into_inner());
+        settings.retention.clone_from(&current.retention);
+        *current = settings;
     }
 
-    pub fn retention(&self) -> Retention {
-        self.settings().retention.retention()
+    pub fn update_settings(&self, settings: Settings) {
+        let mut current = self.settings.write().unwrap_or_else(|e| e.into_inner());
+        if current.retention != settings.retention {
+            self.publish_retention(settings.retention.retention());
+        }
+        *current = settings;
+    }
+
+    pub fn retention_policy(&self) -> (Retention, u64) {
+        *self.policy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Called under the History writer after the confirmed transaction commits.
+    pub fn publish_retention(&self, retention: Retention) {
+        let mut policy = self.policy.lock().unwrap_or_else(|e| e.into_inner());
+        if policy.0 != retention {
+            *policy = (retention, policy.1.wrapping_add(1));
+        }
+    }
+
+    pub fn note_history_id(&self, id: i64) {
+        self.history_high_water_id.fetch_max(id, Ordering::AcqRel);
+    }
+
+    pub fn high_water_id(&self) -> Option<i64> {
+        let id = self.history_high_water_id.load(Ordering::Acquire);
+        (id >= 0).then_some(id)
+    }
+
+    fn insert_task(&self, tasks: &mut Tasks, serial: u64, ids: &[i64]) -> Arc<AtomicBool> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let task = ActiveTask {
+            owner: None,
+            source_ids: ids.to_vec(),
+            cancelled: cancelled.clone(),
+            cleanup_epoch: self.cleanup_epoch.load(Ordering::Acquire),
+        };
+        if let Some(old) = tasks.active.insert(serial, task) {
+            old.cancelled.store(true, Ordering::Release);
+        }
+        cancelled
+    }
+
+    #[cfg(test)]
+    pub fn register_task(&self, serial: u64, ids: &[i64]) -> Arc<AtomicBool> {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        self.insert_task(&mut tasks, serial, ids)
+    }
+
+    pub fn unregister_task(&self, serial: u64) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(task) = tasks.active.remove(&serial) {
+            task.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn begin_paste(
+        &self,
+        ids: &[i64],
+        owner: Option<clipboard::InitialOwnerEvidence>,
+    ) -> u64 {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let serial = self
+            .paste_serial
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        if let Some(old) = tasks.paste.replace(serial)
+            && let Some(task) = tasks.active.remove(&old)
+        {
+            task.cancelled.store(true, Ordering::Release);
+        }
+        self.insert_task(&mut tasks, serial, ids);
+        tasks.active.get_mut(&serial).unwrap().owner = owner;
+        serial
+    }
+
+    pub(crate) fn paste_owner(&self, serial: u64) -> Option<clipboard::InitialOwnerEvidence> {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .get(&serial)?
+            .owner
+            .clone()
+    }
+
+    pub(crate) fn bind_task_source(&self, serial: u64, id: i64) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(task) = tasks.active.get_mut(&serial)
+            && !task.source_ids.contains(&id)
+        {
+            task.source_ids.push(id);
+        }
+    }
+
+    pub fn task_current(&self, serial: u64) -> bool {
+        let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.active.get(&serial).is_some_and(|task| {
+            task.cleanup_epoch == self.cleanup_epoch.load(Ordering::Acquire)
+                && !task.cancelled.load(Ordering::Acquire)
+        })
+    }
+
+    pub fn cancel_tasks_for_ids(&self, ids: &[i64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        if tasks.active.is_empty() {
+            return;
+        }
+        let ids: HashSet<_> = ids.iter().copied().collect();
+        let epoch = self
+            .cleanup_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        for task in tasks.active.values_mut() {
+            if task.source_ids.iter().any(|id| ids.contains(id)) {
+                task.cancelled.store(true, Ordering::Release);
+            } else {
+                task.cleanup_epoch = epoch;
+            }
+        }
+    }
+
+    // Save may evict older rows. Only check active sources, never scan history.
+    fn check_task_sources(&self, history: &History) {
+        let pending: Vec<_> = {
+            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            tasks
+                .active
+                .values()
+                .filter(|t| !t.source_ids.is_empty() && !t.cancelled.load(Ordering::Acquire))
+                .map(|t| (t.source_ids.clone(), t.cancelled.clone()))
+                .collect()
+        };
+        for (ids, cancelled) in pending {
+            if !history.contains_all(&ids).unwrap_or(false) {
+                cancelled.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn freeze_cleanup(&self) -> CleanupFreeze {
+        self.cleanup_freezes.fetch_add(1, Ordering::AcqRel);
+        CleanupFreeze(self.cleanup_freezes.clone())
+    }
+
+    pub fn session_current(&self, epoch: u64) -> bool {
+        self.session_listener_ready.load(Ordering::Acquire)
+            && self.session_active.load(Ordering::SeqCst)
+            && !self.stopped.load(Ordering::SeqCst)
+            && self.session_epoch.load(Ordering::Acquire) == epoch
+    }
+
+    pub fn undo_allowed(&self, epoch: u64) -> bool {
+        self.session_current(epoch) && self.cleanup_freezes.load(Ordering::Acquire) == 0
+    }
+
+    /// Serialize UI-requested mutations (including confirmed policy changes and
+    /// cleanup). Neither the queue lock nor coord spans a database operation.
+    pub fn enqueue_history_write(
+        self: &Arc<Self>,
+        write: impl FnOnce(&Runtime) + Send + 'static,
+    ) -> bool {
+        let mut queue = self.history_queue.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        if queue.tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<HistoryWrite>();
+            let weak = Arc::downgrade(self);
+            let worker = thread::Builder::new()
+                .name("clipmini-history".into())
+                .spawn(move || {
+                    for work in rx {
+                        let Some(runtime) = weak.upgrade() else {
+                            return;
+                        };
+                        // Drain accepted configuration writes. Database jobs check the session
+                        // or stopped flag themselves before starting a transaction.
+                        work(&runtime);
+                    }
+                });
+            let Ok(worker) = worker else {
+                return false;
+            };
+            queue.worker = Some(worker);
+            queue.tx = Some(tx);
+        }
+        queue.tx.as_ref().unwrap().send(Box::new(write)).is_ok()
+    }
+
+    pub fn enqueue_delete(
+        self: &Arc<Self>,
+        id: i64,
+        done: impl FnOnce(clipmini::Result<Option<DeleteOutcome>>) + Send + 'static,
+    ) -> bool {
+        let session = self.session_epoch.load(Ordering::Acquire);
+        if !self.undo_allowed(session)
+            || !self
+                .history_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .deleting
+                .insert(id)
+        {
+            return false;
+        }
+        if self.enqueue_history_write(move |runtime| {
+            let result = runtime.delete_checked(id, session);
+            runtime
+                .history_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .deleting
+                .remove(&id);
+            done(result);
+        }) {
+            return true;
+        }
+        self.history_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .deleting
+            .remove(&id);
+        false
+    }
+
+    pub fn enqueue_undo(
+        self: &Arc<Self>,
+        done: impl FnOnce(clipmini::Result<bool>) + Send + 'static,
+    ) -> bool {
+        let session = self.session_epoch.load(Ordering::Acquire);
+        let Some(history) = self.history().filter(|_| self.undo_allowed(session)) else {
+            return false;
+        };
+        let generation = history.undo_gen();
+        self.enqueue_history_write(move |runtime| done(runtime.undo_checked(generation, session)))
+    }
+
+    pub fn delete_checked(&self, id: i64, session: u64) -> clipmini::Result<Option<DeleteOutcome>> {
+        let Some(history) = self.history().filter(|_| self.undo_allowed(session)) else {
+            return Ok(None);
+        };
+        let outcome = history.delete_with_undo_checked(id)?;
+        if outcome == DeleteOutcome::Deleted {
+            if !self.session_current(session) {
+                history.discard_undo();
+            }
+            self.cancel_tasks_for_ids(&[id]);
+            self.invalidate();
+        }
+        Ok(Some(outcome))
+    }
+
+    pub fn undo_checked(&self, generation: u64, session: u64) -> clipmini::Result<bool> {
+        let Some(history) = self.history().filter(|_| self.undo_allowed(session)) else {
+            return Ok(false);
+        };
+        let (policy, epoch) = self.retention_policy();
+        let restored = history.undo_delete_with_policy(&policy, generation, || {
+            self.undo_allowed(session) && self.retention_policy().1 == epoch
+        })?;
+        if restored {
+            if let Ok(id) = history.current_high_water_id() {
+                self.note_history_id(id);
+            }
+            self.check_task_sources(&history);
+            self.invalidate();
+        }
+        Ok(restored)
+    }
+
+    // Rotate the batch under the observation lock. Disconnect signals that
+    // every earlier job was saved, cancelled or coalesced. Later copies use
+    // a new sender, so a busy clipboard cannot starve cleanup.
+    pub fn capture_cutoff(&self) -> Option<mpsc::Receiver<()>> {
+        self.coord
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capture_batch
+            .take()
+            .map(|(_, done)| done)
+    }
+
+    pub fn cleanup_checked(
+        &self,
+        snapshot: &[CleanupCandidate],
+        all: bool,
+        session: u64,
+        undo_gen: u64,
+        cancelled: &AtomicBool,
+    ) -> clipmini::Result<Option<Vec<i64>>> {
+        let Some(history) = self.history() else {
+            return Ok(None);
+        };
+        let proceed = || self.session_current(session) && !cancelled.load(Ordering::Acquire);
+        if !proceed() {
+            return Ok(None);
+        }
+        let _freeze = self.freeze_cleanup();
+        let _guard = self.begin_clear();
+        let committed = |ids: &[i64]| self.cancel_tasks_for_ids(ids);
+        if all {
+            history.clear_checked(snapshot, proceed, undo_gen, committed)
+        } else {
+            history.delete_ids_checked(snapshot, proceed, undo_gen, committed)
+        }
     }
 
     pub fn gate_open(&self) -> bool {
-        self.capture_enabled.load(Ordering::SeqCst)
+        self.session_listener_ready.load(Ordering::Acquire)
+            && self.capture_enabled.load(Ordering::SeqCst)
             && !self.paused.load(Ordering::SeqCst)
             && !self.locked.load(Ordering::SeqCst)
             && self.session_active.load(Ordering::SeqCst)
@@ -342,21 +813,31 @@ impl Runtime {
     }
 
     fn reset_locked(&self, coord: &mut Coord) {
+        self.pending_save.store(0, Ordering::Release);
         self.capture_epoch.fetch_add(1, Ordering::SeqCst);
         self.paste_epoch.fetch_add(1, Ordering::SeqCst);
-        coord.baseline(clipboard::sequence());
+        coord.baseline(clipboard_sequence());
         coord.baseline_generation = coord.baseline_generation.wrapping_add(1);
     }
 
+    fn begin_clear(&self) -> ClearGuard<'_> {
+        let mut backlog = self
+            .snapshots
+            .backlog
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        backlog.clear_in_progress += 1;
+        self.snapshots.ready.notify_all();
+        ClearGuard(self)
+    }
+
+    // Legacy clear lacks a checked snapshot and must invalidate older captures.
+    #[cfg(test)]
     pub fn with_history_clear<T>(&self, clear: impl FnOnce() -> T) -> T {
-        // Keep new observations out until the clear finishes. History::save and
-        // clear/delete_ids share the database writer. Save checks this epoch
-        // again under that writer and immediately before committing.
-        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
-        self.reset_locked(&mut coord);
-        let result = clear();
-        self.history_version.fetch_add(1, Ordering::SeqCst);
-        result
+        let _freeze = self.freeze_cleanup();
+        let _guard = self.begin_clear();
+        self.reset_baseline();
+        clear()
     }
 
     pub fn invalidate(&self) {
@@ -364,11 +845,29 @@ impl Runtime {
         // History edits must not cancel an in-progress capture or paste.
     }
 
+    pub fn toggle_skip_once(&self) -> bool {
+        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.gate_open() {
+            return false;
+        }
+        coord.skip_once = !coord.skip_once;
+        if coord.skip_once
+            && let Some(sequence) = clipboard_sequence()
+        {
+            coord.last_seen = sequence;
+            coord.baseline_ready = true;
+        }
+        self.skip_once_atomic
+            .store(coord.skip_once, Ordering::Release);
+        coord.skip_once
+    }
+
     pub fn set_paused(&self, paused: bool) {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
         self.reset_locked(&mut coord);
         if !paused {
             coord.skip_once = false;
+            self.skip_once_atomic.store(false, Ordering::Release);
         }
         self.paused.store(paused, Ordering::SeqCst);
     }
@@ -376,7 +875,45 @@ impl Runtime {
     pub fn set_capture_enabled(&self, enabled: bool) {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
         self.reset_locked(&mut coord);
+        coord.skip_once = false;
+        self.skip_once_atomic.store(false, Ordering::Release);
+        let mut settings = self.settings.write().unwrap_or_else(|e| e.into_inner());
+        settings.capture_enabled = enabled;
+        if enabled && !self.capture_enabled.load(Ordering::SeqCst) {
+            self.paused.store(false, Ordering::SeqCst);
+            settings.paused = false;
+            settings.pause_until_ms = None;
+        }
         self.capture_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    fn end_session(&self) {
+        self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Some(history) = self.history() {
+            history.discard_undo();
+        }
+    }
+
+    pub(crate) fn listener_status(&self, ready: bool) {
+        self.session_listener_ready.store(false, Ordering::Release);
+        self.reset_baseline();
+        self.session_listener_failed
+            .store(!ready, Ordering::Release);
+        if !ready {
+            self.session_active.store(false, Ordering::SeqCst);
+            self.end_session();
+        }
+        if ready {
+            let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+            self.update_session(&mut coord, self.locked.load(Ordering::Acquire));
+        }
+        self.session_listener_ready.store(ready, Ordering::Release);
+        self.wake_monitor();
+    }
+
+    pub fn watch_manual_paste(&self, expected: Option<u32>) {
+        self.manual_paste_watch_seq
+            .store(u64::from(expected.unwrap_or(0)), Ordering::Release);
     }
 
     pub fn set_session_state(&self, locked: Option<bool>, connected: Option<bool>) {
@@ -384,18 +921,30 @@ impl Runtime {
         if let Some(connected) = connected {
             coord.disconnected = !connected;
         }
+        let invalidate = locked == Some(true) || connected == Some(false);
         let locked = locked.unwrap_or_else(|| self.locked.load(Ordering::SeqCst));
         self.update_session(&mut coord, locked);
+        drop(coord);
+        if invalidate {
+            self.end_session();
+        }
     }
 
     pub fn set_power_active(&self, active: bool) {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
         coord.suspended = !active;
         self.update_session(&mut coord, self.locked.load(Ordering::SeqCst));
+        drop(coord);
+        if !active {
+            self.end_session();
+        }
     }
 
     fn update_session(&self, coord: &mut Coord, locked: bool) {
-        let active = !locked && !coord.disconnected && !coord.suspended;
+        let active = !self.session_listener_failed.load(Ordering::Acquire)
+            && !locked
+            && !coord.disconnected
+            && !coord.suspended;
         // Duplicate resume notifications must not swallow a copy made after wake.
         if active == self.session_active.load(Ordering::SeqCst) {
             self.locked.store(locked, Ordering::SeqCst);
@@ -406,13 +955,10 @@ impl Runtime {
         self.reset_locked(coord);
         self.locked.store(locked, Ordering::SeqCst);
         self.session_active.store(active, Ordering::SeqCst);
-        if !active && let Some(history) = self.history() {
-            history.discard_undo();
-        }
     }
 
-    pub fn capture_before_panel(&self, target: Option<&TargetSnapshot>) {
-        self.observe_clipboard(|sequence, epoch| CaptureJob::new(sequence, epoch, target));
+    pub fn capture_before_panel(&self, target: Option<&TargetSnapshot>) -> Option<u32> {
+        self.observe_clipboard(|sequence, epoch| CaptureJob::new(sequence, epoch, target))
     }
 
     fn observe_foreground(&self) {
@@ -421,36 +967,68 @@ impl Runtime {
         });
     }
 
-    fn observe_clipboard(&self, job: impl FnOnce(u32, u64) -> CaptureJob) {
+    fn observe_clipboard(&self, job: impl FnOnce(u32, u64) -> CaptureJob) -> Option<u32> {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
         if !self.gate_open() || self.stopped.load(Ordering::SeqCst) {
-            return;
+            return None;
         }
-        let Some(sequence) = clipboard::sequence() else {
-            return;
-        };
-        match coord.observe(sequence, || {
+        let sequence = clipboard_sequence()?;
+        let mut initial = clipboard::InitialOwnerEvidence::NoOwner;
+        let observation = coord.observe(sequence, || {
             let (owner, persistent) = clipboard::notification_owner();
+            if persistent && clipboard::verifying_write() {
+                return NotificationClass::Unknown;
+            }
+            let pid = owner.pid();
+            initial = owner;
             let last_write = clipboard::last_write_sequence();
             classify_notification(
                 sequence,
-                clipboard::sequence(),
-                owner,
+                clipboard_sequence(),
+                pid,
                 self.own_pid,
                 last_write,
                 persistent,
             )
-        }) {
-            Observation::Ignore => return,
+        });
+        self.skip_once_atomic
+            .store(coord.skip_once, Ordering::Release);
+        match observation {
+            Observation::Ignore => {
+                return (coord.in_flight.contains(&sequence)
+                    || self.pending_save.load(Ordering::Acquire) == sequence)
+                    .then_some(sequence);
+            }
             Observation::Skipped => {
                 self.ui.send(UiEvent::SkippedCopy);
-                return;
+                return None;
             }
             Observation::Capture => {}
         }
-        let mut capture_job = job(sequence, self.capture_epoch.load(Ordering::SeqCst));
-        capture_job.generation = coord.baseline_generation;
+        let ticket = coord.capture_ticket();
+        let generation = coord.baseline_generation;
+        let epoch = self.capture_epoch.load(Ordering::SeqCst);
+        drop(coord);
+        let mut capture_job = job(sequence, epoch);
+        capture_job.owner = match (&initial, &capture_job.source) {
+            (clipboard::InitialOwnerEvidence::ExternalPid(pid), Some(app))
+                if *pid == app.pid && app.exe.is_some() =>
+            {
+                clipboard::InitialOwnerEvidence::Verified(app.clone())
+            }
+            _ => initial,
+        };
+        capture_job.generation = generation;
+        capture_job.ticket = Some(ticket);
+        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+        if generation != coord.baseline_generation || coord.in_flight.last() != Some(&sequence) {
+            if generation == coord.baseline_generation {
+                coord.forget_in_flight(sequence);
+            }
+            return None;
+        }
         enqueue_capture(&mut coord, &self.capture_queue, capture_job);
+        Some(sequence)
     }
 
     pub fn self_write(
@@ -504,6 +1082,28 @@ impl Runtime {
 
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.capture_epoch.fetch_add(1, Ordering::SeqCst);
+        let history_worker = {
+            let mut queue = self.history_queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.tx.take();
+            queue.worker.take()
+        };
+        self.end_session();
+        {
+            let mut backlog = self
+                .snapshots
+                .backlog
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            backlog.entries.clear();
+            backlog.bytes = 0;
+            self.snapshots.ready.notify_all();
+        }
+        if let Some(worker) = history_worker
+            && worker.thread().id() != thread::current().id()
+        {
+            let _ = worker.join();
+        }
         session::stop(self);
         self.capture_queue.wake();
         self.wake_monitor();
@@ -533,6 +1133,16 @@ impl Runtime {
     }
 
     pub fn start_capture(self: &Arc<Self>) {
+        let runtime = Arc::clone(self);
+        if let Err(error) = thread::Builder::new()
+            .name("clipmini-save".into())
+            .spawn(move || save_worker(runtime))
+        {
+            eprintln!("Failed to start clipboard saver: {error}");
+            self.ui
+                .send(UiEvent::CaptureProblem(CaptureProblem::SaveFailed));
+            return;
+        }
         let runtime = Arc::clone(self);
         if let Err(error) = thread::Builder::new()
             .name("clipmini-capture".into())
@@ -735,6 +1345,152 @@ fn wait_retry(runtime: &Runtime, job: &CaptureJob, delay_ms: u64) -> bool {
     job.current(runtime)
 }
 
+fn queue_snapshot(runtime: &Runtime, snapshot: Snapshot) {
+    let queue = &runtime.snapshots;
+    let mut backlog = queue.backlog.lock().unwrap_or_else(|e| e.into_inner());
+    // Outside cleanup use a single handoff slot. During cleanup keep reading
+    // the board even when an older save is waiting for SQLite's writer.
+    while backlog.clear_in_progress == 0
+        && !backlog.entries.is_empty()
+        && snapshot.job.still_valid(runtime)
+    {
+        backlog = queue.ready.wait(backlog).unwrap_or_else(|e| e.into_inner());
+    }
+    if !snapshot.job.still_valid(runtime) {
+        return;
+    }
+    if backlog.push(snapshot) {
+        queue.ready.notify_one();
+    } else {
+        runtime.pending_save.store(0, Ordering::Release);
+        runtime.ui.send(UiEvent::CleanupQueueOverflow);
+    }
+}
+
+fn save_worker(runtime: Arc<Runtime>) {
+    let queue = &runtime.snapshots;
+    loop {
+        let mut backlog = queue.backlog.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = loop {
+            if runtime.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(entry) = backlog.pop() {
+                break entry;
+            }
+            backlog = queue.ready.wait(backlog).unwrap_or_else(|e| e.into_inner());
+        };
+        queue.ready.notify_all();
+        drop(backlog);
+        let sequence = snapshot.job.sequence;
+        save_snapshot(&runtime, snapshot);
+        let _ =
+            runtime
+                .pending_save
+                .compare_exchange(sequence, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+fn allowed_snapshot(settings: &Settings, job: &CaptureJob, source: Option<&str>) -> bool {
+    settings.excluded_apps.is_empty()
+        || (!settings.excludes_app(source)
+            && !job
+                .source
+                .as_ref()
+                .is_some_and(|app| clipboard::excluded_source(settings, app))
+            && (source.is_some() || matches!(job.owner, clipboard::InitialOwnerEvidence::NoOwner)))
+}
+
+fn save_snapshot(runtime: &Runtime, snapshot: Snapshot) {
+    use clipboard::CaptureResult;
+    let Snapshot { job, result } = snapshot;
+    if !job.still_valid(runtime) {
+        return;
+    }
+    let result = match result {
+        CaptureResult::Image { image, .. } => image.finish(),
+        other => other,
+    };
+    let mut capture = match result {
+        CaptureResult::Captured { capture, .. } => capture,
+        other => {
+            if job.still_valid(runtime) {
+                let problem = if matches!(other, CaptureResult::TooLarge { .. }) {
+                    CaptureProblem::TooLarge
+                } else {
+                    CaptureProblem::ReadFailed
+                };
+                runtime.ui.send(UiEvent::CaptureProblem(problem));
+            }
+            return;
+        }
+    };
+    let Some(history) = runtime.history() else {
+        runtime
+            .ui
+            .send(UiEvent::CaptureProblem(CaptureProblem::StorageUnavailable));
+        return;
+    };
+    let source = capture.source_app.clone();
+    let allowed = || {
+        allowed_snapshot(
+            &runtime.settings.read().unwrap_or_else(|e| e.into_inner()),
+            &job,
+            source.as_deref(),
+        )
+    };
+    let outcome = save_with_current_policy(
+        runtime,
+        || job.still_valid(runtime),
+        |retention, epoch| {
+            history.save_with_policy(
+                &mut capture,
+                &retention,
+                job.epoch,
+                &runtime.capture_epoch,
+                || runtime.retention_policy().1 == epoch,
+                allowed,
+            )
+        },
+    );
+    match outcome {
+        Ok(SaveOutcome::PolicyStale) => unreachable!("stale saves are retried"),
+        Ok(SaveOutcome::Inserted(id) | SaveOutcome::Refreshed(id)) => {
+            runtime.note_history_id(id);
+            runtime.invalidate();
+            runtime.check_task_sources(&history);
+            runtime.ui.send(UiEvent::Captured {
+                initial_sequence: job.initial_sequence,
+                sequence: job.sequence,
+                id,
+            });
+            runtime.request_checkpoint();
+        }
+        Ok(SaveOutcome::Cancelled | SaveOutcome::PolicyRejected) => {}
+        Err(_) if job.still_valid(runtime) => {
+            runtime
+                .ui
+                .send(UiEvent::CaptureProblem(CaptureProblem::SaveFailed));
+        }
+        Err(_) => {}
+    }
+}
+
+fn save_with_current_policy(
+    runtime: &Runtime,
+    current: impl Fn() -> bool,
+    mut save: impl FnMut(Retention, u64) -> clipmini::Result<SaveOutcome>,
+) -> clipmini::Result<SaveOutcome> {
+    while current() {
+        let (retention, epoch) = runtime.retention_policy();
+        match save(retention, epoch)? {
+            SaveOutcome::PolicyStale => continue,
+            outcome => return Ok(outcome),
+        }
+    }
+    Ok(SaveOutcome::Cancelled)
+}
+
 fn worker(runtime: Arc<Runtime>) {
     while let Some(job) = runtime.capture_queue.pop(&runtime) {
         if runtime.stopped.load(Ordering::SeqCst) {
@@ -760,7 +1516,6 @@ fn worker(runtime: Arc<Runtime>) {
             .is_some_and(|app| clipboard::excluded_source(&settings, app))
         {
             runtime.capture_busy.store(false, Ordering::SeqCst);
-            let _ = runtime.ui.send(UiEvent::CaptureFinished);
             runtime.complete_capture(job.sequence, job.generation, true);
             continue;
         }
@@ -770,19 +1525,20 @@ fn worker(runtime: Arc<Runtime>) {
         // transient outcomes with bounded backoff instead of marking the
         // sequence seen before a terminal result.
         let result = {
-            let attempt = || clipboard::capture(&settings, job.source.clone(), job.sequence);
+            let attempt =
+                || clipboard::capture(&settings, job.source.clone(), job.sequence, &job.owner);
             let current = || job.current(&runtime);
             let wait = |delay_ms: u64| wait_retry(&runtime, &job, delay_ms);
             capture_with_retry(attempt, current, wait)
         };
         runtime.capture_busy.store(false, Ordering::SeqCst);
-        let _ = runtime.ui.send(UiEvent::CaptureFinished);
         let Some(result) = result else {
             runtime.complete_capture(job.sequence, job.generation, !job.still_valid(&runtime));
             continue;
         };
         let result_sequence = match &result {
             clipboard::CaptureResult::Captured { sequence, .. }
+            | clipboard::CaptureResult::Image { sequence, .. }
             | clipboard::CaptureResult::Empty { sequence }
             | clipboard::CaptureResult::ReadFailed { sequence }
             | clipboard::CaptureResult::TooLarge { sequence } => Some(*sequence),
@@ -798,51 +1554,12 @@ fn worker(runtime: Arc<Runtime>) {
             job.sequence = sequence;
         }
         match result {
-            clipboard::CaptureResult::Captured { capture, .. } => {
-                if !job.still_valid(&runtime) {
-                    runtime.complete_capture(job.sequence, job.generation, true);
-                    continue;
-                }
-                if !job.current(&runtime) {
-                    runtime.complete_capture(
-                        job.sequence,
-                        job.generation,
-                        !job.still_valid(&runtime),
-                    );
-                    continue;
-                }
-                let Some(history) = runtime.history() else {
-                    let _ = runtime
-                        .ui
-                        .send(UiEvent::CaptureProblem(CaptureProblem::StorageUnavailable));
-                    runtime.complete_capture(job.sequence, job.generation, true);
-                    continue;
-                };
-                match history.save(
-                    capture,
-                    &runtime.retention(),
-                    job.epoch,
-                    &runtime.capture_epoch,
-                ) {
-                    Ok(Some(_)) => {
-                        runtime.history_version.fetch_add(1, Ordering::SeqCst);
-                        let _ = runtime.ui.send(UiEvent::Captured);
-                        runtime.request_checkpoint();
-                        runtime.complete_capture(job.sequence, job.generation, true);
-                    }
-                    Ok(None) => {
-                        runtime.request_checkpoint();
-                        runtime.complete_capture(job.sequence, job.generation, true);
-                    }
-                    Err(_) => {
-                        if job.still_valid(&runtime) {
-                            let _ = runtime
-                                .ui
-                                .send(UiEvent::CaptureProblem(CaptureProblem::SaveFailed));
-                        }
-                        runtime.complete_capture(job.sequence, job.generation, true);
-                    }
-                }
+            clipboard::CaptureResult::Captured { .. } | clipboard::CaptureResult::Image { .. } => {
+                // The board was held while reading. Newer copies cannot invalidate
+                // this snapshot once the delayed-render sequence was adopted.
+                runtime.pending_save.store(job.sequence, Ordering::Release);
+                runtime.complete_capture(job.sequence, job.generation, true);
+                queue_snapshot(&runtime, Snapshot { job, result });
             }
             clipboard::CaptureResult::Empty { .. } => {
                 runtime.complete_capture(job.sequence, job.generation, true);
@@ -889,6 +1606,268 @@ mod tests {
     fn test_runtime() -> Arc<Runtime> {
         let (tx, _rx) = std::sync::mpsc::channel();
         Runtime::new(Settings::default(), UiSender::new(tx))
+    }
+
+    fn snapshot_for(runtime: &Runtime, sequence: u32, source: &str) -> Snapshot {
+        let job = CaptureJob::new(
+            sequence,
+            runtime.capture_epoch.load(Ordering::Acquire),
+            None,
+        );
+        let mut capture = test_capture();
+        capture.created_at = now_millis() - 5000 + i64::from(sequence);
+        capture.source_app = Some(source.to_owned());
+        capture.representations[0].data = sequence.to_string().into_bytes();
+        Snapshot {
+            job,
+            result: clipboard::CaptureResult::Captured { capture, sequence },
+        }
+    }
+
+    #[test]
+    fn stale_save_retries_with_a_coherent_policy_and_epoch() {
+        let runtime = test_runtime();
+        let previous = runtime.retention_policy();
+        let latest = Retention {
+            max_entries: 1,
+            ..previous.0
+        };
+        let mut attempts = 0;
+        let outcome = save_with_current_policy(
+            &runtime,
+            || true,
+            |policy, epoch| {
+                attempts += 1;
+                if attempts == 1 {
+                    assert_eq!((policy, epoch), previous);
+                    runtime.publish_retention(latest);
+                    return Ok(SaveOutcome::PolicyStale);
+                }
+                assert_eq!((policy, epoch), (latest, previous.1 + 1));
+                Ok(SaveOutcome::Inserted(5))
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, SaveOutcome::Inserted(5));
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn serialized_deletes_coalesce_and_undo_cannot_switch_generations() {
+        let dir =
+            std::env::temp_dir().join(format!("clipmini-queue-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let runtime = test_runtime();
+        runtime.install_history(History::open(&dir.join("history.db"), [7; 32]).unwrap());
+        runtime.listener_status(true);
+        for seq in 1..=2 {
+            save_snapshot(&runtime, snapshot_for(&runtime, seq, "source"));
+        }
+        let history = runtime.history().unwrap();
+        let ids = history.existing_ids().unwrap();
+        history.delete_with_undo_checked(ids[0]).unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(runtime.enqueue_history_write(move |_| wait.recv().unwrap()));
+        assert!(runtime.enqueue_delete(ids[1], |r| assert_eq!(
+            r.unwrap(),
+            Some(DeleteOutcome::Deleted)
+        )));
+        assert!(!runtime.enqueue_delete(ids[1], |_| panic!("duplicate delete")));
+        assert!(runtime.enqueue_undo(move |r| tx.send(r.unwrap()).unwrap()));
+        release.send(()).unwrap();
+        assert!(!rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        assert!(history.can_undo());
+        assert!(history.existing_ids().unwrap().is_empty());
+        runtime.shutdown();
+        drop(history);
+        drop(runtime);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_fifo_freezes_order_and_enforces_both_limits() {
+        let runtime = test_runtime();
+        let mut backlog = Backlog {
+            clear_in_progress: 1,
+            ..Default::default()
+        };
+        for n in 1..=MAX_BUFFERED as u32 {
+            assert!(backlog.push(snapshot_for(&runtime, n, "editor")));
+        }
+        assert!(!backlog.push(snapshot_for(&runtime, 99, "editor")));
+        assert!(backlog.pop().is_none());
+        backlog.clear_in_progress = 0;
+        for n in 1..=MAX_BUFFERED as u32 {
+            assert_eq!(backlog.pop().unwrap().job.sequence, n);
+        }
+        assert_eq!(backlog.bytes, 0);
+        backlog.clear_in_progress = 1;
+        backlog.bytes = MAX_BUFFERED_BYTES;
+        assert!(!backlog.push(snapshot_for(&runtime, 1, "editor")));
+    }
+
+    #[test]
+    fn cleanup_waits_for_queued_capture_and_preserves_copies_during_confirmation() {
+        let dir =
+            std::env::temp_dir().join(format!("clipmini-cutoff-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let runtime = Runtime::new(Settings::default(), UiSender::new(tx));
+        runtime.install_history(History::open(&dir.join("history.db"), [9; 32]).unwrap());
+        runtime
+            .session_listener_ready
+            .store(true, Ordering::Release);
+        let history = runtime.history().unwrap();
+        for all in [true, false] {
+            let mut entry = snapshot_for(&runtime, 11, "editor");
+            entry.job.ticket = Some(runtime.coord.lock().unwrap().capture_ticket());
+            entry.job.initial_sequence = 10;
+            let clipboard::CaptureResult::Captured { capture, .. } = &mut entry.result else {
+                unreachable!()
+            };
+            capture.representations[0].uti = clipmini::UTI_PNG.into();
+            queue_snapshot(&runtime, entry);
+            let cutoff = runtime.capture_cutoff().unwrap();
+            let later = runtime.coord.lock().unwrap().capture_ticket();
+            assert_eq!(cutoff.try_recv(), Err(mpsc::TryRecvError::Empty));
+            let queued = runtime.snapshots.backlog.lock().unwrap().pop().unwrap();
+            assert_eq!(cutoff.try_recv(), Err(mpsc::TryRecvError::Empty));
+            save_snapshot(&runtime, queued);
+            assert_eq!(cutoff.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            drop(later);
+            let UiEvent::Captured {
+                initial_sequence: 10,
+                sequence: 11,
+                id,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!()
+            };
+            let snapshot = if all {
+                history.clear_candidates()
+            } else {
+                history.cleanup_candidates_between(0, now_millis())
+            }
+            .unwrap();
+            assert!(snapshot.iter().any(|item| item.id == id));
+            save_snapshot(&runtime, snapshot_for(&runtime, 12, "other"));
+            let UiEvent::Captured { id: new, .. } = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            let deleted = runtime
+                .cleanup_checked(&snapshot, all, 0, history.undo_gen(), &runtime.stopped)
+                .unwrap()
+                .unwrap();
+            assert!(deleted.contains(&id));
+            assert_eq!(history.existing_ids().unwrap(), [new]);
+        }
+        drop(history);
+        drop(runtime);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn checked_cleanup_revalidates_sources_cancels_tasks_and_respects_session() {
+        let dir =
+            std::env::temp_dir().join(format!("clipmini-wave2-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&dir).unwrap();
+        let runtime = test_runtime();
+        assert_eq!(runtime.high_water_id(), None);
+        runtime.install_history(History::open(&dir.join("history.db"), [9; 32]).unwrap());
+        assert_eq!(runtime.high_water_id(), Some(0));
+        runtime.listener_status(true);
+        let history = runtime.history().unwrap();
+        let session = runtime.session_epoch.load(Ordering::Acquire);
+        let clear = runtime.begin_clear();
+        assert!(runtime.coord.try_lock().is_ok());
+        assert!(runtime.toggle_skip_once());
+        assert!(runtime.skip_once_atomic.load(Ordering::Acquire));
+        runtime.set_capture_enabled(false);
+        assert!(!runtime.skip_once_atomic.load(Ordering::Acquire));
+        runtime.set_paused(true);
+        runtime.set_capture_enabled(true);
+        assert!(!runtime.paused.load(Ordering::Acquire));
+        assert!(runtime.gate_open());
+        let first = snapshot_for(&runtime, 1, r"C:\Apps\editor.exe");
+        let created_at = match &first.result {
+            clipboard::CaptureResult::Captured { capture, .. } => capture.created_at,
+            _ => unreachable!(),
+        };
+        queue_snapshot(&runtime, first);
+        queue_snapshot(&runtime, snapshot_for(&runtime, 2, r"C:\Apps\chrome.exe"));
+        queue_snapshot(&runtime, snapshot_for(&runtime, 3, r"C:\Apps\other.exe"));
+        let mut settings = runtime.settings();
+        settings.excluded_apps.push("Google Chrome".into());
+        runtime.update_settings(settings);
+        assert!(runtime.snapshots.backlog.lock().unwrap().pop().is_none());
+        drop(clear);
+        loop {
+            let entry = runtime.snapshots.backlog.lock().unwrap().pop();
+            let Some(entry) = entry else { break };
+            save_snapshot(&runtime, entry);
+        }
+        let ids = history.existing_ids().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(
+            history.load(ids[1]).unwrap().unwrap().created_at,
+            created_at
+        );
+        assert_eq!(runtime.high_water_id(), Some(ids[0]));
+        let cancelled = runtime.register_task(8, &[ids[1]]);
+        let alive = runtime.register_task(9, &[ids[0]]);
+        let freeze = runtime.freeze_cleanup();
+        assert!(!runtime.undo_allowed(session));
+        assert_eq!(runtime.delete_checked(ids[1], session).unwrap(), None);
+        drop(freeze);
+        assert_eq!(
+            runtime.delete_checked(ids[1], session).unwrap(),
+            Some(DeleteOutcome::Deleted)
+        );
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(!alive.load(Ordering::Acquire));
+        assert!(runtime.task_current(9));
+        assert!(runtime.undo_checked(history.undo_gen(), session).unwrap());
+        assert_eq!(runtime.high_water_id(), Some(ids[0]));
+        runtime.delete_checked(ids[1], session).unwrap();
+        assert!(history.can_undo());
+        let candidates = history.clear_candidates().unwrap();
+        assert_eq!(
+            runtime
+                .cleanup_checked(
+                    &candidates,
+                    true,
+                    session,
+                    history.undo_gen(),
+                    &AtomicBool::new(true)
+                )
+                .unwrap(),
+            None
+        );
+        assert!(history.can_undo());
+        runtime.set_session_state(Some(true), None);
+        assert!(!history.can_undo());
+        assert!(!runtime.undo_allowed(session));
+        runtime.set_session_state(Some(false), None);
+        let epoch = runtime.session_epoch.load(Ordering::Acquire);
+        assert_eq!(
+            runtime
+                .cleanup_checked(
+                    &candidates,
+                    true,
+                    epoch,
+                    history.undo_gen(),
+                    &AtomicBool::new(false)
+                )
+                .unwrap(),
+            Some(vec![ids[0]])
+        );
+        assert!(alive.load(Ordering::Acquire));
+        runtime.unregister_task(8);
+        runtime.unregister_task(9);
+        drop(history);
+        drop(runtime);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1023,7 +2002,7 @@ mod tests {
                             data: text.as_bytes().to_vec(),
                         }],
                     },
-                    &runtime.retention(),
+                    &runtime.retention_policy().0,
                     epoch,
                     &runtime.capture_epoch,
                 )
@@ -1033,7 +2012,7 @@ mod tests {
         assert!(save(prior, "before").is_some());
         runtime
             .with_history_clear(|| {
-                assert!(runtime.coord.try_lock().is_err());
+                assert!(runtime.coord.try_lock().is_ok());
                 assert_eq!(save(prior, "pending commit"), None);
                 history.clear()
             })
@@ -1240,12 +2219,7 @@ mod tests {
             coord.observe(1, || NotificationClass::External),
             Observation::Capture
         );
-        let job = CaptureJob {
-            sequence: 0,
-            epoch: 0,
-            source: None,
-            generation: 0,
-        };
+        let job = CaptureJob::new(0, 0, None);
         assert!(job.sequence_matches(Some(0)));
         assert!(!job.sequence_matches(Some(1)));
         assert!(!job.sequence_matches(None));

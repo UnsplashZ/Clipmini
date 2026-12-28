@@ -43,6 +43,7 @@ type OpenCallback = Arc<dyn Fn() + Send + Sync>;
 /// window and closes the mutex.
 #[must_use = "the guard must live for as long as the application runs"]
 pub struct SingleInstance {
+    data_lock: Option<std::fs::File>,
     mutex: isize,
     window: isize,
     callbacks: Arc<Callbacks>,
@@ -87,21 +88,144 @@ impl Drop for SingleInstance {
     }
 }
 
+#[must_use]
+pub enum InstanceResult {
+    Acquired(SingleInstance),
+    AlreadyRunningOtherSession,
+    ReadOnlyDataDir(SingleInstance),
+    AlreadyRunningHere,
+    Unavailable,
+}
+
+enum LockError {
+    Conflict,
+    ReadOnly,
+    Other,
+}
+
+fn lock_directory(dir: &std::path::Path) -> Result<std::fs::File, LockError> {
+    use std::os::windows::io::FromRawHandle;
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_WRITE_PROTECT, GENERIC_WRITE,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, OPEN_ALWAYS,
+    };
+    std::fs::create_dir_all(dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            LockError::ReadOnly
+        }
+        _ => LockError::Other,
+    })?;
+    let path = windows::core::HSTRING::from(dir.join(".instance.lock").as_os_str());
+    unsafe {
+        let handle = CreateFileW(
+            &path,
+            GENERIC_WRITE.0,
+            FILE_SHARE_MODE(0),
+            None,
+            OPEN_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .map_err(|error| {
+            let code = error.code();
+            if code == ERROR_SHARING_VIOLATION.to_hresult() {
+                LockError::Conflict
+            } else if code == ERROR_ACCESS_DENIED.to_hresult()
+                || code == ERROR_WRITE_PROTECT.to_hresult()
+            {
+                LockError::ReadOnly
+            } else {
+                LockError::Other
+            }
+        })?;
+        Ok(std::fs::File::from_raw_handle(handle.0))
+    }
+}
+
+/// WTS provides the session and account SID in one snapshot, including
+/// pre-lock versions of Clipmini. Do not compare user display names.
+fn is_other_instance(
+    session: u32,
+    current: u32,
+    name: &str,
+    same_account: impl FnOnce() -> bool,
+) -> bool {
+    session != current && name.eq_ignore_ascii_case("clipmini.exe") && same_account()
+}
+
+fn other_session_running() -> Option<bool> {
+    use windows::Win32::Security::EqualSid;
+    use windows::Win32::System::RemoteDesktop::{WTSEnumerateProcessesW, WTSFreeMemory};
+    let mut data = std::ptr::null_mut();
+    let mut count = 0;
+    unsafe {
+        WTSEnumerateProcessesW(None, 0, 1, &mut data, &mut count).ok()?;
+        if data.is_null() {
+            return None;
+        }
+        let processes = std::slice::from_raw_parts(data, count as usize);
+        let result = processes
+            .iter()
+            .find(|p| p.ProcessId == std::process::id() && !p.pUserSid.0.is_null())
+            .map(|current| {
+                processes.iter().any(|p| {
+                    p.SessionId != current.SessionId
+                        && !p.pProcessName.is_null()
+                        && p.pProcessName.to_string().is_ok_and(|name| {
+                            is_other_instance(p.SessionId, current.SessionId, &name, || {
+                                p.pUserSid.0.is_null()
+                                    || EqualSid(p.pUserSid, current.pUserSid).is_ok()
+                            })
+                        })
+                })
+            });
+        WTSFreeMemory(data.cast());
+        result
+    }
+}
+
+pub fn acquire_checked() -> InstanceResult {
+    let mut instance = match acquire_local() {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return InstanceResult::AlreadyRunningHere,
+        Err(()) => return InstanceResult::Unavailable,
+    };
+    match other_session_running() {
+        Some(true) => return InstanceResult::AlreadyRunningOtherSession,
+        None => return InstanceResult::Unavailable,
+        Some(false) => {}
+    }
+    let Some(dir) = super::storage::data_dir() else {
+        return InstanceResult::Unavailable;
+    };
+    match lock_directory(&dir) {
+        Ok(file) => {
+            instance.data_lock = Some(file);
+            InstanceResult::Acquired(instance)
+        }
+        Err(LockError::Conflict) => InstanceResult::AlreadyRunningOtherSession,
+        Err(LockError::ReadOnly) => InstanceResult::ReadOnlyDataDir(instance),
+        Err(LockError::Other) => InstanceResult::Unavailable,
+    }
+}
+
 /// Acquires the per-user single-instance mutex.
 ///
 /// Returns `Some` guard for the first instance. If another instance is already
 /// running, broadcasts `Clipmini.Open` to its hidden listener window and
 /// returns `None`; the caller should exit without showing UI.
-pub fn acquire() -> Option<SingleInstance> {
+fn acquire_local() -> Result<Option<SingleInstance>, ()> {
     let name = wide(MUTEX_NAME);
-    let mutex = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()? };
+    let mutex = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())).map_err(|_| ())? };
     // Read immediately: CreateMutexW is the last call that touches last-error.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         unsafe {
             let _ = CloseHandle(mutex);
         }
         broadcast_open();
-        return None;
+        return Ok(None);
     }
 
     let callbacks = Arc::new(Callbacks::default());
@@ -122,17 +246,18 @@ pub fn acquire() -> Option<SingleInstance> {
         });
 
     match (listener, receiver.recv_timeout(Duration::from_secs(5))) {
-        (Ok(listener), Ok(window)) => Some(SingleInstance {
+        (Ok(listener), Ok(window)) => Ok(Some(SingleInstance {
+            data_lock: None,
             mutex: mutex.0 as isize,
             window,
             callbacks,
             thread: Some(listener),
-        }),
+        })),
         _ => {
             unsafe {
                 let _ = CloseHandle(mutex);
             }
-            None
+            Err(())
         }
     }
 }
@@ -268,4 +393,28 @@ impl Callbacks {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
+}
+
+#[test]
+fn exclusive_lock_is_released_by_its_guard() {
+    let dir = std::env::temp_dir().join(format!("clipmini-lock-{}", getrandom::u64().unwrap()));
+    let lock = lock_directory(&dir).ok().unwrap();
+    assert!(matches!(lock_directory(&dir), Err(LockError::Conflict)));
+    assert!(!super::storage::inspect_storage_files(&dir).has_data());
+    drop(lock);
+    drop(lock_directory(&dir).ok().unwrap());
+    std::fs::remove_file(dir.join(".instance.lock")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn old_instances_require_matching_account_name_and_a_different_session() {
+    assert!(is_other_instance(2, 1, "Clipmini.EXE", || true));
+    assert!(!is_other_instance(2, 1, "clipmini.exe", || false));
+    assert!(!is_other_instance(1, 1, "clipmini.exe", || panic!(
+        "same session"
+    )));
+    assert!(!is_other_instance(2, 1, "clipmini-updater.exe", || panic!(
+        "unrelated executable"
+    )));
 }

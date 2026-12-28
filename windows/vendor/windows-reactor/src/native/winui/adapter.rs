@@ -734,13 +734,32 @@ impl WinUiAdapter {
                 else {
                     return Ok(());
                 };
-                let last = Rc::new(Cell::new(scroll_view_metrics(control)?));
+                let last = Cell::new(scroll_view_metrics(control)?);
+                let input = Rc::new(Cell::new(None));
+                let handlers = ScrollInput::subscribe(control, &input)?;
+                let requests = Rc::downgrade(&self.scroll_requests);
                 callback.call(last.get());
                 let report = Rc::new(move |view: &native::ScrollView| {
-                    let metrics = scroll_view_metrics(view).unwrap();
-                    if last.replace(metrics) != metrics {
-                        callback.call(metrics);
+                    let Ok(mut metrics) = scroll_view_metrics(view) else {
+                        return;
+                    };
+                    // Cache only geometry so an input flag cannot cause a duplicate report.
+                    let old = last.replace(metrics);
+                    if old == metrics {
+                        return;
                     }
+                    let state = view.State().unwrap_or_default();
+                    let Some(requests) = requests.upgrade() else {
+                        return;
+                    };
+                    metrics.user_initiated = user_scrolled(
+                        old,
+                        metrics,
+                        state,
+                        input.get(),
+                        requests.borrow().get(&object).map(|r| &r.tracking),
+                    );
+                    callback.call(metrics);
                 });
                 let view_report = Rc::clone(&report);
                 let view = control.ViewChanged(local::handler::<native::ScrollView, _, _>(
@@ -768,6 +787,7 @@ impl WinUiAdapter {
                 self.observations.insert(
                     (object, observation),
                     ObservationSubscription::ScrollView {
+                        _input: handlers,
                         _view: view,
                         _extent: extent,
                         _size: size,
@@ -810,7 +830,7 @@ impl WinUiAdapter {
                     return Ok(());
                 };
                 if !self.scroll_requests.borrow().contains_key(&object) {
-                    let requests = Rc::clone(&self.scroll_requests);
+                    let requests = Rc::downgrade(&self.scroll_requests);
                     let completed = control.ScrollCompleted(local::handler::<
                         native::ScrollView,
                         native::ScrollingScrollCompletedEventArgs,
@@ -822,12 +842,16 @@ impl WinUiAdapter {
                                 return;
                             };
                             let id = args.CorrelationId().unwrap();
-                            let completion = requests
+                            let Some(requests) = requests.upgrade() else {
+                                return;
+                            };
+                            let request = requests
                                 .borrow_mut()
                                 .get_mut(&object)
-                                .and_then(|pending| pending.completions.remove(&id));
-                            if let Some(completion) = completion {
-                                completion
+                                .and_then(|requests| requests.tracking.pending.remove(&id));
+                            if let Some(request) = request {
+                                request
+                                    .completion
                                     .call(scroll_view_metrics(sender).map_err(integration_error));
                             }
                         },
@@ -836,7 +860,7 @@ impl WinUiAdapter {
                         object,
                         ScrollRequests {
                             _completed: completed,
-                            completions: HashMap::new(),
+                            tracking: ScrollTracking::default(),
                         },
                     );
                 }
@@ -845,24 +869,42 @@ impl WinUiAdapter {
                 } else {
                     native::ScrollingAnimationMode::Disabled
                 };
+                // ViewChanged can re-enter during a native call, before we have an id.
+                let requests = &self.scroll_requests;
+                requests
+                    .borrow_mut()
+                    .get_mut(&object)
+                    .unwrap()
+                    .tracking
+                    .issuing = true;
                 let id = native::ScrollingScrollOptions::CreateInstance(mode).and_then(|options| {
                     control.ScrollToWithOptions(horizontal_offset, vertical_offset, &options)
                 });
+                let mut scrolls = requests.borrow_mut();
+                let tracking = &mut scrolls.get_mut(&object).unwrap().tracking;
+                tracking.issuing = false;
                 match id {
                     // WinUI returns -1 without raising ScrollCompleted when it takes no action,
                     // such as before the template is applied or when there is no content.
-                    Ok(-1) => completion.call(Err(IntegrationError::Unavailable)),
+                    Ok(-1) => {
+                        drop(scrolls);
+                        completion.call(Err(IntegrationError::Unavailable));
+                    }
                     Ok(id) => {
-                        let previous = self
-                            .scroll_requests
-                            .borrow_mut()
-                            .get_mut(&object)
-                            .unwrap()
-                            .completions
-                            .insert(id, completion);
+                        tracking.issued = Some(Instant::now());
+                        let previous = tracking.pending.insert(
+                            id,
+                            PendingScroll {
+                                target: (horizontal_offset, vertical_offset),
+                                completion,
+                            },
+                        );
                         assert!(previous.is_none());
                     }
-                    Err(error) => completion.call(Err(integration_error(error))),
+                    Err(error) => {
+                        drop(scrolls);
+                        completion.call(Err(integration_error(error)));
+                    }
                 }
             }
             ImperativeRequest::RevokeObservation {

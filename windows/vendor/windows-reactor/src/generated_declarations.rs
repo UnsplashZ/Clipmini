@@ -2362,6 +2362,15 @@ impl Button {
         );
         self
     }
+    /// Runs synchronously when native keyboard focus enters or leaves this button.
+    /// Update shared input state here, without re-entering component updates.
+    pub fn on_focus_changed_sync(mut self, callback: impl IntoPayloadCallback<bool>) -> Self {
+        self.0 = self.0.event(
+            EventId::FocusChanged,
+            EventValue::Bool(callback.into_payload_callback()),
+        );
+        self
+    }
     pub fn on_click(mut self, callback: impl IntoUnitCallback) -> Self {
         self.0 = self.0.event(
             EventId::Click,
@@ -2650,17 +2659,38 @@ impl Border {
         );
         self
     }
-    pub fn on_pointer_capture_lost(mut self, callback: impl IntoUnitCallback) -> Self {
+    /// Handles raw wheel deltas synchronously. Return true to stop routing.
+    pub fn on_pointer_wheel_changed(
+        mut self,
+        callback: RoutedCallback<PointerWheelEventInfo>,
+    ) -> Self {
         self.0 = self.0.event(
-            EventId::PointerCaptureLost,
-            EventValue::Unit(callback.into_unit_callback()),
+            EventId::PointerWheelChanged,
+            EventValue::PointerWheelEventInfo(callback),
         );
         self
     }
-    pub fn on_pointer_canceled(mut self, callback: impl IntoUnitCallback) -> Self {
+    pub fn on_pointer_capture_lost(self, callback: impl IntoUnitCallback) -> Self {
+        let callback = callback.into_unit_callback();
+        self.on_pointer_capture_lost_info(move |_| callback.call(()))
+    }
+    /// Includes the pointer id even when WinUI no longer has a current point.
+    pub fn on_pointer_capture_lost_info(mut self, callback: impl Into<PointerCallback>) -> Self {
+        self.0 = self.0.event(
+            EventId::PointerCaptureLost,
+            EventValue::PointerEventInfo(callback.into()),
+        );
+        self
+    }
+    pub fn on_pointer_canceled(self, callback: impl IntoUnitCallback) -> Self {
+        let callback = callback.into_unit_callback();
+        self.on_pointer_canceled_info(move |_| callback.call(()))
+    }
+    /// Includes the pointer id even when WinUI no longer has a current point.
+    pub fn on_pointer_canceled_info(mut self, callback: impl Into<PointerCallback>) -> Self {
         self.0 = self.0.event(
             EventId::PointerCanceled,
-            EventValue::Unit(callback.into_unit_callback()),
+            EventValue::PointerEventInfo(callback.into()),
         );
         self
     }
@@ -3355,6 +3385,15 @@ impl ListView {
     pub fn new() -> Self {
         let declaration = Declaration::new(ObjectType::ListView);
         Self(declaration)
+    }
+    /// Runs during the native VerticalOffset change, even for a fraction of a row.
+    /// Use this to invalidate hit tests before the next input event.
+    pub fn on_vertical_offset_changed_sync(mut self, callback: impl IntoUnitCallback) -> Self {
+        self.0 = self.0.event(
+            EventId::VerticalOffsetChanged,
+            EventValue::Unit(callback.into_unit_callback()),
+        );
+        self
     }
     /// Reports the zero-based first visible item after layout and on vertical scroll.
     /// The index may repeat when the scroll offset changes within a row.

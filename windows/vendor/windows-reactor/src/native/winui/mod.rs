@@ -12,6 +12,7 @@ mod events;
 mod images;
 mod objects;
 mod relations;
+mod scroll;
 mod style;
 mod virtualization;
 mod window;
@@ -25,6 +26,7 @@ use event_queue::*;
 use images::*;
 use objects::*;
 use relations::*;
+use scroll::*;
 use style::*;
 use virtualization::*;
 pub use window::*;
@@ -267,36 +269,11 @@ enum ObservationSubscription {
         _size: windows_core::EventRevoker,
     },
     ScrollView {
+        _input: ScrollInput,
         _view: windows_core::EventRevoker,
         _extent: windows_core::EventRevoker,
         _size: windows_core::EventRevoker,
     },
-}
-
-/// Scrolls requested on one `ScrollView`, keyed by the correlation id its `ScrollCompleted`
-/// event reports.
-struct ScrollRequests {
-    _completed: windows_core::EventRevoker,
-    completions: HashMap<i32, Callback<Result<ScrollViewMetrics, IntegrationError>>>,
-}
-
-impl ScrollRequests {
-    fn cancel(self) {
-        for completion in self.completions.into_values() {
-            completion.call(Err(IntegrationError::Unavailable));
-        }
-    }
-}
-
-fn scroll_view_metrics(view: &native::ScrollView) -> windows_core::Result<ScrollViewMetrics> {
-    Ok(ScrollViewMetrics {
-        horizontal_offset: view.HorizontalOffset()?,
-        vertical_offset: view.VerticalOffset()?,
-        viewport_width: view.ViewportWidth()?,
-        viewport_height: view.ViewportHeight()?,
-        extent_width: view.ExtentWidth()?,
-        extent_height: view.ExtentHeight()?,
-    })
 }
 
 struct WebViewInitialization {

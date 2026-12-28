@@ -14237,9 +14237,36 @@ windows_core::imp::define_winrt_interface!(
     IPointer_Vtbl,
     0x1f9afbf5_11a3_5e68_aa1b_72febfa0ab23
 );
+impl IPointer {
+    pub(crate) fn PointerId(&self) -> windows_core::Result<u32> {
+        unsafe {
+            let mut result__ = core::mem::zeroed();
+            (windows_core::Interface::vtable(self).PointerId)(
+                windows_core::Interface::as_raw(self),
+                &mut result__,
+            )
+            .map(|| result__)
+        }
+    }
+    pub(crate) fn IsInContact(&self) -> windows_core::Result<bool> {
+        unsafe {
+            let mut result__ = core::mem::zeroed();
+            (windows_core::Interface::vtable(self).IsInContact)(
+                windows_core::Interface::as_raw(self),
+                &mut result__,
+            )
+            .map(|| result__)
+        }
+    }
+}
 #[repr(C)]
 pub struct IPointer_Vtbl {
     pub base__: windows_core::IInspectable_Vtbl,
+    pub PointerId:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> windows_core::HRESULT,
+    PointerDeviceType: usize,
+    pub IsInContact:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut bool) -> windows_core::HRESULT,
 }
 windows_core::imp::define_winrt_interface!(
     IPointerPoint,
@@ -14299,6 +14326,26 @@ windows_core::imp::define_winrt_interface!(
     0xd760ed77_4b10_57a5_b3cc_d9bf3413e996
 );
 impl IPointerPointProperties {
+    pub(crate) fn MouseWheelDelta(&self) -> windows_core::Result<i32> {
+        unsafe {
+            let mut result__ = core::mem::zeroed();
+            (windows_core::Interface::vtable(self).MouseWheelDelta)(
+                windows_core::Interface::as_raw(self),
+                &mut result__,
+            )
+            .map(|| result__)
+        }
+    }
+    pub(crate) fn IsHorizontalMouseWheel(&self) -> windows_core::Result<bool> {
+        unsafe {
+            let mut result__ = core::mem::zeroed();
+            (windows_core::Interface::vtable(self).IsHorizontalMouseWheel)(
+                windows_core::Interface::as_raw(self),
+                &mut result__,
+            )
+            .map(|| result__)
+        }
+    }
     pub(crate) fn IsLeftButtonPressed(&self) -> windows_core::Result<bool> {
         unsafe {
             let mut result__ = core::mem::zeroed();
@@ -14337,7 +14384,8 @@ pub struct IPointerPointProperties_Vtbl {
     IsBarrelButtonPressed: usize,
     IsCanceled: usize,
     IsEraser: usize,
-    IsHorizontalMouseWheel: usize,
+    pub IsHorizontalMouseWheel:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut bool) -> windows_core::HRESULT,
     IsInRange: usize,
     IsInverted: usize,
     pub IsLeftButtonPressed:
@@ -14347,6 +14395,10 @@ pub struct IPointerPointProperties_Vtbl {
     IsPrimary: usize,
     pub IsRightButtonPressed:
         unsafe extern "system" fn(*mut core::ffi::c_void, *mut bool) -> windows_core::HRESULT,
+    IsXButton1Pressed: usize,
+    IsXButton2Pressed: usize,
+    pub MouseWheelDelta:
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut i32) -> windows_core::HRESULT,
 }
 windows_core::imp::define_winrt_interface!(
     IPointerRoutedEventArgs,
@@ -15528,6 +15580,16 @@ windows_core::imp::define_winrt_interface!(
     0x8c98c86d_378a_5102_a1e3_3352280fa010
 );
 impl IScrollView {
+    pub(crate) fn State(&self) -> windows_core::Result<ScrollingInteractionState> {
+        unsafe {
+            let mut result__ = core::mem::zeroed();
+            (windows_core::Interface::vtable(self).State)(
+                windows_core::Interface::as_raw(self),
+                &mut result__,
+            )
+            .map(|| result__)
+        }
+    }
     pub(crate) fn SetContent<P0>(&self, value: P0) -> windows_core::Result<()>
     where
         P0: windows_core::Param<UIElement>,
@@ -15753,7 +15815,10 @@ pub struct IScrollView_Vtbl {
         unsafe extern "system" fn(*mut core::ffi::c_void, *mut f64) -> windows_core::HRESULT,
     ScrollableWidth: usize,
     ScrollableHeight: usize,
-    State: usize,
+    pub State: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut ScrollingInteractionState,
+    ) -> windows_core::HRESULT,
     HorizontalScrollBarVisibility: usize,
     SetHorizontalScrollBarVisibility: usize,
     VerticalScrollBarVisibility: usize,
@@ -19920,6 +19985,40 @@ impl IUIElement {
             ))
         }
     }
+    pub(crate) fn PointerWheelChanged<F>(
+        &self,
+        handler: F,
+    ) -> windows_core::Result<windows_core::EventRevoker>
+    where
+        F: Fn(
+                windows_core::Ref<windows_core::IInspectable>,
+                windows_core::Ref<PointerRoutedEventArgs>,
+            ) + Send
+            + Sync
+            + 'static,
+    {
+        let handler: PointerEventHandler = {
+            let com = windows_core::imp::DelegateBox::<PointerEventHandler, F>::new(
+                &PointerEventHandlerBox::<F>::VTABLE,
+                handler,
+            );
+            unsafe { core::mem::transmute(windows_core::imp::box_new(com)) }
+        };
+        unsafe {
+            let mut result__ = core::mem::zeroed();
+            let token__ = (windows_core::Interface::vtable(self).PointerWheelChanged)(
+                windows_core::Interface::as_raw(self),
+                windows_core::Interface::as_raw(&handler),
+                &mut result__,
+            )
+            .map(|| result__)?;
+            Ok(windows_core::EventRevoker::new(
+                self.clone(),
+                token__,
+                windows_core::Interface::vtable(self).RemovePointerWheelChanged,
+            ))
+        }
+    }
     pub(crate) fn PointerPressed<F>(
         &self,
         handler: F,
@@ -20542,8 +20641,13 @@ pub struct IUIElement_Vtbl {
     ) -> windows_core::HRESULT,
     pub RemovePointerCanceled:
         unsafe extern "system" fn(*mut core::ffi::c_void, i64) -> windows_core::HRESULT,
-    PointerWheelChanged: usize,
-    RemovePointerWheelChanged: usize,
+    pub PointerWheelChanged: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut core::ffi::c_void,
+        *mut i64,
+    ) -> windows_core::HRESULT,
+    pub RemovePointerWheelChanged:
+        unsafe extern "system" fn(*mut core::ffi::c_void, i64) -> windows_core::HRESULT,
     Tapped: usize,
     RemoveTapped: usize,
     pub DoubleTapped: unsafe extern "system" fn(
@@ -20748,7 +20852,10 @@ pub struct IUIElementStatics_Vtbl {
     HighContrastAdjustmentProperty: usize,
     TabFocusNavigationProperty: usize,
     ShadowProperty: usize,
-    FocusStateProperty: usize,
+    pub FocusStateProperty: unsafe extern "system" fn(
+        *mut core::ffi::c_void,
+        *mut *mut core::ffi::c_void,
+    ) -> windows_core::HRESULT,
     UseSystemFocusVisualsProperty: usize,
     XYFocusLeftProperty: usize,
     XYFocusRightProperty: usize,
@@ -26916,6 +27023,15 @@ unsafe impl Send for ScrollViewer {}
 unsafe impl Sync for ScrollViewer {}
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScrollingInteractionState(pub i32);
+impl ScrollingInteractionState {
+    pub const Idle: Self = Self(0);
+    pub const Interaction: Self = Self(1);
+    pub const Inertia: Self = Self(2);
+    pub const Animation: Self = Self(3);
+}
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ScrollingAnimationMode(pub i32);
 impl ScrollingAnimationMode {
     pub const Disabled: Self = Self(0);
@@ -30699,6 +30815,16 @@ impl UIElement {
             .and_then(|| windows_core::imp::from_abi(result__))
         })
     }
+    pub(crate) fn FocusStateProperty() -> windows_core::Result<DependencyProperty> {
+        Self::IUIElementStatics(|this| unsafe {
+            let mut result__ = core::mem::zeroed();
+            (windows_core::Interface::vtable(this).FocusStateProperty)(
+                windows_core::Interface::as_raw(this),
+                &mut result__,
+            )
+            .and_then(|| windows_core::imp::from_abi(result__))
+        })
+    }
     pub(crate) fn IsTabStopProperty() -> windows_core::Result<DependencyProperty> {
         Self::IUIElementStatics(|this| unsafe {
             let mut result__ = core::mem::zeroed();
@@ -31826,4 +31952,25 @@ impl windows_core::RuntimeType for XmlnsDefinition {
     );
     const NAME: windows_core::imp::ConstBuffer =
         windows_core::imp::ConstBuffer::from_slice(b"Microsoft.UI.Xaml.Markup.XmlnsDefinition");
+}
+
+#[cfg(test)]
+mod input_abi_tests {
+    use super::*;
+    use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn slots_match_windows_app_sdk_2_6_4_metadata() {
+        let slot = size_of::<usize>();
+        assert_eq!(size_of::<ScrollingInteractionState>(), 4);
+        assert_eq!(offset_of!(IScrollView_Vtbl, State), 20 * slot);
+        assert_eq!(offset_of!(IScrollView_Vtbl, HorizontalScrollBarVisibility), 21 * slot);
+        assert_eq!(offset_of!(IScrollView_Vtbl, ScrollToWithOptions), 60 * slot);
+        assert_eq!(offset_of!(IScrollView_Vtbl, ViewChanged), 73 * slot);
+        assert_eq!(offset_of!(IUIElement_Vtbl, PointerWheelChanged), 166 * slot);
+        assert_eq!(offset_of!(IUIElementStatics_Vtbl, FocusStateProperty), 78 * slot);
+        assert_eq!(offset_of!(IPointer_Vtbl, PointerId), 6 * slot);
+        assert_eq!(offset_of!(IPointerPointProperties_Vtbl, IsHorizontalMouseWheel), 10 * slot);
+        assert_eq!(offset_of!(IPointerPointProperties_Vtbl, MouseWheelDelta), 19 * slot);
+    }
 }

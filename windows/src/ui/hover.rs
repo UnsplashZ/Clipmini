@@ -3,11 +3,48 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use clipmini::constants::SUMMARY_MAX_CHARS;
 use windows_reactor::*;
 
 use crate::config::{HOVER_HEADER_GAP, HOVER_HEADER_HEIGHT, HOVER_PADDING, RowKind};
 use crate::ui::font::WithUiFont;
 use crate::ui::strings::Strings;
+
+/// Snapshot for the root to apply after checking the hover id and token.
+pub struct HoverTextLayout {
+    pub summary: String,
+    pub loaded: bool,
+    pub excerpt: bool,
+    pub width: f64,
+    pub height: f64,
+    pub position: ScreenPoint,
+    pub indicator_side: i8,
+}
+
+/// Pass an empty string and loaded = true on extraction failure. The root
+/// supplies hover_geometry and hover_indicator_side using the latest row top.
+pub fn hover_text_layout(
+    text: &str,
+    loaded: bool,
+    scale: f64,
+    place: impl FnOnce(f64, f64) -> (ScreenPoint, i8),
+) -> HoverTextLayout {
+    let text = if loaded { text } else { "" };
+    let summary: String = text.chars().take(SUMMARY_MAX_CHARS).collect();
+    // A stored history summary may already be clipped at exactly this length.
+    let excerpt = summary.chars().count() == SUMMARY_MAX_CHARS;
+    let (width, height) = crate::hover_text_metrics(&summary, excerpt, scale);
+    let (position, indicator_side) = place(width, height);
+    HoverTextLayout {
+        summary,
+        loaded,
+        excerpt,
+        width,
+        height,
+        position,
+        indicator_side,
+    }
+}
 
 #[derive(Clone)]
 pub struct HoverInput {
@@ -166,11 +203,12 @@ impl Component for HoverWindow {
             .children(header_children)
             .into();
 
-        let note_text: Option<String> = if input.kind != RowKind::Image && input.excerpt {
-            Some(strings.hover_text_note().to_owned())
-        } else {
-            None
-        };
+        let note_text: Option<String> =
+            if input.kind != RowKind::Image && input.loaded && input.excerpt {
+                Some(strings.hover_text_note().to_owned())
+            } else {
+                None
+            };
         let used = HOVER_PADDING * 2.0
             + HOVER_HEADER_HEIGHT
             + HOVER_HEADER_GAP
@@ -232,9 +270,13 @@ impl Component for HoverWindow {
                     ])
                     .into()
             }
-        } else if input.summary.trim().is_empty() {
+        } else if !input.loaded || input.summary.trim().is_empty() {
             TextBlock::new()
-                .text(strings.hover_no_text())
+                .text(if input.loaded {
+                    strings.hover_no_text()
+                } else {
+                    strings.hover_loading()
+                })
                 .font_size(12.5 * s)
                 .foreground(ThemeBrush::PrimaryText)
                 .opacity(0.6)
@@ -317,5 +359,32 @@ impl Component for HoverWindow {
                 .into()
         };
         Grid::new().children((card_border, indicator)).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loaded_rich_text_resizes_and_repositions_the_card() {
+        let layout = |text: &str, loaded| {
+            hover_text_layout(text, loaded, 1.25, |w, h| {
+                (
+                    ScreenPoint::new(900 - w as i32, 600 - h as i32),
+                    if w > 300.0 { 1 } else { -1 },
+                )
+            })
+        };
+        let loading = layout("stale", false);
+        assert!(!loading.loaded && loading.summary.is_empty() && !loading.excerpt);
+        let body = layout(&format!("first\n\n{}", "汉".repeat(1024)), true);
+        assert!(body.loaded && body.excerpt && body.summary.starts_with("first\n\n"));
+        assert_eq!(body.summary.chars().count(), SUMMARY_MAX_CHARS);
+        assert!(body.width > loading.width && body.height > loading.height);
+        assert!(body.position.y < loading.position.y);
+        assert_ne!(body.indicator_side, loading.indicator_side);
+        let empty = layout("", true);
+        assert!(empty.loaded && !empty.excerpt && empty.summary.is_empty());
     }
 }

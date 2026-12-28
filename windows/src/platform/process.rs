@@ -285,9 +285,7 @@ fn record_watch(
 ) {
     match kind {
         WindowKind::External => {
-            *slot = Some(Remembered {
-                target: snapshot(),
-            });
+            *slot = Some(Remembered { target: snapshot() });
         }
         WindowKind::Tray | WindowKind::Own => {}
         WindowKind::Desktop | WindowKind::ShellBlock => {
@@ -399,20 +397,65 @@ pub fn foreground_target() -> Option<TargetSnapshot> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProcessIdentity {
+    Verified(FrontmostApp),
+    NoOwner,
+    Indeterminate,
+}
+
+pub fn process_identity(pid: Option<u32>) -> ProcessIdentity {
+    let Some(pid) = pid else {
+        return ProcessIdentity::NoOwner;
+    };
+    let Some(exe) = (pid != 0).then(|| process_path(pid)).flatten() else {
+        return ProcessIdentity::Indeterminate;
+    };
+    ProcessIdentity::Verified(FrontmostApp {
+        pid,
+        name: app_name(Path::new(&exe)),
+        identity: Some(exe.clone()),
+        exe: Some(exe),
+    })
+}
+
 pub fn process_path(pid: u32) -> Option<String> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buffer = [0u16; 1024];
-        let mut size = buffer.len() as u32;
-        let result = QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            PWSTR(buffer.as_mut_ptr()),
-            &mut size,
-        );
+        let result = query_path(|buffer, size| {
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                size,
+            )
+            .map_err(|error| error.code())
+        });
         let _ = CloseHandle(process);
-        result.ok()?;
-        Some(String::from_utf16_lossy(&buffer[..size as usize]))
+        result
+    }
+}
+
+fn query_path(
+    mut query: impl FnMut(&mut [u16], &mut u32) -> Result<(), windows::core::HRESULT>,
+) -> Option<String> {
+    let mut initial = [0u16; 1024];
+    let mut expanded = Vec::new();
+    let mut buffer: &mut [u16] = &mut initial;
+    loop {
+        let mut size = buffer.len() as u32;
+        match query(buffer, &mut size) {
+            Ok(()) if size > 0 => return String::from_utf16(buffer.get(..size as usize)?).ok(),
+            Err(code)
+                if code == windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER.to_hresult()
+                    && buffer.len() < 32768 =>
+            {
+                let capacity = buffer.len() * 2;
+                expanded.resize(capacity, 0);
+                buffer = &mut expanded;
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -454,6 +497,90 @@ pub fn app_name(path: &Path) -> Option<String> {
         [_, zh] if crate::platform::time::preferred_chinese() => Some((*zh).to_owned()),
         [name, ..] => Some((*name).to_owned()),
     }
+}
+
+fn normalized_path(value: &str) -> Option<String> {
+    let value = value.replace('/', "\\").to_lowercase();
+    let value = if let Some(unc) = value.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{unc}")
+    } else {
+        value.strip_prefix(r"\\?\").unwrap_or(&value).to_owned()
+    };
+    let path = Path::new(&value);
+    if !path.is_absolute()
+        || value.ends_with('\\')
+        || value.starts_with(r"\\.\")
+        || value.contains(['"', '<', '>', '|', '?', '*'])
+        || value.chars().any(char::is_control)
+        || value.get(2..)?.contains(':')
+    {
+        return None;
+    }
+    let mut result = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                if !result.pop() {
+                    return None;
+                }
+            }
+            _ => result.push(component),
+        }
+    }
+    result.to_str().map(str::to_owned)
+}
+
+/// Bare historical values may be old window titles. Never infer a filename
+/// from a title, relative path or the last words of a string.
+pub fn matches_source(rule: &str, source: &str) -> bool {
+    let rule = rule.trim();
+    if rule.is_empty() {
+        return false;
+    }
+    if rule.contains(['/', '\\', ':']) {
+        return normalized_path(rule)
+            .is_some_and(|path| normalized_path(source).as_ref() == Some(&path));
+    }
+    if !source.contains(['/', '\\', ':']) {
+        return rule.to_lowercase() == source.to_lowercase();
+    }
+    let Some(path) = normalized_path(source) else {
+        return false;
+    };
+    let path = Path::new(&path);
+    let Some(file) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let rule = rule.to_lowercase();
+    file == rule
+        || file.strip_suffix(".exe") == Some(rule.as_str())
+        || app_names(file)
+            .iter()
+            .any(|name| name.to_lowercase() == rule)
+}
+
+// Share exactly the same display-name folding as the search parser.
+pub fn normalize_source_candidates(sources: &[String]) -> Vec<String> {
+    crate::core::filters::normalize_source_candidates(sources)
+}
+
+/// Live identities may be filenames supplied by a process snapshot. The
+/// historical matcher above deliberately treats bare values more cautiously.
+pub fn matches_app(rule: &str, identity: &str) -> bool {
+    if identity.contains(['/', '\\', ':']) {
+        return matches_source(rule, identity);
+    }
+    let rule = rule.trim();
+    if rule.is_empty() || rule.contains(['/', '\\', ':']) {
+        return false;
+    }
+    let name = identity.to_lowercase();
+    let rule = rule.to_lowercase();
+    name == rule
+        || name.strip_suffix(".exe") == Some(rule.as_str())
+        || app_names(&name)
+            .iter()
+            .any(|alias| alias.to_lowercase() == rule)
 }
 
 pub fn confirm_dialog(title: &str, message: &str) -> bool {
@@ -893,10 +1020,14 @@ pub fn hwnd_is_own(hwnd: isize) -> bool {
     hwnd != 0 && window_pid(hwnd) == own_pid()
 }
 
-/// True when the foreground window belongs to this process (panel, preview,
-/// OCR, settings or a WinUI popup owned by the app).
+/// Exclude passive surfaces such as hover previews and notification windows.
+pub fn foreground_is_interactive_own(passive_windows: &[isize]) -> bool {
+    let hwnd = foreground_hwnd();
+    !passive_windows.contains(&hwnd) && hwnd_is_own(hwnd)
+}
+
 pub fn foreground_is_own() -> bool {
-    hwnd_is_own(foreground_hwnd())
+    foreground_is_interactive_own(&[])
 }
 
 /// True when the foreground window is a system tray or taskbar popup surface.
@@ -1325,6 +1456,61 @@ pub fn send_paste() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exact_source_names_paths_and_aliases() {
+        for rule in [
+            "Google Chrome",
+            "Chrome.exe",
+            "CHROME",
+            "c:/Apps/CHROME.exe",
+        ] {
+            assert!(matches_source(rule, r"C:\Apps\chrome.exe"));
+        }
+        assert!(matches_source("记事本", r"C:\Windows\notepad.exe"));
+        assert!(matches_source("Word", r"C:\Office\winword.exe"));
+        assert!(!matches_source("code", r"C:\Apps\xcode.exe"));
+        assert!(!matches_source("code", "code.exe"));
+        assert!(matches_app("code", "Code.exe"));
+        assert!(matches_app("记事本", "notepad.exe"));
+        assert!(!matches_app("code", "xcode.exe"));
+        assert!(!matches_source("Word", "report - Word"));
+        assert!(!matches_source("code", r"C:\Apps\code.exe - report"));
+        assert!(!matches_source("Word", r"Document\winword.exe"));
+        assert!(!matches_source(r"C:\Apps\code.exe", r"D:\Apps\code.exe"));
+        assert!(matches_source("Word", "word"));
+        assert_eq!(
+            normalize_source_candidates(&["Éditeur Pro".into(), r"D:\éditeur PRO.exe".into()]),
+            ["Éditeur Pro"]
+        );
+    }
+
+    #[test]
+    fn query_path_retries_only_insufficient_buffer_and_is_bounded() {
+        let mut sizes = vec![];
+        let small = windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER.to_hresult();
+        let path = query_path(|buffer, n| {
+            sizes.push(buffer.len());
+            if buffer.len() < 1056 {
+                return Err(small);
+            }
+            buffer[..1056].fill(65);
+            *n = 1056;
+            Ok(())
+        });
+        assert_eq!(sizes, [1024, 2048]);
+        assert_eq!(path.unwrap().len(), 1056);
+        assert!(
+            query_path(|buffer, _| {
+                sizes.push(buffer.len());
+                Err(small)
+            })
+            .is_none()
+        );
+        assert_eq!(sizes.last(), Some(&32768));
+        assert!(query_path(|_, _| Err(ERROR_ACCESS_DENIED.to_hresult())).is_none());
+        assert_eq!(process_identity(Some(0)), ProcessIdentity::Indeterminate);
+    }
+
     use super::*;
 
     #[test]
@@ -1345,7 +1531,10 @@ mod tests {
             "#32768",
         ] {
             assert!(tray_class(class), "{class} should be a tray class");
-            assert!(!desktop_class(class), "{class} should not be a desktop class");
+            assert!(
+                !desktop_class(class),
+                "{class} should not be a desktop class"
+            );
             assert!(
                 !shell_block_class(class),
                 "{class} should not be a shell-block class"
@@ -1365,7 +1554,10 @@ mod tests {
                 shell_block_class(class),
                 "{class} should be a shell-block class"
             );
-            assert!(!desktop_class(class), "{class} should not be a desktop class");
+            assert!(
+                !desktop_class(class),
+                "{class} should not be a desktop class"
+            );
             assert!(!tray_class(class), "{class} should not be a tray class");
         }
     }
@@ -1380,7 +1572,10 @@ mod tests {
             "ConsoleWindowClass",
             "CASCADIA_HOSTING_WINDOW_CLASS",
         ] {
-            assert!(!desktop_class(class), "{class} should not be a desktop class");
+            assert!(
+                !desktop_class(class),
+                "{class} should not be a desktop class"
+            );
             assert!(!tray_class(class), "{class} should not be a tray class");
             assert!(
                 !shell_block_class(class),
@@ -1412,7 +1607,10 @@ mod tests {
             r"C:\Program Files\Notepad++\notepad++.exe",
             "",
         ] {
-            assert!(!shell_block_process(path), "{path} should not be a shell host");
+            assert!(
+                !shell_block_process(path),
+                "{path} should not be a shell host"
+            );
         }
     }
 
@@ -1521,17 +1719,17 @@ mod tests {
             assert_eq!((remembered.target.hwnd, remembered.target.pid), (10, 100));
         }
 
-        record_watch(&mut slot, WindowKind::External, || {
-            TargetSnapshot {
-                name: Some("refreshed".into()),
-                ..test_target(10, 100)
-            }
+        record_watch(&mut slot, WindowKind::External, || TargetSnapshot {
+            name: Some("refreshed".into()),
+            ..test_target(10, 100)
         });
         let refreshed = slot.as_ref().expect("external target should be updated");
         assert_eq!(refreshed.target.name.as_deref(), Some("refreshed"));
 
         record_watch(&mut slot, WindowKind::External, || test_target(20, 200));
-        let replaced = slot.as_ref().expect("new external target should be remembered");
+        let replaced = slot
+            .as_ref()
+            .expect("new external target should be remembered");
         assert_eq!((replaced.target.hwnd, replaced.target.pid), (20, 200));
 
         for kind in [WindowKind::Desktop, WindowKind::ShellBlock] {

@@ -13,4 +13,5 @@ pub mod single_instance;
 pub mod storage;
 pub mod ticker;
 pub mod time;
+pub mod toast;
 pub mod update;

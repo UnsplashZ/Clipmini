@@ -5,8 +5,9 @@
 //! for panel input and for tests.
 
 use clipmini::{EntryKind, EntrySummary, SaveMode};
+use std::ops::Range;
 
-use crate::platform::process::{app_names, known_app_names};
+use crate::platform::process::{app_name, app_names, known_app_names};
 use crate::platform::time::start_of_day;
 
 /// Entry kinds exposed as filters.
@@ -51,7 +52,6 @@ impl Day {
 pub enum Filter {
     Kind(Kind),
     Day(Day),
-    #[cfg(test)]
     Source(String),
 }
 
@@ -102,56 +102,93 @@ pub struct Filters {
     pub source: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilterSpans {
+    pub kind: Vec<Range<usize>>,
+    pub day: Vec<Range<usize>>,
+    pub source: Vec<Range<usize>>,
+}
+
 impl Filters {
-    /// Splits `@source` / `#kind` / `#day` tokens from the free-text query.
-    ///
-    /// Empty tokens (`@`, `#`) and unrecognised `#name` tokens are left in the
-    /// text so the user can still see what they typed.
+    #[cfg(test)]
     pub fn parse_query(query: &str) -> (String, Self) {
         Self::parse_query_with_sources(query, &[])
     }
 
     pub fn parse_query_with_sources(query: &str, sources: &[String]) -> (String, Self) {
-        let mut filters = Self::default();
-        let mut text = Vec::new();
-        let mut rest = query.trim_start();
-        while !rest.is_empty() {
-            if let Some(input) = rest.strip_prefix('@')
-                && let Some((name, tail)) = source_prefix(input, sources)
-            {
-                filters.source = Some(name.to_owned());
-                rest = tail.trim_start();
-                continue;
-            }
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let token = &rest[..end];
-            rest = rest[end..].trim_start();
-            if let Some(name) = token.strip_prefix('#') {
-                match named_filter(name) {
-                    Some(Filter::Kind(kind)) => filters.kind = Some(kind),
-                    Some(Filter::Day(day)) => filters.day = Some(day),
-                    #[cfg(test)]
-                    Some(Filter::Source(source)) => filters.source = Some(source),
-                    None => text.push(token),
-                }
-            } else {
-                text.push(token);
-            }
-        }
-        (text.join(" "), filters)
+        let (text, filters, _) = Self::parse_with_spans(query, sources);
+        (text, filters)
     }
 
-    #[cfg(test)]
+    pub fn parse_with_spans(query: &str, sources: &[String]) -> (String, Self, FilterSpans) {
+        let mut filters = Self::default();
+        let mut spans = FilterSpans::default();
+        let mut text = String::with_capacity(query.len());
+        let mut pos = 0;
+        while pos < query.len() {
+            let rest = &query[pos..];
+            let ch = rest.chars().next().unwrap();
+            if ch.is_whitespace() {
+                text.push(ch);
+                pos += ch.len_utf8();
+                continue;
+            }
+            let word_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let token = if let Some(input) = rest.strip_prefix('@') {
+                source_prefix(input, sources)
+                    .map(|(name, tail)| (Filter::Source(name), rest.len() - tail.len()))
+            } else {
+                rest[..word_len]
+                    .strip_prefix('#')
+                    .and_then(named_filter)
+                    .map(|f| (f, word_len))
+            };
+            if let Some((filter, len)) = token {
+                let range = pos..pos + len;
+                match filter {
+                    Filter::Kind(kind) => {
+                        filters.kind = Some(kind);
+                        spans.kind.push(range);
+                    }
+                    Filter::Day(day) => {
+                        filters.day = Some(day);
+                        spans.day.push(range);
+                    }
+                    Filter::Source(name) => {
+                        filters.source = Some(name);
+                        spans.source.push(range);
+                    }
+                }
+                pos += len;
+                // Consume just the token separator, leaving intentional spaces intact.
+                if let Some(separator) = query[pos..].chars().next() {
+                    pos += separator.len_utf8();
+                } else if text.ends_with(char::is_whitespace) {
+                    text.pop();
+                }
+            } else if let Some((literal, tail)) = quoted(rest) {
+                text.push_str(&literal);
+                pos = query.len() - tail.len();
+            } else {
+                unescape(&rest[..word_len], &mut text);
+                pos += word_len;
+            }
+        }
+        (text, filters, spans)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.kind.is_none() && self.day.is_none() && self.source.is_none()
     }
 
-    #[cfg(test)]
     pub fn contains(&self, filter: &Filter) -> bool {
         match filter {
             Filter::Kind(kind) => self.kind == Some(*kind),
             Filter::Day(day) => self.day == Some(*day),
-            Filter::Source(source) => self.source.as_ref() == Some(source),
+            Filter::Source(source) => self
+                .source
+                .as_deref()
+                .is_some_and(|s| source_eq_folded(s, source)),
         }
     }
 
@@ -169,56 +206,233 @@ impl Filters {
     }
 }
 
-/// Quotes delimit arbitrary display names and paths. Without quotes, consume
-/// only a complete known multi-word name so trailing keywords remain searchable.
-fn source_prefix<'a>(input: &'a str, sources: &[String]) -> Option<(&'a str, &'a str)> {
-    if let Some(quoted) = input.strip_prefix('"') {
-        let (name, tail) = quoted.split_once('"')?;
-        return (!name.trim().is_empty()
-            && (tail.is_empty() || tail.starts_with(char::is_whitespace)))
-        .then_some((name, tail));
+fn unescape(input: &str, text: &mut String) {
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && matches!(chars.peek(), Some('@' | '#' | '"' | '\\')) {
+            text.push(chars.next().unwrap());
+        } else {
+            text.push(ch);
+        }
+    }
+}
+
+fn quoted(input: &str) -> Option<(String, &str)> {
+    let body = input.strip_prefix('"')?;
+    let mut chars = body.char_indices();
+    while let Some((pos, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+        } else if ch == '"' {
+            let tail = &body[pos + 1..];
+            if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let mut literal = String::new();
+            unescape(&body[..pos], &mut literal);
+            return Some((literal, tail));
+        }
+    }
+    None
+}
+
+fn folded(input: &str) -> impl Iterator<Item = char> + '_ {
+    input.chars().flat_map(char::to_lowercase).flat_map(|c| {
+        let first = match c {
+            'ß' => 's',
+            'ς' => 'σ',
+            other => other,
+        };
+        std::iter::once(first).chain((c == 'ß').then_some('s'))
+    })
+}
+
+/// Convert raw snapshot paths into display names, keeping the newest spelling.
+pub fn normalize_source_candidates(sources: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    sources
+        .iter()
+        .filter_map(|source| {
+            let name = app_name(std::path::Path::new(source)).unwrap_or_else(|| source.clone());
+            let name = name.trim();
+            (!name.is_empty() && seen.insert(folded(name).collect::<String>()))
+                .then(|| name.to_owned())
+        })
+        .collect()
+}
+
+pub fn source_eq_folded(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        folded(a).eq(folded(b))
+    }
+}
+
+/// Match complete words and return a byte offset in the original input,
+/// independent of the number of bytes produced by case folding.
+pub fn source_prefix<'a>(input: &'a str, sources: &[String]) -> Option<(String, &'a str)> {
+    if input.starts_with('"') {
+        return quoted(input).filter(|(name, _)| !name.trim().is_empty());
     }
     let first = input.find(char::is_whitespace).unwrap_or(input.len());
     if first == 0 {
         return None;
     }
     let matching_length = |name: &str| {
-        let (prefix, tail) = input.split_at_checked(name.len())?;
-        (name.len() > first
-            && prefix.eq_ignore_ascii_case(name)
-            && (tail.is_empty() || tail.starts_with(char::is_whitespace)))
-        .then_some(name.len())
+        if !name.contains(char::is_whitespace) {
+            return None;
+        }
+        let mut expected = folded(name).peekable();
+        for (index, ch) in input.char_indices() {
+            if expected.peek().is_none() {
+                return ch.is_whitespace().then_some(index);
+            }
+            if !folded(&input[index..index + ch.len_utf8()]).all(|c| expected.next() == Some(c)) {
+                return None;
+            }
+        }
+        expected.next().is_none().then_some(input.len())
     };
-    let end = known_app_names()
-        .filter_map(matching_length)
-        .chain(sources.iter().filter_map(|name| matching_length(name)))
-        .max()
-        .unwrap_or(first);
-    Some(input.split_at(end))
+    let end = if first == input.len() {
+        first
+    } else {
+        known_app_names()
+            .filter_map(matching_length)
+            .chain(sources.iter().filter_map(|name| matching_length(name)))
+            .max()
+            .unwrap_or(first)
+    };
+    let mut name = String::new();
+    unescape(&input[..end], &mut name);
+    Some((name, &input[end..]))
+}
+
+fn quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', r"\\").replace('"', "\\\""))
 }
 
 pub fn source_token(name: &str) -> String {
-    if name.contains(char::is_whitespace) {
-        format!(r#"@"{name}""#)
+    if name.contains(char::is_whitespace) || name.contains(['\\', '"']) {
+        format!("@{}", quote(name))
     } else {
         format!("@{name}")
     }
+}
+
+pub fn has_active_query_or_filters(query: &str, filters: &Filters) -> bool {
+    !query.is_empty() || !filters.is_empty()
+}
+
+pub fn syntax_to_literal(query: &str, sources: &[String]) -> (String, Filters) {
+    Filters::parse_query_with_sources(query, sources)
+}
+
+pub fn literal_to_syntax(text: &str, filters: &Filters) -> String {
+    let mut tokens = Vec::new();
+    if let Some(kind) = filters.kind {
+        tokens.push(
+            match kind {
+                Kind::Text => "#text",
+                Kind::Rich => "#rich",
+                Kind::Table => "#table",
+                Kind::Image => "#image",
+            }
+            .to_owned(),
+        );
+    }
+    if let Some(day) = filters.day {
+        tokens.push(
+            match day {
+                Day::Today => "#today",
+                Day::Yesterday => "#yesterday",
+            }
+            .to_owned(),
+        );
+    }
+    if let Some(source) = &filters.source {
+        tokens.push(format!("@{}", quote(source)));
+    }
+    if !text.is_empty() {
+        tokens.push(quote(text));
+    }
+    tokens.join(" ")
+}
+
+/// Toggle a menu token, preserving the spelling and escapes of unrelated input.
+pub fn apply_filter(query: &str, token: &str, sources: &[String]) -> String {
+    let (_, active, spans) = Filters::parse_with_spans(query, sources);
+    let (_, selected) = Filters::parse_query_with_sources(token, sources);
+    let clear = token.is_empty();
+    let mut ranges = Vec::new();
+    let mut add = false;
+    if clear || selected.kind.is_some() {
+        ranges.extend(spans.kind);
+        add |= selected.kind != active.kind;
+    }
+    if clear || selected.day.is_some() {
+        ranges.extend(spans.day);
+        add |= selected.day != active.day;
+    }
+    ranges.extend(spans.source);
+    if clear || selected.source.is_some() {
+        add |= selected
+            .source
+            .is_some_and(|name| !active.contains(&Filter::Source(name)));
+    }
+    let mut result = query.to_owned();
+    ranges.sort_unstable_by_key(|r| r.start);
+    for mut range in ranges.into_iter().rev() {
+        if !clear && query[range.clone()].starts_with('@') && !token.starts_with('@') {
+            let name = &query[range.start + 1..range.end];
+            if !name.starts_with('"')
+                && source_prefix(&result[range.start + 1..], sources)
+                    .is_some_and(|(_, tail)| result.len() - tail.len() > range.end)
+            {
+                let mut decoded = String::new();
+                unescape(name, &mut decoded);
+                result.replace_range(range, &format!("@{}", quote(&decoded)));
+            }
+            continue;
+        }
+        if let Some(ch) = result[range.end..]
+            .chars()
+            .next()
+            .filter(|c| c.is_whitespace())
+        {
+            range.end += ch.len_utf8();
+        } else if let Some(ch) = result[..range.start]
+            .chars()
+            .next_back()
+            .filter(|c| c.is_whitespace())
+        {
+            range.start -= ch.len_utf8();
+        }
+        result.replace_range(range, "");
+    }
+    if add && !clear {
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        result.push_str(token);
+    }
+    result
 }
 
 pub fn source_matches(stored: Option<&str>, needle: &str) -> bool {
     let Some(stored) = stored else {
         return false;
     };
-    let needle = needle.trim().to_lowercase();
+    let needle: String = folded(needle.trim()).collect();
     if needle.is_empty() {
         return false;
     }
     // The full path already includes both the executable name and its stem.
     let file = stored.rsplit(['\\', '/']).next().unwrap_or(stored);
-    stored.to_lowercase().contains(&needle)
+    folded(stored).collect::<String>().contains(&needle)
         || app_names(file)
             .iter()
-            .any(|name| name.to_lowercase().contains(&needle))
+            .any(|name| folded(name).collect::<String>().contains(&needle))
 }
 
 #[cfg(test)]
@@ -241,6 +455,76 @@ mod tests {
             size_bytes: 0,
             has_text: false,
         }
+    }
+
+    #[test]
+    fn escaped_syntax_spaces_and_literal_mode_round_trip() {
+        let (text, filters) =
+            Filters::parse_query(r##"  \@name  \#text \" \\ "#today @app" #rich"##);
+        assert_eq!(text, r#"  @name  #text " \ #today @app"#);
+        assert_eq!(filters.kind, Some(Kind::Rich));
+        for literal in [
+            "",
+            "   ",
+            " a  b  ",
+            r#""@test" \#text \\ #today"#,
+            "\t@Google Chrome\n",
+        ] {
+            let filters = Filters {
+                kind: Some(Kind::Text),
+                day: Some(Day::Today),
+                source: Some(r#"a "b" \c"#.into()),
+            };
+            assert_eq!(
+                syntax_to_literal(&literal_to_syntax(literal, &filters), &[]),
+                (literal.into(), filters.clone())
+            );
+            assert!(has_active_query_or_filters(literal, &filters));
+        }
+        assert!(!has_active_query_or_filters("", &Filters::default()));
+    }
+
+    #[test]
+    fn unicode_source_boundaries_and_duplicate_menu_edits() {
+        let names = normalize_source_candidates(&[
+            r"C:\Apps\Éditeur Pro.exe".into(),
+            "éditeur pro".into(),
+            "Second".into(),
+        ]);
+        assert_eq!(names, ["Éditeur Pro", "Second"]);
+        for (name, typed) in [
+            ("Éditeur Pro", "éditeur pro"),
+            ("İ Pro", "i\u{307} Pro"),
+            ("Straße Tools", "STRASSE tools"),
+            ("K Tools", "k tools"),
+        ] {
+            let sources = [name.to_owned()];
+            let query = format!("@{typed} next");
+            let (text, filters) = Filters::parse_query_with_sources(&query, &sources);
+            assert_eq!(text, "next");
+            assert!(filters.contains(&Filter::Source(name.into())));
+            assert_eq!(apply_filter(&query, &source_token(name), &sources), "next");
+            assert_eq!(
+                Filters::parse_query_with_sources(&format!("@{typed}x"), &sources)
+                    .1
+                    .source
+                    .unwrap(),
+                typed.split_once(' ').unwrap().0
+            );
+        }
+        assert_eq!(
+            apply_filter("@Google #text Chrome", "#text", &[]),
+            r#"@"Google" Chrome"#
+        );
+        assert_eq!(
+            apply_filter("#image a  b #text #text", "#text", &[]),
+            "a  b"
+        );
+        assert_eq!(
+            apply_filter("#image a  b #text #text", "#table", &[]),
+            "a  b #table"
+        );
+        assert_eq!(apply_filter("@a #text @b #today hi", "", &[]), "hi");
     }
 
     #[test]
@@ -276,7 +560,7 @@ mod tests {
     #[test]
     fn parse_query_strips_known_tokens_and_keeps_unknown_ones() {
         let (text, filters) = Filters::parse_query("  hello #图片 @chrome world #nope @ # ");
-        assert_eq!(text, "hello world #nope @ #");
+        assert_eq!(text, "  hello world #nope @ # ");
         assert_eq!(filters.kind, Some(Kind::Image));
         assert_eq!(filters.source.as_deref(), Some("chrome"));
         assert_eq!(filters.day, None);

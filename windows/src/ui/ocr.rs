@@ -44,7 +44,7 @@ impl PartialEq for OcrInput {
 }
 
 pub struct OcrWindow {
-    edited: String,
+    edited: Rc<str>,
     source: Rc<str>,
     on_close: crate::WindowClose,
 }
@@ -58,6 +58,18 @@ pub enum OcrMessage {
     Noop,
 }
 
+impl OcrWindow {
+    fn sync_text(&mut self, text: &Rc<str>, failed: bool) {
+        if !Rc::ptr_eq(&self.source, text) {
+            // A failed write can echo the submitted text after a newer edit.
+            self.source = Rc::clone(text);
+            if !failed {
+                self.edited = Rc::clone(text);
+            }
+        }
+    }
+}
+
 impl Component for OcrWindow {
     type Input = WindowInput;
     type Message = OcrMessage;
@@ -69,7 +81,7 @@ impl Component for OcrWindow {
             OcrMessage::Noop
         });
         Self {
-            edited: input.text.to_string(),
+            edited: Rc::clone(&input.text),
             source: Rc::clone(&input.text),
             on_close: crate::WindowClose::new(&input.on_close),
         }
@@ -77,18 +89,15 @@ impl Component for OcrWindow {
 
     fn input_changed(&mut self, input: &Self::Input, _: &ComponentContext<Self>) {
         self.on_close.update(&input.on_close);
-        if !Rc::ptr_eq(&self.source, &input.text) {
-            self.source = Rc::clone(&input.text);
-            self.edited = input.text.to_string();
-        }
+        self.sync_text(&input.text, input.error.is_some());
     }
 
     fn update(&mut self, message: OcrMessage, context: &ComponentContext<Self>) {
         let input = context.input();
         match message {
-            OcrMessage::Edit(text) => self.edited = text.to_string(),
-            OcrMessage::Copy => input.on_copy.call(self.edited.clone()),
-            OcrMessage::Paste => input.on_paste.call(self.edited.clone()),
+            OcrMessage::Edit(text) => self.edited = text,
+            OcrMessage::Copy => input.on_copy.call(self.edited.to_string()),
+            OcrMessage::Paste => input.on_paste.call(self.edited.to_string()),
             OcrMessage::Close => self.on_close.notify(),
             OcrMessage::Noop => {}
         }
@@ -191,5 +200,25 @@ impl Component for OcrWindow {
             .content(content)
             .on_preview_key_down(key_handler)
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_write_and_error_dismissal_preserve_newer_edits() {
+        let mut window = OcrWindow {
+            source: Rc::from("recognized"),
+            edited: Rc::from("more edits"),
+            on_close: crate::WindowClose(None),
+        };
+        let submitted = Rc::from("submitted");
+        window.sync_text(&submitted, true);
+        window.sync_text(&submitted, false);
+        assert_eq!(window.edited.as_ref(), "more edits");
+        window.sync_text(&Rc::from("new result"), false);
+        assert_eq!(window.edited.as_ref(), "new result");
     }
 }

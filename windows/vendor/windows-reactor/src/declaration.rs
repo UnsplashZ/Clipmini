@@ -1469,6 +1469,15 @@ pub enum NavigationViewDisplayMode {
     Expanded,
 }
 
+/// Raw WinUI wheel input. A positive delta means forward or right.
+/// Preserve sub-120 deltas when accumulating high-resolution input.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PointerWheelEventInfo {
+    pub delta: i32,
+    pub horizontal: bool,
+    pub modifiers: InputModifiers,
+}
+
 /// Pointer state in element-local and window-relative device-independent pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PointerEventInfo {
@@ -1528,6 +1537,7 @@ pub(crate) enum EventValue {
     OptionalTimeSpan(Callback<Option<TimeSpan>>),
     NavigationViewDisplayMode(Callback<NavigationViewDisplayMode>),
     PointerEventInfo(PointerCallback),
+    PointerWheelEventInfo(RoutedCallback<PointerWheelEventInfo>),
     KeyEventInfo(RoutedCallback<KeyEventInfo>),
     Key(Callback<Key>),
     Keys(Callback<Vec<Key>>),

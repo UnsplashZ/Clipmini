@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use clipmini::History;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
@@ -15,8 +16,11 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+};
 use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 use crate::config::{HISTORY_DB_FILE, SETTINGS_FILE, Settings};
 
@@ -38,12 +42,6 @@ pub fn data_dir() -> Option<PathBuf> {
         }
         result
     }
-}
-
-pub fn ensure_data_dir() -> Option<PathBuf> {
-    let dir = data_dir()?;
-    fs::create_dir_all(&dir).ok()?;
-    Some(dir)
 }
 
 pub fn database_size() -> Option<u64> {
@@ -70,14 +68,37 @@ pub enum SettingsLoad {
     Failed(String),
 }
 
-pub fn load_settings() -> SettingsLoad {
-    let Some(path) = settings_path() else {
-        return SettingsLoad::Failed("Cannot locate the Clipmini data directory.".into());
-    };
-    load_settings_from(&path)
+pub struct SettingsRead {
+    pub load: SettingsLoad,
+    pub capture_enabled_present: bool,
+    pub retention_defaulted: bool,
+    pub retention_clamped: bool,
 }
 
+pub fn load_settings_readonly() -> SettingsRead {
+    read_settings(settings_path().as_deref())
+}
+
+#[cfg(test)]
 fn load_settings_from(path: &Path) -> SettingsLoad {
+    read_settings(Some(path)).load
+}
+
+pub(crate) fn read_settings(path: Option<&Path>) -> SettingsRead {
+    let mut result = SettingsRead {
+        load: SettingsLoad::Missing,
+        capture_enabled_present: false,
+        retention_defaulted: true,
+        retention_clamped: false,
+    };
+    result.load = match path {
+        Some(path) => parse_settings(path, &mut result),
+        None => SettingsLoad::Failed("Cannot locate the Clipmini data directory.".into()),
+    };
+    result
+}
+
+fn parse_settings(path: &Path, meta: &mut SettingsRead) -> SettingsLoad {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return SettingsLoad::Missing,
@@ -87,6 +108,17 @@ fn load_settings_from(path: &Path) -> SettingsLoad {
         Ok(settings) => settings,
         Err(error) => return SettingsLoad::Failed(error.to_string()),
     };
+    let Ok(serde_json::Value::Object(raw)) = serde_json::from_slice(&bytes) else {
+        return SettingsLoad::Failed("Expected a settings object.".into());
+    };
+    // Absent max_bytes means unlimited and cannot tighten retention.
+    meta.retention_defaulted = raw
+        .get("retention")
+        .and_then(|r| r.as_object())
+        .is_none_or(|r| !r.contains_key("max_entries") || !r.contains_key("max_age_days"));
+    let retention = settings.retention.clone();
+    settings.excluded_file_types =
+        crate::config::parse_excluded_file_types(&settings.excluded_file_types.join("\n"));
     settings.max_entry_mib = settings.max_entry_mib.clamp(
         crate::config::MAX_ENTRY_MIN_MIB,
         crate::config::MAX_ENTRY_MAX_MIB,
@@ -114,10 +146,10 @@ fn load_settings_from(path: &Path) -> SettingsLoad {
         .panel_scale
         .clamp(crate::config::SCALE_MIN, crate::config::SCALE_MAX);
     settings.font_family = crate::ui::font::validate(settings.font_family.as_deref());
-    if settings.sanitize_reserved_shortcuts() {
-        // Persist the cleaned bindings; a write failure still leaves memory sanitized.
-        let _ = save_settings_to(path, &settings);
-    }
+    meta.retention_clamped = settings.retention != retention;
+    settings.sanitize_reserved_shortcuts();
+    meta.capture_enabled_present = raw.contains_key("capture_enabled");
+    settings.capture_enabled &= meta.capture_enabled_present;
     SettingsLoad::Loaded(Box::new(settings))
 }
 
@@ -178,6 +210,211 @@ fn wide(value: &std::ffi::OsStr) -> Vec<u16> {
     value.encode_wide().chain(Some(0)).collect()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageFiles {
+    pub database_bytes: Option<u64>,
+    pub wal: bool,
+    pub shm: bool,
+    pub key: bool,
+    pub unreadable: bool,
+}
+
+impl StorageFiles {
+    pub fn incomplete(&self) -> bool {
+        self.unreadable || (self.database_bytes.unwrap_or(0) == 0 && (self.wal || self.shm))
+    }
+
+    pub fn has_data(&self) -> bool {
+        self.database_bytes.is_some() || self.wal || self.shm || self.key || self.unreadable
+    }
+}
+
+pub fn inspect_storage_files(dir: &Path) -> StorageFiles {
+    let mut files = StorageFiles::default();
+    match fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return files,
+        Err(_) => files.unreadable = true,
+        Ok(_) => {}
+    }
+    let mut inspect = |name: &str| match fs::symlink_metadata(dir.join(name)) {
+        Ok(m) if m.is_file() => Some(m.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        _ => {
+            files.unreadable = true;
+            None
+        }
+    };
+    files.database_bytes = inspect(HISTORY_DB_FILE);
+    files.wal = inspect(&format!("{HISTORY_DB_FILE}-wal")).is_some();
+    files.shm = inspect(&format!("{HISTORY_DB_FILE}-shm")).is_some();
+    files.key = inspect("history.key").is_some();
+    files
+}
+
+const RECOVERY_FILE: &str = ".recovery-pending";
+const REG_KEY: PCWSTR = w!("Software\\Clipmini");
+const REG_VALUE: PCWSTR = w!("RecoveryPending");
+
+fn directory_id(dir: &Path) -> std::io::Result<Vec<u16>> {
+    let path = fs::canonicalize(dir).or_else(|_| std::path::absolute(dir))?;
+    let path = path.to_str().ok_or(std::io::ErrorKind::InvalidData)?;
+    let path = path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('/', "\\")
+        .to_lowercase();
+    Ok(path
+        .trim_end_matches('\\')
+        .encode_utf16()
+        .chain(Some(0))
+        .collect())
+}
+
+fn read_registry_marker() -> std::io::Result<Option<Vec<u16>>> {
+    let mut size = 0;
+    unsafe {
+        let result = RegGetValueW(
+            HKEY_CURRENT_USER,
+            REG_KEY,
+            REG_VALUE,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        );
+        if matches!(result, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+            return Ok(None);
+        }
+        if result != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(result.0 as i32));
+        }
+        if !(2..=65536).contains(&size) || !size.is_multiple_of(2) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let mut data = vec![0u16; size as usize / 2];
+        let result = RegGetValueW(
+            HKEY_CURRENT_USER,
+            REG_KEY,
+            REG_VALUE,
+            RRF_RT_REG_SZ,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut size),
+        );
+        if result != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(result.0 as i32));
+        }
+        data.truncate(size as usize / 2);
+        Ok(Some(data))
+    }
+}
+
+fn write_registry_marker(data: Option<&[u16]>) -> std::io::Result<()> {
+    let Some(data) = data else {
+        let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, REG_KEY, REG_VALUE) };
+        return match result {
+            ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
+            _ => Err(std::io::Error::from_raw_os_error(result.0 as i32)),
+        };
+    };
+    let result = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            REG_KEY,
+            REG_VALUE,
+            REG_SZ.0,
+            Some(data.as_ptr().cast()),
+            (data.len() * 2) as u32,
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(result.0 as i32));
+    }
+    Ok(())
+}
+
+struct RecoveryMarker<
+    R = fn() -> std::io::Result<Option<Vec<u16>>>,
+    W = fn(Option<&[u16]>) -> std::io::Result<()>,
+> {
+    read: R,
+    write: W,
+}
+
+impl<R, W> RecoveryMarker<R, W>
+where
+    R: Fn() -> std::io::Result<Option<Vec<u16>>>,
+    W: Fn(Option<&[u16]>) -> std::io::Result<()>,
+{
+    fn registry_pending(&self, dir: &Path) -> std::io::Result<bool> {
+        let Some(marker) = (self.read)()? else {
+            return Ok(false);
+        };
+        Ok(marker == directory_id(dir)?)
+    }
+
+    fn pending(&self, dir: &Path) -> std::io::Result<bool> {
+        match dir.join(RECOVERY_FILE).try_exists() {
+            Ok(true) => Ok(true),
+            Ok(false) => self.registry_pending(dir),
+            Err(e) => {
+                if self.registry_pending(dir)? {
+                    Ok(true)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    fn mark(&self, dir: &Path) -> std::io::Result<()> {
+        match write_new_file(&dir.join(RECOVERY_FILE), b"1") {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => (self.write)(Some(&directory_id(dir)?)),
+        }
+    }
+
+    fn clear(&self, dir: &Path) -> std::io::Result<()> {
+        if self.registry_pending(dir)? {
+            (self.write)(None)?;
+        }
+        match fs::remove_file(dir.join(RECOVERY_FILE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
+
+const MARKER: RecoveryMarker = RecoveryMarker {
+    read: read_registry_marker,
+    write: write_registry_marker,
+};
+
+pub fn recovery_pending(dir: &Path) -> std::io::Result<bool> {
+    MARKER.pending(dir)
+}
+pub fn mark_recovery_pending(dir: &Path) -> std::io::Result<()> {
+    MARKER.mark(dir)
+}
+pub fn clear_recovery_pending(dir: &Path) -> std::io::Result<()> {
+    MARKER.clear(dir)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryOpenErrorKind {
+    Worker,
+    DataDirectory,
+    IncompleteStorage,
+    KeyMissing,
+    KeyInvalid,
+    KeyAccess,
+    KeyCreation,
+    KeyDecryption,
+    Database,
+}
+
+#[derive(Debug)]
 pub enum HistoryOpenError {
     Worker,
     DataDirectory,
@@ -189,14 +426,67 @@ pub enum HistoryOpenError {
     Database(clipmini::Error),
 }
 
+const INCOMPLETE: &str = "incomplete Windows history storage";
+
+impl HistoryOpenError {
+    // The legacy strings module exhaustively matches the old variants.
+    #[allow(non_upper_case_globals)]
+    pub const IncompleteStorage: Self = Self::Database(clipmini::Error::Corrupt(INCOMPLETE));
+
+    pub fn kind(&self) -> HistoryOpenErrorKind {
+        use HistoryOpenErrorKind as Kind;
+        match self {
+            Self::Worker => Kind::Worker,
+            Self::DataDirectory => Kind::DataDirectory,
+            Self::KeyMissing => Kind::KeyMissing,
+            Self::KeyInvalid => Kind::KeyInvalid,
+            Self::KeyAccess(_) => Kind::KeyAccess,
+            Self::KeyCreation => Kind::KeyCreation,
+            Self::KeyDecryption => Kind::KeyDecryption,
+            Self::Database(clipmini::Error::Corrupt(INCOMPLETE)) => Kind::IncompleteStorage,
+            Self::Database(_) => Kind::Database,
+        }
+    }
+}
+
 pub fn load_or_create_history() -> Result<History, HistoryOpenError> {
-    let dir = ensure_data_dir().ok_or(HistoryOpenError::DataDirectory)?;
+    let dir = data_dir().ok_or(HistoryOpenError::DataDirectory)?;
+    open_in(&dir)
+}
+
+/// A rebuild is allowed only for an orphaned WAL/SHM. Move the original
+/// files together so an interrupted rebuild still leaves recoverable copies.
+pub fn rebuild_incomplete(dir: &Path) -> std::io::Result<()> {
+    let files = inspect_storage_files(dir);
+    if files.unreadable || !files.incomplete() {
+        return Err(std::io::Error::other(
+            "Storage changed. Recheck the data directory.",
+        ));
+    }
+    let backup = dir.join(format!("incomplete-{}", clipmini::now_millis()));
+    fs::create_dir(&backup)?;
+    for file in [
+        "history.key",
+        HISTORY_DB_FILE,
+        "history.db-shm",
+        "history.db-wal",
+    ] {
+        let source = dir.join(file);
+        if source.try_exists()? {
+            fs::rename(source, backup.join(file))?;
+        }
+    }
+    Ok(())
+}
+
+fn open_in(dir: &Path) -> Result<History, HistoryOpenError> {
+    let files = inspect_storage_files(dir);
+    if files.incomplete() {
+        return Err(HistoryOpenError::IncompleteStorage);
+    }
+    fs::create_dir_all(dir).map_err(|_| HistoryOpenError::DataDirectory)?;
     let path = dir.join(HISTORY_DB_FILE);
-    let exists = path
-        .try_exists()
-        .map_err(clipmini::Error::Io)
-        .map_err(HistoryOpenError::Database)?;
-    let key = load_or_create_key(&dir.join("history.key"), exists)?;
+    let key = load_or_create_key(&dir.join("history.key"), files.database_bytes.is_some())?;
     History::open(&path, key).map_err(HistoryOpenError::Database)
 }
 
@@ -321,6 +611,80 @@ pub fn open_data_dir() {
 
 #[cfg(test)]
 mod settings_tests {
+    #[test]
+    fn preflight_never_repairs_orphans_or_writes_settings() {
+        let dir = std::env::temp_dir().join(format!("clipmini-{}", getrandom::u64().unwrap()));
+        assert!(!inspect_storage_files(&dir).has_data());
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(".instance.lock"), []).unwrap();
+        assert!(!inspect_storage_files(&dir).has_data());
+        for suffix in ["-wal", "-shm"] {
+            let side = dir.join(format!("{HISTORY_DB_FILE}{suffix}"));
+            fs::write(&side, b"keep").unwrap();
+            let db = dir.join(HISTORY_DB_FILE);
+            for exists in [false, true] {
+                if exists {
+                    fs::write(&db, []).unwrap();
+                }
+                assert_eq!(
+                    open_in(&dir).err().unwrap().kind(),
+                    HistoryOpenErrorKind::IncompleteStorage
+                );
+                assert_eq!(db.exists(), exists);
+                assert!(!dir.join("history.key").exists());
+                assert_eq!(fs::read(&side).unwrap(), b"keep");
+            }
+            fs::remove_file(side).unwrap();
+            fs::remove_file(db).unwrap();
+        }
+        let path = dir.join(SETTINGS_FILE);
+        fs::write(&path, b"{}").unwrap();
+        assert!(inspect_storage_files(&path).incomplete());
+        let result = read_settings(Some(&path));
+        assert!(!result.capture_enabled_present && result.retention_defaulted);
+        assert!(matches!(result.load, SettingsLoad::Loaded(s) if !s.capture_enabled));
+        let raw = br#"{"capture_enabled":true,"excluded_file_types":[".pdf"," .DOCX "],"retention":{"max_entries":10000,"max_age_days":0}}"#;
+        fs::write(&path, raw).unwrap();
+        let result = read_settings(Some(&path));
+        assert!(
+            result.retention_clamped
+                && !result.retention_defaulted
+                && result.capture_enabled_present
+        );
+        assert!(
+            matches!(result.load, SettingsLoad::Loaded(s) if s.capture_enabled && s.excluded_file_types == ["pdf","docx"])
+        );
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert_eq!(
+            directory_id(&dir).unwrap(),
+            directory_id(&dir.join(".")).unwrap()
+        );
+        let value = std::cell::RefCell::new(None::<Vec<u16>>);
+        let marker = RecoveryMarker {
+            read: || Ok(value.borrow().clone()),
+            write: |data: Option<&[u16]>| {
+                *value.borrow_mut() = data.map(<[u16]>::to_vec);
+                Ok(())
+            },
+        };
+        marker.mark(&dir).unwrap();
+        assert!(value.borrow().is_none());
+        assert!(marker.pending(&dir).unwrap());
+        marker.clear(&dir).unwrap();
+        let unavailable = dir.join("unavailable");
+        marker.mark(&unavailable).unwrap();
+        assert!(marker.pending(&unavailable).unwrap());
+        assert!(!marker.pending(&dir).unwrap());
+        marker.clear(&dir).unwrap();
+        assert!(value.borrow().is_some());
+        marker.clear(&unavailable).unwrap();
+        assert!(value.borrow().is_none());
+        fs::remove_file(path).unwrap();
+        fs::remove_file(dir.join(".instance.lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
     use super::*;
 
     #[test]
@@ -392,8 +756,14 @@ mod settings_tests {
         assert!(!settings.capture_enabled && !settings.hide_previews);
         assert_eq!(settings.retention.max_bytes, None);
         assert!(settings.shortcuts.paste_plain.is_none());
-        fs::write(&path, br#"{"retention":{"max_bytes":0}}"#).unwrap();
-        assert!(matches!(load_settings_from(&path), SettingsLoad::Failed(_)));
+        fs::write(
+            &path,
+            br#"{"capture_enabled":false,"retention":{"max_bytes":0}}"#,
+        )
+        .unwrap();
+        let damaged = read_settings(Some(&path));
+        assert!(matches!(damaged.load, SettingsLoad::Failed(_)));
+        assert!(!damaged.capture_enabled_present);
         fs::write(
             &path,
             br#"{"max_entry_mib":0,"retention":{"max_entries":0,"max_age_days":0}}"#,
@@ -410,7 +780,7 @@ mod settings_tests {
     }
 
     #[test]
-    fn reserved_paste_shortcut_is_cleared_and_persisted_on_load() {
+    fn reserved_paste_shortcut_is_sanitized_but_only_persisted_explicitly() {
         use crate::config::{Shortcut, storage_hotkey};
         use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 
@@ -436,6 +806,8 @@ mod settings_tests {
         assert_eq!(settings.shortcuts.paste_plain, None);
         assert_eq!(settings.shortcut(Shortcut::Pause), Some(pause));
 
+        assert_eq!(fs::read(&path).unwrap(), serde_json::to_vec(&raw).unwrap());
+        save_settings_to(&path, &settings).unwrap();
         let saved: Settings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.shortcuts.panel, None);
         assert_eq!(saved.shortcuts.paste_plain, None);

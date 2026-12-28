@@ -7,9 +7,8 @@
 //! touches Enter/Space/arrows and never sees an IME candidate selection.
 
 use std::cell::Cell;
-use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -33,6 +32,93 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::events::{PanelKey, UiEvent, UiSender};
 
 static SENDER: Mutex<Option<UiSender>> = Mutex::new(None);
+
+#[derive(Clone, Debug, Default)]
+pub struct PanelKeySnapshot {
+    pub panel_generation: u64,
+    pub list_generation: u64,
+    pub checked_generation: u64,
+    pub rows_ready: bool,
+    /// Slots in display order, Ctrl+1 through Ctrl+0.
+    pub numbered_ids: [Option<i64>; 10],
+    pub selected_id: Option<i64>,
+    pub checked_ids: Arc<[i64]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FrozenPanelKey {
+    pub key: PanelKey,
+    pub snapshot: Arc<PanelKeySnapshot>,
+    /// None for a batch action, which uses snapshot.checked_ids as a whole.
+    pub row_id: Option<i64>,
+}
+
+type KeySink = Arc<dyn Fn(FrozenPanelKey) -> bool + Send + Sync>;
+static KEY_SINK: Mutex<Option<KeySink>> = Mutex::new(None);
+static SNAPSHOT: Mutex<Option<Arc<PanelKeySnapshot>>> = Mutex::new(None);
+
+pub fn set_snapshot(snapshot: PanelKeySnapshot) {
+    let snapshot = Arc::new(snapshot);
+    let mut slot = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    if current(snapshot.panel_generation) {
+        rows_ready(snapshot.rows_ready);
+        *slot = Some(snapshot);
+    }
+}
+
+fn freeze(
+    key: PanelKey,
+    generation: u64,
+    snapshot: Arc<PanelKeySnapshot>,
+    ready: bool,
+) -> Option<FrozenPanelKey> {
+    if snapshot.panel_generation != generation {
+        return None;
+    }
+    let row_id = match key {
+        PanelKey::Actions if snapshot.checked_ids.len() >= 2 => None,
+        _ if !ready || !snapshot.rows_ready => return None,
+        PanelKey::Digit(n @ 1..=10, _) if snapshot.checked_ids.is_empty() => {
+            Some(snapshot.numbered_ids[usize::from(n - 1)]?)
+        }
+        PanelKey::QuickLook | PanelKey::Actions => Some(snapshot.selected_id?),
+        _ => return None,
+    };
+    Some(FrozenPanelKey {
+        key,
+        snapshot,
+        row_id,
+    })
+}
+
+fn dispatch_key(generation: u64, key: PanelKey, panel: isize) -> bool {
+    // Capture before querying IME/menu state on another thread. Release
+    // both locks before calling Win32 or enqueueing an event.
+    let snapshot = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let ready = can_use_rows();
+    if composing(panel) || crate::platform::process::menu_active() || !current(generation) {
+        return false;
+    }
+    let sink = KEY_SINK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(sink) = sink
+        && matches!(
+            key,
+            PanelKey::Digit(..) | PanelKey::QuickLook | PanelKey::Actions
+        )
+    {
+        // Never reinterpret an unavailable or stale target as a legacy index.
+        return snapshot
+            .and_then(|s| freeze(key, generation, s, ready))
+            .is_none_or(|event| sink(event));
+    }
+    (matches!(key, PanelKey::Digit(..)) && !ready)
+        || SENDER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|sender| sender.send(UiEvent::PanelKey { generation, key }))
+}
+
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static DEACTIVATED: AtomicBool = AtomicBool::new(false);
@@ -105,6 +191,7 @@ pub fn detach(generation: u64) {
         return;
     }
     GENERATION.store(0, Ordering::SeqCst);
+    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     rows_ready(false);
     READY.set(None);
     DRAG_GENERATION.fetch_add(1, Ordering::SeqCst);
@@ -220,6 +307,17 @@ pub fn uninstall() {
         let _ = unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
     }
     *SENDER.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    *KEY_SINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The sink runs on the hook thread. Only enqueue the frozen event here.
+/// Settings, filters and window notifications still go through sender.
+pub fn install_with_snapshot(
+    sender: UiSender,
+    sink: impl Fn(FrozenPanelKey) -> bool + Send + Sync + 'static,
+) {
+    *KEY_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(sink));
+    install(sender);
 }
 
 pub fn install(sender: UiSender) {
@@ -388,23 +486,9 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     if let Some(event) = event
                         && current(generation)
                         && !DETAILS_OPEN.load(Ordering::SeqCst)
-                        && !composing(panel)
-                        && !crate::platform::process::menu_active()
+                        && dispatch_key(generation, event, panel)
                     {
-                        if matches!(event, PanelKey::Digit(..)) && !can_use_rows() {
-                            return LRESULT(1);
-                        }
-                        if let Some(sender) = SENDER
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .as_ref()
-                            && sender.send(UiEvent::PanelKey {
-                                generation,
-                                key: event,
-                            })
-                        {
-                            return LRESULT(1);
-                        }
+                        return LRESULT(1);
                     }
                 }
             }
@@ -416,6 +500,39 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_keep_the_displayed_ids_and_generations() {
+        let mut snapshot = Arc::new(PanelKeySnapshot {
+            panel_generation: 12,
+            list_generation: 14,
+            checked_generation: 16,
+            rows_ready: true,
+            numbered_ids: std::array::from_fn(|i| Some(i as i64 + 30)),
+            selected_id: Some(58),
+            checked_ids: Arc::from([]),
+        });
+        let capture = |key| freeze(key, 12, snapshot.clone(), true).unwrap();
+        let first = capture(PanelKey::Digit(1, false));
+        let last = capture(PanelKey::Digit(10, true));
+        let preview = capture(PanelKey::QuickLook);
+        let action = capture(PanelKey::Actions);
+        Arc::make_mut(&mut snapshot).checked_ids = Arc::from([7, 3, 9]);
+        Arc::make_mut(&mut snapshot).rows_ready = false;
+        let batch = freeze(PanelKey::Actions, 12, snapshot.clone(), false).unwrap();
+        assert!(freeze(PanelKey::Actions, 13, snapshot.clone(), true).is_none());
+        assert!(freeze(PanelKey::QuickLook, 12, snapshot.clone(), true).is_none());
+        assert!(freeze(PanelKey::Digit(1, false), 12, snapshot.clone(), true).is_none());
+        *Arc::make_mut(&mut snapshot) = PanelKeySnapshot::default();
+        assert_eq!((first.row_id, last.row_id), (Some(30), Some(39)));
+        assert!(matches!(last.key, PanelKey::Digit(10, true)));
+        assert_eq!((preview.row_id, action.row_id), (Some(58), Some(58)));
+        assert_eq!(first.snapshot.list_generation, 14);
+        assert_eq!(batch.snapshot.panel_generation, 12);
+        assert_eq!(batch.snapshot.checked_generation, 16);
+        assert_eq!(&*batch.snapshot.checked_ids, &[7, 3, 9]);
+        assert_eq!(batch.row_id, None);
+    }
 
     #[test]
     fn process_key_is_reserved_before_and_after_translation() {
@@ -438,11 +555,21 @@ mod tests {
     #[test]
     fn late_detach_cannot_clear_reopened_panel() {
         mark_panel_opened(1);
-        rows_ready(true);
+        set_snapshot(PanelKeySnapshot {
+            panel_generation: 1,
+            rows_ready: true,
+            ..Default::default()
+        });
         assert!(can_use_rows());
         detach(1);
         assert!(!can_use_rows());
         mark_panel_opened(2);
+        set_snapshot(PanelKeySnapshot {
+            panel_generation: 1,
+            rows_ready: true,
+            ..Default::default()
+        });
+        assert!(!can_use_rows());
         detach(1);
         assert!(current(2));
         assert!(!current(1));

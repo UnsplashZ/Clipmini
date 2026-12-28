@@ -206,6 +206,7 @@ struct GeneratedTextBox {
     _text_changed: GeneratedRevoker,
 }
 struct GeneratedButton {
+    focus_changed: Option<(Rc<RefCell<Callback<bool>>>, PropertyChangedRevoker)>,
     value: native::Button,
     click: Rc<RefCell<NativeUnitEvent>>,
     _click: Option<GeneratedRevoker>,
@@ -233,9 +234,13 @@ struct GeneratedBorder {
     _pointer_exited: Option<GeneratedRevoker>,
     pointer_released: Rc<RefCell<NativePointerEventInfoEvent>>,
     _pointer_released: Option<GeneratedRevoker>,
-    pointer_capture_lost: Rc<RefCell<NativeUnitEvent>>,
+    pointer_wheel_changed: Option<(
+        Rc<RefCell<RoutedCallback<PointerWheelEventInfo>>>,
+        windows_core::EventRevoker,
+    )>,
+    pointer_capture_lost: Rc<RefCell<NativePointerEventInfoEvent>>,
     _pointer_capture_lost: Option<GeneratedRevoker>,
-    pointer_canceled: Rc<RefCell<NativeUnitEvent>>,
+    pointer_canceled: Rc<RefCell<NativePointerEventInfoEvent>>,
     _pointer_canceled: Option<GeneratedRevoker>,
     double_tapped: Rc<RefCell<NativeUnitEvent>>,
     _double_tapped: Option<GeneratedRevoker>,
@@ -272,6 +277,7 @@ struct GeneratedSlider {
 }
 struct GeneratedListView {
     value: native::ListView,
+    vertical_offset_changed: Rc<RefCell<Option<Callback<()>>>>,
     viewport: Rc<RefCell<NativeValueEvent<usize>>>,
     _viewport: Option<GeneratedRevoker>,
     selection_changed: Rc<RefCell<NativeSelectionIndexEvent>>,
@@ -637,6 +643,7 @@ impl GeneratedHandle {
                 let click = Rc::new(RefCell::new(NativeUnitEvent::default()));
                 let _click = None;
                 Self::Button(Box::new(GeneratedButton {
+                    focus_changed: None,
                     value,
                     click,
                     _click,
@@ -753,9 +760,11 @@ impl GeneratedHandle {
                 let pointer_released =
                     Rc::new(RefCell::new(NativePointerEventInfoEvent::default()));
                 let _pointer_released = None;
-                let pointer_capture_lost = Rc::new(RefCell::new(NativeUnitEvent::default()));
+                let pointer_capture_lost =
+                    Rc::new(RefCell::new(NativePointerEventInfoEvent::default()));
                 let _pointer_capture_lost = None;
-                let pointer_canceled = Rc::new(RefCell::new(NativeUnitEvent::default()));
+                let pointer_canceled =
+                    Rc::new(RefCell::new(NativePointerEventInfoEvent::default()));
                 let _pointer_canceled = None;
                 let double_tapped = Rc::new(RefCell::new(NativeUnitEvent::default()));
                 let _double_tapped = None;
@@ -794,6 +803,7 @@ impl GeneratedHandle {
                     _pointer_exited,
                     pointer_released,
                     _pointer_released,
+                    pointer_wheel_changed: None,
                     pointer_capture_lost,
                     _pointer_capture_lost,
                     pointer_canceled,
@@ -955,6 +965,7 @@ impl GeneratedHandle {
                 let _drag_items_completed = GeneratedRevoker::Event(revoker);
                 Self::ListView(Box::new(GeneratedListView {
                     value,
+                    vertical_offset_changed: Rc::default(),
                     viewport: Rc::new(RefCell::new(NativeValueEvent::default())),
                     _viewport: None,
                     selection_changed,
@@ -4719,11 +4730,17 @@ impl GeneratedHandle {
                 Ok(())
             })()),
             Self::Button(object) => Some((|| {
+                if clear.contains(&EventId::FocusChanged) {
+                    object.focus_changed = None;
+                }
                 if clear.contains(&EventId::Click) {
                     object.click.borrow_mut().set(None);
                 }
                 for event in set {
                     match (event.id, &event.value) {
+                        (EventId::FocusChanged, EventValue::Bool(callback)) => {
+                            object.subscribe_focus_changed(callback.clone())?;
+                        }
                         (EventId::Click, EventValue::Unit(callback)) => {
                             object.click.borrow_mut().set(Some(callback.clone()));
                             object.subscribe_click(object_id, context)?;
@@ -4771,6 +4788,9 @@ impl GeneratedHandle {
                 }
                 if clear.contains(&EventId::PointerReleased) {
                     object.pointer_released.borrow_mut().set(None);
+                }
+                if clear.contains(&EventId::PointerWheelChanged) {
+                    object.pointer_wheel_changed = None;
                 }
                 if clear.contains(&EventId::PointerCaptureLost) {
                     object.pointer_capture_lost.borrow_mut().set(None);
@@ -4845,19 +4865,33 @@ impl GeneratedHandle {
                                 .set(Some(callback.clone()));
                             object.subscribe_pointer_released(object_id, context)?;
                         }
-                        (EventId::PointerCaptureLost, EventValue::Unit(callback)) => {
+                        (
+                            EventId::PointerWheelChanged,
+                            EventValue::PointerWheelEventInfo(callback),
+                        ) => {
+                            object.subscribe_pointer_wheel_changed(callback.clone())?;
+                        }
+                        (EventId::PointerCaptureLost, EventValue::PointerEventInfo(callback)) => {
                             object
                                 .pointer_capture_lost
                                 .borrow_mut()
                                 .set(Some(callback.clone()));
-                            object.subscribe_pointer_capture_lost(object_id, context)?;
+                            object.subscribe_pointer_cancel(
+                                object_id,
+                                context,
+                                EventId::PointerCaptureLost,
+                            )?;
                         }
-                        (EventId::PointerCanceled, EventValue::Unit(callback)) => {
+                        (EventId::PointerCanceled, EventValue::PointerEventInfo(callback)) => {
                             object
                                 .pointer_canceled
                                 .borrow_mut()
                                 .set(Some(callback.clone()));
-                            object.subscribe_pointer_canceled(object_id, context)?;
+                            object.subscribe_pointer_cancel(
+                                object_id,
+                                context,
+                                EventId::PointerCanceled,
+                            )?;
                         }
                         (EventId::DoubleTapped, EventValue::Unit(callback)) => {
                             object
@@ -4961,7 +4995,9 @@ impl GeneratedHandle {
             Self::ListView(object) => Some((|| {
                 if clear.contains(&EventId::ViewportChanged) {
                     object.viewport.borrow_mut().set(None);
-                    object._viewport = None;
+                }
+                if clear.contains(&EventId::VerticalOffsetChanged) {
+                    object.vertical_offset_changed.take();
                 }
                 if clear.contains(&EventId::SelectionChanged) {
                     object.selection_changed.borrow_mut().set(None);
@@ -4971,9 +5007,13 @@ impl GeneratedHandle {
                 }
                 for event in set {
                     match (event.id, &event.value) {
+                        (EventId::VerticalOffsetChanged, EventValue::Unit(callback)) => {
+                            object
+                                .vertical_offset_changed
+                                .replace(Some(callback.clone()));
+                        }
                         (EventId::ViewportChanged, EventValue::Index(callback)) => {
                             object.viewport.borrow_mut().set(Some(callback.clone()));
-                            object.subscribe_viewport(object_id, context)?;
                         }
                         (EventId::SelectionChanged, EventValue::SelectionIndex(callback)) => {
                             object
@@ -4989,6 +5029,13 @@ impl GeneratedHandle {
                         }
                         _ => return Err(WinUiError::InvalidObject(object_id)),
                     }
+                }
+                if object.viewport.borrow().subscription.is_some()
+                    || object.vertical_offset_changed.borrow().is_some()
+                {
+                    object.subscribe_viewport(object_id, context)?;
+                } else {
+                    object._viewport = None;
                 }
                 Ok(())
             })()),
@@ -6059,6 +6106,8 @@ impl GeneratedListView {
         let element = self.value.cast::<native::IFrameworkElement>()?;
         let items = self.value.cast::<native::IItemsControl>()?;
         let event = Rc::clone(&self.viewport);
+        let viewport = Rc::clone(&self.viewport);
+        let offset_changed = Rc::clone(&self.vertical_offset_changed);
         let queue = Rc::clone(context.event_queue);
         let notify = Rc::new(move |index| {
             WinUiAdapter::dispatch(
@@ -6084,9 +6133,14 @@ impl GeneratedListView {
                     && let Some(viewer) = find_scroll_viewer(&root)
                 {
                     let first = Rc::clone(&previous);
+                    let offset_changed = Rc::clone(&offset_changed);
                     let notify = Rc::clone(&notify);
                     let callback = native::DependencyPropertyChangedCallback::new(local::handler(
                         move |_, _| {
+                            let callback = offset_changed.borrow().clone();
+                            if let Some(callback) = callback {
+                                callback.call(());
+                            }
                             // Fractional scrolling can move every row without changing the first index.
                             if let Some(index) = first.get() {
                                 notify(index);
@@ -6102,6 +6156,10 @@ impl GeneratedListView {
                     }
                 }
                 observed_panel.replace(panel.clone());
+            }
+            if viewport.borrow().subscription.is_none() {
+                previous.set(None);
+                return;
             }
             let first = panel
                 .and_then(|panel| panel.cast::<native::IItemsStackPanel>().ok())
@@ -6122,6 +6180,38 @@ impl GeneratedListView {
     }
 }
 impl GeneratedButton {
+    fn subscribe_focus_changed(&mut self, callback: Callback<bool>) -> Result<(), WinUiError> {
+        if let Some((current, _)) = &self.focus_changed {
+            current.replace(callback);
+            return Ok(());
+        }
+        let current = Rc::new(RefCell::new(callback));
+        let handler = Rc::clone(&current);
+        let object = self.value.cast::<native::DependencyObject>()?;
+        let property = native::UIElement::FocusStateProperty()?;
+        let changed = native::DependencyPropertyChangedCallback::new(local::handler(
+            move |sender: Ref<native::DependencyObject>, _| {
+                if let Some(sender) = sender.as_ref()
+                    && let Ok(element) = sender.cast::<native::IUIElement>()
+                    && let Ok(state) = element.FocusState()
+                {
+                    let callback = handler.borrow().clone();
+                    callback.call(state != native::FocusState::Unfocused);
+                }
+            },
+        ));
+        let token = object.RegisterPropertyChangedCallback(&property, &changed)?;
+        self.focus_changed = Some((
+            current,
+            PropertyChangedRevoker {
+                object,
+                property,
+                token,
+            },
+        ));
+        Ok(())
+    }
+
     fn subscribe_click(
         &mut self,
         object: ObjectId,
@@ -6179,7 +6269,6 @@ impl GeneratedBorder {
                         args,
                         Some(capture_pointer_on_press_pointer_pressed.get()),
                         false,
-                        false,
                         &pending_focus_states_pointer_pressed,
                     )
                     .unwrap();
@@ -6218,7 +6307,6 @@ impl GeneratedBorder {
                     &source_pointer_moved,
                     args,
                     None,
-                    false,
                     false,
                     &pending_focus_states_pointer_moved,
                 )
@@ -6261,7 +6349,6 @@ impl GeneratedBorder {
                         args,
                         None,
                         false,
-                        false,
                         &pending_focus_states_pointer_entered,
                     )
                     .unwrap();
@@ -6301,7 +6388,6 @@ impl GeneratedBorder {
                     args,
                     None,
                     false,
-                    false,
                     &pending_focus_states_pointer_exited,
                 )
                 .unwrap();
@@ -6339,12 +6425,12 @@ impl GeneratedBorder {
             .PointerReleased(local::handler(
                 move |_, args: windows_core::InRef<'_, native::PointerRoutedEventArgs>| {
                     let args = args.unwrap();
+                    let release = capture_pointer_on_press_pointer_released.get();
                     let value = WinUiAdapter::pointer_event_info(
                         object,
                         &source_pointer_released,
                         args,
                         None,
-                        capture_pointer_on_press_pointer_released.get(),
                         focus_on_pointer_release_pointer_released.get(),
                         &pending_focus_states_pointer_released,
                     )
@@ -6358,69 +6444,85 @@ impl GeneratedBorder {
                     ) {
                         args.SetHandled(true).unwrap();
                     }
+                    // ReleasePointerCapture may synchronously raise PointerCaptureLost.
+                    if release && let Ok(pointer) = args.Pointer() {
+                        _ = source_pointer_released.ReleasePointerCapture(&pointer);
+                    }
                 },
             ))?;
         self._pointer_released = Some(GeneratedRevoker::Event(revoker));
         Ok(())
     }
-    fn subscribe_pointer_capture_lost(
+    fn subscribe_pointer_wheel_changed(
         &mut self,
-        object: ObjectId,
-        context: EventContext,
+        callback: RoutedCallback<PointerWheelEventInfo>,
     ) -> Result<(), WinUiError> {
-        if self._pointer_capture_lost.is_some() {
+        if let Some((current, _)) = &self.pointer_wheel_changed {
+            current.replace(callback);
             return Ok(());
         }
-        let value = &self.value;
-        let event_for_callback = Rc::clone(&self.pointer_capture_lost);
-        let event_queue_pointer_capture_lost = Rc::clone(context.event_queue);
-        let revoker = value
+        let current = Rc::new(RefCell::new(callback));
+        let handler = Rc::clone(&current);
+        let revoker = self
+            .value
             .cast::<native::IUIElement>()?
-            .PointerCaptureLost(local::handler(move |_, _| {
-                let dispatch = true;
-                let observation = None;
-                if dispatch {
-                    WinUiAdapter::dispatch(
-                        &event_for_callback,
-                        &event_queue_pointer_capture_lost,
-                        object,
-                        EventId::PointerCaptureLost,
-                        observation,
-                        (),
-                    );
-                }
-            }))?;
-        self._pointer_capture_lost = Some(GeneratedRevoker::Event(revoker));
+            .PointerWheelChanged(local::handler(
+                move |_, args: Ref<native::PointerRoutedEventArgs>| {
+                    if let Some(args) = args.as_ref()
+                        && let Ok(info) = WinUiAdapter::wheel_event_info(args)
+                    {
+                        let callback = handler.borrow().clone();
+                        if callback.call(info) {
+                            _ = args.SetHandled(true);
+                        }
+                    }
+                },
+            ))?;
+        self.pointer_wheel_changed = Some((current, revoker));
         Ok(())
     }
-    fn subscribe_pointer_canceled(
+
+    fn subscribe_pointer_cancel(
         &mut self,
         object: ObjectId,
         context: EventContext,
+        event_id: EventId,
     ) -> Result<(), WinUiError> {
-        if self._pointer_canceled.is_some() {
+        let (slot, event) = match event_id {
+            EventId::PointerCaptureLost => {
+                (&mut self._pointer_capture_lost, &self.pointer_capture_lost)
+            }
+            EventId::PointerCanceled => (&mut self._pointer_canceled, &self.pointer_canceled),
+            _ => unreachable!(),
+        };
+        if slot.is_some() {
             return Ok(());
         }
-        let value = &self.value;
-        let event_for_callback = Rc::clone(&self.pointer_canceled);
-        let event_queue_pointer_canceled = Rc::clone(context.event_queue);
-        let revoker = value
-            .cast::<native::IUIElement>()?
-            .PointerCanceled(local::handler(move |_, _| {
-                let dispatch = true;
-                let observation = None;
-                if dispatch {
-                    WinUiAdapter::dispatch(
-                        &event_for_callback,
-                        &event_queue_pointer_canceled,
-                        object,
-                        EventId::PointerCanceled,
-                        observation,
-                        (),
-                    );
-                }
-            }))?;
-        self._pointer_canceled = Some(GeneratedRevoker::Event(revoker));
+        let event = Rc::clone(event);
+        let queue = Rc::clone(context.event_queue);
+        let focus = Rc::clone(context.pending_focus_states);
+        let element = self.value.cast::<native::UIElement>()?;
+        let source = element.clone();
+        let handler = local::handler(move |_, args: Ref<native::PointerRoutedEventArgs>| {
+            let args = args.unwrap();
+            let info =
+                WinUiAdapter::pointer_event_info(object, &element, args, None, false, &focus)
+                    .unwrap_or_else(|_| PointerEventInfo {
+                        pointer_id: args
+                            .Pointer()
+                            .and_then(|p| p.PointerId())
+                            .unwrap_or_default(),
+                        ..Default::default()
+                    });
+            if WinUiAdapter::dispatch_pointer(&event, &queue, object, event_id, info) {
+                _ = args.SetHandled(true);
+            }
+        });
+        *slot = Some(GeneratedRevoker::Event(match event_id {
+            EventId::PointerCaptureLost => source.PointerCaptureLost(handler)?,
+            EventId::PointerCanceled => source.PointerCanceled(handler)?,
+            _ => unreachable!(),
+        }));
         Ok(())
     }
     fn subscribe_double_tapped(

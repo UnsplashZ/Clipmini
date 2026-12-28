@@ -40,12 +40,52 @@ pub struct Listener {
     worker: Option<thread::JoinHandle<()>>,
 }
 
-/// Starts session/power observation on a private message-only window thread.
-///
-/// Safe to call once during startup. The thread lives until shutdown; if the
-/// window cannot be created the application simply keeps its initial
-/// unlocked/active state.
-pub fn start(runtime: Arc<Runtime>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notification {
+    ListenerFailed,
+    ManualPasteExpired(u32),
+}
+
+pub fn start_with_notifications(runtime: Arc<Runtime>, tx: std::sync::mpsc::Sender<Notification>) {
+    let _ = runtime.session_notifications.set(tx);
+    start_listener(runtime)
+}
+
+fn notify(runtime: &Runtime, event: Notification) {
+    if let Some(tx) = runtime.session_notifications.get() {
+        let _ = tx.send(event);
+    } else if event == Notification::ListenerFailed {
+        runtime.ui.send(crate::events::UiEvent::CaptureProblem(
+            crate::config::CaptureProblem::ReadFailed,
+        ));
+    }
+    super::ticker::wake();
+}
+
+fn listener_failed(runtime: &Runtime) {
+    if !runtime.stopped.load(Ordering::Acquire)
+        && !runtime.session_listener_failed.load(Ordering::Acquire)
+    {
+        runtime.listener_status(false);
+        notify(runtime, Notification::ListenerFailed);
+    }
+}
+
+fn clipboard_changed(runtime: &Runtime, current: impl FnOnce() -> Option<u32>) {
+    runtime.wake_monitor();
+    let expected = runtime.manual_paste_watch_seq.load(Ordering::Acquire);
+    if expected != 0
+        && current() != Some(expected as u32)
+        && runtime
+            .manual_paste_watch_seq
+            .compare_exchange(expected, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        notify(runtime, Notification::ManualPasteExpired(expected as u32));
+    }
+}
+
+fn start_listener(runtime: Arc<Runtime>) {
     let mut listener = runtime
         .session_thread
         .lock()
@@ -53,10 +93,15 @@ pub fn start(runtime: Arc<Runtime>) {
     let context = Arc::clone(&runtime);
     match thread::Builder::new()
         .name("clipmini-session".into())
-        .spawn(move || run(context))
-    {
+        .spawn(move || {
+            run(&context);
+            listener_failed(&context);
+        }) {
         Ok(worker) => listener.worker = Some(worker),
-        Err(error) => eprintln!("Failed to start session listener: {error}"),
+        Err(error) => {
+            eprintln!("Failed to start session listener: {error}");
+            listener_failed(&runtime);
+        }
     }
 }
 
@@ -78,7 +123,7 @@ pub fn stop(runtime: &Runtime) {
     }
 }
 
-fn run(runtime: Arc<Runtime>) {
+fn run(runtime: &Arc<Runtime>) {
     unsafe {
         let Ok(module) = GetModuleHandleW(PCWSTR::null()) else {
             return;
@@ -95,7 +140,7 @@ fn run(runtime: Arc<Runtime>) {
         // A duplicate registration (a second start in this process) is fine:
         // CreateWindowExW still finds the class by name.
         let _ = RegisterClassW(&window_class);
-        let context = Arc::as_ptr(&runtime) as *const core::ffi::c_void;
+        let context = Arc::as_ptr(runtime) as *const core::ffi::c_void;
         let Ok(window) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(class_name.as_ptr()),
@@ -112,8 +157,6 @@ fn run(runtime: Arc<Runtime>) {
         ) else {
             return;
         };
-        // Non-fatal: lock notifications are a privacy improvement, not a
-        // prerequisite for capture.
         let wts_registered =
             WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION).is_ok();
         // Targeted suspend/resume notifications work for message-only windows
@@ -121,6 +164,11 @@ fn run(runtime: Arc<Runtime>) {
         let power_handle =
             RegisterSuspendResumeNotification(window.into(), DEVICE_NOTIFY_WINDOW_HANDLE).ok();
 
+        if wts_registered && power_handle.is_some() {
+            runtime.listener_status(true);
+        } else {
+            listener_failed(runtime);
+        }
         let listening = AddClipboardFormatListener(window).is_ok();
         runtime
             .clipboard_listener
@@ -179,7 +227,7 @@ unsafe extern "system" fn window_proc(
             if context != 0 {
                 let runtime = &*(context as *const Runtime);
                 if message == WM_CLIPBOARDUPDATE {
-                    runtime.wake_monitor();
+                    clipboard_changed(runtime, super::clipboard::sequence);
                     return LRESULT(0);
                 } else if message == WM_WTSSESSION_CHANGE {
                     session_changed(runtime, wparam.0 as u32);
@@ -231,6 +279,30 @@ mod tests {
     use crate::events::UiSender;
 
     #[test]
+    fn failed_observer_closes_gate_and_manual_expiry_is_independent() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let runtime = Runtime::new(Default::default(), UiSender::new(sender));
+        let (tx, rx) = std::sync::mpsc::channel();
+        runtime.session_notifications.set(tx).unwrap();
+        runtime.listener_status(true);
+        assert!(runtime.undo_allowed(0));
+        listener_failed(&runtime);
+        assert_eq!(rx.try_recv(), Ok(Notification::ListenerFailed));
+        assert!(!runtime.undo_allowed(1));
+        runtime.set_power_active(true);
+        assert!(!runtime.session_active.load(Ordering::Acquire));
+        assert!(!runtime.gate_open());
+        runtime.set_capture_enabled(false);
+        clipboard_changed(&runtime, || panic!("unwatched clipboard read"));
+        runtime.watch_manual_paste(Some(9));
+        clipboard_changed(&runtime, || Some(9));
+        assert!(rx.try_recv().is_err());
+        clipboard_changed(&runtime, || Some(10));
+        assert_eq!(rx.try_recv(), Ok(Notification::ManualPasteExpired(9)));
+        assert_eq!(runtime.manual_paste_watch_seq.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn capture_reopens_only_when_unlocked_connected_and_awake() {
         let (sender, _receiver) = std::sync::mpsc::channel();
         let runtime = Runtime::new(Default::default(), UiSender::new(sender));
@@ -245,6 +317,7 @@ mod tests {
         assert!(!active());
         session_changed(&runtime, WTS_SESSION_UNLOCK);
         assert!(active());
+        assert_eq!(runtime.session_epoch.load(Ordering::Acquire), 3);
         assert_eq!(epoch(), 2);
         runtime.set_power_active(true);
         assert_eq!(epoch(), 2);

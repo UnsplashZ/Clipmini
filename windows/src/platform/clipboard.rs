@@ -1,6 +1,7 @@
 //! Win32 clipboard capture and replay.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use clipmini::{
     Capture, Representation, SaveMode, UTI_PNG, UTI_RTF, UTI_UTF16_PLAIN_TEXT, UTI_WINDOWS_CF_HTML,
     now_millis,
 };
+use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{
     ERROR_SUCCESS, GetLastError, HANDLE, HGLOBAL, HWND, SetLastError,
 };
@@ -16,8 +18,7 @@ use windows::Win32::Globalization::{
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-    GetClipboardFormatNameW, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW,
-    SetClipboardData,
+    GetClipboardFormatNameW, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -33,10 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCSTR;
 use windows::core::PCWSTR;
-use sha2::{Digest, Sha256};
 
 use crate::config::{FrontmostApp, PasteOutcome, Settings, TableMode};
-use crate::platform::process;
+use crate::platform::process::{self, ProcessIdentity};
 
 const LARGE_TEXT_THRESHOLD: usize = clipmini::constants::LARGE_TEXT_THRESHOLD_BYTES as usize;
 const OPEN_ATTEMPTS: usize = 12;
@@ -56,9 +56,7 @@ struct SectionGuard {
 
 impl SectionGuard {
     fn lock() -> Self {
-        let guard = CLIPBOARD_SECTION
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let guard = CLIPBOARD_SECTION.lock().unwrap_or_else(|e| e.into_inner());
         let previous = OWNS_CLIPBOARD_SECTION.with(|owned| owned.replace(true));
         Self {
             _guard: guard,
@@ -131,7 +129,7 @@ impl Formats {
         Ok(format)
     }
 
-    fn read_text(&self, format: u32, budget: u64) -> Result<Option<Representation>, ReadError> {
+    fn read_native_text(&self, format: u32, budget: u64) -> Result<Option<Vec<u8>>, ReadError> {
         let data = read_handle(format, budget)?;
         let text = if format == self.unicode {
             text_from_utf16(data)
@@ -144,11 +142,48 @@ impl Formats {
         {
             return Err(ReadError::OverBudget);
         }
-        Ok(text.map(|data| Representation {
-            uti: UTI_UTF16_PLAIN_TEXT.to_string(),
-            data,
-        }))
+        Ok(text)
     }
+
+    fn read_text(&self, format: u32, budget: u64) -> Result<Option<StoredText>, ReadError> {
+        self.read_native_text(format, budget)?
+            .map(|data| stored_text(data, budget))
+            .transpose()
+    }
+}
+
+struct StoredText {
+    representation: Representation,
+    native_text_len: usize,
+    stored_text_len: usize,
+}
+
+fn stored_text(mut data: Vec<u8>, budget: u64) -> Result<StoredText, ReadError> {
+    let native_text_len = data.len();
+    let escape = data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]);
+    let stored_text_len = native_text_len
+        .checked_add(if escape { 2 } else { 0 })
+        .ok_or(ReadError::OverBudget)?;
+    if stored_text_len as u64 > budget {
+        return Err(ReadError::OverBudget);
+    }
+    if escape {
+        data.splice(..0, [0xff, 0xfe]);
+    }
+    Ok(StoredText {
+        representation: Representation {
+            uti: UTI_UTF16_PLAIN_TEXT.into(),
+            data,
+        },
+        native_text_len,
+        stored_text_len,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn stored_native_text(text: &str) -> Representation {
+    let data = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    stored_text(data, u64::MAX).unwrap().representation
 }
 
 fn register(name: &str) -> u32 {
@@ -161,7 +196,16 @@ fn sequence_from_raw(value: u32) -> Option<u32> {
 }
 
 pub fn sequence() -> Option<u32> {
-    sequence_from_raw(unsafe { GetClipboardSequenceNumber() })
+    #[cfg(not(test))]
+    {
+        sequence_from_raw(unsafe {
+            windows::Win32::System::DataExchange::GetClipboardSequenceNumber()
+        })
+    }
+    #[cfg(test)]
+    {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,9 +224,7 @@ fn record_transition(slot: &mut Option<SequenceTransition>, old: u32, new: u32) 
 
 fn record_trusted_transition(old: u32, new: u32) {
     record_transition(
-        &mut TRUSTED_TRANSITION
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()),
+        &mut TRUSTED_TRANSITION.lock().unwrap_or_else(|e| e.into_inner()),
         old,
         new,
     );
@@ -201,9 +243,7 @@ fn transition_matches(
 }
 
 fn current_sequence_matches(expected: u32) -> bool {
-    let transition = *TRUSTED_TRANSITION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let transition = *TRUSTED_TRANSITION.lock().unwrap_or_else(|e| e.into_inner());
     transition_matches(transition, expected, sequence())
 }
 
@@ -280,7 +320,29 @@ fn content_hash(formats: &Formats, format: u32, bytes: &[u8]) -> [u8; 32] {
     hash_bytes(normalized_content(formats, format, bytes))
 }
 
-struct Board;
+struct Board {
+    _section: SectionGuard,
+    open: bool,
+}
+
+fn retry_open<T>(
+    attempts: usize,
+    mut attempt: impl FnMut() -> Option<T>,
+    mut wait: impl FnMut(),
+) -> Option<(SectionGuard, T)> {
+    for index in 0..attempts {
+        {
+            let guard = SectionGuard::lock();
+            if let Some(value) = attempt() {
+                return Some((guard, value));
+            }
+        }
+        if index + 1 < attempts {
+            wait();
+        }
+    }
+    None
+}
 
 impl Board {
     fn open(owner: Option<HWND>) -> Option<Self> {
@@ -292,27 +354,28 @@ impl Board {
     }
 
     fn open_with(owner: Option<HWND>, attempts: usize, delay: Duration) -> Option<Self> {
-        for attempt in 0..attempts {
-            if unsafe { OpenClipboard(owner) }.is_ok() {
-                return Some(Self);
-            }
-            if attempt + 1 < attempts {
-                std::thread::sleep(delay);
-            }
-        }
-        None
+        let (section, ()) = retry_open(
+            attempts,
+            || unsafe { OpenClipboard(owner) }.ok(),
+            || std::thread::sleep(delay),
+        )?;
+        Some(Self {
+            _section: section,
+            open: true,
+        })
     }
 
-    fn close(self) -> bool {
-        let closed = unsafe { CloseClipboard() }.is_ok();
-        std::mem::forget(self);
-        closed
+    fn close(mut self) -> bool {
+        self.open = false;
+        unsafe { CloseClipboard() }.is_ok()
     }
 }
 
 impl Drop for Board {
     fn drop(&mut self) {
-        let _ = unsafe { CloseClipboard() };
+        if self.open {
+            let _ = unsafe { CloseClipboard() };
+        }
     }
 }
 
@@ -460,10 +523,7 @@ struct WrittenBoard {
 static LAST_WRITE: LazyLock<Mutex<Option<WrittenBoard>>> = LazyLock::new(|| Mutex::new(None));
 
 fn last_write() -> Option<WrittenBoard> {
-    LAST_WRITE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    LAST_WRITE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 fn remember_write(board: WrittenBoard) {
@@ -475,7 +535,11 @@ fn forget_write() {
 }
 
 pub fn last_write_sequence() -> Option<u32> {
-    last_write().map(|write| write.sequence)
+    LAST_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|write| write.sequence)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -644,8 +708,7 @@ fn dib_pixel_evidence(bytes: &[u8]) -> Option<[u8; 32]> {
     .ok()?;
     let pixel_len = row_bytes.checked_mul(height as usize)?;
     let pixels = bytes.get(pixel_offset..pixel_offset.checked_add(pixel_len)?)?;
-    let palette =
-        bytes.get(pixel_offset.checked_sub(palette_bytes)?..pixel_offset)?;
+    let palette = bytes.get(pixel_offset.checked_sub(palette_bytes)?..pixel_offset)?;
     let mut hasher = Sha256::new();
     hasher.update(width.to_le_bytes());
     hasher.update(height.to_le_bytes());
@@ -669,12 +732,7 @@ fn dib_pixel_evidence(bytes: &[u8]) -> Option<[u8; 32]> {
     Some(hash)
 }
 
-fn own_content_matches(
-    formats: &Formats,
-    format: u32,
-    bytes: &[u8],
-    own: &WrittenBoard,
-) -> bool {
+fn own_content_matches(formats: &Formats, format: u32, bytes: &[u8], own: &WrittenBoard) -> bool {
     if let Some(record) = own
         .content_hashes
         .iter()
@@ -685,8 +743,7 @@ fn own_content_matches(
             normalized.len() == record.len && hash_bytes(normalized) == record.hash
         } else {
             // Binary formats may carry arbitrary GlobalSize padding after our bytes.
-            normalized.len() >= record.len
-                && hash_bytes(&normalized[..record.len]) == record.hash
+            normalized.len() >= record.len && hash_bytes(&normalized[..record.len]) == record.hash
         };
         if matches {
             return true;
@@ -718,9 +775,7 @@ fn filter_own_formats(
                 .content_hashes
                 .iter()
                 .any(|record| record.format == *format)
-                || (*format == formats.dibv5
-                    && formats.dibv5 != 0
-                    && own.dib_image_hash.is_some());
+                || (*format == formats.dibv5 && formats.dibv5 != 0 && own.dib_image_hash.is_some());
             if !tracked {
                 return true;
             }
@@ -747,34 +802,88 @@ fn filter_own_content(
     )
 }
 
-fn hdrop_excluded(format: u32, settings: &Settings) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileDropExclusion {
+    Allowed,
+    Excluded,
+    Indeterminate,
+}
+
+fn hdrop_excluded(format: u32, settings: &Settings) -> FileDropExclusion {
     if settings.excluded_file_types.is_empty() {
-        return false;
+        return FileDropExclusion::Allowed;
     }
     let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
-        return false;
+        return FileDropExclusion::Indeterminate;
     };
-    if handle.0.is_null() {
-        return false;
+    if handle.0.is_null() || !valid_drop_header(HGLOBAL(handle.0)) {
+        return FileDropExclusion::Indeterminate;
     }
-    let hdrop = windows::Win32::UI::Shell::HDROP(handle.0);
-    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
-    let mut path = [0u16; 1024];
+    let drop = windows::Win32::UI::Shell::HDROP(handle.0);
+    check_file_drop(settings, |index, path| unsafe {
+        DragQueryFileW(drop, index, path)
+    })
+}
+
+fn valid_drop_header(handle: HGLOBAL) -> bool {
+    use windows::Win32::UI::Shell::DROPFILES;
+    unsafe {
+        let size = GlobalSize(handle);
+        if size < size_of::<DROPFILES>() {
+            return false;
+        }
+        let data = GlobalLock(handle);
+        if data.is_null() {
+            return false;
+        }
+        let header = data.cast::<DROPFILES>().read_unaligned();
+        let _ = GlobalUnlock(handle);
+        let offset = header.pFiles as usize;
+        let wide = header.fWide.0 != 0;
+        offset >= size_of::<DROPFILES>()
+            && offset <= size.saturating_sub(if wide { 4 } else { 2 })
+            && (!wide || offset.is_multiple_of(2))
+    }
+}
+
+fn check_file_drop(
+    settings: &Settings,
+    mut query: impl FnMut(u32, Option<&mut [u16]>) -> u32,
+) -> FileDropExclusion {
+    use FileDropExclusion::*;
+    if settings.excluded_file_types.is_empty() {
+        return Allowed;
+    }
+    let count = query(u32::MAX, None);
+    if count == 0 || count == u32::MAX {
+        return Indeterminate;
+    }
+    let mut path = Vec::new();
     for index in 0..count {
-        let len = unsafe { DragQueryFileW(hdrop, index, Some(&mut path)) };
-        if len == 0 {
-            continue;
+        let len = query(index, None) as usize;
+        if !(1..32768).contains(&len) {
+            return Indeterminate;
         }
-        let file = String::from_utf16_lossy(&path[..len as usize]);
-        if let Some(ext) = std::path::Path::new(&file)
-            .extension()
-            .map(|ext| ext.to_string_lossy())
-            && settings.excludes_file_extension(&ext)
+        path.resize(len + 1, 0);
+        path[len] = 0xffff;
+        if query(index, Some(&mut path)) as usize != len
+            || path[len] != 0
+            || path[..len].contains(&0)
         {
-            return true;
+            return Indeterminate;
+        }
+        let Ok(file) = String::from_utf16(&path[..len]) else {
+            return Indeterminate;
+        };
+        if std::path::Path::new(&file)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| settings.excludes_file_extension(ext))
+        {
+            return Excluded;
         }
     }
-    false
+    Allowed
 }
 
 fn text_from_utf16(mut data: Vec<u8>) -> Option<Vec<u8>> {
@@ -884,7 +993,7 @@ pub fn excluded_source(settings: &Settings, app: &FrontmostApp) -> bool {
         || settings.excludes_app(app.name.as_deref())
 }
 
-static CLIPBOARD_OWNER: Mutex<Option<isize>> = Mutex::new(None);
+static CLIPBOARD_OWNER: AtomicIsize = AtomicIsize::new(0);
 
 fn create_clipboard_owner_window() -> Option<isize> {
     let (tx, rx) = mpsc::sync_channel(0);
@@ -934,45 +1043,76 @@ fn valid_owner_window(raw: isize) -> bool {
 }
 
 fn clipboard_owner_hwnd() -> Option<HWND> {
-    let mut cached = CLIPBOARD_OWNER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(raw) = *cached {
-        if valid_owner_window(raw) {
-            return Some(HWND(raw as *mut _));
-        }
-        *cached = None;
+    let raw = CLIPBOARD_OWNER.load(Ordering::Acquire);
+    if valid_owner_window(raw) {
+        return Some(HWND(raw as *mut _));
     }
-    let raw = create_clipboard_owner_window()?;
+    // Only writers initialize the window. Readers never wait for its thread.
+    static INIT: Mutex<()> = Mutex::new(());
+    let _init = INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut raw = CLIPBOARD_OWNER.load(Ordering::Acquire);
     if !valid_owner_window(raw) {
-        return None;
+        raw = create_clipboard_owner_window()?;
+        if !valid_owner_window(raw) {
+            return None;
+        }
+        CLIPBOARD_OWNER.store(raw, Ordering::Release);
     }
-    *cached = Some(raw);
     Some(HWND(raw as *mut _))
 }
 
-/// Non-spawning check: own_owner can only be true after a write initialized
-/// Clipmini's persistent clipboard owner window.
 fn is_own_owner_window(owner: Option<HWND>) -> bool {
-    let Some(owner) = owner else {
-        return false;
-    };
-    let mut cached = CLIPBOARD_OWNER.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(raw) = *cached else {
-        return false;
-    };
-    if !valid_owner_window(raw) {
-        *cached = None;
-        return false;
-    }
-    owner.0 as isize == raw
+    owner.is_some_and(|window| window.0 as isize == CLIPBOARD_OWNER.load(Ordering::Acquire))
 }
 
-/// Sample the PID and persistent-owner flag from the same clipboard window.
-pub fn notification_owner() -> (Option<u32>, bool) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InitialOwnerEvidence {
+    NoOwner,
+    OwnerPresentUnresolved,
+    ExternalPid(u32),
+    Verified(FrontmostApp),
+}
+
+impl InitialOwnerEvidence {
+    fn sample(hwnd: Option<HWND>, pid: u32) -> Self {
+        match (hwnd, pid) {
+            (None, _) => Self::NoOwner,
+            (Some(_), 0) => Self::OwnerPresentUnresolved,
+            (Some(_), pid) => Self::ExternalPid(pid),
+        }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::NoOwner => None,
+            Self::OwnerPresentUnresolved => Some(0),
+            Self::ExternalPid(pid) => Some(*pid),
+            Self::Verified(app) => Some(app.pid),
+        }
+    }
+
+    fn resolve(&self, current: Option<u32>) -> ProcessIdentity {
+        if self
+            .pid()
+            .is_some_and(|pid| pid != 0 && Some(pid) != current)
+            || (current.is_none() && !matches!(self, Self::NoOwner))
+        {
+            return ProcessIdentity::Indeterminate;
+        }
+        if let Self::Verified(app) = self {
+            return ProcessIdentity::Verified(app.clone());
+        }
+        process::process_identity(current)
+    }
+}
+
+pub fn notification_owner() -> (InitialOwnerEvidence, bool) {
     let owner = owner_window();
-    let pid = owner
-        .map(|hwnd| process::window_pid(hwnd.0 as isize))
-        .filter(|&pid| pid != 0);
-    (pid, is_own_owner_window(owner))
+    let pid = owner.map_or(0, |hwnd| process::window_pid(hwnd.0 as isize));
+    (
+        InitialOwnerEvidence::sample(owner, pid),
+        is_own_owner_window(owner) && pid == process::own_pid(),
+    )
 }
 
 // A null owner is valid for data published without an owner window.
@@ -991,21 +1131,22 @@ fn owner_pid() -> Option<u32> {
     Some(process::window_pid(hwnd.0 as isize))
 }
 
-fn owner_app(pid: Option<u32>) -> Option<FrontmostApp> {
-    let pid = pid?;
-    let exe = process::process_path(pid);
-    Some(FrontmostApp {
-        pid,
-        identity: exe.clone(),
-        name: exe
-            .as_deref()
-            .and_then(|path| process::app_name(std::path::Path::new(path))),
-        exe,
-    })
-}
-
-fn clipboard_owner() -> Option<FrontmostApp> {
-    owner_app(owner_pid())
+fn checked_owner(
+    initial: &InitialOwnerEvidence,
+    current: Option<u32>,
+    settings: &Settings,
+) -> Result<Option<FrontmostApp>, ()> {
+    match initial.resolve(current) {
+        ProcessIdentity::NoOwner => Ok(None),
+        ProcessIdentity::Verified(app) => Ok(Some(app)),
+        ProcessIdentity::Indeterminate if !settings.excluded_apps.is_empty() => Err(()),
+        ProcessIdentity::Indeterminate => Ok(Some(FrontmostApp {
+            pid: current.unwrap_or_default(),
+            identity: None,
+            exe: None,
+            name: None,
+        })),
+    }
 }
 
 fn capture_source(
@@ -1034,10 +1175,15 @@ fn allowed_formats_under_board(
     let Some(available) = list_formats() else {
         return Err(());
     };
-    if opt_out_with_own(&available, own, own_owner, sequence())
-        || (available.contains(&formats.hdrop) && hdrop_excluded(formats.hdrop, settings))
-    {
+    if opt_out_with_own(&available, own, own_owner, sequence()) {
         return Ok(None);
+    }
+    if !settings.excluded_file_types.is_empty() && available.contains(&formats.hdrop) {
+        match hdrop_excluded(formats.hdrop, settings) {
+            FileDropExclusion::Allowed => {}
+            FileDropExclusion::Excluded => return Ok(None),
+            FileDropExclusion::Indeterminate => return Err(()),
+        }
     }
     Ok(Some(available))
 }
@@ -1046,37 +1192,50 @@ fn allowed_formats_under_board(
 pub fn read_current_plain_text(
     settings: &Settings,
     expected_sequence: u32,
+    initial: Option<InitialOwnerEvidence>,
 ) -> Result<(Representation, u32), PasteOutcome> {
-    let _section = SectionGuard::lock();
+    let initial = initial.unwrap_or_else(|| notification_owner().0);
     let board = Board::open(None).ok_or(PasteOutcome::Failed)?;
     if !sequence_matches(expected_sequence) {
         return Err(PasteOutcome::CancelClipboardChanged);
     }
     let board = HeldBoard::new(board, expected_sequence);
     let formats = Formats::register();
-    let own_owner = is_own_owner_window(owner_window());
-    if !owner_allowed(settings, clipboard_owner().as_ref(), own_owner) {
+    let (current, own_owner) = notification_owner();
+    let owner = checked_owner(&initial, current.pid(), settings)
+        .map_err(|_| PasteOutcome::ClipboardProtected)?;
+    if !owner_allowed(settings, owner.as_ref(), own_owner) {
         return Err(PasteOutcome::ClipboardProtected);
     }
     let own = last_write();
     let available = allowed_formats_under_board(settings, &formats, own_owner, own.as_ref())
-        .map_err(|()| PasteOutcome::Failed)?
+        .map_err(|()| PasteOutcome::ClipboardProtected)?
         .ok_or(PasteOutcome::ClipboardProtected)?;
     let format = formats.text_format(&available, settings)?;
     let text = formats
-        .read_text(format, settings.max_entry_bytes())
+        .read_native_text(format, settings.max_entry_bytes())
         .map_err(|_| PasteOutcome::Failed)?;
+    if !settings.excluded_apps.is_empty() && owner_pid() != current.pid() {
+        return Err(PasteOutcome::ClipboardProtected);
+    }
     let final_sequence = match board.observe() {
         HeldSequence::Unchanged => expected_sequence,
         HeldSequence::Advanced(sequence) => sequence,
         HeldSequence::Unavailable => return Err(PasteOutcome::CancelClipboardChanged),
     };
     drop(board);
-    Ok((text.ok_or(PasteOutcome::NoClipboardText)?, final_sequence))
+    Ok((
+        Representation {
+            uti: UTI_UTF16_PLAIN_TEXT.into(),
+            data: text.ok_or(PasteOutcome::NoClipboardText)?,
+        },
+        final_sequence,
+    ))
 }
 
 pub enum CaptureResult {
     Captured { capture: Capture, sequence: u32 },
+    Image { image: PendingImage, sequence: u32 },
     Empty { sequence: u32 },
     Stale,
     ReadFailed { sequence: u32 },
@@ -1117,9 +1276,7 @@ fn held_capture_result(
     board: &HeldBoard,
     result: impl FnOnce(u32) -> CaptureResult,
 ) -> CaptureResult {
-    board
-        .final_sequence()
-        .map_or(CaptureResult::Stale, result)
+    board.final_sequence().map_or(CaptureResult::Stale, result)
 }
 
 enum RawImage {
@@ -1129,6 +1286,7 @@ enum RawImage {
 }
 
 struct PendingCapture {
+    created_at: i64,
     source: Option<FrontmostApp>,
     mode: SaveMode,
     representations: Vec<Representation>,
@@ -1137,9 +1295,29 @@ struct PendingCapture {
     missing_declared: bool,
 }
 
-enum LockedCapture {
-    Done(CaptureResult),
-    ConvertImage { raw: RawImage, pending: PendingCapture },
+pub struct PendingImage {
+    raw: RawImage,
+    pending: PendingCapture,
+    budget: u64,
+}
+
+impl PendingImage {
+    pub fn bytes(&self) -> usize {
+        let raw = match &self.raw {
+            RawImage::Png(data) | RawImage::Dib(data) | RawImage::Tiff(data) => data,
+        };
+        raw.capacity()
+            + self
+                .pending
+                .representations
+                .iter()
+                .map(|rep| rep.data.capacity())
+                .sum::<usize>()
+    }
+
+    pub fn finish(self) -> CaptureResult {
+        finish_image_capture(self.raw, self.pending, self.budget)
+    }
 }
 
 fn declared_read_failed(produced: bool, missing_declared: bool) -> bool {
@@ -1164,6 +1342,7 @@ fn convert_image(raw: RawImage, budget: u64) -> Result<Vec<u8>, ReadError> {
 }
 
 fn finish_capture(
+    created_at: i64,
     source: Option<FrontmostApp>,
     mode: SaveMode,
     mut representations: Vec<Representation>,
@@ -1187,7 +1366,7 @@ fn finish_capture(
     }
     CaptureResult::Captured {
         capture: Capture {
-            created_at: now_millis(),
+            created_at,
             source_app: source.and_then(|app| app.exe),
             mode,
             representations,
@@ -1207,6 +1386,7 @@ fn finish_image_capture(raw: RawImage, pending: PendingCapture, budget: u64) -> 
                 data: png,
             });
             finish_capture(
+                pending.created_at,
                 pending.source,
                 pending.mode,
                 representations,
@@ -1219,6 +1399,7 @@ fn finish_image_capture(raw: RawImage, pending: PendingCapture, budget: u64) -> 
             sequence: pending.final_sequence,
         },
         Err(ReadError::Missing) => finish_capture(
+            pending.created_at,
             pending.source,
             pending.mode,
             pending.representations,
@@ -1229,19 +1410,6 @@ fn finish_image_capture(raw: RawImage, pending: PendingCapture, budget: u64) -> 
     }
 }
 
-pub fn capture(
-    settings: &Settings,
-    source: Option<FrontmostApp>,
-    expected_sequence: u32,
-) -> CaptureResult {
-    match capture_locked(settings, source, expected_sequence) {
-        LockedCapture::Done(result) => result,
-        LockedCapture::ConvertImage { raw, pending } => {
-            finish_image_capture(raw, pending, settings.max_entry_bytes())
-        }
-    }
-}
-
 fn dib_candidates(available: &[u32], formats: &Formats, allowed: bool) -> (bool, bool) {
     (
         allowed && available.contains(&formats.dib),
@@ -1249,62 +1417,66 @@ fn dib_candidates(available: &[u32], formats: &Formats, allowed: bool) -> (bool,
     )
 }
 
-fn capture_locked(
+fn capture_mode(native_text_len: Option<usize>, table: bool, table_mode: TableMode) -> SaveMode {
+    match native_text_len {
+        Some(_) if table && table_mode == TableMode::TextFirst => SaveMode::TableText,
+        Some(len) if !table && len > LARGE_TEXT_THRESHOLD => SaveMode::TextOnly,
+        _ => SaveMode::Standard,
+    }
+}
+
+pub fn capture(
     settings: &Settings,
     source: Option<FrontmostApp>,
     expected_sequence: u32,
-) -> LockedCapture {
-    let _section = SectionGuard::lock();
+    initial: &InitialOwnerEvidence,
+) -> CaptureResult {
     let Some(board) = Board::open(None) else {
         if !sequence_matches(expected_sequence) {
-            return LockedCapture::Done(CaptureResult::Stale);
+            return CaptureResult::Stale;
         }
-        return LockedCapture::Done(CaptureResult::ReadFailed {
+        return CaptureResult::ReadFailed {
             sequence: expected_sequence,
-        });
+        };
     };
     if !sequence_matches(expected_sequence) {
-        return LockedCapture::Done(CaptureResult::Stale);
+        return CaptureResult::Stale;
     }
     let board = HeldBoard::new(board, expected_sequence);
+    let created_at = now_millis();
     let formats = Formats::register();
     let owner_win_before = owner_window();
-    let own_owner = is_own_owner_window(owner_win_before);
     let owner_pid_before = owner_win_before.map(|hwnd| process::window_pid(hwnd.0 as isize));
+    let own_owner =
+        is_own_owner_window(owner_win_before) && owner_pid_before == Some(process::own_pid());
     let own = last_write();
     if own_owner {
         if own
             .as_ref()
             .is_some_and(|write| write.sequence == expected_sequence)
         {
-            return LockedCapture::Done(held_capture_result(&board, |sequence| {
-                CaptureResult::Empty { sequence }
-            }));
+            return held_capture_result(&board, |sequence| CaptureResult::Empty { sequence });
         }
     } else if owner_pid_before == Some(process::own_pid()) {
-        return LockedCapture::Done(held_capture_result(&board, |sequence| {
-            CaptureResult::Empty { sequence }
-        }));
+        return held_capture_result(&board, |sequence| CaptureResult::Empty { sequence });
     }
-    let owner = owner_app(owner_pid_before);
+    let Ok(owner) = checked_owner(initial, owner_pid_before, settings) else {
+        return held_capture_result(&board, |sequence| CaptureResult::Empty { sequence });
+    };
     if !owner_allowed(settings, owner.as_ref(), own_owner) {
-        return LockedCapture::Done(held_capture_result(&board, |sequence| {
-            CaptureResult::Empty { sequence }
-        }));
+        return held_capture_result(&board, |sequence| CaptureResult::Empty { sequence });
     }
     let budget = settings.max_entry_bytes();
     let mut available =
         match allowed_formats_under_board(settings, &formats, own_owner, own.as_ref()) {
             Ok(Some(available)) => available,
             Ok(None) => {
-                return LockedCapture::Done(held_capture_result(&board, |sequence| {
-                    CaptureResult::Empty { sequence }
-                }));
+                return held_capture_result(&board, |sequence| CaptureResult::Empty { sequence });
             }
             Err(()) => {
-                return LockedCapture::Done(held_capture_result(&board, |sequence| {
-                    CaptureResult::ReadFailed { sequence }
-                }));
+                return held_capture_result(&board, |sequence| CaptureResult::ReadFailed {
+                    sequence,
+                });
             }
         };
     if let Some(own) = own_add_only_evidence(own.as_ref(), own_owner, Some(expected_sequence)) {
@@ -1315,17 +1487,11 @@ fn capture_locked(
     let rtf = has(formats.rtf) && !settings.excludes_format("rtf");
     let html = has(formats.html) && !settings.excludes_format("html");
     let png = has(formats.png) && !settings.excludes_format("png");
-    let (dib, dibv5) = dib_candidates(
-        &available,
-        &formats,
-        !settings.excludes_format("dib"),
-    );
+    let (dib, dibv5) = dib_candidates(&available, &formats, !settings.excludes_format("dib"));
     let tiff_format = CF_TIFF.0 as u32;
     let tiff = has(tiff_format) && !settings.excludes_format("tiff");
     if text_format.is_none() && !rtf && !html && !png && !dib && !dibv5 && !tiff {
-        return LockedCapture::Done(held_capture_result(&board, |sequence| {
-            CaptureResult::Empty { sequence }
-        }));
+        return held_capture_result(&board, |sequence| CaptureResult::Empty { sequence });
     }
 
     // During an add-only external update the clipboard owner is still our
@@ -1343,16 +1509,15 @@ fn capture_locked(
     let text = match text_format {
         Some(format) => match formats.read_text(format, budget) {
             Ok(text) => {
-                let text = text.filter(|rep| !rep.data.is_empty());
                 if text.is_some() {
                     produced = true;
                 }
                 text
             }
             Err(ReadError::OverBudget) => {
-                return LockedCapture::Done(held_capture_result(&board, |sequence| {
-                    CaptureResult::TooLarge { sequence }
-                }));
+                return held_capture_result(&board, |sequence| CaptureResult::TooLarge {
+                    sequence,
+                });
             }
             Err(ReadError::Missing) => {
                 missing_declared = true;
@@ -1361,25 +1526,13 @@ fn capture_locked(
         },
         None => None,
     };
-    let text_len = text.as_ref().map(|rep| rep.data.len());
+    let native_text_len = text.as_ref().map(|text| text.native_text_len);
+    let stored_text_len = text.as_ref().map_or(0, |text| text.stored_text_len);
     if let Some(text) = text {
-        representations.push(text);
+        representations.push(text.representation);
     }
 
-    let mut mode = if let Some(len) = text_len {
-        if table {
-            match settings.table_mode {
-                TableMode::TextFirst => SaveMode::TableText,
-                TableMode::RichText => SaveMode::Standard,
-            }
-        } else if len > LARGE_TEXT_THRESHOLD {
-            SaveMode::TextOnly
-        } else {
-            SaveMode::Standard
-        }
-    } else {
-        SaveMode::Standard
-    };
+    let mut mode = capture_mode(native_text_len, table, settings.table_mode);
 
     if mode == SaveMode::Standard {
         let office = table || office_source(source.as_ref());
@@ -1423,12 +1576,15 @@ fn capture_locked(
                     // Verify the owner and record the sequence before releasing
                     // the clipboard lock and converting the image outside it.
                     if owner_pid() != owner_pid_before {
-                        return LockedCapture::Done(CaptureResult::Stale);
+                        return held_capture_result(&board, |sequence| CaptureResult::Empty {
+                            sequence,
+                        });
                     }
                     let Some(final_sequence) = board.final_sequence() else {
-                        return LockedCapture::Done(CaptureResult::Stale);
+                        return CaptureResult::Stale;
                     };
                     let pending = PendingCapture {
+                        created_at,
                         source,
                         mode,
                         representations,
@@ -1436,19 +1592,26 @@ fn capture_locked(
                         produced,
                         missing_declared,
                     };
-                    return LockedCapture::ConvertImage { raw, pending };
+                    return CaptureResult::Image {
+                        image: PendingImage {
+                            raw,
+                            pending,
+                            budget,
+                        },
+                        sequence: final_sequence,
+                    };
                 }
                 Err(ReadError::OverBudget) => {
-                    return LockedCapture::Done(held_capture_result(&board, |sequence| {
-                        CaptureResult::TooLarge { sequence }
-                    }));
+                    return held_capture_result(&board, |sequence| CaptureResult::TooLarge {
+                        sequence,
+                    });
                 }
                 Err(ReadError::Missing) => {
                     missing_declared = true;
                 }
             }
         } else {
-            let mut remaining = budget.saturating_sub(text_len.unwrap_or_default() as u64);
+            let mut remaining = budget.saturating_sub(stored_text_len as u64);
             let rich = [
                 (rtf, formats.rtf, UTI_RTF),
                 (html, formats.html, UTI_WINDOWS_CF_HTML),
@@ -1472,16 +1635,16 @@ fn capture_locked(
                             data,
                         });
                     }
-                    Err(ReadError::Missing) if text_len.is_some() => {
+                    Err(ReadError::Missing) if native_text_len.is_some() => {
                         missing_declared = true;
                         representations.truncate(1);
                         mode = SaveMode::TextOnly;
                         break;
                     }
                     Err(ReadError::OverBudget) => {
-                        return LockedCapture::Done(held_capture_result(&board, |sequence| {
-                            CaptureResult::TooLarge { sequence }
-                        }));
+                        return held_capture_result(&board, |sequence| CaptureResult::TooLarge {
+                            sequence,
+                        });
                     }
                     Err(ReadError::Missing) => {
                         missing_declared = true;
@@ -1494,21 +1657,22 @@ fn capture_locked(
     // The owner cannot change while we hold the board, but verify it did not
     // vanish or hand off during delayed rendering.
     if owner_pid() != owner_pid_before {
-        return LockedCapture::Done(CaptureResult::Stale);
+        return held_capture_result(&board, |sequence| CaptureResult::Empty { sequence });
     }
     let Some(final_sequence) = board.final_sequence() else {
-        return LockedCapture::Done(CaptureResult::Stale);
+        return CaptureResult::Stale;
     };
     drop(board);
 
-    LockedCapture::Done(finish_capture(
+    finish_capture(
+        created_at,
         source,
         mode,
         representations,
         final_sequence,
         produced,
         missing_declared,
-    ))
+    )
 }
 
 fn set_bytes(format: u32, bytes: &[u8]) -> bool {
@@ -1579,12 +1743,28 @@ pub struct WriteReceipt {
     pub published: bool,
 }
 
-struct PreparedWrite {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayOrigin {
+    History,
+    Synthesized,
+    NativeClipboardUtf16,
+}
+
+pub struct PreparedWrite {
     entries: Vec<(WrittenContent, Vec<u8>)>,
     dib_image_hash: Option<[u8; 32]>,
 }
 
+#[cfg(test)]
 fn prepare_content(formats: &Formats, representations: &[Representation]) -> PreparedWrite {
+    prepare_content_with_origin(formats, representations, ReplayOrigin::History).unwrap()
+}
+
+pub fn prepare_content_with_origin(
+    formats: &Formats,
+    representations: &[Representation],
+    origin: ReplayOrigin,
+) -> Result<PreparedWrite, PasteOutcome> {
     // Publish rich/image formats before plain text so receivers pick the
     // highest-fidelity representation first, matching macOS replay ordering.
     // Perform all encoding/decoding (especially png_to_dib) BEFORE opening the
@@ -1624,15 +1804,46 @@ fn prepare_content(formats: &Formats, representations: &[Representation]) -> Pre
             continue;
         }
         if clipmini::is_plain_text_uti(&rep.uti) {
-            if wrote_text {
-                continue;
-            }
-            let text = clipmini::model::decode_plain_text(Representation {
-                uti: rep.uti.clone(),
-                data: rep.data.clone(),
-            });
-            let units: Vec<u16> = text.encode_utf16().take_while(|&unit| unit != 0).collect();
-            if units.is_empty() {
+            let units: Vec<u16> = match origin {
+                ReplayOrigin::History => {
+                    if rep.uti == UTI_UTF16_PLAIN_TEXT && rep.data == [0, 0] {
+                        continue;
+                    }
+                    let text = clipmini::model::decode_plain_text(Representation {
+                        uti: rep.uti.clone(),
+                        data: rep.data.clone(),
+                    });
+                    if text.contains('\0') {
+                        return Err(PasteOutcome::UnsupportedNullText);
+                    }
+                    if wrote_text {
+                        continue;
+                    }
+                    text.encode_utf16().collect()
+                }
+                ReplayOrigin::Synthesized if rep.uti == clipmini::UTI_UTF8_PLAIN_TEXT => {
+                    let text = std::str::from_utf8(&rep.data).map_err(|_| PasteOutcome::Failed)?;
+                    if text.contains('\0') {
+                        return Err(PasteOutcome::UnsupportedNullText);
+                    }
+                    text.encode_utf16().collect()
+                }
+                ReplayOrigin::Synthesized | ReplayOrigin::NativeClipboardUtf16 => {
+                    if rep.uti != UTI_UTF16_PLAIN_TEXT || !rep.data.len().is_multiple_of(2) {
+                        return Err(PasteOutcome::Failed);
+                    }
+                    let units: Vec<_> = rep
+                        .data
+                        .chunks_exact(2)
+                        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                        .collect();
+                    if units.contains(&0) {
+                        return Err(PasteOutcome::UnsupportedNullText);
+                    }
+                    units
+                }
+            };
+            if wrote_text || units.is_empty() {
                 continue;
             }
             let bytes = units
@@ -1688,10 +1899,10 @@ fn prepare_content(formats: &Formats, representations: &[Representation]) -> Pre
             _ => {}
         }
     }
-    PreparedWrite {
+    Ok(PreparedWrite {
         entries,
         dib_image_hash,
-    }
+    })
 }
 
 fn matches_written_formats(written: &[u32], available: &[u32]) -> bool {
@@ -1724,70 +1935,94 @@ fn verified_write_sequence(
     Ok(after)
 }
 
+// A synthesised sequence can arrive before the post-close inspection.
+// Defer only persistent-owner notifications, so an external replacement
+// remains immediately observable and an add-only change is retried.
+static VERIFYING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn verifying_write() -> bool {
+    VERIFYING.load(Ordering::Acquire) != 0
+}
+
+struct Verifying<'a>(&'a crate::runtime::Runtime);
+
+impl Drop for Verifying<'_> {
+    fn drop(&mut self) {
+        VERIFYING.fetch_sub(1, Ordering::Release);
+        self.0.wake_monitor();
+    }
+}
+
 pub fn write(
+    runtime: &crate::runtime::Runtime,
     representations: &[Representation],
+    origin: ReplayOrigin,
     validate: impl FnOnce() -> Result<(), PasteOutcome>,
-) -> Result<WriteReceipt, PasteOutcome> {
+) -> Result<u32, PasteOutcome> {
     let formats = Formats::register();
-    let prepared = prepare_content(&formats, representations);
+    let prepared = prepare_content_with_origin(&formats, representations, origin)?;
     if prepared.entries.is_empty() {
         return Err(PasteOutcome::Failed);
     }
-    let _section = SectionGuard::lock();
     let markers = privacy_markers(register)?;
-    let Some(owner_hwnd) = clipboard_owner_hwnd() else {
-        return Err(PasteOutcome::Failed);
-    };
-    let board = Board::open_for_write(Some(owner_hwnd)).ok_or(PasteOutcome::Failed)?;
-    validate()?;
-    unsafe { EmptyClipboard() }.map_err(|_| PasteOutcome::Failed)?;
-    // The previous write no longer describes this board even if publishing
-    // the payload then fails partway.
-    forget_write();
-    let (markers_complete, written_markers) = write_privacy_markers(markers, set_bytes);
-    let (content_written, content_hashes, dib_image_hash) = if markers_complete {
-        write_prepared(&formats, &prepared, set_bytes)
-    } else {
-        (false, Vec::new(), None)
-    };
-    let published = markers_complete && content_written;
-    // Windows can synthesize additional text and bitmap formats during CloseClipboard.
-    let seq_before_close = sequence().ok_or(PasteOutcome::Failed)?;
-    if !board.close() {
-        return Err(PasteOutcome::Failed);
-    }
-    if owner_window() != Some(owner_hwnd) {
+    let owner = clipboard_owner_hwnd().ok_or(PasteOutcome::Failed)?;
+    let board = Board::open_for_write(Some(owner)).ok_or(PasteOutcome::Failed)?;
+    // OpenClipboard already serializes publishers. Only bracket actual
+    // publication, never conversion, owner creation, open retries or verification.
+    let mut written_formats = Vec::new();
+    VERIFYING.fetch_add(1, Ordering::AcqRel);
+    let _verifying = Verifying(runtime);
+    let before = runtime.self_write(|| {
+        validate()?;
+        unsafe { EmptyClipboard() }.map_err(|_| PasteOutcome::Failed)?;
+        forget_write();
+        let (complete, written_markers) = write_privacy_markers(markers, set_bytes);
+        let (published, content_hashes, dib_image_hash) = if complete {
+            write_prepared(&formats, &prepared, set_bytes)
+        } else {
+            (false, Vec::new(), None)
+        };
+        let sequence = sequence().ok_or(PasteOutcome::Failed)?;
+        let records = written_marker_records(markers, &written_markers);
+        written_formats = written_markers;
+        written_formats.extend(content_hashes.iter().map(|content| content.format));
+        remember_write(WrittenBoard {
+            sequence,
+            owner: owner.0 as isize,
+            markers: records,
+            content_hashes,
+            dib_image_hash,
+        });
+        if !board.close() {
+            return Err(PasteOutcome::Failed);
+        }
+        Ok(WriteReceipt {
+            sequence,
+            published,
+        })
+    })?;
+    let after = sequence().ok_or(PasteOutcome::Failed)?;
+    if owner_window() != Some(owner) {
         return Err(PasteOutcome::CancelClipboardChanged);
     }
-    let seq_after_close = sequence().ok_or(PasteOutcome::Failed)?;
-    let markers = written_marker_records(markers, &written_markers);
-    let mut written_formats = written_markers;
-    written_formats.extend(content_hashes.iter().map(|content| content.format));
-    // Another writer can add formats without replacing our owner window.
-    let inspect = || {
+    let final_sequence = verified_write_sequence(before, after, &written_formats, || {
         let board = Board::open(None)?;
-        if owner_window() != Some(owner_hwnd) {
+        if owner_window() != Some(owner) {
             return None;
         }
         let formats = list_formats()?;
-        if sequence() != Some(seq_after_close) || owner_window() != Some(owner_hwnd) {
+        if sequence() != Some(after) || owner_window() != Some(owner) {
             return None;
         }
         board.close().then_some(formats)
-    };
-    let final_sequence =
-        verified_write_sequence(seq_before_close, seq_after_close, &written_formats, inspect)?;
-    remember_write(WrittenBoard {
-        sequence: final_sequence,
-        owner: owner_hwnd.0 as isize,
-        markers,
-        content_hashes,
-        dib_image_hash,
-    });
-    Ok(WriteReceipt {
-        sequence: final_sequence,
-        published,
-    })
+    })?;
+    if before != final_sequence {
+        let mut last = LAST_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(write) = last.as_mut().filter(|w| w.sequence == before) {
+            write.sequence = final_sequence;
+        }
+    }
+    Ok(final_sequence)
 }
 
 fn write_prepared(
@@ -1813,6 +2048,205 @@ fn write_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_image_conversion_preserves_board_timestamp() {
+        let pending = PendingCapture {
+            created_at: 123,
+            source: None,
+            mode: SaveMode::Standard,
+            representations: vec![],
+            final_sequence: 22,
+            produced: false,
+            missing_declared: false,
+        };
+        let image = PendingImage {
+            raw: RawImage::Png(vec![1, 2, 3]),
+            pending,
+            budget: 3,
+        };
+        assert_eq!(image.bytes(), 3);
+        let CaptureResult::Captured { capture, sequence } = image.finish() else {
+            panic!("expected image")
+        };
+        assert_eq!(capture.created_at, 123);
+        assert_eq!(sequence, 22);
+    }
+
+    #[test]
+    fn retry_wait_is_outside_clipboard_section() {
+        let mut count = 0;
+        let (guard, ()) = retry_open(
+            3,
+            || {
+                assert!(owns_clipboard_section());
+                count += 1;
+                (count == 3).then_some(())
+            },
+            || {
+                assert!(!owns_clipboard_section());
+                let _guard = SectionGuard::lock();
+            },
+        )
+        .unwrap();
+        drop(guard);
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn non_null_owner_is_never_reclassified_as_initially_ownerless() {
+        let hwnd = Some(HWND(std::ptr::dangling_mut()));
+        for pid in [0, 42] {
+            let initial = InitialOwnerEvidence::sample(hwnd, pid);
+            assert_eq!(initial.pid(), Some(pid));
+            assert_eq!(initial.resolve(None), ProcessIdentity::Indeterminate);
+            let settings = Settings {
+                excluded_apps: vec!["private".into()],
+                ..Default::default()
+            };
+            assert!(checked_owner(&initial, None, &settings).is_err());
+        }
+        assert_eq!(
+            InitialOwnerEvidence::sample(None, 0).resolve(None),
+            ProcessIdentity::NoOwner
+        );
+    }
+
+    #[test]
+    fn file_drop_uses_full_utf16_lengths_and_rejects_bad_reads() {
+        use FileDropExclusion::*;
+        let settings = Settings {
+            excluded_file_types: vec![".pdf".into(), " .DOCX ".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            check_file_drop(&Settings::default(), |_, _| panic!("unnecessary query")),
+            Allowed
+        );
+        assert_eq!(check_file_drop(&settings, |_, _| 0), Indeterminate);
+        unsafe {
+            let invalid = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 32).unwrap();
+            assert!(!valid_drop_header(invalid));
+            let _ = windows::Win32::Foundation::GlobalFree(Some(invalid));
+        }
+        for bad in [0, 1, 2] {
+            assert_eq!(
+                check_file_drop(&settings, |i, out| {
+                    if i == u32::MAX {
+                        return 1;
+                    }
+                    if bad == 0 {
+                        return 0;
+                    }
+                    if out.is_some() && bad == 1 {
+                        return 1;
+                    }
+                    2
+                }),
+                Indeterminate
+            );
+        }
+        for len in [1023, 1024, 1056] {
+            // Construct a real wide DROPFILES block in movable memory.
+            let suffix = "文📄.pdf";
+            let file = format!(
+                "C:\\{}{}",
+                "a".repeat(len - 3 - suffix.encode_utf16().count()),
+                suffix
+            );
+            assert_eq!(file.encode_utf16().count(), len);
+            let paths = format!("C:\\first.txt\0{file}\0\0");
+            let mut bytes = vec![0u8; 20];
+            bytes[0] = 20;
+            bytes[16] = 1;
+            bytes.extend(paths.encode_utf16().flat_map(u16::to_le_bytes));
+            unsafe {
+                let block = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).unwrap();
+                let dst = GlobalLock(block);
+                assert!(!dst.is_null());
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast(), bytes.len());
+                let _ = GlobalUnlock(block);
+                assert!(valid_drop_header(block));
+                let drop = windows::Win32::UI::Shell::HDROP(block.0);
+                let result = check_file_drop(&settings, |i, out| DragQueryFileW(drop, i, out));
+                let _ = windows::Win32::Foundation::GlobalFree(Some(block));
+                assert_eq!(result, Excluded);
+            }
+        }
+    }
+
+    #[test]
+    fn native_leading_code_units_survive_storage_and_all_replay_origins() {
+        let formats = Formats {
+            unicode: 13,
+            ole_text: 1,
+            ..Default::default()
+        };
+        for head in [0xfeffu16, 0xfffe] {
+            let data: Vec<_> = [head, 65].into_iter().flat_map(u16::to_le_bytes).collect();
+            let stored = stored_text(data.clone(), 6).unwrap();
+            assert_eq!(stored.native_text_len, 4);
+            assert_eq!(stored.stored_text_len, 6);
+            assert!(matches!(
+                stored_text(data.clone(), 5),
+                Err(ReadError::OverBudget)
+            ));
+            let history = prepare_content_with_origin(
+                &formats,
+                &[stored.representation],
+                ReplayOrigin::History,
+            )
+            .unwrap();
+            for origin in [
+                ReplayOrigin::Synthesized,
+                ReplayOrigin::NativeClipboardUtf16,
+            ] {
+                let rep = Representation {
+                    uti: UTI_UTF16_PLAIN_TEXT.into(),
+                    data: data.clone(),
+                };
+                let prepared = prepare_content_with_origin(&formats, &[rep], origin).unwrap();
+                assert_eq!(prepared.entries[0].1, [data.as_slice(), &[0, 0]].concat());
+                assert_eq!(prepared.entries[0].1, history.entries[0].1);
+            }
+            let mut large = vec![65; LARGE_TEXT_THRESHOLD];
+            large[..2].copy_from_slice(&head.to_le_bytes());
+            let stored = stored_text(large, u64::MAX).unwrap();
+            assert_eq!(stored.native_text_len, LARGE_TEXT_THRESHOLD);
+            assert_eq!(stored.stored_text_len, LARGE_TEXT_THRESHOLD + 2);
+            assert_eq!(
+                capture_mode(Some(stored.native_text_len), false, TableMode::TextFirst),
+                SaveMode::Standard
+            );
+            assert_eq!(
+                capture_mode(
+                    Some(stored.native_text_len + 2),
+                    false,
+                    TableMode::TextFirst
+                ),
+                SaveMode::TextOnly
+            );
+        }
+        for origin in [
+            ReplayOrigin::History,
+            ReplayOrigin::Synthesized,
+            ReplayOrigin::NativeClipboardUtf16,
+        ] {
+            for data in [vec![65, 0, 0, 0, 66, 0], vec![0, 0]] {
+                if data.len() == 2 && origin == ReplayOrigin::History {
+                    continue;
+                }
+                let rep = Representation {
+                    uti: UTI_UTF16_PLAIN_TEXT.into(),
+                    data,
+                };
+                assert!(matches!(
+                    prepare_content_with_origin(&formats, &[rep], origin),
+                    Err(PasteOutcome::UnsupportedNullText)
+                ));
+            }
+        }
+    }
 
     #[test]
     fn unchanged_write_sequence_skips_reopening() {
@@ -2127,14 +2561,8 @@ mod tests {
         assert_eq!(held_sequence(40, Some(43)), HeldSequence::Advanced(43));
         assert_eq!(held_sequence(40, None), HeldSequence::Unavailable);
         assert_eq!(held_sequence(42, Some(42)), HeldSequence::Unchanged);
-        assert_eq!(
-            observed_sequence(HeldSequence::Unchanged, 40),
-            Some(40)
-        );
-        assert_eq!(
-            observed_sequence(HeldSequence::Advanced(43), 40),
-            Some(43)
-        );
+        assert_eq!(observed_sequence(HeldSequence::Unchanged, 40), Some(40));
+        assert_eq!(observed_sequence(HeldSequence::Advanced(43), 40), Some(43));
         assert_eq!(observed_sequence(HeldSequence::Unavailable, 40), None);
     }
 
@@ -2210,22 +2638,25 @@ mod tests {
 
     #[test]
     fn empty_text_does_not_mask_missing_declared_content() {
-        let result = finish_capture(None, SaveMode::Standard, Vec::new(), 7, false, true);
+        let result = finish_capture(1, None, SaveMode::Standard, Vec::new(), 7, false, true);
         assert!(matches!(result, CaptureResult::ReadFailed { sequence: 7 }));
-        let result = finish_capture(None, SaveMode::Standard, Vec::new(), 8, false, false);
+        let result = finish_capture(1, None, SaveMode::Standard, Vec::new(), 8, false, false);
         assert!(matches!(result, CaptureResult::Empty { sequence: 8 }));
         let empty = Representation {
             uti: UTI_UTF16_PLAIN_TEXT.to_string(),
             data: Vec::new(),
         };
-        let result = finish_capture(None, SaveMode::Standard, vec![empty], 9, true, true);
+        let result = finish_capture(1, None, SaveMode::Standard, vec![empty], 9, true, true);
         assert!(matches!(result, CaptureResult::ReadFailed { sequence: 9 }));
         let text = Representation {
             uti: UTI_UTF16_PLAIN_TEXT.to_string(),
             data: b"h\0i\0".to_vec(),
         };
-        let result = finish_capture(None, SaveMode::TextOnly, vec![text], 10, true, true);
-        assert!(matches!(result, CaptureResult::Captured { sequence: 10, .. }));
+        let result = finish_capture(1, None, SaveMode::TextOnly, vec![text], 10, true, true);
+        assert!(matches!(
+            result,
+            CaptureResult::Captured { sequence: 10, .. }
+        ));
     }
 
     #[test]
@@ -2368,9 +2799,8 @@ mod tests {
             &evidence[1..2]
         ));
         let formats = Formats::default();
-        let mut matches = |format: u32, bytes: &[u8]| {
-            own_content_matches(&formats, format, bytes, &own)
-        };
+        let mut matches =
+            |format: u32, bytes: &[u8]| own_content_matches(&formats, format, bytes, &own);
         assert_eq!(
             filter_own_formats(
                 vec![0xc001, 13, 1, 100],
@@ -2451,12 +2881,7 @@ mod tests {
     fn leftover_replay_markers_do_not_poison_an_add_only_copy() {
         let own = own_write_fixture();
         let markers = leftover_marker_fixture();
-        assert!(!opt_out_from_evidence(
-            Some(&own),
-            true,
-            Some(51),
-            &markers
-        ));
+        assert!(!opt_out_from_evidence(Some(&own), true, Some(51), &markers));
         // Even a subset of our own markers still matches our prior evidence.
         assert!(!opt_out_from_evidence(
             Some(&own),
@@ -2465,19 +2890,9 @@ mod tests {
             &markers[..1]
         ));
         // The unchanged own write is also ignored, not excluded.
-        assert!(!opt_out_from_evidence(
-            Some(&own),
-            true,
-            Some(50),
-            &markers
-        ));
+        assert!(!opt_out_from_evidence(Some(&own), true, Some(50), &markers));
         // No markers present at all can never exclude.
-        assert!(!opt_out_from_evidence(
-            Some(&own),
-            false,
-            Some(51),
-            &[]
-        ));
+        assert!(!opt_out_from_evidence(Some(&own), false, Some(51), &[]));
     }
 
     #[test]
@@ -2496,9 +2911,8 @@ mod tests {
     fn own_content_filtering_removes_only_unchanged_own_formats() {
         let own = own_write_fixture();
         let formats = Formats::default();
-        let mut matches = |format: u32, bytes: &[u8]| {
-            own_content_matches(&formats, format, bytes, &own)
-        };
+        let mut matches =
+            |format: u32, bytes: &[u8]| own_content_matches(&formats, format, bytes, &own);
         let available = vec![0xc001, 13, 1, 100];
         assert_eq!(
             filter_own_formats(
@@ -2557,13 +2971,9 @@ mod tests {
             _ => Err(ReadError::Missing),
         };
         assert_eq!(
-            filter_own_formats(
-                vec![200],
-                &padded_own,
-                &formats,
-                padded,
-                |format, bytes| own_content_matches(&formats, format, bytes, &padded_own)
-            ),
+            filter_own_formats(vec![200], &padded_own, &formats, padded, |format, bytes| {
+                own_content_matches(&formats, format, bytes, &padded_own)
+            }),
             Vec::<u32>::new()
         );
     }
@@ -2586,19 +2996,9 @@ mod tests {
         let markers = leftover_marker_fixture();
         // A fresh external write after EmptyClipboard can reuse the same format
         // ids and marker values; it is not our persistent owner window.
-        assert!(opt_out_from_evidence(
-            Some(&own),
-            false,
-            Some(51),
-            &markers
-        ));
+        assert!(opt_out_from_evidence(Some(&own), false, Some(51), &markers));
         // Even a coincidentally equal sequence stays excluded for a fresh owner.
-        assert!(opt_out_from_evidence(
-            Some(&own),
-            false,
-            Some(50),
-            &markers
-        ));
+        assert!(opt_out_from_evidence(Some(&own), false, Some(50), &markers));
         // A record without a persistent owner cannot whitelist markers.
         let mut ownerless = own.clone();
         ownerless.owner = 0;
@@ -2621,45 +3021,25 @@ mod tests {
         if let MarkerEvidence::Dword { value, .. } = &mut changed[1] {
             *value = Some(vec![0, 0]);
         }
-        assert!(opt_out_from_evidence(
-            Some(&own),
-            true,
-            Some(51),
-            &changed
-        ));
+        assert!(opt_out_from_evidence(Some(&own), true, Some(51), &changed));
         // A missing marker value cannot match our published DWORD zero.
         let mut missing = markers.clone();
         if let MarkerEvidence::Dword { value, .. } = &mut missing[2] {
             *value = None;
         }
-        assert!(opt_out_from_evidence(
-            Some(&own),
-            true,
-            Some(51),
-            &missing
-        ));
+        assert!(opt_out_from_evidence(Some(&own), true, Some(51), &missing));
         // A foreign marker name or id.
         let mut foreign = markers.clone();
         foreign.push(MarkerEvidence::Presence {
             format: 0xc009,
             name: "1Password".to_string(),
         });
-        assert!(opt_out_from_evidence(
-            Some(&own),
-            true,
-            Some(51),
-            &foreign
-        ));
+        assert!(opt_out_from_evidence(Some(&own), true, Some(51), &foreign));
         let mut renamed = markers;
         if let MarkerEvidence::Presence { name, .. } = &mut renamed[0] {
             *name = "1Password".to_string();
         }
-        assert!(opt_out_from_evidence(
-            Some(&own),
-            true,
-            Some(51),
-            &renamed
-        ));
+        assert!(opt_out_from_evidence(Some(&own), true, Some(51), &renamed));
     }
 
     #[test]

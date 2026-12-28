@@ -1,8 +1,13 @@
 //! Built-in English/Simplified Chinese strings.
 
-use clipmini::{EntryKind, SaveMode};
+use clipmini::{EntryKind, SaveMode, history::PruneEstimate};
 
 use crate::config::{Shortcut, ShortcutSettings, display_hotkey};
+use crate::core::{compose::ComposeError, filters::normalize_source_candidates};
+use crate::platform::{
+    formats::RichTextExtract, paste::PasteOutcome, storage::HistoryOpenErrorKind,
+    update::UpdateUiState,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Strings {
@@ -119,26 +124,32 @@ impl Strings {
         self.t("重试打开历史库", "Retry opening history")
     }
 
+    pub fn storage_error_kind(&self, kind: HistoryOpenErrorKind) -> &'static str {
+        use HistoryOpenErrorKind::*;
+        match kind {
+            Worker => self.t("无法启动加载任务", "Could not start the loader"),
+            DataDirectory => self.t("无法访问数据目录", "Data directory unavailable"),
+            IncompleteStorage => self.t(
+                "历史文件不完整或无法读取。请先备份数据目录，检查访问权限，并从同一备份恢复 history.db、密钥和 WAL 文件后重新检测。重建历史库会丢失原有记录。",
+                "History files are incomplete or unreadable. Back up the data folder, check permissions and restore history.db, the key and WAL from the same backup, then check again. Rebuilding discards existing history.",
+            ),
+            KeyMissing => self.t("缺少历史密钥文件", "History key file missing"),
+            KeyInvalid => self.t("历史密钥文件损坏", "Invalid history key file"),
+            KeyAccess => self.t("无法访问历史密钥文件", "Cannot access history key file"),
+            KeyCreation => self.t("无法创建历史密钥", "Cannot create history key"),
+            KeyDecryption => self.t("当前用户无法解密历史密钥", "This user cannot decrypt the history key"),
+            Database => self.t("数据库初始化失败", "Database initialization failed"),
+        }
+    }
+
     pub fn storage_error(&self, error: crate::platform::storage::HistoryOpenError) -> String {
         use crate::platform::storage::HistoryOpenError::*;
         // Database diagnostics may include paths or data. Show only known
         // categories and numeric codes in the tray and settings.
+        let kind = error.kind();
         let detail = match error {
-            Worker => self.t("无法启动加载任务", "Could not start the loader"),
-            DataDirectory => self.t("无法创建数据目录", "Data directory unavailable"),
-            KeyMissing => self.t("缺少历史密钥文件", "History key file missing"),
-            KeyInvalid => self.t("历史密钥文件损坏", "Invalid history key file"),
-            KeyAccess(kind) => {
-                return format!(
-                    "{} · {kind:?}",
-                    self.t("无法访问历史密钥文件", "Cannot access history key file")
-                );
-            }
-            KeyCreation => self.t("无法创建历史密钥", "Cannot create history key"),
-            KeyDecryption => self.t(
-                "当前用户无法解密历史密钥",
-                "This user cannot decrypt the history key",
-            ),
+            KeyAccess(code) => return format!("{} · {code:?}", self.storage_error_kind(kind)),
+            _ if kind == HistoryOpenErrorKind::IncompleteStorage => self.storage_error_kind(kind),
             Database(clipmini::Error::Io(err)) => {
                 return format!("{} · {:?}", self.storage_unavailable(), err.kind());
             }
@@ -167,12 +178,132 @@ impl Strings {
             Database(clipmini::Error::Corrupt(_)) => {
                 self.t("历史库损坏", "History database damaged")
             }
-            Database(_) => self.t("数据库初始化失败", "Database initialization failed"),
+            _ => self.storage_error_kind(kind),
         };
         format!(
             "{} · {detail}",
             self.t("无法打开历史库", "Cannot open history")
         )
+    }
+
+    pub fn recovery_missing(&self) -> &'static str {
+        self.t("找不到 settings.json，排除规则可能已丢失。请恢复备份或检查隐私设置后再保存。", "settings.json is missing. Exclusion rules may have been lost. Restore a backup or review Privacy before saving.")
+    }
+
+    pub fn recovery_damaged(&self) -> &'static str {
+        self.t("无法读取 settings.json，排除规则可能已丢失。保存当前设置将覆盖原文件。", "Cannot read settings.json. Exclusions may have been lost. Saving the current settings replaces the file.")
+    }
+
+    pub fn recovery_retention(&self) -> &'static str {
+        self.t("保留规则缺失或超出范围。请检查修正后的限制，保存后可能会删除历史记录。", "Retention limits are missing or out of range. Review the adjusted limits. Saving may delete history.")
+    }
+
+    pub fn recovery_protected(&self) -> &'static str {
+        self.t(
+            "恢复保护中，记录和更新检查已停用",
+            "Recovery protection is active. Recording and update checks are disabled.",
+        )
+    }
+
+    pub fn reload_settings(&self) -> &'static str {
+        self.t("重新读取设置", "Reload settings")
+    }
+    pub fn save_current(&self) -> &'static str {
+        self.t("保存当前设置", "Save current settings")
+    }
+    pub fn open_data_dir(&self) -> &'static str {
+        self.t("打开数据目录", "Open data folder")
+    }
+    pub fn recheck_storage(&self) -> &'static str {
+        self.t("重新检测", "Check again")
+    }
+    pub fn rebuild_history(&self) -> &'static str {
+        self.t("重建历史库…", "Rebuild history…")
+    }
+    pub fn rebuild_warning(&self) -> &'static str {
+        self.t(
+            "确认已备份数据目录？重建后无法撤销，原有历史记录将丢失。",
+            "Have you backed up the data folder? Rebuilding permanently discards existing history.",
+        )
+    }
+
+    pub fn limit_entries(&self) -> &'static str {
+        self.t("限制保留条数", "Limit entries")
+    }
+    pub fn limit_days(&self) -> &'static str {
+        self.t("限制保留天数", "Limit days kept")
+    }
+
+    pub fn retention_confirmation(&self, plan: &PruneEstimate) -> String {
+        let mut lines = vec![if self.zh {
+            format!("保存后将删除 {} 条记录，无法撤销。", plan.total())
+        } else {
+            format!("Saving will permanently delete {} entries.", plan.total())
+        }];
+        for (n, label) in [
+            (
+                plan.oversize_count,
+                self.t(
+                    "单条超限（可能包含最新记录）",
+                    "Oversized items (may include the newest entry)",
+                ),
+            ),
+            (plan.expired_count, self.t("已过期", "Expired")),
+            (
+                plan.excess_count,
+                self.t("超出条数或总容量", "Over the count or storage limit"),
+            ),
+        ] {
+            if n > 0 {
+                lines.push(format!("{label} · {n}"));
+            }
+        }
+        lines.join("\n")
+    }
+
+    pub fn recording_disabled(&self) -> &'static str {
+        self.t(
+            "记录已关闭，请先在设置中启用记录",
+            "Recording is off. Enable it in Settings first.",
+        )
+    }
+
+    pub fn skip_while_paused(&self) -> &'static str {
+        self.t(
+            "记录已暂停，恢复后才能跳过下一次复制",
+            "Recording is paused. Resume before skipping the next copy.",
+        )
+    }
+
+    pub fn session_listener_failed(&self) -> &'static str {
+        self.t(
+            "无法监听会话状态，已停止记录并禁用撤销。请重启应用。",
+            "Session monitoring failed. Recording and undo are disabled. Restart the app.",
+        )
+    }
+
+    pub fn cleanup_queue_overflow(&self) -> &'static str {
+        self.t(
+            "清理期间复制过于频繁，部分内容未记录",
+            "Some copies were skipped because the queue filled during cleanup.",
+        )
+    }
+
+    pub fn cleanup_sources(&self, names: &[String], count: usize) -> String {
+        let names = normalize_source_candidates(names);
+        let n = names.len();
+        let sample = names
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(self.t("、", ", "));
+        let more = if n > 3 { "…" } else { "" };
+        if self.zh {
+            format!("将清理来自 {n} 个来源的 {count} 条记录（{sample}{more}）")
+        } else {
+            format!("Remove {count} entries from {n} sources ({sample}{more})")
+        }
     }
 
     pub fn history_error(&self) -> &'static str {
@@ -279,6 +410,44 @@ impl Strings {
         }
     }
 
+    pub fn unsupported_null_text(&self) -> &'static str {
+        ComposeError::ContainsNull.message(self.zh)
+    }
+
+    pub fn rich_text_failure(&self, result: &RichTextExtract) -> Option<&'static str> {
+        Some(match result {
+            RichTextExtract::Text(text) if text.contains('\0') => self.unsupported_null_text(),
+            RichTextExtract::Text(_) => return None,
+            RichTextExtract::NoText => ComposeError::NoExtractableText.message(self.zh),
+            RichTextExtract::Malformed => self.t(
+                "富文本格式损坏，无法提取文字",
+                "Malformed rich text. Text extraction failed.",
+            ),
+            RichTextExtract::TooLarge => self.t(
+                "提取的文本超过 64 MiB 上限",
+                "Extracted text exceeds the 64 MiB limit.",
+            ),
+        })
+    }
+
+    pub fn is_text_failure(&self, text: &str) -> bool {
+        text == self.unsupported_null_text()
+            || [
+                RichTextExtract::NoText,
+                RichTextExtract::Malformed,
+                RichTextExtract::TooLarge,
+            ]
+            .iter()
+            .any(|result| self.rich_text_failure(result) == Some(text))
+    }
+
+    pub fn compose_error(&self, error: ComposeError) -> &'static str {
+        match error {
+            ComposeError::Transform(clipmini::transform::INVALID_TABLE) => self.invalid_table(),
+            _ => error.message(self.zh),
+        }
+    }
+
     pub fn paste_failed(&self) -> &'static str {
         self.t("粘贴失败", "Paste failed")
     }
@@ -297,10 +466,6 @@ impl Strings {
 
     pub fn clear_message(&self) -> &'static str {
         self.t("删除后无法恢复。", "This cannot be undone.")
-    }
-
-    pub fn clear_confirm(&self) -> &'static str {
-        self.t("清空", "Clear")
     }
 
     pub fn cancel(&self) -> &'static str {
@@ -403,6 +568,75 @@ impl Strings {
 
     pub fn checking_updates(&self) -> &'static str {
         self.t("正在检查更新…", "Checking for updates…")
+    }
+
+    pub fn update_state(&self, state: UpdateUiState) -> &'static str {
+        use UpdateUiState::*;
+        match state {
+            Idle => self.t("尚未检查更新", "Not checked yet"),
+            Checking => self.checking_updates(),
+            Probing => self.t("正在检查安装位置…", "Checking installation…"),
+            UpToDate => self.t("已是最新版本", "Up to date"),
+            Installable => self.t("有可安装的新版本", "An update is available"),
+            ManualAvailable => self.t(
+                "请前往发布页手动更新",
+                "Update manually from the release page.",
+            ),
+            Downloading => self.t("正在下载更新…", "Downloading update…"),
+            Installing => self.t("正在安装更新…", "Installing update…"),
+            Truncated => self.t(
+                "已达到检查页数上限，无法确认最新版本。请查看发布页。",
+                "Release scan limit reached. Check the releases page for the latest version.",
+            ),
+            Failed => self.t(
+                "更新检查失败，请稍后重试",
+                "Update check failed. Try again later.",
+            ),
+        }
+    }
+
+    pub fn verification_failed(&self) -> &'static str {
+        self.t("更新包校验失败，已停止自动安装。请前往发布页手动更新。", "Package verification failed. Automatic installation stopped. Update manually from the release page.")
+    }
+
+    pub fn legacy_uninstaller(&self) -> &'static str {
+        self.t("检测到旧版卸载器。请下载新版 Windows 安装程序，在原目录升级一次，以保护卸载时的数据。", "An older uninstaller was detected. Run the latest Windows installer once in the same folder to protect your data during uninstall.")
+    }
+
+    pub fn release_page(&self) -> &'static str {
+        self.t("打开发布页", "Open releases")
+    }
+    pub fn literal_search(&self) -> &'static str {
+        self.t("原文", "Literal")
+    }
+    pub fn literal_hint(&self) -> &'static str {
+        self.t(
+            "按原文搜索，保留空格，@ 和 # 不作为筛选符",
+            "Match spaces, @ and # literally without interpreting filters.",
+        )
+    }
+
+    pub fn checked_count(&self, total: usize, hidden: usize) -> String {
+        match (self.zh, hidden) {
+            (true, 0) => format!("已选 {total} 项"),
+            (true, _) => format!("已选 {total} 项（隐藏 {hidden} 项）"),
+            (false, 0) => format!("{total} selected"),
+            (false, _) => format!("{total} selected ({hidden} hidden)"),
+        }
+    }
+
+    pub fn selection_changed(&self) -> &'static str {
+        self.t(
+            "所选列表已变更，请重新选择后再试",
+            "The selection changed. Review it and try again.",
+        )
+    }
+
+    pub fn merge_too_few(&self) -> &'static str {
+        self.t(
+            "至少需要两条可提取文字的记录才能合并",
+            "Select at least two items with extractable text to merge.",
+        )
     }
 
     pub fn filters(&self) -> &'static str {
@@ -538,5 +772,126 @@ impl Strings {
 
     pub fn hover_loading(&self) -> &'static str {
         self.t("正在读取…", "Loading…")
+    }
+}
+
+/// Use the original result before a clipboard write can discard extraction details.
+pub trait PasteFeedback {
+    fn failure_message(self, strings: Strings) -> Option<&'static str>;
+}
+
+impl PasteFeedback for PasteOutcome {
+    fn failure_message(self, strings: Strings) -> Option<&'static str> {
+        Some(match self {
+            Self::Pasted | Self::Copied | Self::CopiedElevation => return None,
+            Self::CancelStale => strings.paste_stale(),
+            Self::CancelClipboardChanged => strings.paste_clipboard_changed(),
+            Self::CancelTargetChanged => strings.paste_target_changed(),
+            Self::CancelTargetExited => strings.paste_target_exited(),
+            Self::NoClipboardText => strings.clipboard_no_text(),
+            Self::TargetExcluded => strings.target_excluded(),
+            Self::ClipboardProtected => strings.clipboard_protected(),
+            Self::UnsupportedNullText => strings.unsupported_null_text(),
+            Self::Failed => strings.paste_failed(),
+        })
+    }
+}
+
+impl PasteFeedback for &RichTextExtract {
+    fn failure_message(self, strings: Strings) -> Option<&'static str> {
+        strings.rich_text_failure(self)
+    }
+}
+
+impl PasteFeedback for ComposeError {
+    fn failure_message(self, strings: Strings) -> Option<&'static str> {
+        Some(strings.compose_error(self))
+    }
+}
+
+pub fn paste_failure_message(strings: Strings, result: impl PasteFeedback) -> Option<&'static str> {
+    result.failure_message(strings)
+}
+
+pub fn is_paste_message(strings: Strings, text: &str) -> bool {
+    strings.is_text_failure(text)
+        || [
+            strings.paste_failed(),
+            strings.copy_failed(),
+            strings.paste_no_text(),
+            strings.clipboard_no_text(),
+            strings.clipboard_protected(),
+            strings.target_excluded(),
+            strings.paste_copied(),
+            strings.paste_requires_elevation(),
+            strings.paste_stale(),
+            strings.paste_clipboard_changed(),
+            strings.paste_target_changed(),
+            strings.paste_target_exited(),
+            strings.paste_modifiers_held(),
+        ]
+        .contains(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_failure_categories_are_distinct_in_both_languages() {
+        for zh in [false, true] {
+            let strings = Strings::new(zh);
+            let errors = [
+                RichTextExtract::NoText,
+                RichTextExtract::Malformed,
+                RichTextExtract::TooLarge,
+                RichTextExtract::Text(String::from("x\0y")),
+            ];
+            let messages = errors
+                .each_ref()
+                .map(|error| paste_failure_message(strings, error).unwrap());
+            assert_eq!(std::collections::HashSet::from(messages).len(), 4);
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| is_paste_message(strings, message))
+            );
+            assert_eq!(
+                messages[0],
+                paste_failure_message(strings, ComposeError::NoExtractableText).unwrap()
+            );
+            assert_eq!(
+                messages[3],
+                paste_failure_message(strings, ComposeError::ContainsNull).unwrap()
+            );
+            assert_eq!(
+                Some(messages[3]),
+                paste_failure_message(strings, PasteOutcome::UnsupportedNullText)
+            );
+        }
+    }
+
+    #[test]
+    fn retention_warning_only_mentions_newest_for_oversized_entries() {
+        let mut estimate = PruneEstimate {
+            ids: vec![7, 8, 9],
+            oversize_count: 1,
+            expired_count: 1,
+            excess_count: 1,
+        };
+        let strings = Strings::new(false);
+        let text = strings.retention_confirmation(&estimate);
+        assert!(
+            text.contains("newest") && text.contains("Expired") && text.contains("storage limit")
+        );
+        estimate.oversize_count = 0;
+        assert!(!strings.retention_confirmation(&estimate).contains("newest"));
+    }
+
+    #[test]
+    fn cleanup_counts_distinct_source_names_after_unicode_folding() {
+        let names = ["Straße.exe", "STRASSE.exe", "Web.exe"].map(String::from);
+        let summary = Strings::new(false).cleanup_sources(&names, 9);
+        assert!(summary.contains("9 entries from 2 sources"));
     }
 }

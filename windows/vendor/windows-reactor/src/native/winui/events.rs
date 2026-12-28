@@ -244,7 +244,6 @@ impl WinUiAdapter {
         element: &native::UIElement,
         args: &native::PointerRoutedEventArgs,
         capture_on_press: Option<bool>,
-        release_capture: bool,
         focus_on_release: bool,
         pending_focus_states: &Rc<RefCell<HashMap<ObjectId, ElementFocusState>>>,
     ) -> Result<PointerEventInfo, WinUiError> {
@@ -265,9 +264,6 @@ impl WinUiAdapter {
             .ok()
             .and_then(|captures| captures.IndexOf(&pointer, &mut capture_index).ok())
             .unwrap_or(false);
-        if release_capture {
-            element.ReleasePointerCapture(&pointer)?;
-        }
 
         if focus_on_release {
             let element = element.clone();
@@ -309,6 +305,19 @@ impl WinUiAdapter {
             is_left_button_pressed: properties.IsLeftButtonPressed()?,
             is_right_button_pressed: properties.IsRightButtonPressed()?,
             is_middle_button_pressed: properties.IsMiddleButtonPressed()?,
+        })
+    }
+
+    pub(super) fn wheel_event_info(
+        args: &native::PointerRoutedEventArgs,
+    ) -> windows_core::Result<PointerWheelEventInfo> {
+        let properties = args
+            .GetCurrentPoint(None::<&native::UIElement>)?
+            .Properties()?;
+        Ok(PointerWheelEventInfo {
+            delta: properties.MouseWheelDelta()?,
+            horizontal: properties.IsHorizontalMouseWheel()?,
+            modifiers: Self::input_modifiers_from_virtual_keys(args.KeyModifiers()?),
         })
     }
 

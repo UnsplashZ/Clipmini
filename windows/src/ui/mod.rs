@@ -5,6 +5,7 @@ pub mod ocr;
 pub mod onboarding;
 pub mod panel;
 pub mod quicklook;
+pub mod quicklook_doc;
 pub mod settings;
 pub mod strings;
 pub mod theme;

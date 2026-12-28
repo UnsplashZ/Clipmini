@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::str::FromStr;
 
-use clipmini::constants::MIB;
+use clipmini::constants::{DEFAULT_MAX_AGE_DAYS, DEFAULT_MAX_ENTRIES, MIB};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
@@ -16,11 +16,15 @@ use windows_reactor::*;
 
 use crate::config::{
     AppTheme, MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES,
-    RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SCALE_MAX, SCALE_MIN, SCALE_STEP, SETTINGS_HEIGHT,
-    SETTINGS_WIDTH, Settings, Shortcut, TableMode, VISIBLE_ROWS, format_excluded_file_types,
-    parse_excluded_file_types, reserved_paste_shortcut,
+    SCALE_MAX, SCALE_MIN, SCALE_STEP, SETTINGS_HEIGHT, SETTINGS_WIDTH, Settings, Shortcut,
+    TableMode, VISIBLE_ROWS, format_excluded_file_types, parse_excluded_file_types,
+    reserved_paste_shortcut,
 };
-use crate::platform::{autostart, hotkey};
+use crate::platform::{
+    autostart, hotkey,
+    storage::HistoryOpenErrorKind,
+    update::{ReleaseInfo, UpdateUiState},
+};
 use crate::ui::font::{self, WithUiFont};
 use crate::ui::strings::Strings;
 
@@ -75,8 +79,43 @@ fn hint(text: impl Into<String>) -> View {
         .into()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryReason {
+    ReadOnly,
+    MissingSettings,
+    DamagedSettings,
+    Retention,
+    IncompleteStorage,
+    Pending,
+}
+
+impl RecoveryReason {
+    fn message(self, strings: Strings) -> &'static str {
+        match self {
+            Self::ReadOnly => strings.t(
+                "数据目录只读，请恢复写入权限后重启。",
+                "Data folder is read-only. Restore write access and restart.",
+            ),
+            Self::MissingSettings => strings.recovery_missing(),
+            Self::DamagedSettings => strings.recovery_damaged(),
+            Self::Retention => strings.recovery_retention(),
+            Self::IncompleteStorage => {
+                strings.storage_error_kind(HistoryOpenErrorKind::IncompleteStorage)
+            }
+            Self::Pending => strings.recovery_protected(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct SettingsInput {
+    /// The owner supplies the isolated draft during recovery.
+    pub recovery: Option<RecoveryReason>,
+    pub settings_revision: u64,
+    pub editable: bool,
+    pub retention_busy: bool,
+    pub on_reload_settings: Callback<()>,
+    pub on_rebuild_history: Callback<()>,
     pub load_error: Option<String>,
     pub storage_error: Option<String>,
     pub on_retry_history: Callback<()>,
@@ -91,10 +130,12 @@ pub struct SettingsInput {
     pub on_close: Callback<()>,
     pub on_open_dir: Callback<()>,
     pub on_clear: Callback<()>,
+    pub on_cleanup_source: Callback<String>,
     pub on_check_updates: Callback<()>,
     pub on_install_update: Callback<()>,
-    pub update_available: bool,
-    pub update_busy: bool,
+    pub update_state: UpdateUiState,
+    pub update_release: Option<ReleaseInfo>,
+    pub legacy_uninstaller: bool,
     pub can_cancel_install: bool,
     pub update_status: String,
     pub usage: String,
@@ -108,7 +149,13 @@ enum SettingsPage {
     About,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Confirmation {
+    Rebuild,
+}
+
 pub struct SettingsWindow {
+    settings_revision: u64,
     page: SettingsPage,
     recording: Option<Shortcut>,
     record_hint: Option<String>,
@@ -117,7 +164,7 @@ pub struct SettingsWindow {
     app_input: String,
     picker_error: Option<String>,
     file_types_input: String,
-    clear_dialog_open: bool,
+    confirmation: Option<Confirmation>,
     on_close: crate::WindowClose,
 }
 
@@ -132,10 +179,11 @@ pub enum SettingsMessage {
     ClearShortcut(Shortcut),
     PickApp,
     PickedApp(Result<Option<String>, String>),
-    ClearClosed(ContentDialogResult),
-    AskClear,
+    ConfirmationClosed(ContentDialogResult),
+    AskRebuild,
+    Retention(u64, RetentionChange),
     AppInput(Rc<str>),
-    FileTypesInput(Rc<str>),
+    FileTypesInput(u64, Rc<str>),
     AddApp,
     RemoveApp(String),
 }
@@ -154,13 +202,15 @@ impl Component for SettingsWindow {
             app_input: String::new(),
             picker_error: None,
             file_types_input: format_excluded_file_types(&input.settings.excluded_file_types),
-            clear_dialog_open: false,
+            confirmation: None,
+            settings_revision: input.settings_revision,
             on_close: crate::WindowClose::new(&input.on_close),
         }
     }
 
     fn input_changed(&mut self, input: &Self::Input, _: &ComponentContext<Self>) {
         self.on_close.update(&input.on_close);
+        self.sync_revision(input.settings_revision, &input.settings);
     }
 
     fn update(&mut self, message: SettingsMessage, context: &ComponentContext<Self>) {
@@ -178,6 +228,7 @@ impl Component for SettingsWindow {
                     _ => SettingsPage::General,
                 };
             }
+            SettingsMessage::ToggleAutostart(_) if input.recovery.is_some() => {}
             SettingsMessage::ToggleAutostart(value) => match autostart::set_enabled(value) {
                 Ok(()) => {
                     self.autostart = value;
@@ -260,15 +311,33 @@ impl Component for SettingsWindow {
                     self.picker_error = Some(format!("{label} · {error}"));
                 }
             },
-            SettingsMessage::AskClear => self.clear_dialog_open = true,
-            SettingsMessage::ClearClosed(result) => {
-                self.clear_dialog_open = false;
-                if result == ContentDialogResult::Primary {
-                    input.on_clear.call(());
+            SettingsMessage::AskRebuild => {
+                if input.recovery == Some(RecoveryReason::IncompleteStorage) {
+                    self.confirmation = Some(Confirmation::Rebuild);
+                }
+            }
+            SettingsMessage::ConfirmationClosed(result) => {
+                let confirmation = self.confirmation.take();
+                if result == ContentDialogResult::Primary
+                    && confirmation.is_some()
+                    && input.recovery == Some(RecoveryReason::IncompleteStorage)
+                {
+                    input.on_rebuild_history.call(())
+                }
+            }
+            SettingsMessage::Retention(revision, change) => {
+                if !input.retention_busy
+                    && revision == self.settings_revision
+                    && let Some(next) = change.apply(&input.settings)
+                {
+                    input.on_event.call(Box::new(next));
                 }
             }
             SettingsMessage::AppInput(value) => self.app_input = value.to_string(),
-            SettingsMessage::FileTypesInput(value) => {
+            SettingsMessage::FileTypesInput(revision, value) => {
+                if revision != self.settings_revision || self.file_types_input == value.as_ref() {
+                    return;
+                }
                 self.file_types_input = value.to_string();
                 let types = parse_excluded_file_types(&self.file_types_input);
                 if types != input.settings.excluded_file_types {
@@ -310,7 +379,7 @@ impl Component for SettingsWindow {
             SettingsPage::About => self.about_page(input),
         };
 
-        let recording = self.recording;
+        let recording = self.recording.filter(|_| input.editable);
         let registered = recording
             .map(|action| context.callback(move |id| SettingsMessage::Registered(action, id)));
         context.use_effect("registered-shortcut", recording, move || {
@@ -357,18 +426,18 @@ impl Component for SettingsWindow {
             );
 
         let dialog = ContentDialog::new()
-            .title(strings.clear_title())
+            .title(strings.rebuild_history())
             .content(
                 TextBlock::new()
-                    .text(strings.clear_message())
+                    .text(strings.rebuild_warning())
                     .text_wrapping(TextWrapping::Wrap)
                     .ui_font(),
             )
-            .primary_button_text(strings.clear_confirm())
+            .primary_button_text(strings.rebuild_history())
             .close_button_text(strings.cancel())
             .default_button(ContentDialogButton::Close)
-            .is_open(self.clear_dialog_open)
-            .on_closed(context.callback(SettingsMessage::ClearClosed));
+            .is_open(self.confirmation.is_some())
+            .on_closed(context.callback(SettingsMessage::ConfirmationClosed));
 
         let footer = StackPanel::new()
             .orientation(Orientation::Horizontal)
@@ -379,24 +448,57 @@ impl Component for SettingsWindow {
                 .on_click(context.message(SettingsMessage::Close)),));
 
         let mut banner_items: Vec<View> = Vec::new();
-        if let Some(error) = &input.load_error {
-            let warning = strings.t(
-                "无法读取 settings.json。请先保存或恢复设置，再启用记录或检查更新。保存将覆盖原设置。",
-                "Cannot read settings.json. Save or restore settings before enabling recording or checking updates. Saving replaces the original settings.",
-            );
-            banner_items.push(
-                TextBlock::new()
-                    .text(format!("{warning} {error}"))
-                    .text_wrapping(TextWrapping::Wrap)
-                    .ui_font()
-                    .into(),
-            );
-            banner_items.push(
+        if let Some(reason) = input.recovery {
+            let mut warning = reason.message(strings).to_owned();
+            if reason != RecoveryReason::Pending {
+                warning = format!("{} · {warning}", strings.recovery_protected());
+            }
+            if let Some(detail) = &input.load_error {
+                warning.push_str(&format!(" {detail}"));
+            }
+            let action = |label, callback| -> View {
                 Button::new()
-                    .content(font::label(
-                        strings.t("保存当前设置", "Save current settings"),
+                    .content(font::label(label))
+                    .on_click(callback)
+                    .into()
+            };
+            let mut actions = vec![action(strings.open_data_dir(), input.on_open_dir.clone())];
+            if reason == RecoveryReason::IncompleteStorage {
+                actions.push(action(
+                    strings.recheck_storage(),
+                    input.on_retry_history.clone(),
+                ));
+                actions.push(action(
+                    strings.rebuild_history(),
+                    context.message(SettingsMessage::AskRebuild),
+                ));
+            } else {
+                actions.push(action(
+                    strings.reload_settings(),
+                    input.on_reload_settings.clone(),
+                ));
+                actions.push(
+                    Button::new()
+                        .content(font::label(strings.save_current()))
+                        .is_enabled(input.editable && input.storage_error.is_none())
+                        .on_click(input.on_recover.clone())
+                        .into(),
+                );
+            }
+            banner_items.push(
+                StackPanel::new()
+                    .margin(Thickness::new(16.0, 12.0, 16.0, 4.0))
+                    .spacing(8.0)
+                    .children((
+                        TextBlock::new()
+                            .text(warning)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .ui_font(),
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(8.0)
+                            .children(actions),
                     ))
-                    .on_click(input.on_recover.clone())
                     .into(),
             );
         }
@@ -439,6 +541,20 @@ impl Component for SettingsWindow {
 }
 
 impl SettingsWindow {
+    fn sync_revision(&mut self, revision: u64, settings: &Settings) {
+        if revision == self.settings_revision {
+            return;
+        }
+        self.settings_revision = revision;
+        self.recording = None;
+        self.record_hint = None;
+        self.confirmation = None;
+        self.autostart_error = None;
+        self.app_input.clear();
+        self.picker_error = None;
+        self.file_types_input = format_excluded_file_types(&settings.excluded_file_types);
+    }
+
     fn add_app(&mut self, value: &str, input: &SettingsInput) {
         self.picker_error = None;
         if value.is_empty()
@@ -566,6 +682,7 @@ impl SettingsWindow {
             )
             .on_content(font::label(strings.t("开", "On")))
             .off_content(font::label(strings.t("关", "Off")))
+            .is_enabled(input.editable && input.recovery.is_none())
             .is_on(self.autostart)
             .on_toggled(context.callback(SettingsMessage::ToggleAutostart));
 
@@ -577,6 +694,7 @@ impl SettingsWindow {
         let visible_setting = settings.clone();
         let visible_event = input.on_event.clone();
         let visible_rows = ComboBox::new()
+            .is_enabled(input.editable)
             .header(
                 TextBlock::new()
                     .text(strings.t("历史面板行数", "Visible rows"))
@@ -600,6 +718,7 @@ impl SettingsWindow {
         let scale_setting = settings.clone();
         let scale_event = input.on_event.clone();
         let scale_slider = Slider::new()
+            .is_enabled(input.editable)
             .header(
                 TextBlock::new()
                     .text(strings.t("面板大小", "Panel size"))
@@ -684,6 +803,7 @@ impl SettingsWindow {
         let theme_setting = settings.clone();
         let theme_event = input.on_event.clone();
         let theme_combo = ComboBox::new()
+            .is_enabled(input.editable)
             .header(
                 TextBlock::new()
                     .text(strings.t("外观模式", "Appearance"))
@@ -718,6 +838,7 @@ impl SettingsWindow {
         let font_event = input.on_event.clone();
         let font_families = Rc::clone(&families);
         let font_combo = ComboBox::new()
+            .is_enabled(input.editable)
             .header(
                 TextBlock::new()
                     .text(strings.t("界面字体", "UI font"))
@@ -791,7 +912,7 @@ impl SettingsWindow {
         };
         let clear = Button::new()
             .content(font::label(strings.t("清除", "Clear")))
-            .is_enabled(current.is_some() || recording)
+            .is_enabled(input.editable && (current.is_some() || recording))
             .on_click(context.message(SettingsMessage::ClearShortcut(action)));
         Grid::new()
             .columns([GridLength::STAR, GridLength::Auto, GridLength::Auto])
@@ -813,6 +934,7 @@ impl SettingsWindow {
                     .grid_column(0),
                 Button::new()
                     .content(font::label(record_label))
+                    .is_enabled(input.editable)
                     .on_click(context.message(SettingsMessage::Record(action)))
                     .margin(Thickness::new(8.0, 0.0, 8.0, 0.0))
                     .grid_column(1),
@@ -825,74 +947,16 @@ impl SettingsWindow {
         let strings = input.strings;
         let settings = &input.settings;
 
-        let entries_setting = settings.clone();
-        let entries_event = input.on_event.clone();
-        let entries = NumberBox::new()
-            .header(
-                TextBlock::new()
-                    .text(strings.t("最多保留条数（0 为不限）", "Maximum entries (0 = unlimited)"))
-                    .ui_font(),
-            )
-            .minimum(RETENTION_MIN_ENTRIES as f64)
-            .maximum(RETENTION_MAX_ENTRIES as f64)
-            .small_change(1.0)
-            .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
-            .value(settings.retention.max_entries as f64)
-            .width(CONTROL_WIDTH)
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .on_value_changed(Callback::new(move |value: Option<f64>| {
-                let Some(value) = value.filter(|value| value.is_finite()) else {
-                    return;
-                };
-                let value = value
-                    .round()
-                    .clamp(RETENTION_MIN_ENTRIES as f64, RETENTION_MAX_ENTRIES as f64)
-                    as usize;
-                if value == entries_setting.retention.max_entries {
-                    return;
-                }
-                let mut next = entries_setting.clone();
-                next.retention.max_entries = value;
-                entries_event.call(Box::new(next));
-            }));
-
-        let days_setting = settings.clone();
-        let days_event = input.on_event.clone();
-        let days = NumberBox::new()
-            .header(
-                TextBlock::new()
-                    .text(strings.t("保留天数（0 为不限）", "Days to keep (0 = unlimited)"))
-                    .ui_font(),
-            )
-            .minimum(RETENTION_MIN_DAYS as f64)
-            .maximum(RETENTION_MAX_DAYS as f64)
-            .small_change(1.0)
-            .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
-            .value(settings.retention.max_age_days as f64)
-            .width(CONTROL_WIDTH)
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .on_value_changed(Callback::new(move |value: Option<f64>| {
-                let Some(value) = value.filter(|value| value.is_finite()) else {
-                    return;
-                };
-                let value = value
-                    .round()
-                    .clamp(RETENTION_MIN_DAYS as f64, RETENTION_MAX_DAYS as f64)
-                    as u32;
-                if value == days_setting.retention.max_age_days {
-                    return;
-                }
-                let mut next = days_setting.clone();
-                next.retention.max_age_days = value;
-                days_event.call(Box::new(next));
-            }));
-
-        let size_setting = settings.clone();
-        let size_event = input.on_event.clone();
+        let revision = input.settings_revision;
+        let entries = Limit::Entries.control(input, context);
+        let days = Limit::Days.control(input, context);
         let max_size = NumberBox::new()
             .header(
                 TextBlock::new()
-                    .text(strings.t("单条上限 (MiB，0 为不限)", "Entry limit (MiB, 0 = unlimited)"))
+                    .text(strings.t(
+                        "单条上限 (MiB，0 为不限)",
+                        "Entry limit (MiB, 0 = unlimited)",
+                    ))
                     .ui_font(),
             )
             .minimum(MAX_ENTRY_MIN_MIB as f64)
@@ -902,23 +966,12 @@ impl SettingsWindow {
             .value(settings.max_entry_mib as f64)
             .width(CONTROL_WIDTH)
             .horizontal_alignment(HorizontalAlignment::Left)
-            .on_value_changed(Callback::new(move |value: Option<f64>| {
-                let Some(value) = value.filter(|value| value.is_finite()) else {
-                    return;
-                };
-                let value = value
-                    .round()
-                    .clamp(MAX_ENTRY_MIN_MIB as f64, MAX_ENTRY_MAX_MIB as f64)
-                    as u32;
-                if value == size_setting.max_entry_mib {
-                    return;
-                }
-                let mut next = size_setting.clone();
-                next.max_entry_mib = value;
-                size_event.call(Box::new(next));
+            .is_enabled(input.editable && !input.retention_busy)
+            .on_value_changed(context.callback(move |value| {
+                SettingsMessage::Retention(revision, RetentionChange::Size(value))
             }));
 
-        let capacity = capacity_picker(input);
+        let capacity = capacity_picker(input, context);
         let table_setting = settings.clone();
         let table_event = input.on_event.clone();
         let table_index = match settings.table_mode {
@@ -926,6 +979,7 @@ impl SettingsWindow {
             TableMode::RichText => 1usize,
         };
         let table = ComboBox::new()
+            .is_enabled(input.editable)
             .header(
                 TextBlock::new()
                     .text(strings.t("表格来源", "Spreadsheet sources"))
@@ -953,7 +1007,9 @@ impl SettingsWindow {
             }));
 
         let mut items = vec![page_title(strings.t("历史", "History"))];
-        if let Some(error) = &input.storage_error {
+        if let Some(error) = &input.storage_error
+            && input.recovery != Some(RecoveryReason::IncompleteStorage)
+        {
             items.push(
                 StackPanel::new()
                     .spacing(8.0)
@@ -970,17 +1026,20 @@ impl SettingsWindow {
                     .into(),
             );
         }
+        let retention = section(
+            strings.t("保留规则", "Retention"),
+            vec![
+                entries, days, max_size.into(), capacity,
+                hint(strings.t(
+                    "关闭条数或天数限制表示不限。单条上限填 0 表示不限。总容量包含正文和摘要，优先保留较新的记录。",
+                    "Turn a limit off to keep any number of entries or days. Set the item size to 0 for no limit. Storage includes content and summaries. Newer entries are kept first.",
+                )),
+            ],
+        );
         items.extend([
-            section(
-                strings.t("保留规则", "Retention"),
-                vec![
-                    entries.into(), days.into(), max_size.into(), capacity,
-                    hint(strings.t(
-                        "保留条数、保留天数、单条上限填 0 表示无上限。总容量按正文和摘要计算，优先保留较新的记录。超过总上限的单条内容会跳过。",
-                        "Enter 0 for no limit on entries, days, or item size. The total includes content and summaries. Newer entries are kept first. A single entry over the limit is skipped.",
-                    )),
-                ],
-            ),
+            StackPanel::new()
+                .keyed_children([keyed(revision, retention)])
+                .into(),
             section(
                 strings.t("表格复制", "Spreadsheet copies"),
                 vec![table.into()],
@@ -991,7 +1050,8 @@ impl SettingsWindow {
                     hint(input.usage.clone()),
                     Button::new()
                         .content(font::label(strings.t("清空历史…", "Clear history…")))
-                        .on_click(context.message(SettingsMessage::AskClear))
+                        .is_enabled(input.editable && input.recovery.is_none())
+                        .on_click(input.on_clear.clone())
                         .into(),
                 ],
             ),
@@ -1021,7 +1081,16 @@ impl SettingsWindow {
                             .vertical_alignment(VerticalAlignment::Center)
                             .ui_font(),
                         Button::new()
+                            .content(font::label(strings.t("清理记录", "Clean history")))
+                            .is_enabled(input.editable && input.recovery.is_none())
+                            .on_click({
+                                let cleanup = input.on_cleanup_source.clone();
+                                let app = app.clone();
+                                Callback::new(move |_| cleanup.call(app.clone()))
+                            }),
+                        Button::new()
                             .content(font::label(strings.t("移除", "Remove")))
+                            .is_enabled(input.editable)
                             .on_click(context.message(SettingsMessage::RemoveApp(app.clone()))),
                     ))
                     .into(),
@@ -1029,6 +1098,7 @@ impl SettingsWindow {
         }
 
         let app_box = TextBox::new()
+            .is_enabled(input.editable)
             .automation_name(strings.t("要排除的应用名或路径", "App name or path to exclude"))
             .placeholder_text(strings.t("应用名或 .exe 路径", "App name or .exe path"))
             .text(self.app_input.clone())
@@ -1045,7 +1115,7 @@ impl SettingsWindow {
             )
             .on_content(font::label(strings.t("开", "On")))
             .off_content(font::label(strings.t("关", "Off")))
-            .is_enabled(input.load_error.is_none())
+            .is_enabled(input.editable)
             .is_on(settings.capture_enabled)
             .on_toggled(Callback::new(move |value: bool| {
                 if value == capture_setting.capture_enabled {
@@ -1056,7 +1126,9 @@ impl SettingsWindow {
                 capture_event.call(Box::new(next));
             }));
 
+        let revision = input.settings_revision;
         let file_box = TextBox::new()
+            .is_enabled(input.editable)
             .automation_name(strings.t("排除文件类型", "Excluded file types"))
             .placeholder_text(strings.t(
                 "逗号分隔，如 png, html, pdf",
@@ -1065,7 +1137,9 @@ impl SettingsWindow {
             .text(self.file_types_input.clone())
             .width(CONTROL_WIDTH)
             .horizontal_alignment(HorizontalAlignment::Left)
-            .on_text_changed(context.callback(SettingsMessage::FileTypesInput));
+            .on_text_changed(
+                context.callback(move |text| SettingsMessage::FileTypesInput(revision, text)),
+            );
 
         let mut excluded_apps = vec![
             StackPanel::new()
@@ -1075,7 +1149,7 @@ impl SettingsWindow {
                     app_box,
                     Button::new()
                         .content(font::label(strings.t("添加", "Add")))
-                        .is_enabled(!self.app_input.trim().is_empty())
+                        .is_enabled(input.editable && !self.app_input.trim().is_empty())
                         .on_click(context.message(SettingsMessage::AddApp)),
                 ))
                 .into(),
@@ -1083,6 +1157,7 @@ impl SettingsWindow {
         excluded_apps.push(
             Button::new()
                 .content(font::label(strings.t("选择程序…", "Choose an app…")))
+                .is_enabled(input.editable)
                 .on_click(context.message(SettingsMessage::PickApp))
                 .into(),
         );
@@ -1132,6 +1207,7 @@ impl SettingsWindow {
         let auto_setting = settings.clone();
         let auto_event = input.on_event.clone();
         let auto_update = ToggleSwitch::new()
+            .is_enabled(input.editable)
             .header(
                 TextBlock::new()
                     .text(strings.t("自动检查更新", "Check for updates automatically"))
@@ -1149,11 +1225,78 @@ impl SettingsWindow {
                 auto_event.call(Box::new(next));
             }));
 
-        let status = if input.update_status.is_empty() {
-            strings.t("尚未检查更新", "Not checked yet").to_owned()
+        let state = input.update_state;
+        let protected = input.recovery.is_some();
+        let can_check = !protected
+            && !matches!(
+                state,
+                UpdateUiState::Checking
+                    | UpdateUiState::Probing
+                    | UpdateUiState::Downloading
+                    | UpdateUiState::Installing
+            );
+        let mut buttons: Vec<View> = vec![
+            Button::new()
+                .content(font::label(strings.t("立即检查", "Check now")))
+                .is_enabled(can_check)
+                .on_click(input.on_check_updates.clone())
+                .into(),
+        ];
+        let mut updates = vec![auto_update.into()];
+        let release = input.update_release.as_ref();
+        let status = if state == UpdateUiState::ManualAvailable
+            && release.is_some_and(|r| r.invalid_checksums)
+        {
+            strings.verification_failed()
         } else {
-            input.update_status.clone()
+            strings.update_state(state)
         };
+        let action = UpdateAction::for_state(state, input.can_cancel_install);
+        match action {
+            UpdateAction::Install | UpdateAction::Cancel => {
+                let label = if action == UpdateAction::Cancel {
+                    strings.t("取消更新", "Cancel update")
+                } else {
+                    strings.t("下载并安装", "Download and install")
+                };
+                buttons.push(
+                    Button::new()
+                        .style(ButtonStyle::Accent)
+                        .content(font::label(label))
+                        .is_enabled(!protected || action == UpdateAction::Cancel)
+                        .on_click(input.on_install_update.clone())
+                        .into(),
+                );
+            }
+            UpdateAction::Manual => {
+                // A truncated scan cannot establish that its best tag is the latest.
+                let verified = release.filter(|_| state != UpdateUiState::Truncated);
+                buttons.push(releases_link(strings, verified));
+            }
+            UpdateAction::None => {}
+        }
+        updates.push(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .children(buttons)
+                .into(),
+        );
+        if state != UpdateUiState::Idle || input.update_status.is_empty() {
+            updates.push(hint(status));
+        }
+        if !input.update_status.is_empty()
+            && input.update_status != status
+            && state != UpdateUiState::Truncated
+        {
+            updates.push(hint(input.update_status.clone()));
+        }
+        if input.legacy_uninstaller {
+            updates.push(hint(strings.legacy_uninstaller()));
+            if action != UpdateAction::Manual {
+                updates.push(releases_link(strings, release));
+            }
+        }
 
         let repo = HyperlinkButton::new()
             .navigate_uri(REPO_URL)
@@ -1184,61 +1327,161 @@ impl SettingsWindow {
                     repo,
                 ))
                 .into(),
-            section(
-                strings.t("更新", "Updates"),
-                vec![
-                    auto_update.into(),
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(8.0)
-                        .children({
-                            let mut row: Vec<View> = vec![
-                                Button::new()
-                                    .content(font::label(strings.t("立即检查", "Check now")))
-                                    .is_enabled(!input.update_busy && input.load_error.is_none())
-                                    .on_click(input.on_check_updates.clone())
-                                    .into(),
-                            ];
-                            if input.update_available {
-                                row.push(
-                                    Button::new()
-                                        .style(ButtonStyle::Accent)
-                                        .content(font::label(if input.can_cancel_install {
-                                            strings.t("取消更新", "Cancel update")
-                                        } else if input.update_busy {
-                                            strings.t("正在更新…", "Updating…")
-                                        } else {
-                                            strings.t("下载并安装", "Download and install")
-                                        }))
-                                        .is_enabled(!input.update_busy || input.can_cancel_install)
-                                        .on_click(input.on_install_update.clone())
-                                        .into(),
-                                );
-                            }
-                            row.push(
-                                TextBlock::new()
-                                    .text(status)
-                                    .font_size(13.0)
-                                    .foreground(ThemeBrush::PrimaryText)
-                                    .opacity(0.65)
-                                    .text_wrapping(TextWrapping::Wrap)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .ui_font()
-                                    .into(),
-                            );
-                            row
-                        })
-                        .into(),
-                ],
-            ),
+            section(strings.t("更新", "Updates"), updates),
         ])
     }
 }
 
-fn capacity_picker(input: &SettingsInput) -> View {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateAction {
+    None,
+    Install,
+    Cancel,
+    Manual,
+}
+
+impl UpdateAction {
+    fn for_state(state: UpdateUiState, can_cancel: bool) -> Self {
+        match state {
+            UpdateUiState::Installable => Self::Install,
+            UpdateUiState::Downloading if can_cancel => Self::Cancel,
+            UpdateUiState::ManualAvailable | UpdateUiState::Truncated => Self::Manual,
+            _ => Self::None,
+        }
+    }
+}
+
+fn releases_url(release: Option<&ReleaseInfo>) -> String {
+    release
+        .and_then(ReleaseInfo::release_page_url)
+        .unwrap_or_else(|| format!("{REPO_URL}/releases"))
+}
+
+fn releases_link(strings: Strings, release: Option<&ReleaseInfo>) -> View {
+    HyperlinkButton::new()
+        .navigate_uri(releases_url(release))
+        .expect("validated GitHub release URL")
+        .content(font::label(strings.release_page()))
+        .into()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    Entries,
+    Days,
+}
+
+impl Limit {
+    fn value(self, settings: &Settings) -> usize {
+        match self {
+            Self::Entries => settings.retention.max_entries,
+            Self::Days => settings.retention.max_age_days as usize,
+        }
+    }
+
+    fn default_value(self) -> usize {
+        match self {
+            Self::Entries => DEFAULT_MAX_ENTRIES,
+            Self::Days => DEFAULT_MAX_AGE_DAYS as usize,
+        }
+    }
+
+    fn maximum(self) -> usize {
+        match self {
+            Self::Entries => RETENTION_MAX_ENTRIES,
+            Self::Days => RETENTION_MAX_DAYS as usize,
+        }
+    }
+
+    fn control(self, input: &SettingsInput, context: &mut ViewContext<SettingsWindow>) -> View {
+        let revision = input.settings_revision;
+        let value = self.value(&input.settings);
+        let on = value != 0;
+        let strings = input.strings;
+        let label = match self {
+            Self::Entries => strings.limit_entries(),
+            Self::Days => strings.limit_days(),
+        };
+        let toggle = ToggleSwitch::new()
+            .header(font::label(label))
+            .on_content(font::label(strings.t("开", "On")))
+            .off_content(font::label(strings.t("不限", "Unlimited")))
+            .is_enabled(input.editable && !input.retention_busy)
+            .is_on(on)
+            .on_toggled(context.callback(move |enabled| {
+                SettingsMessage::Retention(revision, RetentionChange::Toggle(self, enabled))
+            }));
+        let number = NumberBox::new()
+            .automation_name(label)
+            .minimum(1.0)
+            .maximum(self.maximum() as f64)
+            .small_change(1.0)
+            .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
+            .value(if on { value } else { self.default_value() } as f64)
+            .width(150.0)
+            .is_enabled(input.editable && on && !input.retention_busy)
+            .vertical_alignment(VerticalAlignment::Bottom)
+            .on_value_changed(context.callback(move |v| {
+                SettingsMessage::Retention(revision, RetentionChange::Number(self, v))
+            }));
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(12.0)
+            .children((toggle, number))
+            .into()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum RetentionChange {
+    Toggle(Limit, bool),
+    Number(Limit, Option<f64>),
+    Size(Option<f64>),
+    Capacity(Option<u64>),
+}
+
+impl RetentionChange {
+    fn apply(self, settings: &Settings) -> Option<Settings> {
+        let mut next = settings.clone();
+        match self {
+            Self::Toggle(limit, _) | Self::Number(limit, _) => {
+                let current = limit.value(settings);
+                let value = match self {
+                    Self::Toggle(_, enabled) if enabled != (current != 0) => {
+                        if enabled {
+                            limit.default_value()
+                        } else {
+                            0
+                        }
+                    }
+                    Self::Number(_, Some(n)) if current != 0 && n.is_finite() => {
+                        n.round().clamp(1.0, limit.maximum() as f64) as usize
+                    }
+                    _ => return None,
+                };
+                match limit {
+                    Limit::Entries => next.retention.max_entries = value,
+                    Limit::Days => next.retention.max_age_days = value as u32,
+                }
+            }
+            Self::Size(Some(n)) if n.is_finite() => {
+                next.max_entry_mib = n
+                    .round()
+                    .clamp(MAX_ENTRY_MIN_MIB as f64, MAX_ENTRY_MAX_MIB as f64)
+                    as u32;
+            }
+            Self::Size(_) => return None,
+            Self::Capacity(limit) => next.retention.max_bytes = limit,
+        }
+        (next != *settings).then_some(next)
+    }
+}
+
+fn capacity_picker(input: &SettingsInput, context: &mut ViewContext<SettingsWindow>) -> View {
     let strings = input.strings;
-    let settings = input.settings.clone();
-    let on_event = input.on_event.clone();
+    let settings = &input.settings;
+    let revision = input.settings_revision;
+    let on_event = context.forward();
     let choices = [
         (None, strings.t("不限", "Unlimited")),
         (Some(256 * MIB), "256 MiB"),
@@ -1269,9 +1512,10 @@ fn capacity_picker(input: &SettingsInput) -> View {
                 return;
             };
             if selected != limit {
-                let mut next = settings.clone();
-                next.retention.max_bytes = limit;
-                on_event.call(Box::new(next));
+                on_event.call(SettingsMessage::Retention(
+                    revision,
+                    RetentionChange::Capacity(limit),
+                ));
             }
         }),
     );
@@ -1279,6 +1523,7 @@ fn capacity_picker(input: &SettingsInput) -> View {
     Button::new()
         .content(font::label(format!("{title} · {label} ▾")))
         .width(CONTROL_WIDTH)
+        .is_enabled(input.editable && !input.retention_busy)
         .menu(menu)
 }
 
@@ -1349,4 +1594,116 @@ fn hotkey_code(key: VirtualKey) -> Option<Code> {
         _ => return None,
     };
     Code::from_str(&name).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_round_trip_unlimited_and_ignore_number_box_hydration() {
+        for (field, default) in [(Limit::Entries, 500), (Limit::Days, 7)] {
+            let mut settings = Settings::default();
+            settings.retention.max_entries = 0;
+            settings.retention.max_age_days = 0;
+            let toggle = |on| RetentionChange::Toggle(field, on);
+            let number = |n| RetentionChange::Number(field, Some(n));
+            assert!(toggle(false).apply(&settings).is_none());
+            assert!(number(default as f64).apply(&settings).is_none());
+            let enabled = toggle(true).apply(&settings).unwrap();
+            assert_eq!(field.value(&enabled), default);
+            assert!(number(default as f64).apply(&enabled).is_none());
+            assert!(number(f64::NAN).apply(&enabled).is_none());
+            let minimum = number(0.0).apply(&enabled).unwrap();
+            assert_eq!(field.value(&minimum), 1);
+            assert!(toggle(true).apply(&minimum).is_none());
+            assert_eq!(toggle(false).apply(&minimum).unwrap(), settings);
+        }
+    }
+
+    #[test]
+    fn revision_resets_transient_drafts_and_file_type_edits_after_rollback() {
+        let mut window = SettingsWindow {
+            settings_revision: 10,
+            page: SettingsPage::Privacy,
+            recording: Some(Shortcut::Panel),
+            record_hint: Some("conflict".into()),
+            autostart: false,
+            autostart_error: None,
+            app_input: "draft".into(),
+            picker_error: Some("error".into()),
+            file_types_input: "tmp, ".into(),
+            confirmation: Some(Confirmation::Rebuild),
+            on_close: crate::WindowClose(None),
+        };
+        let settings = Settings {
+            excluded_file_types: vec!["png".into(), "html".into()],
+            ..Default::default()
+        };
+        window.sync_revision(10, &settings);
+        assert_eq!(window.file_types_input, "tmp, ");
+        window.sync_revision(11, &settings);
+        assert_eq!(window.file_types_input, "png, html");
+        assert!(window.app_input.is_empty() && window.picker_error.is_none());
+        assert!(window.recording.is_none() && window.record_hint.is_none());
+        assert!(window.confirmation.is_none());
+        assert!(window.page == SettingsPage::Privacy);
+    }
+
+    #[test]
+    fn recovery_distinguishes_missing_settings_and_orphaned_storage() {
+        for zh in [false, true] {
+            let strings = Strings::new(zh);
+            let missing = RecoveryReason::MissingSettings.message(strings);
+            assert!(missing.contains(strings.t("排除规则", "Exclusion")));
+            assert_ne!(missing, RecoveryReason::DamagedSettings.message(strings));
+            assert_ne!(missing, RecoveryReason::Retention.message(strings));
+            let incomplete = RecoveryReason::IncompleteStorage.message(strings);
+            assert!(incomplete.contains("WAL") && incomplete.contains("history.db"));
+            assert!(incomplete.contains(strings.t("备份", "backup")));
+            assert_ne!(strings.rebuild_history(), strings.save_current());
+        }
+    }
+
+    #[test]
+    fn manual_or_partial_checks_never_install_and_only_downloads_allow_cancellation() {
+        use UpdateAction::*;
+        use UpdateUiState::*;
+        for cancel in [false, true] {
+            assert_eq!(UpdateAction::for_state(Truncated, cancel), Manual);
+            assert_eq!(UpdateAction::for_state(ManualAvailable, cancel), Manual);
+            assert_eq!(UpdateAction::for_state(Installable, cancel), Install);
+            assert_eq!(UpdateAction::for_state(Installing, cancel), None);
+            assert_eq!(
+                UpdateAction::for_state(Downloading, cancel),
+                if cancel { Cancel } else { None }
+            );
+            let strings = Strings::new(cancel);
+            assert_ne!(
+                strings.update_state(Truncated),
+                strings.update_state(UpToDate)
+            );
+            assert_ne!(strings.verification_failed(), strings.update_state(Failed));
+        }
+    }
+
+    #[test]
+    fn release_links_require_a_matching_version_and_valid_tag() {
+        let mut release = ReleaseInfo {
+            version: crate::platform::update::Version::parse("1.2.3").unwrap(),
+            tag: "v1.2.3".into(),
+            download_name: None,
+            download_url: None,
+            checksums_url: None,
+            invalid_checksums: false,
+        };
+        assert_eq!(
+            releases_url(Some(&release)),
+            format!("{REPO_URL}/releases/tag/v1.2.3")
+        );
+        for tag in ["v1.2.4", "../untrusted", "https://invalid.example"] {
+            release.tag = tag.into();
+            assert_eq!(releases_url(Some(&release)), format!("{REPO_URL}/releases"));
+        }
+    }
 }
