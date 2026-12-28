@@ -15,9 +15,8 @@ use windows::core::{PCWSTR, w};
 use windows_reactor::*;
 
 use crate::config::{
-    AppTheme, MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES,
-    SCALE_MAX, SCALE_MIN, SCALE_STEP, SETTINGS_HEIGHT, SETTINGS_WIDTH, Settings, Shortcut,
-    TableMode, VISIBLE_ROWS, format_excluded_file_types, parse_excluded_file_types,
+    AppTheme, SCALE_MAX, SCALE_MIN, SCALE_STEP, SETTINGS_HEIGHT, SETTINGS_WIDTH, Settings,
+    Shortcut, TableMode, VISIBLE_ROWS, format_excluded_file_types, parse_excluded_file_types,
     reserved_paste_shortcut,
 };
 use crate::platform::{
@@ -950,28 +949,33 @@ impl SettingsWindow {
         let revision = input.settings_revision;
         let entries = Limit::Entries.control(input, context);
         let days = Limit::Days.control(input, context);
-        let max_size = NumberBox::new()
-            .header(
-                TextBlock::new()
-                    .text(strings.t(
-                        "单条上限 (MiB，0 为不限)",
-                        "Entry limit (MiB, 0 = unlimited)",
-                    ))
-                    .ui_font(),
-            )
-            .minimum(MAX_ENTRY_MIN_MIB as f64)
-            .maximum(MAX_ENTRY_MAX_MIB as f64)
-            .small_change(1.0)
-            .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
-            .value(settings.max_entry_mib as f64)
-            .width(CONTROL_WIDTH)
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .is_enabled(input.editable && !input.retention_busy)
-            .on_value_changed(context.callback(move |value| {
-                SettingsMessage::Retention(revision, RetentionChange::Size(value))
-            }));
-
-        let capacity = capacity_picker(input, context);
+        let size_box = |label| {
+            NumberBox::new()
+                .header(font::label(label))
+                .minimum(0.0)
+                .small_change(1.0)
+                .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
+                .width(CONTROL_WIDTH)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .is_enabled(input.editable && !input.retention_busy)
+        };
+        let max_size = size_box(strings.t(
+            "单条上限 (MiB，0 为不限)",
+            "Entry limit (MiB, 0 = unlimited)",
+        ))
+        .maximum(u32::MAX as f64)
+        .value(settings.max_entry_mib as f64)
+        .on_value_changed(context.callback(move |value| {
+            SettingsMessage::Retention(revision, RetentionChange::Size(value))
+        }));
+        let capacity = size_box(strings.t(
+            "历史总容量上限 (MiB，0 为不限)",
+            "Total history limit (MiB, 0 = unlimited)",
+        ))
+        .value(settings.retention.max_bytes.unwrap_or(0) as f64 / MIB as f64)
+        .on_value_changed(context.callback(move |value| {
+            SettingsMessage::Retention(revision, RetentionChange::Capacity(value))
+        }));
         let table_setting = settings.clone();
         let table_event = input.on_event.clone();
         let table_index = match settings.table_mode {
@@ -1029,10 +1033,10 @@ impl SettingsWindow {
         let retention = section(
             strings.t("保留规则", "Retention"),
             vec![
-                entries, days, max_size.into(), capacity,
+                entries, days, max_size.into(), capacity.into(),
                 hint(strings.t(
-                    "关闭条数或天数限制表示不限。单条上限填 0 表示不限。总容量包含正文和摘要，优先保留较新的记录。",
-                    "Turn a limit off to keep any number of entries or days. Set the item size to 0 for no limit. Storage includes content and summaries. Newer entries are kept first.",
+                    "关闭条数或天数限制表示不限。总容量包含正文和摘要，优先保留较新的记录。",
+                    "Turn a limit off to keep any number of entries or days. Storage includes content and summaries. Newer entries are kept first.",
                 )),
             ],
         );
@@ -1388,8 +1392,8 @@ impl Limit {
 
     fn maximum(self) -> usize {
         match self {
-            Self::Entries => RETENTION_MAX_ENTRIES,
-            Self::Days => RETENTION_MAX_DAYS as usize,
+            Self::Entries => usize::MAX,
+            Self::Days => u32::MAX as usize,
         }
     }
 
@@ -1437,7 +1441,7 @@ pub enum RetentionChange {
     Toggle(Limit, bool),
     Number(Limit, Option<f64>),
     Size(Option<f64>),
-    Capacity(Option<u64>),
+    Capacity(Option<f64>),
 }
 
 impl RetentionChange {
@@ -1454,7 +1458,9 @@ impl RetentionChange {
                             0
                         }
                     }
-                    Self::Number(_, Some(n)) if current != 0 && n.is_finite() => {
+                    Self::Number(_, Some(n))
+                        if current != 0 && n.is_finite() && n != current as f64 =>
+                    {
                         n.round().clamp(1.0, limit.maximum() as f64) as usize
                     }
                     _ => return None,
@@ -1464,67 +1470,25 @@ impl RetentionChange {
                     Limit::Days => next.retention.max_age_days = value as u32,
                 }
             }
-            Self::Size(Some(n)) if n.is_finite() => {
-                next.max_entry_mib = n
-                    .round()
-                    .clamp(MAX_ENTRY_MIN_MIB as f64, MAX_ENTRY_MAX_MIB as f64)
-                    as u32;
+            Self::Size(Some(n)) if n.is_finite() && n >= 0.0 => {
+                next.max_entry_mib = n.round() as u32;
             }
-            Self::Size(_) => return None,
-            Self::Capacity(limit) => next.retention.max_bytes = limit,
+            Self::Capacity(Some(0.0)) => next.retention.max_bytes = None,
+            Self::Capacity(Some(n)) if n > 0.0 && n.fract() == 0.0 => {
+                // Loading a byte limit into the NumberBox can lose precision.
+                if settings
+                    .retention
+                    .max_bytes
+                    .is_some_and(|bytes| bytes as f64 / MIB as f64 == n)
+                {
+                    return None;
+                }
+                next.retention.max_bytes = Some((n as u64).checked_mul(MIB)?);
+            }
+            _ => return None,
         }
         (next != *settings).then_some(next)
     }
-}
-
-fn capacity_picker(input: &SettingsInput, context: &mut ViewContext<SettingsWindow>) -> View {
-    let strings = input.strings;
-    let settings = &input.settings;
-    let revision = input.settings_revision;
-    let on_event = context.forward();
-    let choices = [
-        (None, strings.t("不限", "Unlimited")),
-        (Some(256 * MIB), "256 MiB"),
-        (Some(512 * MIB), "512 MiB"),
-        (Some(1024 * MIB), "1 GiB"),
-    ];
-    let selected = settings.retention.max_bytes;
-    let label = match selected {
-        None => choices[0].1.to_owned(),
-        Some(bytes) => choices
-            .iter()
-            .find(|(limit, _)| *limit == Some(bytes))
-            .map(|(_, label)| (*label).to_owned())
-            .unwrap_or_else(|| format!("{bytes} B")),
-    };
-    let items = choices
-        .iter()
-        .enumerate()
-        .map(|(index, (_, label))| MenuItem::item(index.to_string(), *label));
-    // Show the committed limit until the owner confirms the proposed cleanup.
-    let menu = Menu::new(
-        items,
-        Callback::new(move |key: Key| {
-            let Some(index) = key.as_str().and_then(|key| key.parse::<usize>().ok()) else {
-                return;
-            };
-            let Some(&(limit, _)) = choices.get(index) else {
-                return;
-            };
-            if selected != limit {
-                on_event.call(SettingsMessage::Retention(
-                    revision,
-                    RetentionChange::Capacity(limit),
-                ));
-            }
-        }),
-    );
-    let title = strings.t("历史总容量上限", "Total history limit");
-    Button::new()
-        .content(font::label(format!("{title} · {label} ▾")))
-        .width(CONTROL_WIDTH)
-        .is_enabled(input.editable && !input.retention_busy)
-        .menu(menu)
 }
 
 fn pick_executable(owner: HWND, title: &str) -> windows::core::Result<Option<String>> {
@@ -1614,10 +1578,43 @@ mod tests {
             assert_eq!(field.value(&enabled), default);
             assert!(number(default as f64).apply(&enabled).is_none());
             assert!(number(f64::NAN).apply(&enabled).is_none());
+            let large = number(10_000.0).apply(&enabled).unwrap();
+            assert_eq!(field.value(&large), 10_000);
             let minimum = number(0.0).apply(&enabled).unwrap();
             assert_eq!(field.value(&minimum), 1);
             assert!(toggle(true).apply(&minimum).is_none());
             assert_eq!(toggle(false).apply(&minimum).unwrap(), settings);
+        }
+    }
+
+    #[test]
+    fn size_limits_accept_custom_mib_and_zero_without_overflow() {
+        let size = |mib| RetentionChange::Size(Some(mib));
+        let capacity = |mib| RetentionChange::Capacity(Some(mib));
+        let settings = size(1024.0).apply(&Settings::default()).unwrap();
+        assert_eq!(settings.max_entry_bytes(), 1024 * MIB);
+        let unlimited = size(0.0).apply(&settings).unwrap();
+        assert_eq!(unlimited.max_entry_bytes(), u64::MAX);
+
+        for mib in [1, 256, 2049, u64::MAX / MIB] {
+            let limited = capacity(mib as f64).apply(&unlimited).unwrap();
+            assert_eq!(limited.retention.max_bytes, Some(mib * MIB));
+            assert!(capacity(mib as f64).apply(&limited).is_none());
+            assert_eq!(capacity(0.0).apply(&limited).unwrap(), unlimited);
+        }
+
+        let mut custom = unlimited;
+        let bytes = (u64::MAX / MIB) * MIB - 1;
+        custom.retention.max_bytes = Some(bytes);
+        assert!(capacity(bytes as f64 / MIB as f64).apply(&custom).is_none());
+        for invalid in [
+            -1.0,
+            1.5,
+            f64::NAN,
+            f64::INFINITY,
+            (u64::MAX / MIB + 1) as f64,
+        ] {
+            assert!(capacity(invalid).apply(&custom).is_none());
         }
     }
 

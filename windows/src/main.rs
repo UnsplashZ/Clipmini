@@ -160,7 +160,7 @@ fn startup_settings(
     let settings = match read.load {
         SettingsLoad::Loaded(mut settings) => {
             settings.capture_enabled &= read.capture_enabled_present;
-            if files.has_data() && (read.retention_defaulted || read.retention_clamped) {
+            if files.has_data() && read.retention_defaulted {
                 gate = StartupGate::PendingPreflight;
             }
             *settings
@@ -5927,7 +5927,7 @@ mod tests {
             (
                 r#"{"capture_enabled":true,"retention":{"max_entries":10000,"max_age_days":0}}"#,
                 true,
-                PendingPreflight,
+                Ready,
             ),
             (
                 r#"{"capture_enabled":false,"retention":{"max_entries":0,"max_age_days":0}}"#,

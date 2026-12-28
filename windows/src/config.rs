@@ -21,14 +21,8 @@ pub const MODIFIER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub const HISTORY_DB_FILE: &str = "history.db";
 pub const SETTINGS_FILE: &str = "settings.json";
 
-pub const RETENTION_MIN_ENTRIES: usize = 0;
-pub const RETENTION_MAX_ENTRIES: usize = 2_000;
-pub const RETENTION_MIN_DAYS: u32 = 0;
-pub const RETENTION_MAX_DAYS: u32 = 365;
-pub const MAX_ENTRY_MIN_MIB: u32 = 0;
-pub const MAX_ENTRY_MAX_MIB: u32 = 256;
 pub const DEFAULT_MAX_ENTRY_MIB: u32 = 64;
-pub const SNAPSHOT_LIMIT: usize = RETENTION_MAX_ENTRIES;
+pub const SNAPSHOT_LIMIT: usize = 2_000;
 
 pub const PANEL_WIDTH: f64 = 480.0;
 pub const PANEL_TOP_MARGIN: f64 = 64.0;

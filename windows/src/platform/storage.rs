@@ -72,7 +72,6 @@ pub struct SettingsRead {
     pub load: SettingsLoad,
     pub capture_enabled_present: bool,
     pub retention_defaulted: bool,
-    pub retention_clamped: bool,
 }
 
 pub fn load_settings_readonly() -> SettingsRead {
@@ -89,7 +88,6 @@ pub(crate) fn read_settings(path: Option<&Path>) -> SettingsRead {
         load: SettingsLoad::Missing,
         capture_enabled_present: false,
         retention_defaulted: true,
-        retention_clamped: false,
     };
     result.load = match path {
         Some(path) => parse_settings(path, &mut result),
@@ -116,28 +114,11 @@ fn parse_settings(path: &Path, meta: &mut SettingsRead) -> SettingsLoad {
         .get("retention")
         .and_then(|r| r.as_object())
         .is_none_or(|r| !r.contains_key("max_entries") || !r.contains_key("max_age_days"));
-    let retention = settings.retention.clone();
     settings.excluded_file_types =
         crate::config::parse_excluded_file_types(&settings.excluded_file_types.join("\n"));
-    settings.max_entry_mib = settings.max_entry_mib.clamp(
-        crate::config::MAX_ENTRY_MIN_MIB,
-        crate::config::MAX_ENTRY_MAX_MIB,
-    );
-    if let Some(limit) = settings.retention.max_bytes
-        && ![256, 512, 1024]
-            .into_iter()
-            .any(|mib| limit == mib * 1_048_576)
-    {
+    if settings.retention.max_bytes == Some(0) {
         return SettingsLoad::Failed("Invalid history capacity.".into());
     }
-    settings.retention.max_entries = settings.retention.max_entries.clamp(
-        crate::config::RETENTION_MIN_ENTRIES,
-        crate::config::RETENTION_MAX_ENTRIES,
-    );
-    settings.retention.max_age_days = settings.retention.max_age_days.clamp(
-        crate::config::RETENTION_MIN_DAYS,
-        crate::config::RETENTION_MAX_DAYS,
-    );
     settings.visible_rows = settings.visible_rows.clamp(
         *crate::config::VISIBLE_ROWS.start(),
         *crate::config::VISIBLE_ROWS.end(),
@@ -146,7 +127,6 @@ fn parse_settings(path: &Path, meta: &mut SettingsRead) -> SettingsLoad {
         .panel_scale
         .clamp(crate::config::SCALE_MIN, crate::config::SCALE_MAX);
     settings.font_family = crate::ui::font::validate(settings.font_family.as_deref());
-    meta.retention_clamped = settings.retention != retention;
     settings.sanitize_reserved_shortcuts();
     meta.capture_enabled_present = raw.contains_key("capture_enabled");
     settings.capture_enabled &= meta.capture_enabled_present;
@@ -644,17 +624,22 @@ mod settings_tests {
         let result = read_settings(Some(&path));
         assert!(!result.capture_enabled_present && result.retention_defaulted);
         assert!(matches!(result.load, SettingsLoad::Loaded(s) if !s.capture_enabled));
-        let raw = br#"{"capture_enabled":true,"excluded_file_types":[".pdf"," .DOCX "],"retention":{"max_entries":10000,"max_age_days":0}}"#;
+        let raw = br#"{
+            "capture_enabled":true,"excluded_file_types":[".pdf"," .DOCX "],"max_entry_mib":1024,
+            "retention":{"max_entries":10000,"max_age_days":1000,"max_bytes":123456789}
+        }"#;
         fs::write(&path, raw).unwrap();
         let result = read_settings(Some(&path));
-        assert!(
-            result.retention_clamped
-                && !result.retention_defaulted
-                && result.capture_enabled_present
-        );
-        assert!(
-            matches!(result.load, SettingsLoad::Loaded(s) if s.capture_enabled && s.excluded_file_types == ["pdf","docx"])
-        );
+        assert!(!result.retention_defaulted && result.capture_enabled_present);
+        let SettingsLoad::Loaded(settings) = result.load else {
+            panic!("custom retention limits must load");
+        };
+        assert!(settings.capture_enabled);
+        assert_eq!(settings.excluded_file_types, ["pdf", "docx"]);
+        assert_eq!(settings.max_entry_mib, 1024);
+        assert_eq!(settings.retention.max_entries, 10_000);
+        assert_eq!(settings.retention.max_age_days, 1000);
+        assert_eq!(settings.retention.max_bytes, Some(123_456_789));
         assert_eq!(fs::read(&path).unwrap(), raw);
         assert_eq!(
             directory_id(&dir).unwrap(),
