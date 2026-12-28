@@ -38,6 +38,21 @@ if (-not $iscc) {
     throw 'Inno Setup 6 (ISCC.exe) not found. Install via: winget install -e --id JRSoftware.InnoSetup'
 }
 
+# ISCC.exe has a 0.0.0.0 file version. Ask the compiler engine itself,
+# disabling output so the probe never creates an installer.
+$probe = @'
+[Setup]
+AppName=Clipmini
+AppVersion=1
+CreateAppDir=no
+Uninstallable=no
+'@
+$banner = ($probe | & $iscc /O- "/Fclipmini-probe-$([guid]::NewGuid())" - | Out-String)
+if ($LASTEXITCODE -ne 0 -or $banner -notmatch 'Compiler engine version:\s+Inno Setup (\d+\.\d+\.\d+)' -or
+    [version]$Matches[1] -lt [version]'6.7.3') {
+    throw "Inno Setup 6.7.3 or newer is required. Check $iscc"
+}
+
 if (-not $OutputDir) {
     $OutputDir = Join-Path $windowsDir 'dist'
 }

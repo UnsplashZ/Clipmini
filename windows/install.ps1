@@ -2,16 +2,18 @@
 param([switch]$NoLaunch)
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'uninstall.ps1')
+$localRoot = Get-LocalRoot
+$destination = Join-Path $localRoot 'Programs\Clipmini'
+Assert-SeparateDirectories $destination (Join-Path $localRoot 'Clipmini')
 $source = Join-Path $PSScriptRoot 'target\release'
 $exe = Join-Path $source 'clipmini.exe'
 if (-not (Test-Path $exe)) {
     throw "Build the release binary first: cargo build --release"
 }
 
-$destination = Join-Path $env:LOCALAPPDATA 'Programs\Clipmini'
-. (Join-Path $PSScriptRoot 'uninstall.ps1')
 $installedExe = Join-Path $destination 'clipmini.exe'
-$stage = Join-Path $env:LOCALAPPDATA ('Programs\Clipmini.install-' + [guid]::NewGuid())
+$stage = Join-Path $localRoot ('Programs\Clipmini.install-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 try {
     & (Join-Path $PSScriptRoot 'installer\stage.ps1') -Source $source -Stage $stage
@@ -20,14 +22,8 @@ try {
     [IO.File]::WriteAllLines((Join-Path $stage '.clipmini-install-v2'), $manifest, [Text.UTF8Encoding]::new($false))
     $paths = @($manifest | ForEach-Object { ($_ -split ' ', 2)[1] })
     if (Test-Path -LiteralPath $destination) { Assert-InstallDirectory $destination $paths }
-    Get-Process -Name clipmini -ErrorAction SilentlyContinue | Where-Object {
-        $_.Path -eq $installedExe
-    } | ForEach-Object {
-        if (-not $_.HasExited) {
-            $_.Kill()
-            if (-not $_.WaitForExit(5000)) { throw "Cannot stop $installedExe" }
-        }
-    }
+    Assert-SeparateDirectories $destination (Join-Path $localRoot 'Clipmini')
+    Stop-InstalledClipmini $installedExe
     $backup = $stage + '.previous'
     if (Test-Path -LiteralPath $destination) { [IO.Directory]::Move($destination, $backup) }
     try { [IO.Directory]::Move($stage, $destination) }
@@ -63,7 +59,7 @@ Set-ItemProperty $uninstallKey DisplayVersion $version
 Set-ItemProperty $uninstallKey Publisher 'UnsplashZ'
 Set-ItemProperty $uninstallKey InstallLocation $destination
 Set-ItemProperty $uninstallKey DisplayIcon "$destination\Clipmini.ico,0"
-Set-ItemProperty $uninstallKey UninstallString "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$destination\uninstall.ps1`""
+Set-ItemProperty $uninstallKey UninstallString "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$destination\uninstall.ps1`" -KeepData"
 
 if (-not $NoLaunch) {
     Start-Process -FilePath $installedExe -WorkingDirectory $destination
