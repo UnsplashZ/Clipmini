@@ -35,6 +35,8 @@ Windows 11 22H2+ x64 客户端使用 Rust、WinUI 3 和自包含 Windows App Run
 
 ## 验收矩阵
 
+针对 0.5.14 排查出的全部 22 项 Windows 问题，参见 [Windows 修正方案](WINDOWS-FIX-PLAN.md)中的实施顺序、复现条件和回归用例。
+
 下表是未发布工作树的验收用例。实机结果以[验收记录](DELIVERY.md)标注的修订和环境为准。未记录结果的场景仍待实测，公开下载包单独验收。任务编号见[迭代计划](ITERATION.md)。
 
 | ID | 场景 | 期望 |
