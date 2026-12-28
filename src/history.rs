@@ -5,6 +5,7 @@
 //! capture write. Content and summaries are encrypted with AES-256-GCM;
 //! metadata remains queryable without decrypting bodies.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,102 @@ use crate::model::{
 };
 use crate::{Error, Result};
 
-mod search;
+// Keep the snapshot query in the matcher's module so both APIs share its
+// streaming body search, cancellation and snippet handling.
+mod search {
+    use super::{high_water_id, HistorySnapshot};
+
+    impl History {
+        /// Builds the query with raw source identifiers from this read transaction.
+        /// None means the caller requested reuse of its cached source list.
+        pub fn search_in_snapshot<F: Fn(&EntrySummary) -> bool>(
+            &self,
+            limit: usize,
+            max_id: Option<i64>,
+            refresh_sources: bool,
+            build_query: impl FnOnce(Option<&[String]>) -> (String, F),
+            mut resolve_source: Option<&mut SourceNameResolver<'_>>,
+            mut is_current: impl FnMut() -> bool,
+        ) -> Result<Option<HistorySnapshot<SearchResult>>> {
+            if !is_current() {
+                return Ok(None);
+            }
+            let mut conn = self.reader()?;
+            let tx = conn.transaction()?;
+            let cutoff = self.cutoff();
+            // The first SELECT pins the WAL snapshot before calling user code.
+            let high_water = high_water_id(&tx)?;
+            let bound = max_id.unwrap_or(high_water);
+            let sources = if refresh_sources {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT source_app FROM entries
+                    WHERE id <= ?1 AND created_at >= ?2 AND source_app IS NOT NULL ORDER BY id DESC",
+                )?;
+                let mut sources = Vec::new();
+                for source in stmt.query_map([bound, cutoff], |row| row.get(0))? {
+                    if !is_current() {
+                        return Ok(None);
+                    }
+                    sources.push(source?);
+                }
+                Some(sources)
+            } else {
+                None
+            };
+            let (query, include) = build_query(sources.as_deref());
+            let mut search = if query.is_empty() {
+                None
+            } else {
+                Some((SearchMatcher::new(&query), tx.prepare(TEXT_SQL)?))
+            };
+            let mut stmt = tx.prepare(
+                "SELECT id, created_at, source_app, kind, mode,
+                        summary_header, summary, size_bytes, has_text
+                 FROM entries WHERE id <= ?1 AND created_at >= ?2 ORDER BY id DESC",
+            )?;
+            let mut entries = stmt.query([bound, cutoff])?;
+            let mut rows = Vec::new();
+            while rows.len() < limit {
+                if !is_current() {
+                    return Ok(None);
+                }
+                let Some(row) = entries.next()? else { break };
+                let summary = match readable(entry_summary_from_row(row, &self.cipher)) {
+                    Ok(Some(summary)) => summary,
+                    Ok(None)
+                    | Err(crate::Error::Sqlite(rusqlite::Error::InvalidColumnType(..))) => continue,
+                    Err(error) => return Err(error),
+                };
+                if !include(&summary) {
+                    continue;
+                }
+                let hit = if let Some((matcher, reps)) = &mut search {
+                    match self.entry_hit(
+                        &summary,
+                        reps,
+                        matcher,
+                        &mut resolve_source,
+                        &mut is_current,
+                    )? {
+                        Some(Some(hit)) => Some(hit),
+                        Some(None) => continue,
+                        None => return Ok(None),
+                    }
+                } else {
+                    None
+                };
+                rows.push(SearchResult { summary, hit });
+            }
+            Ok(is_current().then_some(HistorySnapshot {
+                rows,
+                bound,
+                sources,
+            }))
+        }
+    }
+
+    include!("history/search.rs");
+}
 mod undo;
 
 pub use search::{SearchHit, SearchResult, SourceNameResolver};
@@ -80,13 +176,66 @@ pub struct HistoryUsage {
     pub next_expiration: Option<i64>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PruneEstimate {
+    pub ids: Vec<i64>,
+    pub oversize_count: usize,
+    pub expired_count: usize,
+    pub excess_count: usize,
+}
+
+impl PruneEstimate {
+    pub fn total(&self) -> usize {
+        self.ids.len()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PruneOutcome {
+    Applied(PruneEstimate),
+    NeedsConfirmation(PruneEstimate),
+    PolicyStale,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Inserted(i64),
+    Refreshed(i64),
+    PolicyStale,
+    PolicyRejected,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    Deleted,
+    AlreadyMissing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleanupCandidate {
+    pub id: i64,
+    pub created_at: i64,
+    pub mutation_gen: u64,
+    pub source_app: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct HistorySnapshot<T> {
+    pub bound: i64,
+    pub rows: Vec<T>,
+    /// Raw identifiers, or None if the caller reused cached sources.
+    pub sources: Option<Vec<String>>,
+}
+
 pub struct History {
     path: PathBuf,
     cipher: Cipher,
     readers: Mutex<Vec<Connection>>,
     writer: Mutex<Connection>,
     pending_checkpoint_bytes: AtomicU32,
-    undo: Mutex<undo::UndoState>,
+    undo: std::sync::Arc<undo::UndoSlot>,
+    mutations: Mutex<HashMap<i64, u64>>,
     max_age_days: AtomicU32,
 }
 
@@ -138,7 +287,8 @@ impl History {
             readers: Mutex::new(Vec::new()),
             writer: Mutex::new(writer),
             pending_checkpoint_bytes: AtomicU32::new(0),
-            undo: Mutex::default(),
+            undo: Default::default(),
+            mutations: Mutex::default(),
             max_age_days: AtomicU32::new(Retention::default().max_age_days),
         })
     }
@@ -155,34 +305,59 @@ impl History {
         expected_epoch: u64,
         epoch: &AtomicU64,
     ) -> Result<Option<i64>> {
+        let mut capture = capture;
+        Ok(
+            match self.save_with_policy(
+                &mut capture,
+                retention,
+                expected_epoch,
+                epoch,
+                || true,
+                || true,
+            )? {
+                SaveOutcome::Inserted(id) => Some(id),
+                _ => None,
+            },
+        )
+    }
+
+    /// The callback compares the sampled retention epoch with the current one.
+    /// All policy publication must use the same writer (prune_confirmed_plan).
+    /// PolicyStale leaves the capture intact for a retry without copying payloads.
+    /// Source admission is checked again at commit. Rejection cancels even
+    /// when encryption has already consumed the capture.
+    pub fn save_with_policy(
+        &self,
+        capture: &mut Capture,
+        retention: &Retention,
+        expected_epoch: u64,
+        epoch: &AtomicU64,
+        policy_current: impl Fn() -> bool,
+        source_allowed: impl Fn() -> bool,
+    ) -> Result<SaveOutcome> {
         if epoch.load(Ordering::SeqCst) != expected_epoch {
-            return Ok(None);
+            return Ok(SaveOutcome::Cancelled);
         }
-
-        let Capture {
-            created_at,
-            source_app,
-            mode,
-            representations,
-        } = capture;
-
-        let meta = model::inspect_capture(&representations, mode).map_err(Error::InvalidCapture)?;
-
+        let created_at = capture.created_at;
+        let mode = capture.mode;
+        let source_app = capture.source_app.as_deref();
+        let meta = model::inspect_capture(&capture.representations, mode)
+            .map_err(Error::InvalidCapture)?;
+        let mut writer = self.lock_writer()?;
+        if epoch.load(Ordering::SeqCst) != expected_epoch || !source_allowed() {
+            return Ok(SaveOutcome::Cancelled);
+        }
+        if !policy_current() {
+            return Ok(SaveOutcome::PolicyStale);
+        }
         let now = model::now_millis();
         if retention.keeps_nothing()
             || retention
                 .max_bytes
                 .is_some_and(|limit| meta.charged_bytes > limit)
+            || created_at < age_cutoff(now, retention.max_age_days)
         {
-            return Ok(None);
-        }
-        if created_at < age_cutoff(now, retention.max_age_days) {
-            return Ok(None);
-        }
-
-        let mut writer = self.lock_writer()?;
-        if epoch.load(Ordering::SeqCst) != expected_epoch {
-            return Ok(None);
+            return Ok(SaveOutcome::PolicyRejected);
         }
 
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -191,26 +366,28 @@ impl History {
             &tx,
             &self.cipher,
             age_cutoff(now, retention.max_age_days),
-            source_app.as_deref(),
+            source_app,
             mode,
             &meta,
-            &representations,
+            &capture.representations,
         )? {
             tx.execute(
                 "UPDATE entries SET created_at = MAX(created_at, ?1) WHERE id = ?2",
                 params![created_at, existing_id],
             )?;
-            prune_tx(&tx, retention, now)?;
+            let removed = prune_tx(&tx, retention, now)?;
 
-            if epoch.load(Ordering::SeqCst) != expected_epoch {
+            if epoch.load(Ordering::SeqCst) != expected_epoch || !source_allowed() {
                 tx.rollback()?;
-                return Ok(None);
+                return Ok(SaveOutcome::Cancelled);
             }
             tx.commit()?;
+            self.forget_mutations(&removed);
+            *self.mutations().entry(existing_id).or_default() += 1;
             self.account_write(0);
             self.max_age_days
                 .store(retention.max_age_days, Ordering::Relaxed);
-            return Ok(None);
+            return Ok(SaveOutcome::Refreshed(existing_id));
         }
 
         let kind_code = meta.kind.code();
@@ -227,7 +404,7 @@ impl History {
             params![
                 created_at,
                 kind_code,
-                source_app.as_deref(),
+                source_app,
                 mode_code,
                 sealed_summary.header.as_slice(),
                 sealed_summary.ciphertext.as_slice(),
@@ -237,7 +414,7 @@ impl History {
         )?;
         let id = tx.last_insert_rowid();
 
-        for (ord, rep) in representations.into_iter().enumerate() {
+        for (ord, rep) in capture.representations.drain(..).enumerate() {
             let ord = i64::try_from(ord)
                 .map_err(|_| Error::InvalidCapture("too many representations"))?;
             let sealed = self.cipher.seal(REPRESENTATION_AAD, rep.data)?;
@@ -254,19 +431,24 @@ impl History {
             )?;
         }
 
-        prune_tx(&tx, retention, now)?;
+        let removed = prune_tx(&tx, retention, now)?;
         let retained = entry_exists(&tx, id)?;
 
-        if epoch.load(Ordering::SeqCst) != expected_epoch {
+        if epoch.load(Ordering::SeqCst) != expected_epoch || !source_allowed() {
             tx.rollback()?;
-            return Ok(None);
+            return Ok(SaveOutcome::Cancelled);
         }
         tx.commit()?;
         self.max_age_days
             .store(retention.max_age_days, Ordering::Relaxed);
 
+        self.forget_mutations(&removed);
         self.account_write(meta.charged_bytes);
-        Ok(if retained { Some(id) } else { None })
+        Ok(if retained {
+            SaveOutcome::Inserted(id)
+        } else {
+            SaveOutcome::PolicyRejected
+        })
     }
 
     // Called under the writer lock. Include a minimum charge for B-tree pages
@@ -295,6 +477,11 @@ impl History {
         if let Err(error) = result {
             eprintln!("Clipmini WAL checkpoint failed: {error}");
         }
+    }
+
+    /// For startup preflight, before admitting any writes.
+    pub fn set_max_age_days(&self, days: u32) {
+        self.max_age_days.store(days, Ordering::Relaxed);
     }
 
     fn cutoff(&self) -> i64 {
@@ -334,6 +521,32 @@ impl History {
             }
         }
         Ok(summaries)
+    }
+
+    pub fn current_high_water_id(&self) -> Result<i64> {
+        high_water_id(&*self.reader()?)
+    }
+
+    pub fn summaries_snapshot(
+        &self,
+        limit: usize,
+        max_id: Option<i64>,
+    ) -> Result<HistorySnapshot<EntrySummary>> {
+        let snapshot = self
+            .search_in_snapshot(
+                limit,
+                max_id,
+                true,
+                |_| (String::new(), |_| true),
+                None,
+                || true,
+            )?
+            .expect("uncancellable snapshot");
+        Ok(HistorySnapshot {
+            rows: snapshot.rows.into_iter().map(|row| row.summary).collect(),
+            bound: snapshot.bound,
+            sources: snapshot.sources,
+        })
     }
 
     /// All unexpired IDs, newest first, without reading summaries or bodies.
@@ -442,6 +655,7 @@ impl History {
             }
         }
         tx.commit()?;
+        self.forget_mutations(&deleted);
         if !deleted.is_empty() {
             truncate_wal(&writer);
         }
@@ -453,8 +667,178 @@ impl History {
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         delete_all(&tx)?;
         tx.commit()?;
+        self.mutations().clear();
         truncate_wal(&writer);
         Ok(())
+    }
+
+    fn mutations(&self) -> MutexGuard<'_, HashMap<i64, u64>> {
+        self.mutations.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn forget_mutations(&self, ids: &[i64]) {
+        if !ids.is_empty() {
+            let mut mutations = self.mutations();
+            for id in ids {
+                mutations.remove(id);
+            }
+        }
+    }
+
+    pub fn cleanup_candidates_between(
+        &self,
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<CleanupCandidate>> {
+        self.cleanup_snapshot(Some((start, end)), false)
+    }
+
+    /// Includes future timestamps. The platform applies its own path and alias rules.
+    pub fn source_cleanup_candidates(&self) -> Result<Vec<CleanupCandidate>> {
+        self.cleanup_snapshot(None, true)
+    }
+
+    pub fn clear_candidates(&self) -> Result<Vec<CleanupCandidate>> {
+        self.cleanup_snapshot(None, false)
+    }
+
+    fn cleanup_snapshot(
+        &self,
+        range: Option<(i64, i64)>,
+        sources: bool,
+    ) -> Result<Vec<CleanupCandidate>> {
+        let mut conn = self.reader()?;
+        let tx = conn.transaction()?;
+        let sql = if sources {
+            "SELECT id, created_at, source_app FROM entries ORDER BY id"
+        } else if range.is_some() {
+            "SELECT id, created_at, NULL FROM entries WHERE created_at BETWEEN ?1 AND ?2"
+        } else {
+            "SELECT id, created_at, NULL FROM entries ORDER BY id"
+        };
+        let mut stmt = tx.prepare(sql)?;
+        // Sample before the first SQLite step. A racing refresh can only cause
+        // a conservative skip, never attach a newer generation to an older row.
+        let generations = self.mutations().clone();
+        let mut rows = match range {
+            Some((start, end)) => stmt.query([start, end])?,
+            None => stmt.query([])?,
+        };
+        let mut snapshot = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            snapshot.push(CleanupCandidate {
+                id,
+                created_at: row.get(1)?,
+                source_app: row.get(2)?,
+                mutation_gen: generations.get(&id).copied().unwrap_or_default(),
+            });
+        }
+        Ok(snapshot)
+    }
+
+    /// None indicates cancellation and rollback. Some contains the committed IDs.
+    pub fn delete_ids_checked(
+        &self,
+        snapshot: &[CleanupCandidate],
+        should_proceed: impl FnMut() -> bool,
+        expected_undo_gen: u64,
+        committed: impl FnOnce(&[i64]),
+    ) -> Result<Option<Vec<i64>>> {
+        self.cleanup_checked(
+            snapshot,
+            should_proceed,
+            expected_undo_gen,
+            false,
+            committed,
+        )
+    }
+
+    pub fn clear_checked(
+        &self,
+        snapshot: &[CleanupCandidate],
+        should_proceed: impl FnMut() -> bool,
+        expected_undo_gen: u64,
+        committed: impl FnOnce(&[i64]),
+    ) -> Result<Option<Vec<i64>>> {
+        self.cleanup_checked(snapshot, should_proceed, expected_undo_gen, true, committed)
+    }
+
+    fn cleanup_checked(
+        &self,
+        snapshot: &[CleanupCandidate],
+        mut should_proceed: impl FnMut() -> bool,
+        expected_undo_gen: u64,
+        clear: bool,
+        committed: impl FnOnce(&[i64]),
+    ) -> Result<Option<Vec<i64>>> {
+        let mut writer = self.lock_writer()?;
+        if !should_proceed() {
+            return Ok(None);
+        }
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut deleted = Vec::with_capacity(snapshot.len());
+        if clear {
+            let mut current = tx.prepare("SELECT id, created_at FROM entries ORDER BY id")?;
+            let mut rows = current.query([])?;
+            let mut index = 0;
+            let mut identical = true;
+            while let Some(row) = rows.next()? {
+                if index % 128 == 0 && !should_proceed() {
+                    return Ok(None);
+                }
+                let Some(item) = snapshot.get(index) else {
+                    identical = false;
+                    break;
+                };
+                if item.id != row.get::<_, i64>(0)?
+                    || item.created_at != row.get::<_, i64>(1)?
+                    || item.mutation_gen
+                        != self.mutations().get(&item.id).copied().unwrap_or_default()
+                {
+                    identical = false;
+                    break;
+                }
+                index += 1;
+            }
+            drop(rows);
+            if identical && index == snapshot.len() {
+                if !should_proceed() {
+                    return Ok(None);
+                }
+                delete_all(&tx)?;
+                deleted.extend(snapshot.iter().map(|item| item.id));
+            }
+        }
+        if deleted.is_empty() && !snapshot.is_empty() {
+            let mut entry = tx.prepare("DELETE FROM entries WHERE id = ?1 AND created_at = ?2")?;
+            let mut reps = tx.prepare("DELETE FROM representations WHERE entry_id = ?1")?;
+            for batch in snapshot.chunks(128) {
+                if !should_proceed() {
+                    return Ok(None);
+                }
+                for item in batch {
+                    let generation = self.mutations().get(&item.id).copied().unwrap_or_default();
+                    if generation == item.mutation_gen
+                        && entry.execute([item.id, item.created_at])? != 0
+                    {
+                        reps.execute([item.id])?;
+                        deleted.push(item.id);
+                    }
+                }
+            }
+        }
+        if !should_proceed() {
+            return Ok(None);
+        }
+        tx.commit()?;
+        committed(&deleted);
+        self.discard_undo_through(expected_undo_gen);
+        self.forget_mutations(&deleted);
+        if !deleted.is_empty() {
+            truncate_wal(&writer);
+        }
+        Ok(Some(deleted))
     }
 
     /// Counts entries that pruning would remove from the current read snapshot,
@@ -469,35 +853,87 @@ impl History {
         Ok(prune_plan(&conn, retention, model::now_millis())?.ids.len())
     }
 
+    pub fn prune_estimate(&self, retention: &Retention) -> Result<PruneEstimate> {
+        prune_plan(&*self.reader()?, retention, model::now_millis())
+    }
+
     pub fn prune(&self, retention: &Retention) -> Result<()> {
+        self.prune_with_policy(retention, || true, |_| {})
+            .map(|_| ())
+    }
+
+    pub fn prune_with_policy(
+        &self,
+        retention: &Retention,
+        policy_current: impl Fn() -> bool,
+        committed: impl FnOnce(&[i64]),
+    ) -> Result<PruneOutcome> {
+        self.apply_policy(retention, None, policy_current, || Ok(()), committed)
+    }
+
+    /// Persist the settings only after validating the confirmed IDs. Both callbacks
+    /// run under the writer. Neither may reenter the writer or wait for the UI.
+    pub fn prune_confirmed_plan(
+        &self,
+        retention: &Retention,
+        confirmed: &[i64],
+        policy_current: impl Fn() -> bool,
+        persist: impl FnOnce() -> Result<()>,
+        publish: impl FnOnce(&[i64]),
+    ) -> Result<PruneOutcome> {
+        self.apply_policy(retention, Some(confirmed), policy_current, persist, publish)
+    }
+
+    fn apply_policy(
+        &self,
+        retention: &Retention,
+        confirmed: Option<&[i64]>,
+        policy_current: impl Fn() -> bool,
+        persist: impl FnOnce() -> Result<()>,
+        publish: impl FnOnce(&[i64]),
+    ) -> Result<PruneOutcome> {
         let mut writer = self.lock_writer()?;
+        if !policy_current() {
+            return Ok(PruneOutcome::PolicyStale);
+        }
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let plan = prune_plan(&tx, retention, model::now_millis())?;
+        if let Some(confirmed) = confirmed {
+            let ids: HashSet<_> = confirmed.iter().copied().collect();
+            if plan.ids.iter().any(|id| !ids.contains(id)) {
+                return Ok(PruneOutcome::NeedsConfirmation(plan));
+            }
+        }
+        persist()?;
+        if retention.keeps_nothing() {
+            delete_all(&tx)?;
+        } else if !plan.ids.is_empty() {
+            delete_entries(&tx, plan.ids.iter().copied())?;
+        }
+        tx.commit()?;
+        self.set_max_age_days(retention.max_age_days);
+        publish(&plan.ids);
         if retention.keeps_nothing() {
             self.discard_undo();
         }
-        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let deleted = prune_tx(&tx, retention, model::now_millis())?;
-        tx.commit()?;
-        self.max_age_days
-            .store(retention.max_age_days, Ordering::Relaxed);
-        if deleted {
+        self.forget_mutations(&plan.ids);
+        if !plan.ids.is_empty() {
             truncate_wal(&writer);
         }
-        Ok(())
+        Ok(PruneOutcome::Applied(plan))
     }
 
     pub fn delete_source(&self, source_app: &str) -> Result<()> {
         let mut writer = self.lock_privacy_writer()?;
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM representations WHERE entry_id IN
-                (SELECT id FROM entries WHERE source_app = ?1)",
-            params![source_app],
-        )?;
-        tx.execute(
-            "DELETE FROM entries WHERE source_app = ?1",
-            params![source_app],
-        )?;
+        let deleted = {
+            let mut stmt = tx.prepare("SELECT id FROM entries WHERE source_app = ?1")?;
+            let rows = stmt.query_map([source_app], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        delete_entries(&tx, deleted.iter().copied())?;
         tx.commit()?;
+        self.forget_mutations(&deleted);
         truncate_wal(&writer);
         Ok(())
     }
@@ -969,6 +1405,15 @@ fn latest_duplicate(
     Ok(Some(id))
 }
 
+fn high_water_id(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT MAX(COALESCE((SELECT MAX(id) FROM entries), 0),
+        COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'entries'), 0))",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 fn entry_exists(tx: &Transaction<'_>, id: i64) -> Result<bool> {
     let exists: Option<i64> = tx
         .query_row("SELECT 1 FROM entries WHERE id = ?1", params![id], |row| {
@@ -995,26 +1440,15 @@ fn delete_all(tx: &Transaction<'_>) -> Result<bool> {
     Ok(reps > 0 || entries > 0)
 }
 
-fn prune_tx(tx: &Transaction<'_>, retention: &Retention, now_ms: i64) -> Result<bool> {
-    if retention.keeps_nothing() {
-        return delete_all(tx);
-    }
-
+fn prune_tx(tx: &Transaction<'_>, retention: &Retention, now_ms: i64) -> Result<Vec<i64>> {
     let ids = prune_plan(tx, retention, now_ms)?.ids;
     if !ids.is_empty() {
-        delete_entries(tx, ids.into_iter())?;
-        return Ok(true);
+        delete_entries(tx, ids.iter().copied())?;
     }
-    Ok(false)
+    Ok(ids)
 }
 
-#[derive(Default)]
-struct PrunePlan {
-    ids: Vec<i64>,
-    evicts_active: bool,
-}
-
-fn prune_plan(conn: &Connection, retention: &Retention, now_ms: i64) -> Result<PrunePlan> {
+fn prune_plan(conn: &Connection, retention: &Retention, now_ms: i64) -> Result<PruneEstimate> {
     let cutoff = age_cutoff(now_ms, retention.max_age_days);
     let mut slots = if retention.max_entries == 0 {
         usize::MAX
@@ -1022,37 +1456,33 @@ fn prune_plan(conn: &Connection, retention: &Retention, now_ms: i64) -> Result<P
         retention.max_entries
     };
     let mut remaining = retention.max_bytes.unwrap_or(u64::MAX);
-    let mut plan = PrunePlan::default();
+    let mut plan = PruneEstimate::default();
     let mut stmt =
         conn.prepare("SELECT id, created_at, size_bytes FROM entries ORDER BY id DESC")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let expired = row.get::<_, i64>(1)? < cutoff;
-        if expired || slots == 0 {
-            plan.evicts_active |= !expired;
-            plan.ids.push(row.get(0)?);
-            continue;
-        }
-        if let Some(limit) = retention.max_bytes {
-            let size = u64::try_from(row.get::<_, i64>(2)?)
-                .map_err(|_| Error::Corrupt("negative entry size"))?;
-            // A lowered limit can make a single existing entry impossible to
-            // retain. Skip it just as save would, without evicting older entries.
-            if size > limit {
-                plan.evicts_active = true;
-                plan.ids.push(row.get(0)?);
-                continue;
-            }
-            // Otherwise keep a contiguous newest-first prefix of eligible entries.
-            if size > remaining {
+        if row.get::<_, i64>(1)? < cutoff {
+            plan.expired_count += 1;
+        } else {
+            let size = if retention.max_bytes.is_some() {
+                u64::try_from(row.get::<_, i64>(2)?)
+                    .map_err(|_| Error::Corrupt("negative entry size"))?
+            } else {
+                0
+            };
+            if retention.keeps_nothing() || retention.max_bytes.is_some_and(|limit| size > limit) {
+                // Oversized entries do not consume slots or block smaller, older entries.
+                plan.oversize_count += 1;
+            } else if slots == 0 || size > remaining {
                 slots = 0;
-                plan.evicts_active = true;
-                plan.ids.push(row.get(0)?);
+                plan.excess_count += 1;
+            } else {
+                remaining -= size;
+                slots -= 1;
                 continue;
             }
-            remaining -= size;
         }
-        slots -= 1;
+        plan.ids.push(row.get(0)?);
     }
     Ok(plan)
 }
@@ -1970,7 +2400,8 @@ mod tests {
             readers: Mutex::new(Vec::new()),
             writer: Mutex::new(legacy),
             pending_checkpoint_bytes: AtomicU32::new(0),
-            undo: Mutex::default(),
+            undo: Default::default(),
+            mutations: Mutex::default(),
             max_age_days: AtomicU32::new(policy.max_age_days),
         };
         let save = |store: &History| {
@@ -2797,6 +3228,362 @@ mod tests {
             )
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn exclusion_during_save_rolls_back_insert_and_duplicate_refresh() {
+        let db = TempDb::new();
+        let h = db.open();
+        let id = save_search_text(&h, Some("editor"), "original");
+        let before = h.clear_candidates().unwrap();
+        for text in ["new", "original"] {
+            let mut item = capture(
+                before[0].created_at + 1,
+                Some("editor"),
+                SaveMode::TextOnly,
+                vec![rep(UTI_UTF8_PLAIN_TEXT, text.as_bytes().to_vec())],
+            );
+            let excluded = std::cell::Cell::new(false);
+            let result = h
+                .save_with_policy(
+                    &mut item,
+                    &Retention::default(),
+                    0,
+                    &AtomicU64::new(0),
+                    || true,
+                    || !excluded.replace(true),
+                )
+                .unwrap();
+            assert_eq!(result, SaveOutcome::Cancelled);
+            assert_eq!(h.existing_ids().unwrap(), [id]);
+            assert_eq!(h.clear_candidates().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn stale_policy_precedes_rejection_and_preserves_payload_for_retry() {
+        let db = TempDb::new();
+        let h = db.open();
+        let epoch = AtomicU64::new(3);
+        let mut c = capture(
+            model::now_millis(),
+            None,
+            SaveMode::TextOnly,
+            vec![rep(UTI_UTF8_PLAIN_TEXT, b"payload".to_vec())],
+        );
+        let tight = Retention {
+            max_bytes: Some(1),
+            max_age_days: 1,
+            ..Default::default()
+        };
+        h.set_max_age_days(0);
+        assert_eq!(
+            h.save_with_policy(&mut c, &tight, 2, &epoch, || true, || true)
+                .unwrap(),
+            SaveOutcome::Cancelled
+        );
+        assert_eq!(
+            h.save_with_policy(&mut c, &tight, 3, &epoch, || false, || true)
+                .unwrap(),
+            SaveOutcome::PolicyStale
+        );
+        assert_eq!(
+            h.save_with_policy(&mut c, &tight, 3, &epoch, || true, || true)
+                .unwrap(),
+            SaveOutcome::PolicyRejected
+        );
+        assert_eq!(
+            h.prune_with_policy(&tight, || false, |_| panic!()).unwrap(),
+            PruneOutcome::PolicyStale
+        );
+        assert_eq!(h.max_age_days.load(Ordering::Relaxed), 0);
+        let SaveOutcome::Inserted(id) = h
+            .save_with_policy(&mut c, &Retention::default(), 3, &epoch, || true, || true)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            h.load(id).unwrap().unwrap().representations[0].data,
+            b"payload"
+        );
+    }
+
+    #[test]
+    fn confirmed_policy_classifies_rechecks_and_only_publishes_after_commit() {
+        let db = TempDb::new();
+        let h = db.open();
+        let expired = save_search_text(&h, None, "old");
+        let excess = save_search_text(&h, None, "ab");
+        let kept = save_search_text(&h, None, "cd");
+        let oversize = save_search_text(&h, None, "too large");
+        db.raw()
+            .execute("UPDATE entries SET created_at=0 WHERE id=?1", [expired])
+            .unwrap();
+        let tight = Retention {
+            max_bytes: Some(8),
+            max_entries: 1,
+            max_age_days: 1,
+        };
+        let plan = h.prune_estimate(&tight).unwrap();
+        assert_eq!(
+            plan,
+            PruneEstimate {
+                ids: vec![oversize, excess, expired],
+                oversize_count: 1,
+                expired_count: 1,
+                excess_count: 1
+            }
+        );
+        let last = save_search_text(&h, None, "ef");
+        let PruneOutcome::NeedsConfirmation(actual) = h
+            .prune_confirmed_plan(&tight, &plan.ids, || true, || panic!(), |_| panic!())
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(actual.ids.contains(&kept));
+        assert!(h
+            .prune_confirmed_plan(
+                &tight,
+                &actual.ids,
+                || true,
+                || Err(Error::Corrupt("persist failed")),
+                |_| panic!()
+            )
+            .is_err());
+        assert_eq!(h.usage().unwrap().0, 4); // The intervening save already pruned the expired row.
+        let result = h
+            .prune_confirmed_plan(
+                &tight,
+                &actual.ids,
+                || true,
+                || Ok(()),
+                |deleted| {
+                    assert_eq!(deleted, actual.ids);
+                    assert!(fs::metadata(db.dir.join("history.db-wal")).unwrap().len() > 0);
+                    assert_eq!(h.existing_ids().unwrap(), [last]);
+                },
+            )
+            .unwrap();
+        assert_eq!(result, PruneOutcome::Applied(actual));
+    }
+
+    #[test]
+    fn snapshots_include_deleted_high_water_and_pin_sources_and_results() {
+        let db = TempDb::new();
+        let h = db.open();
+        let first = save_search_text(&h, Some("Éditeur Pro"), "first");
+        let bad = save_search_text(&h, Some("broken"), "second");
+        let wrong_type = save_search_text(&h, Some("broken"), "wrong type");
+        db.raw()
+            .execute(
+                "UPDATE entries SET summary='oops' WHERE id=?1",
+                [wrong_type],
+            )
+            .unwrap();
+        let deleted = save_search_text(&h, None, "third");
+        h.delete_with_undo_checked(deleted).unwrap();
+        db.raw()
+            .execute("UPDATE entries SET summary=x'00' WHERE id=?1", [bad])
+            .unwrap();
+        let snap = h.summaries_snapshot(1, None).unwrap();
+        assert_eq!(snap.bound, deleted);
+        assert_eq!(h.current_high_water_id().unwrap(), deleted);
+        assert_eq!(snap.rows[0].id, first);
+        let before = h
+            .search_in_snapshot(
+                10,
+                Some(snap.bound),
+                true,
+                |sources| {
+                    assert!(sources.unwrap().contains(&"Éditeur Pro".to_owned()));
+                    assert!(h.undo_delete(&Retention::default()).unwrap());
+                    save_search_text(&h, Some("new"), "first");
+                    (String::new(), |_| true)
+                },
+                None,
+                || true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.rows.len(), 1);
+        assert_eq!(before.rows[0].summary.id, first);
+        assert!(!before.sources.unwrap().contains(&"new".to_owned()));
+        let after = h
+            .search_in_snapshot(
+                10,
+                Some(snap.bound),
+                false,
+                |sources| {
+                    assert!(sources.is_none());
+                    (String::new(), |_| true)
+                },
+                None,
+                || true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.rows.iter().map(|r| r.summary.id).collect::<Vec<_>>(),
+            [deleted, first]
+        );
+        assert!(h
+            .search_in_snapshot(
+                10,
+                None,
+                false,
+                |_| (String::new(), |_| true),
+                None,
+                || false
+            )
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn snapshot_search_uses_body_matches_and_resolved_sources_below_the_bound() {
+        let db = TempDb::new();
+        let h = db.open();
+        let body = "x".repeat(5000) + "needle";
+        let oldest = save_search_text(&h, Some("editor"), &body);
+        let bound = save_search_text(&h, Some("app"), "other");
+        save_search_text(&h, Some("newer"), "needle");
+        let snapshot = h
+            .search_in_snapshot(
+                2,
+                Some(bound),
+                true,
+                |sources| {
+                    assert_eq!(sources.unwrap(), ["app", "editor"]);
+                    ("needle".into(), |_| true)
+                },
+                Some(&mut |id| (id == "app").then(|| "Needle App".to_owned())),
+                || true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.rows.len(), 2);
+        assert_eq!(snapshot.rows[0].summary.id, bound);
+        assert!(snapshot.rows[0].hit.as_ref().unwrap().source);
+        assert_eq!(snapshot.rows[1].summary.id, oldest);
+        assert!(!snapshot.rows[1].hit.as_ref().unwrap().source);
+    }
+
+    #[test]
+    fn checked_cleanup_protects_same_millisecond_refresh_and_new_copy() {
+        for clear in [true, false] {
+            let db = TempDb::new();
+            let h = db.open();
+            let old = save_search_text(&h, None, "old");
+            let latest = save_search_text(&h, Some("app"), "dup");
+            let mut duplicate = h.load(latest).unwrap().unwrap();
+            let at = duplicate.created_at;
+            let snapshot = h.clear_candidates().unwrap();
+            assert!(h
+                .cleanup_candidates_between(at, at)
+                .unwrap()
+                .iter()
+                .any(|row| row.id == latest));
+            assert_eq!(
+                h.save_with_policy(
+                    &mut duplicate,
+                    &Retention::default(),
+                    0,
+                    &Default::default(),
+                    || true,
+                    || true
+                )
+                .unwrap(),
+                SaveOutcome::Refreshed(latest)
+            );
+            let new = save_search_text(&h, None, "new");
+            let wal_len = || fs::metadata(db.dir.join("history.db-wal")).unwrap().len();
+            let committed = |ids: &[i64]| {
+                assert_eq!(ids, [old]);
+                assert!(!h.exists(old).unwrap());
+                assert!(wal_len() > 0);
+            };
+            let deleted = if clear {
+                h.clear_checked(&snapshot, || true, 0, committed)
+            } else {
+                h.delete_ids_checked(&snapshot, || true, 0, committed)
+            };
+            assert_eq!(wal_len(), 0);
+            assert_eq!(deleted.unwrap().unwrap(), [old]);
+            assert_eq!(h.existing_ids().unwrap(), [new, latest]);
+            assert_eq!(
+                h.clear_checked(&h.clear_candidates().unwrap(), || true, 0, |_| {})
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert_eq!(h.usage().unwrap().0, 0);
+        }
+    }
+
+    #[test]
+    fn full_scan_cancellation_rolls_back_and_cleanup_respects_newer_undo() {
+        let db = TempDb::new();
+        let h = db.open();
+        let target = save_search_text(&h, Some("oldest app"), "seed");
+        let undo = save_search_text(&h, None, "undo");
+        let generation = h.undo_gen();
+        h.delete_with_undo_checked(undo).unwrap();
+        db.raw().execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<9999)
+            INSERT INTO entries(created_at,kind,source_app,mode,summary_header,summary,size_bytes,has_text)
+            SELECT 9223372036854775807,kind,'future',mode,summary_header,summary,size_bytes,has_text FROM entries,n;").unwrap();
+        let snapshot = h.source_cleanup_candidates().unwrap();
+        assert_eq!(snapshot.len(), 10000);
+        assert_eq!(
+            snapshot
+                .iter()
+                .filter(|c| c.source_app.as_deref() == Some("future"))
+                .count(),
+            9999
+        );
+        assert_eq!(
+            h.cleanup_candidates_between(0, model::now_millis())
+                .unwrap()[0]
+                .id,
+            target
+        );
+        assert_eq!(
+            h.summaries_snapshot(2000, None)
+                .unwrap()
+                .sources
+                .unwrap()
+                .len(),
+            2
+        );
+        for clear in [true, false] {
+            let mut checks = 0;
+            let proceed = || {
+                checks += 1;
+                checks < 4
+            };
+            let result = if clear {
+                h.clear_checked(&snapshot, proceed, h.undo_gen(), |_| {})
+            } else {
+                h.delete_ids_checked(&snapshot, proceed, h.undo_gen(), |_| {})
+            };
+            assert_eq!(result.unwrap(), None);
+            assert!(h.can_undo());
+            assert_eq!(h.usage().unwrap().0, 10000);
+            assert!(h.load(target).unwrap().is_some());
+        }
+        assert_eq!(
+            h.clear_checked(&snapshot, || true, generation, |_| {})
+                .unwrap()
+                .unwrap()
+                .len(),
+            10000
+        );
+        assert!(h.can_undo());
+        h.delete_ids_checked(&[], || true, h.undo_gen(), |_| {})
+            .unwrap();
+        assert!(!h.can_undo());
     }
 
     #[test]

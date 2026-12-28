@@ -77,14 +77,25 @@ impl Fields<'_> {
 
 impl Table {
     pub fn parse(text: &str) -> Option<Self> {
-        Self::parse_delimited(text, b'\t').or_else(|| Self::parse_delimited(text, b','))
+        let start = if text.starts_with('\u{feff}') { 3 } else { 0 };
+        Self::parse_at(text, start)
     }
 
-    fn parse_delimited(text: &str, delimiter: u8) -> Option<Self> {
+    /// Native Windows text has already been decoded. U+FEFF is cell data.
+    pub fn parse_preserving_bom(text: &str) -> Option<Self> {
+        Self::parse_at(text, 0)
+    }
+
+    fn parse_at(text: &str, start: usize) -> Option<Self> {
+        Self::parse_delimited(text, b'\t', start)
+            .or_else(|| Self::parse_delimited(text, b',', start))
+    }
+
+    fn parse_delimited(text: &str, delimiter: u8, start: usize) -> Option<Self> {
         let mut fields = Fields {
             text: text.as_bytes(),
             delimiter,
-            next: if text.starts_with('\u{feff}') { 3 } else { 0 },
+            next: start,
         };
         let mut table = Self {
             delimiter,
@@ -340,6 +351,18 @@ fn export_field(text: &str, field: Field, single_column: bool) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_text_preserves_leading_bom_through_transpose() {
+        let text = "\u{feff}A\tB";
+        assert_eq!(Table::parse(text).unwrap().cell(text, 0, 0), "A");
+        let table = Table::parse_preserving_bom(text).unwrap();
+        assert_eq!(table.cell(text, 0, 0), "\u{feff}A");
+        assert_eq!(
+            table.export(text, 0..1, 0..2, true).unwrap(),
+            "\u{feff}A\nB"
+        );
+    }
 
     #[test]
     fn only_tabs_identify_a_single_row_and_allow_unquoted_inches() {
