@@ -358,7 +358,7 @@ impl AboutTab {
 pub(crate) fn check_error_message(strings: Strings, error: &CheckError) -> &'static str {
     match error {
         CheckError::Offline => strings.t("网络未连接，请联网后重试", "No internet connection"),
-        CheckError::RateLimited => strings.t(
+        CheckError::RateLimited(_) => strings.t(
             "请求过于频繁，请稍后重试",
             "Too many requests. Try again later.",
         ),

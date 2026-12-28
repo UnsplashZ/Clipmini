@@ -67,7 +67,7 @@ impl App {
     }
 
     fn confirm_range(&self, start: i64, end: i64) {
-        if self.clear_pending.get() || !self.snapshot_ready.get() || self.snapshot_dirty.get() {
+        if self.clear_pending.get() || !self.runtime.storage_ready.load(Ordering::SeqCst) {
             self.request_cached_summaries();
             self.show_feedback(
                 FeedbackKind::Warning,
@@ -78,14 +78,22 @@ impl App {
             );
             return;
         }
-        let ids: Vec<_> = self
-            .snapshot
-            .borrow()
-            .iter()
-            .filter(|row| (start..=end).contains(&row.created_at))
-            .map(|row| row.id)
-            .collect();
         let strings = self.ui.strings;
+        let Some(candidates) = self
+            .runtime
+            .history()
+            .and_then(|history| history.cleanup_candidates_between(start, end).ok())
+        else {
+            self.show_feedback(
+                FeedbackKind::Warning,
+                strings.t(
+                    "无法读取该时间段的记录，请重试",
+                    "Couldn't read entries in this range. Try again.",
+                ),
+            );
+            return;
+        };
+        let ids: Vec<_> = candidates.into_iter().map(|c| c.id).collect();
         if ids.is_empty() {
             self.show_feedback(
                 FeedbackKind::Warning,

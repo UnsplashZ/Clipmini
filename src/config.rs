@@ -25,20 +25,25 @@ pub const HISTORY_DB_FILE: &str = "history.db";
 
 pub const TABLE_APP_BUNDLE_IDS: &[&str] = &["com.microsoft.Excel", "com.apple.iWork.Numbers"];
 
-pub const RETENTION_MIN_ENTRIES: usize = 0;
-pub const RETENTION_MAX_ENTRIES: usize = 2_000;
-pub const RETENTION_MIN_DAYS: u32 = 0;
-pub const RETENTION_MAX_DAYS: u32 = 365;
-pub const MAX_ENTRY_MIN_MIB: u32 = 0;
-pub const MAX_ENTRY_MAX_MIB: u32 = 256;
 pub const DEFAULT_MAX_ENTRY_MIB: u32 = 64;
-pub const HISTORY_LIMITS_MIB: [u64; 4] = [0, 256, 512, 1024];
 
 pub fn history_byte_limit(mib: isize) -> Option<u64> {
-    let mib = u64::try_from(mib).ok()?;
-    (mib != 0 && HISTORY_LIMITS_MIB.contains(&mib)).then(|| mib * MIB)
+    if mib <= 0 {
+        return None;
+    }
+    u64::try_from(mib).ok()?.checked_mul(MIB)
 }
-pub const SNAPSHOT_LIMIT: usize = RETENTION_MAX_ENTRIES;
+
+pub fn parse_history_byte_limit(raw: &str) -> Option<Option<u64>> {
+    let mib = raw.trim().parse::<u64>().ok()?;
+    if mib == 0 {
+        return Some(None);
+    }
+    isize::try_from(mib).ok()?;
+    mib.checked_mul(MIB).map(Some)
+}
+
+pub const SNAPSHOT_LIMIT: usize = 2_000;
 
 pub const PANEL_WIDTH: f64 = 480.0;
 pub const PANEL_TOP_MARGIN: f64 = 64.0;
@@ -356,7 +361,7 @@ pub enum UiEvent {
     StorageFailed(StorageFailure),
     SummariesLoaded {
         token: u64,
-        rows: Result<Vec<EntrySummary>, String>,
+        rows: Result<clipmini::history::HistorySnapshot<EntrySummary>, String>,
     },
     CaptureSaved(Result<(), ()>),
     UndoFinished {
@@ -462,7 +467,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn entry_limits_match_storage_ceiling() {
+    fn entry_and_history_limits_allow_unlimited_and_custom_values() {
         assert_eq!(Settings::default().max_entry_bytes(), 64 * MIB);
         assert_eq!(
             Settings {
@@ -473,9 +478,20 @@ mod tests {
             u64::MAX
         );
         assert_eq!(
-            u64::from(MAX_ENTRY_MAX_MIB) * MIB,
-            clipmini::constants::MAX_CONFIGURABLE_CAPTURE_BYTES
+            Settings {
+                max_entry_mib: 1024,
+                ..Settings::default()
+            }
+            .max_entry_bytes(),
+            1024 * MIB
         );
+        assert_eq!(parse_history_byte_limit("0"), Some(None));
+        assert_eq!(parse_history_byte_limit("2048"), Some(Some(2048 * MIB)));
+        assert_eq!(parse_history_byte_limit("-1"), None);
+        assert_eq!(parse_history_byte_limit("99999999999999999999"), None);
+        assert_eq!(history_byte_limit(0), None);
+        assert_eq!(history_byte_limit(-5), None);
+        assert_eq!(history_byte_limit(2048), Some(2048 * MIB));
     }
 
     #[test]

@@ -728,7 +728,7 @@ define_class!(
         #[unsafe(method(panelPreview:))]
         fn show_preview(&self, _sender: &NSButton) {
             if let Some(app) = self.ivars().app.upgrade() {
-                app.panel().toggle_preview();
+                app.panel().toggle_preview(false);
             }
         }
 
@@ -1010,7 +1010,7 @@ impl PanelDataSource {
 struct PanelMode {
     filter: bool,
     query: bool,
-    multi: Option<usize>,
+    multi: Option<(usize, usize)>,
 }
 
 pub struct Panel {
@@ -1471,16 +1471,18 @@ impl Panel {
         self.controller.ivars().preview.handle_key(event)
     }
 
-    pub fn toggle_preview(&self) {
+    pub fn toggle_preview(&self, prefer_hover: bool) {
         if self.expanded() {
             self.close_preview();
             return;
         }
         let data = self.controller.ivars();
-        if let Some(id) = data.preview.hovered() {
-            let index = data.rows.borrow().iter().position(|r| r.summary.id == id);
-            if let Some(index) = index {
-                self.select_index(index);
+        if prefer_hover {
+            if let Some(id) = data.preview.hovered() {
+                let index = data.rows.borrow().iter().position(|r| r.summary.id == id);
+                if let Some(index) = index {
+                    self.select_index(index);
+                }
             }
         }
         self.preview_selection();
@@ -1696,7 +1698,7 @@ impl Panel {
         self.layout_footer();
     }
 
-    pub fn set_mode(&self, filter: bool, query: bool, multi: Option<usize>) {
+    pub fn set_mode(&self, filter: bool, query: bool, multi: Option<(usize, usize)>) {
         let mode = PanelMode {
             filter,
             query,
@@ -1828,7 +1830,7 @@ impl Panel {
         ] {
             button.setHidden(mode.multi.is_none());
         }
-        let enough = mode.multi.is_some_and(|count| count >= 2);
+        let enough = mode.multi.is_some_and(|(count, _)| count >= 2);
         self.merge_button.setEnabled(enough);
         self.sequence_button.setEnabled(enough);
         self.multi_label.setHidden(mode.multi.is_none());
@@ -1882,8 +1884,14 @@ impl Panel {
         let data = self.controller.ivars();
         let mut font = data.fonts.borrow().shortcut.clone();
         let strings = &data.strings;
-        let selected = mode.multi.map(|count| {
-            if strings.zh() {
+        let selected = mode.multi.map(|(count, hidden)| {
+            if hidden > 0 {
+                if strings.zh() {
+                    format!("已选 {count} 条（{hidden} 条已隐藏）")
+                } else {
+                    format!("{count} selected ({hidden} hidden)")
+                }
+            } else if strings.zh() {
                 format!("已选 {count} 条")
             } else {
                 format!("{count} selected")
@@ -2015,11 +2023,12 @@ impl Panel {
             )
         };
         self.context_copy.setTitle(&NSString::from_str(copy));
-        self.context_delete.setEnabled(multi != Some(0));
+        self.context_delete
+            .setEnabled(multi.is_none_or(|(count, _)| count > 0));
         self.context_delete.setTitle(&NSString::from_str(delete));
         self.context_actions.setTitle(&NSString::from_str(actions));
         self.context_actions
-            .setEnabled(multi.is_none_or(|count| count >= 2));
+            .setEnabled(multi.is_none_or(|(count, _)| count >= 2));
     }
 
     pub fn layout(&self) {

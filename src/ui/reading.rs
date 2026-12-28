@@ -71,6 +71,20 @@ fn attributes(_mtm: MainThreadMarker, table: bool, scale: f64) -> Retained<Attri
     }
 }
 
+fn ns_string_utf16(text: &str) -> Retained<NSString> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.is_empty() {
+        return NSString::new();
+    }
+    unsafe {
+        NSString::initWithCharacters_length(
+            NSString::alloc(),
+            NonNull::new_unchecked(units.as_ptr().cast_mut()),
+            units.len(),
+        )
+    }
+}
+
 // Prefer complete lines. If a row has already started on a previous horizontal
 // page, stop at its FIRST line break so the next row starts at the left edge.
 fn page_prefix(text: &str, continuing_row: bool, table: bool) -> &str {
@@ -100,7 +114,7 @@ fn page_prefix(text: &str, continuing_row: bool, table: bool) -> &str {
     }
     if end < text.len() {
         let sample = &text[..text.floor_char_boundary(end + PAGE_BYTES)];
-        let string = NSString::from_str(sample);
+        let string = ns_string_utf16(sample);
         let boundary = page.encode_utf16().count();
         let cluster = string.rangeOfComposedCharacterSequenceAtIndex(boundary);
         let start = byte_at_utf16(sample, cluster.location);
@@ -202,7 +216,7 @@ impl PageLayout {
     }
 
     fn set_text(&self, text: &str, attrs: &Attributes) {
-        let string = NSString::from_str(if text.is_empty() { " " } else { text });
+        let string = ns_string_utf16(if text.is_empty() { " " } else { text });
         let attributed = unsafe {
             NSAttributedString::initWithString_attributes(
                 NSAttributedString::alloc(),
@@ -736,5 +750,13 @@ mod tests {
         let found = query.find(&text, None, &AtomicBool::new(false)).unwrap();
         assert!(found.contains(&broken_at));
         assert_eq!(&text[found], "AB😀\r\nCD");
+    }
+
+    #[test]
+    fn leading_bom_page_break_preserves_utf16_indices() {
+        let text = format!("\u{FEFF}{}", "x".repeat(PAGE_BYTES + 16));
+        let first = page_prefix(&text, false, false);
+        assert!(first.starts_with('\u{FEFF}'));
+        assert!(first.len() <= PAGE_BYTES);
     }
 }

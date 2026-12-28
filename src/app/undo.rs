@@ -112,6 +112,8 @@ impl App {
             return;
         }
         let mut fixed = self.fixed_history.borrow_mut();
+        let mut fixed_sources = self.fixed_sources.borrow_mut();
+        let mut bound = self.fixed_bound.get();
         for row in self
             .snapshot
             .borrow()
@@ -122,9 +124,18 @@ impl App {
             if fixed.get(position).is_none_or(|entry| entry.id != row.id) {
                 fixed.insert(position, row.clone());
             }
+            if bound.is_some_and(|max_id| row.id > max_id) {
+                bound = Some(row.id);
+            }
+            if let Some(bundle) = &row.source_app {
+                if !fixed_sources.contains(bundle) {
+                    fixed_sources.push(bundle.clone());
+                }
+            }
         }
         drop(fixed);
-        self.refresh_candidates_from_fixed_history();
+        drop(fixed_sources);
+        self.fixed_bound.set(bound);
         self.runtime.search_version.fetch_add(1, Ordering::SeqCst);
         if self.search_active.get() {
             self.resubmit_search();

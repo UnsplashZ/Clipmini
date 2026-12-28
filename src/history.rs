@@ -220,7 +220,7 @@ pub struct CleanupCandidate {
     pub source_app: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct HistorySnapshot<T> {
     pub bound: i64,
     pub rows: Vec<T>,
@@ -1449,6 +1449,9 @@ fn prune_tx(tx: &Transaction<'_>, retention: &Retention, now_ms: i64) -> Result<
 }
 
 fn prune_plan(conn: &Connection, retention: &Retention, now_ms: i64) -> Result<PruneEstimate> {
+    if retention.max_entries == 0 && retention.max_age_days == 0 && retention.max_bytes.is_none() {
+        return Ok(PruneEstimate::default());
+    }
     let cutoff = age_cutoff(now_ms, retention.max_age_days);
     let mut slots = if retention.max_entries == 0 {
         usize::MAX
@@ -1463,6 +1466,10 @@ fn prune_plan(conn: &Connection, retention: &Retention, now_ms: i64) -> Result<P
     while let Some(row) = rows.next()? {
         if row.get::<_, i64>(1)? < cutoff {
             plan.expired_count += 1;
+        } else if retention.keeps_nothing() {
+            plan.oversize_count += 1;
+        } else if slots == 0 {
+            plan.excess_count += 1;
         } else {
             let size = if retention.max_bytes.is_some() {
                 u64::try_from(row.get::<_, i64>(2)?)
@@ -1470,10 +1477,10 @@ fn prune_plan(conn: &Connection, retention: &Retention, now_ms: i64) -> Result<P
             } else {
                 0
             };
-            if retention.keeps_nothing() || retention.max_bytes.is_some_and(|limit| size > limit) {
+            if retention.max_bytes.is_some_and(|limit| size > limit) {
                 // Oversized entries do not consume slots or block smaller, older entries.
                 plan.oversize_count += 1;
-            } else if slots == 0 || size > remaining {
+            } else if size > remaining {
                 slots = 0;
                 plan.excess_count += 1;
             } else {
@@ -4109,5 +4116,58 @@ mod tests {
             assert_eq!(kept.created_at, created_at);
             assert_eq!(kept.representations[0].data, text.as_bytes());
         }
+    }
+
+    #[test]
+    fn prune_removes_excess_corrupt_size_and_skips_when_unlimited() {
+        let db = TempDb::new();
+        let history = History::open(&db.path, [9; 32]).unwrap();
+        let now = model::now_millis();
+        let unlimited = Retention {
+            max_entries: 0,
+            max_age_days: 0,
+            max_bytes: None,
+        };
+        let old = history
+            .save(
+                capture(
+                    now - 10,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, b"old".to_vec())],
+                ),
+                &unlimited,
+                0,
+                &Default::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let newest = history
+            .save(
+                capture(
+                    now,
+                    None,
+                    SaveMode::TextOnly,
+                    vec![rep(UTI_UTF8_PLAIN_TEXT, b"new".to_vec())],
+                ),
+                &unlimited,
+                0,
+                &Default::default(),
+            )
+            .unwrap()
+            .unwrap();
+        Connection::open(&db.path)
+            .unwrap()
+            .execute("UPDATE entries SET size_bytes = -1 WHERE id = ?1", [old])
+            .unwrap();
+        assert_eq!(history.prune_estimate(&unlimited).unwrap().total(), 0);
+        let strict = Retention {
+            max_entries: 1,
+            max_age_days: 7,
+            max_bytes: Some(256 * crate::constants::MIB),
+        };
+        history.prune(&strict).unwrap();
+        assert!(history.load(old).unwrap().is_none());
+        assert!(history.load(newest).unwrap().is_some());
     }
 }

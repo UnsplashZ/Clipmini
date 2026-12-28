@@ -326,6 +326,9 @@ impl OcrWindow {
     fn clear_text(&self) {
         let text = &self.editor.ivars().text;
         text.setString(ns_string!(""));
+        if let Some(undo) = text.undoManager() {
+            undo.removeAllActions();
+        }
         text.setEditable(false);
         self.editor.set_actions_enabled(false);
     }
@@ -358,6 +361,9 @@ impl OcrWindow {
         self.stop_progress();
         let view = &self.editor.ivars().text;
         view.setString(&NSString::from_str(text));
+        if let Some(undo) = view.undoManager() {
+            undo.removeAllActions();
+        }
         view.setEditable(true);
         view.setSelectable(true);
         self.editor.set_actions_enabled(!text.is_empty());

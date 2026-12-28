@@ -26,10 +26,9 @@ use clipmini::Retention;
 use global_hotkey::hotkey::HotKey;
 
 use crate::config::{
-    format_excluded_file_types, ClipboardAccess, Shortcut, StorageFailure, TableMode,
-    MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS, RETENTION_MAX_ENTRIES,
-    RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SCALE_MAX, SCALE_MIN, SCALE_STEP, SETTINGS_HEIGHT,
-    SETTINGS_WIDTH, VISIBLE_ROWS,
+    format_excluded_file_types, parse_history_byte_limit, ClipboardAccess, Shortcut,
+    StorageFailure, TableMode, SCALE_MAX, SCALE_MIN, SCALE_STEP, SETTINGS_HEIGHT, SETTINGS_WIDTH,
+    VISIBLE_ROWS,
 };
 use crate::macos::login::LoginStatus;
 use crate::macos::system;
@@ -269,7 +268,7 @@ struct HistoryFields {
     max_entry: Retained<NSTextField>,
     file_types: Retained<NSTextField>,
     saved_file_types: RefCell<String>,
-    capacity: Retained<NSPopUpButton>,
+    capacity: Retained<NSTextField>,
     mode: Retained<NSPopUpButton>,
     actions: Retained<Actions>,
     status: Retained<NSTextField>,
@@ -314,8 +313,9 @@ fn field_value(field: &NSTextField) -> String {
 }
 
 impl HistoryEditor {
+    #[cfg(test)]
     fn capacity(&self) -> Option<u64> {
-        crate::config::history_byte_limit(self.ivars().capacity.selectedTag())
+        parse_history_byte_limit(&field_value(&self.ivars().capacity)).flatten()
     }
 
     fn mode(&self) -> TableMode {
@@ -332,6 +332,7 @@ impl HistoryEditor {
             &*fields.entries,
             &*fields.days,
             &*fields.max_entry,
+            &*fields.capacity,
             &*fields.file_types,
         ]
         .into_iter()
@@ -346,7 +347,7 @@ impl HistoryEditor {
         field_value(&fields.entries).trim().parse() != Ok(retention.max_entries)
             || field_value(&fields.days).trim().parse() != Ok(retention.max_age_days)
             || field_value(&fields.max_entry).trim().parse() != Ok(max_entry_mib)
-            || self.capacity() != retention.max_bytes
+            || parse_history_byte_limit(&field_value(&fields.capacity)) != Some(retention.max_bytes)
             || self.mode() != mode
     }
 
@@ -398,7 +399,7 @@ impl HistoryEditor {
             .setStringValue(&NSString::from_str(&max_entry_mib.to_string()));
         fields
             .capacity
-            .selectItemWithTag((retention.max_bytes.unwrap_or(0) / MIB) as isize);
+            .setStringValue(&NSString::from_str(&(retention.max_bytes.unwrap_or(0) / MIB).to_string()));
         fields.mode.selectItemAtIndex(mode as isize);
     }
 }
@@ -786,44 +787,32 @@ impl SettingsWindow {
             strings.t("表格复制", "Spreadsheet Copies"),
             second,
         );
-        let range_hint = |min: usize, max: usize| {
-            if strings.zh() {
-                format!("{min}–{max}（0 为不限）")
-            } else {
-                format!("{min}–{max} (0 = unlimited)")
-            }
-        };
+        let unlimited_hint = strings.t("0 为不限", "0 = unlimited").to_owned();
         let entries_field = value_field(
             &history,
             first,
             strings.t("保留条数", "Maximum entries"),
-            range_hint(RETENTION_MIN_ENTRIES, RETENTION_MAX_ENTRIES),
+            unlimited_hint.clone(),
         );
         let days_field = value_field(
             &history,
             first + row,
             strings.t("保留天数", "Days to keep"),
-            range_hint(RETENTION_MIN_DAYS as usize, RETENTION_MAX_DAYS as usize),
+            unlimited_hint.clone(),
         );
         let max_entry_field = value_field(
             &history,
             first + 2.0 * row,
             strings.t("单条上限 (MiB)", "Max item size (MiB)"),
-            range_hint(MAX_ENTRY_MIN_MIB as usize, MAX_ENTRY_MAX_MIB as usize),
+            unlimited_hint.clone(),
         );
-        let capacity_title = strings.t("历史总容量上限", "Total history limit");
         let capacity_y = first + 3.0 * row;
-        history.row(capacity_y, capacity_title);
-        let capacity = history.popup(capacity_title, history.control(capacity_y));
-        for mib in crate::config::HISTORY_LIMITS_MIB {
-            let title = match mib {
-                0 => strings.t("不限", "Unlimited").to_owned(),
-                1024 => "1 GiB".to_owned(),
-                _ => format!("{mib} MiB"),
-            };
-            capacity.addItemWithTitle(&NSString::from_str(&title));
-            capacity.lastItem().unwrap().setTag(mib as isize);
-        }
+        let capacity = value_field(
+            &history,
+            capacity_y,
+            strings.t("历史总容量上限 (MiB)", "Total history limit (MiB)"),
+            unlimited_hint,
+        );
         let settings_status =
             history.label("", history.leading(capacity_y + 27.0, history.width, 18.0));
         settings_status.setFont(Some(&font::regular(NSFont::smallSystemFontSize())));
@@ -1057,11 +1046,8 @@ impl SettingsWindow {
             fields.entries.setDelegate(Some(delegate));
             fields.days.setDelegate(Some(delegate));
             fields.max_entry.setDelegate(Some(delegate));
+            fields.capacity.setDelegate(Some(delegate));
             fields.file_types.setDelegate(Some(delegate));
-            fields.capacity.setTarget(Some(actions));
-            fields
-                .capacity
-                .setAction(Some(objc2::sel!(applyHistorySettings:)));
             fields.mode.setTarget(Some(actions));
             fields
                 .mode
@@ -1390,13 +1376,29 @@ impl SettingsWindow {
         fields.saved_file_types.replace(value);
     }
 
+    pub fn capacity_value(&self) -> String {
+        field_value(&self.history.ivars().capacity)
+    }
+
     pub fn set_capacity(&self, bytes: Option<u64>) {
         self.history
             .ivars()
             .capacity
-            .selectItemWithTag((bytes.unwrap_or(0) / MIB) as isize);
+            .setStringValue(&NSString::from_str(&(bytes.unwrap_or(0) / MIB).to_string()));
     }
 
+    pub fn restore_retention(&self, retention: Retention) {
+        let fields = self.history.ivars();
+        fields
+            .entries
+            .setStringValue(&NSString::from_str(&retention.max_entries.to_string()));
+        fields
+            .days
+            .setStringValue(&NSString::from_str(&retention.max_age_days.to_string()));
+        self.set_capacity(retention.max_bytes);
+    }
+
+    #[cfg(test)]
     pub fn selected_capacity(&self) -> Option<u64> {
         self.history.capacity()
     }
@@ -1512,7 +1514,7 @@ pub(crate) mod tests {
         let fields = editor.ivars();
         let status = || fields.status.stringValue().to_string();
         assert_eq!(settings.selected_capacity(), None);
-        fields.capacity.selectItemWithTag(256);
+        fields.capacity.setStringValue(ns_string!("256"));
         app.apply_history_settings();
         assert_eq!(settings.selected_capacity(), None);
         assert_eq!(
@@ -1520,7 +1522,7 @@ pub(crate) mod tests {
             None
         );
         assert!(!status().is_empty());
-        for invalid in ["abc", "-1", "366"] {
+        for invalid in ["abc", "-1", "1.5"] {
             fields.days.setStringValue(&NSString::from_str(invalid));
             editor.apply_if_changed(&fields.actions);
             assert_eq!(status(), strings.settings_invalid_numbers());
@@ -1541,18 +1543,19 @@ pub(crate) mod tests {
         editor.controlTextDidEndEditing(&edit);
         assert_eq!(status(), "");
         assert_eq!(load_settings().retention.max_age_days, 0);
-        fields.days.setStringValue(ns_string!("14"));
+        fields.days.setStringValue(ns_string!("1000"));
         editor.controlTextDidEndEditing(&edit);
         assert_eq!(status(), "");
         assert_eq!(
             crate::macos::defaults::load_settings()
                 .retention
                 .max_age_days,
-            14
+            1000
         );
-        fields.entries.setStringValue(ns_string!("2001"));
+        fields.entries.setStringValue(ns_string!("10000"));
         app.apply_history_settings();
-        assert_eq!(status(), strings.settings_invalid_numbers());
+        assert_eq!(status(), "");
+        assert_eq!(load_settings().retention.max_entries, 10_000);
         fields.entries.setStringValue(ns_string!("0"));
         app.apply_history_settings();
         assert_eq!(status(), "");
@@ -1577,7 +1580,7 @@ pub(crate) mod tests {
         settings.tab_view.selectTabViewItemAtIndex(1);
         let epoch = || app.runtime.epoch.load(Ordering::SeqCst);
         let initial = epoch();
-        for invalid in ["", "-1", "257", "4294967297", "1.5"] {
+        for invalid in ["", "-1", "4294967297", "1.5"] {
             fields
                 .max_entry
                 .setStringValue(&NSString::from_str(invalid));
@@ -1596,11 +1599,11 @@ pub(crate) mod tests {
             u64::MAX
         );
         assert_eq!(epoch(), initial + 1);
-        fields.max_entry.setStringValue(ns_string!("128"));
+        fields.max_entry.setStringValue(ns_string!("1024"));
         settings.tab_view.selectTabViewItemAtIndex(2);
         assert_eq!(status(), "");
-        assert_eq!(load_settings().max_entry_mib, 128);
-        assert_eq!(app.runtime.settings.read().unwrap().max_entry_mib, 128);
+        assert_eq!(load_settings().max_entry_mib, 1024);
+        assert_eq!(app.runtime.settings.read().unwrap().max_entry_mib, 1024);
         assert_eq!(epoch(), initial + 2);
 
         fields
@@ -1674,8 +1677,7 @@ pub(crate) mod tests {
         };
         assert_eq!(tabs.numberOfTabViewItems(), 4);
         let fields = settings.history.ivars();
-        assert_eq!(fields.capacity.numberOfItems(), 4);
-        for limit in [None, Some(256 * MIB), Some(512 * MIB), Some(1024 * MIB)] {
+        for limit in [None, Some(256 * MIB), Some(2048 * MIB)] {
             settings.set_capacity(limit);
             assert_eq!(settings.selected_capacity(), limit);
         }
@@ -1685,11 +1687,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             fields.max_entry.accessibilityHelp().unwrap().to_string(),
-            if strings.zh() {
-                "0–256（0 为不限）"
-            } else {
-                "0–256 (0 = unlimited)"
-            }
+            strings.t("0 为不限", "0 = unlimited")
         );
         assert_eq!(
             fields.file_types.accessibilityLabel().unwrap().to_string(),

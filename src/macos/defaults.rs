@@ -11,8 +11,7 @@ use global_hotkey::hotkey::HotKey;
 
 use crate::config::{
     format_excluded_file_types, parse_excluded_file_types, Settings, Shortcut, TableMode,
-    DEFAULT_MAX_ENTRY_MIB, MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS,
-    RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES,
+    DEFAULT_MAX_ENTRY_MIB,
 };
 
 fn as_object<T: objc2::Message>(value: Retained<T>) -> Retained<AnyObject> {
@@ -91,15 +90,12 @@ fn entry_limit(raw: Option<isize>) -> u32 {
     if value < 0 {
         return DEFAULT_MAX_ENTRY_MIB;
     }
-    u32::try_from(value)
-        .unwrap_or(MAX_ENTRY_MAX_MIB)
-        .clamp(MAX_ENTRY_MIN_MIB, MAX_ENTRY_MAX_MIB)
+    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 pub fn save_max_entry_mib(value: u32) {
-    let value = value.clamp(MAX_ENTRY_MIN_MIB, MAX_ENTRY_MAX_MIB);
     NSUserDefaults::standardUserDefaults().setInteger_forKey(
-        isize::try_from(value).expect("clamped MiB fits NSInteger"),
+        isize::try_from(value).unwrap_or(isize::MAX),
         ns_string!("maxEntryMib"),
     );
 }
@@ -116,16 +112,12 @@ fn retention_limits(raw_entries: Option<isize>, raw_days: Option<isize>) -> Rete
     let mut limits = Retention::default();
     if let Some(raw_entries) = raw_entries {
         if raw_entries >= 0 {
-            limits.max_entries = usize::try_from(raw_entries)
-                .unwrap_or(RETENTION_MAX_ENTRIES)
-                .clamp(RETENTION_MIN_ENTRIES, RETENTION_MAX_ENTRIES);
+            limits.max_entries = usize::try_from(raw_entries).unwrap_or(isize::MAX as usize);
         }
     }
     if let Some(raw_days) = raw_days {
         if raw_days >= 0 {
-            limits.max_age_days = u32::try_from(raw_days)
-                .unwrap_or(RETENTION_MAX_DAYS)
-                .clamp(RETENTION_MIN_DAYS, RETENTION_MAX_DAYS);
+            limits.max_age_days = u32::try_from(raw_days).unwrap_or(u32::MAX);
         }
     }
     limits
@@ -146,16 +138,17 @@ pub fn save_exclusions(bundle_ids: &[String]) {
 
 pub fn save_retention(retention: Retention) {
     let defaults = NSUserDefaults::standardUserDefaults();
+    let max_mib = retention.max_bytes.unwrap_or(0) / clipmini::constants::MIB;
     defaults.setInteger_forKey(
-        (retention.max_bytes.unwrap_or(0) / clipmini::constants::MIB) as isize,
+        isize::try_from(max_mib).unwrap_or(isize::MAX),
         ns_string!("retentionMaxMib"),
     );
     defaults.setInteger_forKey(
-        retention.max_entries as isize,
+        isize::try_from(retention.max_entries).unwrap_or(isize::MAX),
         ns_string!("retentionMaxEntries"),
     );
     defaults.setInteger_forKey(
-        retention.max_age_days as isize,
+        isize::try_from(retention.max_age_days).unwrap_or(isize::MAX),
         ns_string!("retentionMaxDays"),
     );
 }
@@ -318,6 +311,20 @@ pub fn save_last_update_check_ms(timestamp_ms: i64) {
         .setInteger_forKey(timestamp_ms as isize, ns_string!("lastUpdateCheckMs"));
 }
 
+#[allow(dead_code, reason = "Called by the app's automatic update scheduler")]
+pub fn next_update_check_ms() -> Option<i64> {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = ns_string!("nextUpdateCheckMs");
+    defaults
+        .objectForKey(key)
+        .map(|_| defaults.integerForKey(key) as i64)
+}
+
+pub fn save_next_update_check_ms(timestamp_ms: i64) {
+    NSUserDefaults::standardUserDefaults()
+        .setInteger_forKey(timestamp_ms as isize, ns_string!("nextUpdateCheckMs"));
+}
+
 pub fn preferred_language_is_chinese() -> bool {
     let languages = NSLocale::preferredLanguages();
     prefers_chinese((0..languages.count()).map(|index| languages.objectAtIndex(index).to_string()))
@@ -343,7 +350,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_entry_limit_defaults_and_extremes_clamp_without_wrapping() {
+    fn missing_entry_limit_defaults_and_large_values_are_preserved() {
         assert_eq!(entry_limit(None), 64);
         for raw in [isize::MIN, -1] {
             assert_eq!(entry_limit(Some(raw)), 64);
@@ -351,9 +358,8 @@ mod tests {
         assert_eq!(entry_limit(Some(0)), 0);
         assert_eq!(entry_limit(Some(1)), 1);
         assert_eq!(entry_limit(Some(128)), 128);
-        for raw in [256, 257, u32::MAX as isize + 2, isize::MAX] {
-            assert_eq!(entry_limit(Some(raw)), 256);
-        }
+        assert_eq!(entry_limit(Some(1024)), 1024);
+        assert_eq!(entry_limit(Some(u32::MAX as isize + 2)), u32::MAX);
     }
 
     #[test]
@@ -373,18 +379,19 @@ mod tests {
     }
 
     #[test]
-    fn large_days_saturate_instead_of_wrapping() {
+    fn large_retention_values_are_preserved_without_wrapping() {
         assert_eq!(retention_limits(None, None), Retention::default());
         assert_eq!(retention_limits(Some(-1), Some(-1)), Retention::default());
         let unlimited = retention_limits(Some(0), Some(0));
         assert_eq!(unlimited.max_entries, 0);
         assert_eq!(unlimited.max_age_days, 0);
-        let limits = retention_limits(Some(isize::MAX), Some(u32::MAX as isize + 2));
-        assert_eq!(limits.max_entries, RETENTION_MAX_ENTRIES);
-        assert_eq!(limits.max_age_days, RETENTION_MAX_DAYS);
-        assert_eq!(limits.max_bytes, None);
-        assert_eq!(retention_limits(Some(1), Some(14)).max_entries, 1);
-        assert_eq!(retention_limits(Some(100), Some(14)).max_age_days, 14);
+        let large = retention_limits(Some(10_000), Some(1_000));
+        assert_eq!(large.max_entries, 10_000);
+        assert_eq!(large.max_age_days, 1_000);
+        assert_eq!(large.max_bytes, None);
+        let saturated = retention_limits(Some(isize::MAX), Some(u32::MAX as isize + 2));
+        assert_eq!(saturated.max_entries, isize::MAX as usize);
+        assert_eq!(saturated.max_age_days, u32::MAX);
     }
 
     #[test]

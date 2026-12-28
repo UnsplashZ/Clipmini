@@ -38,13 +38,11 @@ use settings_tests::TestHotKeyManager as GlobalHotKeyManager;
 
 use crate::clipboard;
 use crate::config::{
-    parse_excluded_file_types, CaptureProblem, ClipboardAccess, FeedbackKind, FrontmostApp,
-    HistoryAction, OcrOutcome, PasteOutcome, PreviewBody, PreviewKind, RowModel, Settings,
-    Shortcut, SizedImage, StorageFailure, TargetSnapshot, Thumbnail, UiEvent, HISTORY_DB_FILE,
-    MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, MENU_FEEDBACK_DURATION, MODIFIER_POLL_INTERVAL,
-    PANEL_BOTTOM_MARGIN, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, RETENTION_MAX_DAYS,
-    RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES, SNAPSHOT_LIMIT,
-    STATUS_TRANSIENT_DURATION,
+    parse_excluded_file_types, parse_history_byte_limit, CaptureProblem, ClipboardAccess,
+    FeedbackKind, FrontmostApp, HistoryAction, OcrOutcome, PasteOutcome, PreviewBody, PreviewKind,
+    RowModel, Settings, Shortcut, SizedImage, StorageFailure, TargetSnapshot, Thumbnail, UiEvent,
+    HISTORY_DB_FILE, MENU_FEEDBACK_DURATION, MODIFIER_POLL_INTERVAL, PANEL_BOTTOM_MARGIN,
+    PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION,
 };
 use crate::macos::{
     defaults, hotkey, image, keychain, keys, login, ocr, pasteboard, screen, system, text_input,
@@ -326,14 +324,18 @@ struct SearchJob {
     token: u64,
     version: u64,
     query: String,
-    candidates: HashSet<i64>,
+    max_id: Option<i64>,
+    filter: filters::FilterSnapshot,
     source_names: Arc<HashMap<String, String>>,
 }
 
-fn filtered_summaries(history: &[EntrySummary], candidates: &HashSet<i64>) -> Vec<SearchResult> {
+fn filtered_summaries(
+    history: &[EntrySummary],
+    filter: &filters::FilterSnapshot,
+) -> Vec<SearchResult> {
     history
         .iter()
-        .filter(|row| candidates.contains(&row.id))
+        .filter(|row| filter.matches(row))
         .cloned()
         .map(|summary| SearchResult { summary, hit: None })
         .collect()
@@ -711,10 +713,13 @@ fn spawn_search_worker(
         .name("clipmini-search".into())
         .spawn(move || {
             while let Some(job) = queue.pop() {
-                let result = history.search_hits_filtered(
-                    &job.query,
+                let query = job.query.clone();
+                let filter = job.filter.clone();
+                let result = history.search_in_snapshot(
                     SNAPSHOT_LIMIT,
-                    |id| job.candidates.contains(&id),
+                    job.max_id,
+                    false,
+                    |_| (query, move |row| filter.matches(row)),
                     Some(&mut |bundle| {
                         job.source_names
                             .get(bundle)
@@ -727,7 +732,7 @@ fn spawn_search_worker(
                     },
                 );
                 let rows = match result {
-                    Ok(Some(rows)) => Ok(rows),
+                    Ok(Some(snapshot)) => Ok(snapshot.rows),
                     Ok(None) => continue,
                     Err(_) => Err(()),
                 };
@@ -916,16 +921,23 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const UPDATE_STARTUP_DELAY_MS: i64 = 30_000;
 const UPDATE_ENABLE_DELAY_MS: i64 = 5_000;
 const UPDATE_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
-const UPDATE_RETRY_MS: i64 = 6 * 60 * 60 * 1000;
+const UPDATE_RETRY_MS: i64 = 12 * 60 * 60 * 1000;
 
-fn next_auto_check_time_ms(now_ms: i64, last_check_ms: Option<i64>) -> i64 {
+fn next_auto_check_time_ms(
+    now_ms: i64,
+    last_check_ms: Option<i64>,
+    next_check_ms: Option<i64>,
+) -> i64 {
     let earliest = now_ms.saturating_add(UPDATE_STARTUP_DELAY_MS);
-    match last_check_ms {
+    let max_due = now_ms.saturating_add(UPDATE_INTERVAL_MS);
+    let from_last = match last_check_ms {
         Some(last) if now_ms.saturating_sub(last) < UPDATE_INTERVAL_MS => {
-            last.saturating_add(UPDATE_INTERVAL_MS).max(earliest)
+            last.saturating_add(UPDATE_INTERVAL_MS).min(max_due)
         }
         _ => earliest,
-    }
+    };
+    let from_next = next_check_ms.map_or(earliest, |due| due.min(max_due));
+    earliest.max(from_last).max(from_next)
 }
 
 thread_local! {
@@ -1002,7 +1014,11 @@ pub struct App {
     history_version: Cell<u64>,
     summary_request: Cell<Option<SummaryRequest>>,
     snapshot: RefCell<Vec<EntrySummary>>,
+    snapshot_bound: Cell<Option<i64>>,
+    snapshot_sources: RefCell<Vec<String>>,
     fixed_history: RefCell<Vec<EntrySummary>>,
+    fixed_bound: Cell<Option<i64>>,
+    fixed_sources: RefCell<Vec<String>>,
     snapshot_ready: Cell<bool>,
     snapshot_dirty: Cell<bool>,
     summary_failed: Cell<bool>,
@@ -1014,7 +1030,6 @@ pub struct App {
     search_results: RefCell<Option<Vec<SearchResult>>>,
     // Search jobs share the cache snapshot until a new bundle is encountered.
     app_names: RefCell<Arc<HashMap<String, String>>>,
-    search_candidates: RefCell<HashSet<i64>>,
     pending_search_view: RefCell<Option<PendingSearchView>>,
     thumbnail_queue: RefCell<Option<Arc<ThumbnailQueue>>>,
     thumbnail_cache: RefCell<ThumbnailCache>,
@@ -1038,6 +1053,7 @@ pub struct App {
     slow_shown: Cell<bool>,
     undo: Cell<Option<(i64, u64)>>,
     restored_ids: RefCell<HashSet<i64>>,
+    pending_deletes: RefCell<HashSet<i64>>,
     clear_pending: Cell<bool>,
 }
 
@@ -1138,7 +1154,11 @@ impl App {
                 history_version: Cell::new(0),
                 summary_request: Cell::new(None),
                 snapshot: RefCell::new(Vec::new()),
+                snapshot_bound: Cell::new(None),
+                snapshot_sources: RefCell::new(Vec::new()),
                 fixed_history: RefCell::new(Vec::new()),
+                fixed_bound: Cell::new(None),
+                fixed_sources: RefCell::new(Vec::new()),
                 snapshot_ready: Cell::new(false),
                 snapshot_dirty: Cell::new(true),
                 summary_failed: Cell::new(false),
@@ -1149,7 +1169,6 @@ impl App {
                 search_query: RefCell::new(String::new()),
                 search_results: RefCell::default(),
                 app_names: RefCell::default(),
-                search_candidates: RefCell::new(HashSet::new()),
                 pending_search_view: RefCell::new(None),
                 thumbnail_queue: RefCell::new(None),
                 thumbnail_cache: RefCell::new(ThumbnailCache::default()),
@@ -1173,6 +1192,7 @@ impl App {
                 slow_shown: Cell::new(false),
                 undo: Cell::new(None),
                 restored_ids: RefCell::default(),
+                pending_deletes: RefCell::default(),
                 clear_pending: Cell::new(false),
             }
         })
@@ -1188,6 +1208,7 @@ impl App {
                 self.next_update_check_ms.set(Some(next_auto_check_time_ms(
                     clipmini::now_millis(),
                     defaults::last_update_check_ms(),
+                    defaults::next_update_check_ms(),
                 )));
             }
         }
@@ -1548,6 +1569,8 @@ impl App {
                 self.storage_failure.set(Some(failure));
                 self.update_storage_settings();
                 self.snapshot.borrow_mut().clear();
+                self.snapshot_bound.set(None);
+                self.snapshot_sources.borrow_mut().clear();
                 self.snapshot_ready.set(false);
                 self.snapshot_dirty.set(true);
                 self.update_empty_label();
@@ -1574,9 +1597,12 @@ impl App {
                 };
                 self.summary_request.set(None);
                 match rows {
-                    Ok(rows) => {
+                    Ok(loaded) => {
                         self.summary_failed.set(false);
-                        *self.snapshot.borrow_mut() = rows;
+                        *self.snapshot.borrow_mut() = loaded.rows;
+                        self.snapshot_bound.set(Some(loaded.bound));
+                        *self.snapshot_sources.borrow_mut() =
+                            loaded.sources.unwrap_or_default();
                         self.snapshot_ready.set(true);
                         self.snapshot_dirty.set(false);
                         self.reconcile_restored_ids();
@@ -1820,6 +1846,9 @@ impl App {
             self.clear_pending.set(false);
             self.snapshot_ready.set(result.is_ok());
         }
+        if let HistoryAction::Delete { id, .. } = &action {
+            self.pending_deletes.borrow_mut().remove(id);
+        }
         if let HistoryAction::DeleteSource(source) = &action {
             let name = self.app_name(source);
             let kind = if result.is_ok() {
@@ -1901,19 +1930,35 @@ impl App {
         if self.fixed_history.borrow().is_empty() {
             return;
         }
-        let retained: HashSet<_> = self.snapshot.borrow().iter().map(|row| row.id).collect();
-        self.remove_history(|entry| !retained.contains(&entry.id));
+        let snapshot = self.snapshot.borrow();
+        let retained: HashSet<_> = snapshot.iter().map(|row| row.id).collect();
+        let oldest = snapshot.last().map(|row| row.id);
+        let full_window = snapshot.len() >= SNAPSHOT_LIMIT;
+        drop(snapshot);
+        self.remove_history(|entry| {
+            (!full_window || oldest.is_some_and(|min_id| entry.id >= min_id))
+                && !retained.contains(&entry.id)
+        });
     }
 
     fn remove_history(&self, removed: impl Fn(&EntrySummary) -> bool) {
-        let removed_ids: HashSet<_> = self
+        let mut removed_ids: HashSet<_> = self
             .snapshot
             .borrow()
             .iter()
             .chain(self.fixed_history.borrow().iter())
+            .chain(self.commands.selected_entries.borrow().values())
             .filter(|entry| removed(entry))
             .map(|entry| entry.id)
             .collect();
+        if let Some(results) = self.search_results.borrow().as_deref() {
+            removed_ids.extend(
+                results
+                    .iter()
+                    .filter(|row| removed(&row.summary))
+                    .map(|row| row.summary.id),
+            );
+        }
         if self
             .ocr_source
             .get()
@@ -1925,7 +1970,13 @@ impl App {
             self.forget_ids(&removed_ids);
         }
         self.snapshot.borrow_mut().retain(|row| !removed(row));
-        if !self.fixed_history.borrow().iter().any(&removed) {
+        let fixed_changed = self.fixed_history.borrow().iter().any(&removed);
+        let search_changed = self
+            .search_results
+            .borrow()
+            .as_deref()
+            .is_some_and(|rows| rows.iter().any(|row| removed(&row.summary)));
+        if !fixed_changed && !search_changed {
             return;
         }
         let panel = self.ui.panel.borrow().clone();
@@ -1935,7 +1986,6 @@ impl App {
             .and_then(|panel| panel.selected())
             .map(|row| row.summary.id);
         self.fixed_history.borrow_mut().retain(|row| !removed(row));
-        self.refresh_candidates_from_fixed_history();
         if let Some(results) = self.search_results.borrow_mut().as_mut() {
             results.retain(|row| !removed(&row.summary));
         }
@@ -1994,23 +2044,19 @@ impl App {
 
     fn freeze_open_history(&self) {
         let history = self.snapshot.borrow().clone();
-        for bundle in history.iter().filter_map(|row| row.source_app.as_deref()) {
+        let sources = self.snapshot_sources.borrow().clone();
+        for bundle in sources
+            .iter()
+            .map(String::as_str)
+            .chain(history.iter().filter_map(|row| row.source_app.as_deref()))
+        {
             if !self.app_names.borrow().contains_key(bundle) {
                 self.app_name(bundle);
             }
         }
         *self.fixed_history.borrow_mut() = history;
-        self.refresh_candidates_from_fixed_history();
-    }
-
-    fn refresh_candidates_from_fixed_history(&self) {
-        let candidates = self
-            .fixed_history
-            .borrow()
-            .iter()
-            .map(|summary| summary.id)
-            .collect();
-        *self.search_candidates.borrow_mut() = candidates;
+        self.fixed_bound.set(self.snapshot_bound.get());
+        *self.fixed_sources.borrow_mut() = sources;
     }
 
     fn submit_search(&self) {
@@ -2021,11 +2067,11 @@ impl App {
             .wrapping_add(1);
         let version = self.runtime.search_version.load(Ordering::SeqCst);
         let query = self.search_query.borrow().clone();
-        let candidates = self.matching_ids();
+        let filter = self.active_filter_snapshot();
         self.search_failed.set(false);
         self.pending_search_view.take();
-        if query.is_empty() {
-            let rows = filtered_summaries(&self.fixed_history.borrow(), &candidates);
+        if query.is_empty() && self.runtime.history().is_none() {
+            let rows = filtered_summaries(&self.fixed_history.borrow(), &filter);
             self.handle_search_result(token, version, &query, Ok(rows));
             return;
         }
@@ -2036,11 +2082,16 @@ impl App {
         };
         self.search_pending.set(true);
         self.clear_stale_rows();
+        let max_id = self
+            .fixed_bound
+            .get()
+            .or_else(|| self.fixed_history.borrow().first().map(|row| row.id));
         queue.push(SearchJob {
             token,
             version,
             query,
-            candidates,
+            max_id,
+            filter,
             source_names: Arc::clone(&self.app_names.borrow()),
         });
         self.update_empty_label();
@@ -2100,16 +2151,11 @@ impl App {
                 {
                     return;
                 }
-                // A click can start multi-selection while the previous results are visible.
-                if let Some(ids) = self.commands.selection.borrow_mut().as_mut() {
-                    let visible: HashSet<_> = rows.iter().map(|row| row.summary.id).collect();
-                    ids.retain(|id| visible.contains(id));
-                }
                 self.search_results.replace(Some(rows));
             }
         }
-        self.update_mode();
         self.replace_panel_rows();
+        self.update_mode();
     }
 
     fn replace_panel_rows(&self) {
@@ -2146,9 +2192,6 @@ impl App {
 
     fn update_search(&self, query: String) {
         self.panel().close_preview();
-        if self.commands.selection.take().is_some() {
-            self.panel().update_rows(self.row_models());
-        }
         self.suggest_filter(&query);
         self.update_mode();
         if query.is_empty() && self.filters.borrow().is_empty() {
@@ -2400,7 +2443,7 @@ impl App {
         self.release_panel_at.set(None);
         self.panel_open_since.set(Some(Instant::now()));
         self.set_timer_interval(MODIFIER_POLL_INTERVAL);
-        self.commands.selection.take();
+        self.commands.clear_selection();
         self.filters.take();
         self.clear_search_state();
         self.freeze_open_history();
@@ -2477,7 +2520,7 @@ impl App {
     }
 
     fn hide_panel_only(&self) {
-        self.commands.selection.borrow_mut().take();
+        self.commands.clear_selection();
         self.filters.replace(Filters::default());
         let panel = self.ui.panel.borrow().clone();
         let was_key = self.panel_has_focus();
@@ -2490,7 +2533,8 @@ impl App {
             self.release_panel_at
                 .set(Some(Instant::now() + Duration::from_secs(10)));
         }
-        self.search_candidates.take();
+        self.fixed_bound.set(None);
+        self.fixed_sources.borrow_mut().clear();
         if let Some(sequence) = self.sequence.borrow().as_ref() {
             self.fixed_history
                 .borrow_mut()
@@ -3037,7 +3081,7 @@ impl App {
         if !self.submit_history(HistoryAction::Clear) {
             return;
         }
-        self.commands.selection.take();
+        self.commands.clear_selection();
         self.restored_ids.borrow_mut().clear();
         self.filters.take();
         self.clear_search_state();
@@ -3048,8 +3092,11 @@ impl App {
         self.invalidate_usage_requests();
         self.invalidate_thumbnails();
         self.snapshot.borrow_mut().clear();
+        self.snapshot_bound.set(None);
+        self.snapshot_sources.borrow_mut().clear();
         self.fixed_history.borrow_mut().clear();
-        self.search_candidates.borrow_mut().clear();
+        self.fixed_bound.set(None);
+        self.fixed_sources.borrow_mut().clear();
         self.snapshot_ready.set(false);
         self.snapshot_dirty.set(false);
         self.summary_failed.set(false);
@@ -3079,6 +3126,9 @@ impl App {
                 let Some(row) = self.panel().selected() else {
                     return;
                 };
+                if !self.pending_deletes.borrow_mut().insert(row.summary.id) {
+                    return;
+                }
                 self.discard_undo();
                 HistoryAction::Delete {
                     id: row.summary.id,
@@ -3089,6 +3139,8 @@ impl App {
         self.panel().close_preview();
         if self.submit_history(action) {
             self.runtime.cancel_paste_tasks();
+        } else if let Some(row) = self.panel().selected() {
+            self.pending_deletes.borrow_mut().remove(&row.summary.id);
         }
     }
 
@@ -3099,10 +3151,12 @@ impl App {
             self.next_update_check_ms.set(enabled.then(|| {
                 let now = clipmini::now_millis();
                 let last = defaults::last_update_check_ms();
-                if last.is_none_or(|last| now.saturating_sub(last) >= UPDATE_INTERVAL_MS) {
+                let next = defaults::next_update_check_ms();
+                let due = next_auto_check_time_ms(now, last, next);
+                if due <= now.saturating_add(UPDATE_STARTUP_DELAY_MS) {
                     now.saturating_add(UPDATE_ENABLE_DELAY_MS)
                 } else {
-                    next_auto_check_time_ms(now, last)
+                    due
                 }
             }));
         }
@@ -3119,6 +3173,13 @@ impl App {
         if self.update_check_in_flight.replace(true) {
             return true;
         }
+        let now = clipmini::now_millis();
+        defaults::save_last_update_check_ms(now);
+        let default_next = now.saturating_add(UPDATE_INTERVAL_MS);
+        defaults::save_next_update_check_ms(default_next);
+        if self.auto_check_updates.get() {
+            self.next_update_check_ms.set(Some(default_next));
+        }
         let runtime = Arc::clone(&self.runtime);
         updates::check(updates::installed_version(), move |result| {
             on_main(&runtime, move |app| {
@@ -3128,12 +3189,22 @@ impl App {
                         Recovery::CheckUpdate,
                         crate::ui::about::check_error_message(app.ui.strings, error),
                     );
+                    let wait = match error {
+                        updates::CheckError::RateLimited(retry_after) => retry_after
+                            .unwrap_or(UPDATE_RETRY_MS)
+                            .clamp(UPDATE_RETRY_MS, UPDATE_INTERVAL_MS),
+                        _ if automatic => UPDATE_RETRY_MS,
+                        _ => 0,
+                    };
+                    if wait > 0 {
+                        let due = clipmini::now_millis().saturating_add(wait);
+                        defaults::save_next_update_check_ms(due);
+                        if app.auto_check_updates.get() {
+                            app.next_update_check_ms.set(Some(due));
+                        }
+                    }
                 } else {
                     app.resolve_error(Recovery::CheckUpdate);
-                }
-                if result.is_err() && automatic && app.auto_check_updates.get() {
-                    app.next_update_check_ms
-                        .set(Some(clipmini::now_millis().saturating_add(UPDATE_RETRY_MS)));
                 }
                 Self::finish_update_check(
                     app.ui.settings.borrow().as_ref(),
@@ -3164,9 +3235,10 @@ impl App {
     fn record_update_check(&self, releases: &updates::Releases) {
         let now = clipmini::now_millis();
         defaults::save_last_update_check_ms(now);
+        let due = now.saturating_add(UPDATE_INTERVAL_MS);
+        defaults::save_next_update_check_ms(due);
         if self.auto_check_updates.get() {
-            self.next_update_check_ms
-                .set(Some(now.saturating_add(UPDATE_INTERVAL_MS)));
+            self.next_update_check_ms.set(Some(due));
         }
         let tag = releases
             .stable_update(updates::installed_version().as_ref())
@@ -3541,28 +3613,39 @@ impl App {
         }
     }
 
-    fn confirm_capacity(&self, proposed: &Retention, window: &SettingsWindow) -> bool {
+    fn confirm_retention_prune(
+        &self,
+        proposed: &Retention,
+        capacity_lowered: bool,
+        window: &SettingsWindow,
+    ) -> bool {
         let strings = self.ui.strings;
         let Some(count) = self
             .runtime
             .history()
             .and_then(|history| history.prune_count(proposed).ok())
         else {
+            if !capacity_lowered {
+                return true;
+            }
             let message = strings.t(
-                "无法估算清理条数，容量上限未更改。请重试。",
-                "Could not estimate cleanup. The limit is unchanged. Try again.",
+                "无法估算清理条数，保留规则未更改。请重试。",
+                "Could not estimate cleanup. Retention rules are unchanged. Try again.",
             );
             window.set_history_error(message);
             self.show_error(Recovery::HistorySettings, message);
             return false;
         };
         self.resolve_error(Recovery::HistorySettings);
+        if !capacity_lowered && count == 0 {
+            return true;
+        }
         let alert = NSAlert::new(self.mtm);
         alert.setMessageText(&NSString::from_str(
-            strings.t("调低历史总容量上限？", "Lower the history limit?"),
+            strings.t("收紧保留规则？", "Tighten retention rules?"),
         ));
         let message = if strings.zh() {
-            format!("按当前保留规则，预计清理 {count} 条记录，优先保留较新的记录。")
+            format!("按新保留规则，预计清理 {count} 条记录，优先保留较新的记录。")
         } else {
             format!(
                 "Estimated entries to remove under these settings: {count}. Newer entries take priority."
@@ -3571,7 +3654,7 @@ impl App {
         alert.setInformativeText(&NSString::from_str(&message));
         alert.addButtonWithTitle(&NSString::from_str(strings.cancel()));
         alert
-            .addButtonWithTitle(&NSString::from_str(strings.t("应用上限", "Apply Limit")))
+            .addButtonWithTitle(&NSString::from_str(strings.t("应用规则", "Apply Rules")))
             .setHasDestructiveAction(count > 0);
         self.run_alert(&alert) == NSAlertSecondButtonReturn
     }
@@ -3586,20 +3669,12 @@ impl App {
             .trim()
             .parse::<usize>()
             .ok()
-            .filter(|value| (RETENTION_MIN_ENTRIES..=RETENTION_MAX_ENTRIES).contains(value));
-        let days = window
-            .days_value()
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|value| (RETENTION_MIN_DAYS..=RETENTION_MAX_DAYS).contains(value));
-        let size = window
-            .max_entry_value()
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .filter(|value| (MAX_ENTRY_MIN_MIB..=MAX_ENTRY_MAX_MIB).contains(value));
-        let (Some(max_entries), Some(max_age_days), Some(max_entry_mib)) = (entries, days, size)
+            .filter(|&value| isize::try_from(value).is_ok());
+        let days = window.days_value().trim().parse::<u32>().ok();
+        let size = window.max_entry_value().trim().parse::<u32>().ok();
+        let capacity = parse_history_byte_limit(&window.capacity_value());
+        let (Some(max_entries), Some(max_age_days), Some(max_entry_mib), Some(max_bytes)) =
+            (entries, days, size, capacity)
         else {
             window.set_history_error(&self.ui.strings.settings_invalid_numbers());
             return;
@@ -3608,16 +3683,20 @@ impl App {
         let retention = Retention {
             max_entries,
             max_age_days,
-            max_bytes: window.selected_capacity(),
+            max_bytes,
         };
         let previous = self.runtime.retention();
-        if retention
+        let capacity_lowered = retention
             .max_bytes
-            .is_some_and(|limit| previous.max_bytes.is_none_or(|old| limit < old))
-        {
+            .is_some_and(|limit| previous.max_bytes.is_none_or(|old| limit < old));
+        let entries_tightened = retention.max_entries != 0
+            && (previous.max_entries == 0 || retention.max_entries < previous.max_entries);
+        let days_tightened = retention.max_age_days != 0
+            && (previous.max_age_days == 0 || retention.max_age_days < previous.max_age_days);
+        if capacity_lowered || entries_tightened || days_tightened {
             // Never hold the settings lock across a modal run loop.
-            window.set_capacity(previous.max_bytes);
-            if !self.confirm_capacity(&retention, window) {
+            if !self.confirm_retention_prune(&retention, capacity_lowered, window) {
+                window.restore_retention(previous);
                 return;
             }
         }
@@ -4105,7 +4184,7 @@ impl App {
             .name("clipmini-summaries".into())
             .spawn(move || {
                 let rows = history
-                    .summaries(limit, 0)
+                    .summaries_snapshot(limit, None)
                     .map_err(|error| error.to_string());
                 let _ = sender.send(UiEvent::SummariesLoaded { token, rows });
                 on_main(&runtime, App::tick);
@@ -4376,23 +4455,25 @@ impl App {
         };
         if !shift && !option && !control && preview_key && (expanded || panel.row_count() > 0) {
             if !event.isARepeat() {
-                panel.toggle_preview();
+                panel.toggle_preview(!command);
             }
             return true;
         }
 
         if command && !shift && !control {
-            if let Some(index) =
-                paste_shortcut_index_for_event(event, self.panel().row_count())
-            {
-                if multi || !self.rows_current() {
+            if !expanded {
+                if let Some(index) =
+                    paste_shortcut_index_for_event(event, self.panel().row_count())
+                {
+                    if multi || !self.rows_current() {
+                        return true;
+                    }
+                    if !event.isARepeat() {
+                        self.panel().select_index(index);
+                        self.paste_selected(option);
+                    }
                     return true;
                 }
-                if !event.isARepeat() {
-                    self.panel().select_index(index);
-                    self.paste_selected(option);
-                }
-                return true;
             }
             if !option && key_code == 43 {
                 self.show_settings();
@@ -4443,13 +4524,13 @@ impl App {
                     if !event.isARepeat() {
                         if expanded {
                             panel.close_preview();
-                        } else if multi {
-                            self.cancel_multi();
                         } else if panel.search.stringValue().length() > 0
                             || !self.filters.borrow().is_empty()
                         {
                             panel.reset_search();
                             self.clear_filters();
+                        } else if multi {
+                            self.cancel_multi();
                         } else {
                             self.close_panel();
                         }
@@ -4464,11 +4545,15 @@ impl App {
     }
 
     fn handle_context_menu(&self, event: &NSEvent) -> bool {
-        let point = self
-            .panel()
-            .table
-            .convertPoint_fromView(event.locationInWindow(), None);
-        let row = self.panel().table.rowAtPoint(point);
+        let table = &self.panel().table;
+        if table.isHidden() {
+            return false;
+        }
+        let point = table.convertPoint_fromView(event.locationInWindow(), None);
+        if !objc2_foundation::NSMouseInRect(point, table.visibleRect(), table.isFlipped()) {
+            return false;
+        }
+        let row = table.rowAtPoint(point);
         if row < 0 {
             return false;
         }
@@ -4547,12 +4632,31 @@ fn open_failure(error: clipmini::Error) -> StorageFailure {
     }
 }
 
+fn has_orphaned_sidecars(path: &std::path::Path) -> bool {
+    let missing_or_empty = match std::fs::metadata(path) {
+        Ok(meta) => meta.len() == 0,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    if !missing_or_empty {
+        return false;
+    }
+    ["-wal", "-shm"].iter().any(|suffix| {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        std::path::Path::new(&sidecar).exists()
+    })
+}
+
 fn open_storage(runtime: &Arc<Runtime>) -> Result<(), StorageFailure> {
     let home =
         std::env::var_os("HOME").ok_or(StorageFailure::Location(std::io::ErrorKind::NotFound))?;
     let directory = PathBuf::from(home).join("Library/Application Support/Clipmini");
     std::fs::create_dir_all(&directory).map_err(|error| StorageFailure::Location(error.kind()))?;
     let path = directory.join(HISTORY_DB_FILE);
+    if has_orphaned_sidecars(&path) {
+        return Err(StorageFailure::Open(None));
+    }
     let database_exists = path
         .try_exists()
         .map_err(|error| StorageFailure::Location(error.kind()))?;
@@ -4625,7 +4729,7 @@ fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Arc<Runtime>, history: &H
                     HistoryAction::Clear => history.clear(),
                     HistoryAction::Delete { id, generation } => {
                         let result = if runtime.undo_current(*generation) {
-                            history.delete_with_undo(*id)
+                            history.delete_with_undo_checked(*id).map(|_| ())
                         } else {
                             history.delete(*id)
                         };
@@ -4682,7 +4786,6 @@ mod tests {
         THUMBNAIL_QUEUE_LIMIT, UPDATE_INTERVAL_MS,
     };
     use clipmini::{EntryKind, EntrySummary, SaveMode};
-    use std::collections::HashSet;
 
     #[test]
     fn storage_diagnostics_exclude_raw_database_errors() {
@@ -4763,14 +4866,17 @@ mod tests {
 
     #[test]
     fn first_update_check_waits_thirty_seconds() {
-        assert_eq!(next_auto_check_time_ms(1_000, None), 31_000);
+        assert_eq!(next_auto_check_time_ms(1_000, None, None), 31_000);
     }
 
     #[test]
     fn overdue_update_check_waits_for_startup() {
         let now = 2 * UPDATE_INTERVAL_MS;
         for last in [0, now - UPDATE_INTERVAL_MS] {
-            assert_eq!(next_auto_check_time_ms(now, Some(last)), now + 30_000);
+            assert_eq!(
+                next_auto_check_time_ms(now, Some(last), None),
+                now + 30_000
+            );
         }
     }
 
@@ -4778,15 +4884,33 @@ mod tests {
     fn recent_update_check_respects_daily_interval_and_startup_delay() {
         let last = 1_000;
         let due = last + 86_400_000;
-        assert_eq!(next_auto_check_time_ms(last + 60_000, Some(last)), due);
-        assert_eq!(next_auto_check_time_ms(due - 1, Some(last)), due + 29_999);
+        assert_eq!(
+            next_auto_check_time_ms(last + 60_000, Some(last), None),
+            due
+        );
+        assert_eq!(
+            next_auto_check_time_ms(due - 1, Some(last), None),
+            due + 29_999
+        );
+        // Persisted retry/rate-limit deadline survives restarts even without a recent success.
+        let retry_due = last + 12 * 60 * 60 * 1000;
+        assert_eq!(
+            next_auto_check_time_ms(last + 60_000, None, Some(retry_due)),
+            retry_due
+        );
     }
 
     #[test]
     fn update_check_handles_clock_skew_and_saturates_at_timestamp_limits() {
-        assert_eq!(next_auto_check_time_ms(0, Some(1_000)), 86_401_000);
-        assert_eq!(next_auto_check_time_ms(0, Some(i64::MAX)), i64::MAX);
-        assert_eq!(next_auto_check_time_ms(i64::MAX, Some(i64::MIN)), i64::MAX);
+        assert_eq!(next_auto_check_time_ms(0, Some(1_000), None), 86_400_000);
+        assert_eq!(
+            next_auto_check_time_ms(0, Some(i64::MAX), None),
+            86_400_000
+        );
+        assert_eq!(
+            next_auto_check_time_ms(i64::MAX, Some(i64::MIN), None),
+            i64::MAX
+        );
     }
 
     pub(super) fn summary(id: i64) -> EntrySummary {
@@ -4952,12 +5076,14 @@ mod tests {
 
     #[test]
     fn fixed_candidates_exclude_new_rows_and_keep_result_order() {
-        let candidates: HashSet<i64> = [1, 3].into_iter().collect();
-        let rows = super::filtered_summaries(&[summary(3), summary(2), summary(1)], &candidates);
+        let mut s1 = summary(1);
+        s1.kind = EntryKind::Image;
+        let filter = super::filters::FilterSnapshot::default();
+        let rows = super::filtered_summaries(&[summary(3), summary(2), s1], &filter);
         assert!(rows.iter().all(|row| row.hit.is_none()));
         assert_eq!(
             rows.iter().map(|row| row.summary.id).collect::<Vec<_>>(),
-            vec![3, 1]
+            vec![3, 2, 1]
         );
     }
 
@@ -4968,14 +5094,16 @@ mod tests {
             token: 1,
             version: 1,
             query: "first".to_owned(),
-            candidates: HashSet::new(),
+            max_id: Some(10),
+            filter: Default::default(),
             source_names: Default::default(),
         });
         queue.push(SearchJob {
             token: 2,
             version: 1,
             query: "second".to_owned(),
-            candidates: HashSet::new(),
+            max_id: Some(10),
+            filter: Default::default(),
             source_names: Default::default(),
         });
         let job = queue.pop().expect("queued search");
@@ -5431,6 +5559,31 @@ mod settings_tests {
             Some(app.ui.strings.paste_no_text())
         );
         app.resolve_error(Recovery::Paste);
+        // Multi-selection persists across search changes and validates hidden non-text entries.
+        app.toggle_multi(13, false);
+        panel.search.setStringValue(&NSString::from_str("11"));
+        app.update_search("11".into());
+        assert_eq!(
+            app.commands.selection.borrow().as_deref(),
+            Some([13].as_slice())
+        );
+        app.toggle_multi(11, false);
+        assert_eq!(
+            app.commands.selection.borrow().as_deref(),
+            Some([13, 11].as_slice())
+        );
+        panel.set_rows(vec![RowModel::new(
+            tests::summary(11),
+            String::new(),
+            String::new(),
+            String::new(),
+            Some(1),
+        )]);
+        app.merge_selected();
+        assert!(app.status_text().is_some());
+        app.cancel_multi();
+        panel.reset_search();
+        app.clear_search_state();
         app.fixed_history
             .replace(vec![tests::summary(11), tests::summary(12)]);
         panel.set_rows(app.row_models());

@@ -148,6 +148,7 @@ impl Filters {
         self.label = (!labels.is_empty()).then(|| labels.join(" · "));
     }
 
+    #[cfg(test)]
     fn matches(&self, row: &EntrySummary, dates: &std::ops::Range<i64>) -> bool {
         self.kind.is_none_or(|kind| kind == Kind::from_entry(row))
             && self
@@ -158,15 +159,40 @@ impl Filters {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct FilterSnapshot {
+    kind: Option<Kind>,
+    dates: std::ops::Range<i64>,
+    source: Option<String>,
+}
+
+impl Default for FilterSnapshot {
+    fn default() -> Self {
+        Self {
+            kind: None,
+            dates: i64::MIN..i64::MAX,
+            source: None,
+        }
+    }
+}
+
+impl FilterSnapshot {
+    pub(super) fn matches(&self, row: &EntrySummary) -> bool {
+        self.kind.is_none_or(|kind| kind == Kind::from_entry(row))
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|source| Some(source) == row.source_app.as_ref())
+            && self.dates.contains(&row.created_at)
+    }
+}
+
 const KINDS: [Kind; 4] = [Kind::Text, Kind::Rich, Kind::Image, Kind::Table];
 const DAYS: [Day; 2] = [Day::Today, Day::Yesterday];
 
 impl App {
-    pub(super) fn matching_ids(&self) -> HashSet<i64> {
+    pub(super) fn active_filter_snapshot(&self) -> FilterSnapshot {
         let filters = self.filters.borrow();
-        if filters.is_empty() {
-            return self.search_candidates.borrow().clone();
-        }
         let today = || start_of_day(clipmini::now_millis());
         let dates = match filters.day {
             Some(Day::Today) => today()..i64::MAX,
@@ -176,26 +202,35 @@ impl App {
             }
             None => i64::MIN..i64::MAX,
         };
-        self.fixed_history
-            .borrow()
-            .iter()
-            .filter(|row| filters.matches(row, &dates))
-            .map(|row| row.id)
-            .collect()
+        FilterSnapshot {
+            kind: filters.kind,
+            dates,
+            source: filters.source.clone(),
+        }
     }
 
     fn sources(&self) -> Vec<(String, Filter)> {
         let mut seen = HashSet::new();
         let mut sources = Vec::new();
-        for bundle in self
-            .fixed_history
-            .borrow()
-            .iter()
-            .filter_map(|entry| entry.source_app.as_ref())
-        {
-            if seen.insert(bundle) {
-                let filter = Filter::Source(bundle.clone());
-                sources.push((self.app_name(bundle), filter));
+        let fixed_sources = self.fixed_sources.borrow();
+        if !fixed_sources.is_empty() {
+            for bundle in fixed_sources.iter() {
+                if seen.insert(bundle.clone()) {
+                    let filter = Filter::Source(bundle.clone());
+                    sources.push((self.app_name(bundle), filter));
+                }
+            }
+        } else {
+            for bundle in self
+                .fixed_history
+                .borrow()
+                .iter()
+                .filter_map(|entry| entry.source_app.as_ref())
+            {
+                if seen.insert(bundle.clone()) {
+                    let filter = Filter::Source(bundle.clone());
+                    sources.push((self.app_name(bundle), filter));
+                }
             }
         }
         sources.sort_by(|left, right| left.0.cmp(&right.0));

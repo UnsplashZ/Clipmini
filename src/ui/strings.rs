@@ -3,10 +3,7 @@
 
 use clipmini::{EntryKind, SaveMode};
 
-use crate::config::{
-    ClipboardAccess, StorageFailure, MAX_ENTRY_MAX_MIB, MAX_ENTRY_MIN_MIB, RETENTION_MAX_DAYS,
-    RETENTION_MAX_ENTRIES, RETENTION_MIN_DAYS, RETENTION_MIN_ENTRIES,
-};
+use crate::config::{ClipboardAccess, StorageFailure};
 
 #[derive(Clone, Copy)]
 pub struct Strings {
@@ -336,15 +333,11 @@ impl Strings {
     }
 
     pub fn settings_invalid_numbers(&self) -> String {
-        if self.zh {
-            format!(
-                "保留条数 {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}，保留天数 {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}，单条上限 {MAX_ENTRY_MIN_MIB}–{MAX_ENTRY_MAX_MIB} MiB（0 为不限）"
-            )
-        } else {
-            format!(
-                "Entries {RETENTION_MIN_ENTRIES}–{RETENTION_MAX_ENTRIES}, days {RETENTION_MIN_DAYS}–{RETENTION_MAX_DAYS}, item size {MAX_ENTRY_MIN_MIB}–{MAX_ENTRY_MAX_MIB} MiB (0 = unlimited)"
-            )
-        }
+        self.t(
+            "请输入非负整数（0 为不限）",
+            "Enter non-negative whole numbers (0 = unlimited)",
+        )
+        .to_owned()
     }
 
     pub fn choose_app(&self) -> &'static str {

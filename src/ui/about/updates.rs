@@ -23,7 +23,7 @@ const RELEASES_API: &str = "https://api.github.com/repos/UnsplashZ/Clipmini/rele
 const DOWNLOAD_PREFIX: &str = "https://github.com/UnsplashZ/Clipmini/releases/download/";
 const MAX_ZIP_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: u64 = 1024 * 1024;
-const MAX_PAGES: u8 = 10;
+const MAX_PAGES: u8 = 2;
 const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -348,7 +348,7 @@ fn answer_challenge(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CheckError {
     Offline,
-    RateLimited,
+    RateLimited(Option<i64>),
     Failed,
 }
 
@@ -405,10 +405,28 @@ fn page_request(page: u8) -> Retained<NSMutableURLRequest> {
     request
 }
 
+fn retry_after_ms(response: &NSHTTPURLResponse, now_ms: i64) -> Option<i64> {
+    if let Some(seconds) = response
+        .valueForHTTPHeaderField(ns_string!("Retry-After"))
+        .and_then(|value| value.to_string().trim().parse::<i64>().ok())
+        .filter(|&seconds| seconds > 0)
+    {
+        return Some(seconds.saturating_mul(1_000));
+    }
+    let reset_secs = response
+        .valueForHTTPHeaderField(ns_string!("X-RateLimit-Reset"))
+        .and_then(|value| value.to_string().trim().parse::<i64>().ok())?;
+    let wait = reset_secs.saturating_mul(1_000).saturating_sub(now_ms);
+    (wait > 0).then_some(wait)
+}
+
 fn check_response(response: &NSHTTPURLResponse) -> Result<(), CheckError> {
     match response.statusCode() {
         200 => Ok(()),
-        429 => Err(CheckError::RateLimited),
+        429 => Err(CheckError::RateLimited(retry_after_ms(
+            response,
+            clipmini::now_millis(),
+        ))),
         403 if response
             .valueForHTTPHeaderField(ns_string!("X-RateLimit-Remaining"))
             .as_deref()
@@ -417,7 +435,10 @@ fn check_response(response: &NSHTTPURLResponse) -> Result<(), CheckError> {
                 .valueForHTTPHeaderField(ns_string!("Retry-After"))
                 .is_some() =>
         {
-            Err(CheckError::RateLimited)
+            Err(CheckError::RateLimited(retry_after_ms(
+                response,
+                clipmini::now_millis(),
+            )))
         }
         _ => Err(CheckError::Failed),
     }
@@ -1268,7 +1289,7 @@ mod tests {
             .add_page(&release_page(&[("1.1.0", "arm64")]))
             .unwrap();
         assert!(!releases.needs_page(2, true, installed.as_ref()));
-        assert!(releases.needs_page(2, true, None));
+        assert!(!releases.needs_page(MAX_PAGES, true, None));
         assert_eq!(
             releases.update(installed.as_ref()).unwrap().html_url(),
             "https://github.com/UnsplashZ/Clipmini/releases/tag/v1.1.0"
@@ -1292,12 +1313,20 @@ mod tests {
             .unwrap();
             check_response(&response)
         };
-        let headers =
-            NSDictionary::from_slices(&[ns_string!("X-RateLimit-Remaining")], &[ns_string!("0")]);
+        let headers = NSDictionary::from_slices(
+            &[
+                ns_string!("X-RateLimit-Remaining"),
+                ns_string!("Retry-After"),
+            ],
+            &[ns_string!("0"), ns_string!("3600")],
+        );
         assert_eq!(check(200, None), Ok(()));
-        assert_eq!(check(403, Some(&headers)), Err(CheckError::RateLimited));
+        assert_eq!(
+            check(403, Some(&headers)),
+            Err(CheckError::RateLimited(Some(3_600_000)))
+        );
         assert_eq!(check(403, None), Err(CheckError::Failed));
-        assert_eq!(check(429, None), Err(CheckError::RateLimited));
+        assert_eq!(check(429, None), Err(CheckError::RateLimited(None)));
     }
 
     #[test]

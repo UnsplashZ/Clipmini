@@ -88,7 +88,7 @@ impl SearchHit {
 struct Jobs {
     parse: Option<Task<Option<Table>>>,
     search: Option<Task<Option<SearchHit>>>,
-    export: Option<Task<Option<String>>>,
+    export: Option<(grid::Region, Task<Option<String>>)>,
 }
 
 impl Jobs {
@@ -643,6 +643,20 @@ impl QuickPanel {
         if !command && !shift && event.keyCode() == 53 {
             return !event.isARepeat() && self.cancel_selection();
         }
+        if ((!command && !shift) || (command && shift))
+            && matches!(event.keyCode(), 36 | 76)
+            && !ui.editing_find.get()
+            && ui
+                .text
+                .borrow()
+                .as_ref()
+                .is_some_and(|text| text.output.is_some())
+        {
+            if !event.isARepeat() {
+                self.use_selection(false);
+            }
+            return true;
+        }
         if !command {
             return false;
         }
@@ -667,7 +681,7 @@ impl QuickPanel {
             return true;
         }
         if ui.text.borrow().is_none() {
-            return false;
+            return matches!(key.as_str(), "+" | "=" | "-" | "0");
         }
         match key.as_str() {
             "f" if !shift => self.begin_find_editing(),
@@ -881,9 +895,6 @@ impl QuickPanel {
     fn export_selection(&self, transpose: bool) {
         self.finish_find_editing();
         let ui = self.ivars();
-        if ui.jobs.borrow().export.is_some() {
-            return;
-        }
         let state = ui.text.borrow();
         let Some(text) = state.as_ref().filter(|text| text.output.is_none()) else {
             return;
@@ -898,9 +909,11 @@ impl QuickPanel {
         };
         let table = text.parsed.as_ref().unwrap().as_ref().unwrap().clone();
         let source = text.text.clone();
-        ui.jobs.borrow_mut().export = Some(Task::start(move |_| {
-            table.export(&source, region.rows, region.cols, transpose)
-        }));
+        let expected = region.clone();
+        ui.jobs.borrow_mut().export = Some((
+            expected,
+            Task::start(move |_| table.export(&source, region.rows, region.cols, transpose)),
+        ));
         self.set_status(ui.strings.t("正在准备预览…", "Preparing preview…"));
         self.poll_jobs();
     }
@@ -912,12 +925,7 @@ impl QuickPanel {
             let state = ui.text.borrow();
             let Some(text) = state.as_ref() else { return };
             if let Some((output, reader)) = &text.output {
-                let selection = if copy_only {
-                    reader.selected_text()
-                } else {
-                    None
-                };
-                Some(selection.unwrap_or_else(|| (**output).clone()))
+                Some(reader.selected_text().unwrap_or_else(|| (**output).clone()))
             } else if text.grid.is_some() {
                 drop(state);
                 self.export_selection(false);
@@ -1132,9 +1140,32 @@ impl QuickPanel {
                 text.found = found;
             }
         }
-        let exported = self.poll_result(&mut ui.jobs.borrow_mut().export);
-        if let Some(exported) = exported {
-            self.show_output(exported);
+        let exported = {
+            let mut jobs = ui.jobs.borrow_mut();
+            let polled = jobs.export.as_ref().and_then(|(_, task)| task.poll());
+            polled.map(|result| {
+                let (region, _) = jobs.export.take().unwrap();
+                (region, result)
+            })
+        };
+        if let Some((expected, result)) = exported {
+            match result {
+                Ok(exported) => {
+                    let current = ui
+                        .text
+                        .borrow()
+                        .as_ref()
+                        .and_then(|text| text.grid.as_ref())
+                        .and_then(GridView::region);
+                    if current.as_ref() == Some(&expected) {
+                        self.show_output(exported);
+                    }
+                }
+                Err(_) => self.set_status(
+                    ui.strings
+                        .t("处理失败，请重试", "Processing failed. Try again"),
+                ),
+            }
         }
     }
 

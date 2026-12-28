@@ -6,6 +6,7 @@ const WINDOW_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(super) struct Sequence {
     pub(super) ids: Vec<i64>,
+    entries: HashMap<i64, EntrySummary>,
     item: usize,
     target: TargetSnapshot,
     expected_count: i64,
@@ -94,8 +95,30 @@ impl App {
             self.handle_paste_outcome(PasteOutcome::Failed);
             return;
         };
+        let selected_entries = self.commands.selected_entries.borrow();
+        let fixed_history = self.fixed_history.borrow();
+        let search_results = self.search_results.borrow();
+        let mut entries = HashMap::new();
+        for &id in &ids {
+            if let Some(summary) = selected_entries
+                .get(&id)
+                .or_else(|| fixed_history.iter().find(|row| row.id == id))
+                .or_else(|| {
+                    search_results
+                        .as_deref()
+                        .and_then(|rows| rows.iter().find(|row| row.summary.id == id))
+                        .map(|row| &row.summary)
+                })
+            {
+                entries.insert(id, summary.clone());
+            }
+        }
+        drop(selected_entries);
+        drop(fixed_history);
+        drop(search_results);
         self.sequence.replace(Some(Sequence {
             ids,
+            entries,
             item: 0,
             target,
             expected_count,
@@ -185,11 +208,11 @@ impl App {
             if self.previews_hidden() {
                 return label;
             }
-            if let Some(row) = self
-                .fixed_history
-                .borrow()
-                .iter()
-                .find(|row| row.id == sequence.ids[item])
+            let history = self.fixed_history.borrow();
+            if let Some(row) = sequence
+                .entries
+                .get(&sequence.ids[item])
+                .or_else(|| history.iter().find(|row| row.id == sequence.ids[item]))
             {
                 let preview = item_snippet(row);
                 label.push_str(" — ");
@@ -381,6 +404,7 @@ pub(super) mod tests {
     pub(in crate::app) fn fixture() -> Sequence {
         Sequence {
             ids: vec![8, 2, 6],
+            entries: HashMap::new(),
             item: 0,
             target: TargetSnapshot {
                 pid: 10,

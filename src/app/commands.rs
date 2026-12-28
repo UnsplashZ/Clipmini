@@ -119,6 +119,7 @@ pub(super) enum Presentation {
 pub(super) struct Commands {
     chosen: Cell<Option<usize>>,
     pub(super) selection: RefCell<Option<Vec<i64>>>,
+    pub(super) selected_entries: RefCell<HashMap<i64, EntrySummary>>,
     anchor: Cell<Option<i64>>,
     composition: RefCell<Option<Composition>>,
     details: Cell<Option<i64>>,
@@ -126,6 +127,14 @@ pub(super) struct Commands {
     scheduled: Cell<bool>,
     transpose: RefCell<Option<Retained<NSMenuItem>>>,
     token: Cell<u64>,
+}
+
+impl Commands {
+    pub(super) fn clear_selection(&self) {
+        self.selection.borrow_mut().take();
+        self.selected_entries.borrow_mut().clear();
+        self.anchor.set(None);
+    }
 }
 
 fn select_ids(ids: &mut Vec<i64>, id: i64, anchor: Option<i64>, rows: &[i64]) {
@@ -410,16 +419,21 @@ impl App {
         let Some(panel) = self.ui.panel.borrow().clone() else {
             return;
         };
-        let count = self.commands.selection.borrow().as_ref().map(Vec::len);
+        let multi = self.commands.selection.borrow().as_ref().map(|ids| {
+            let visible: HashSet<_> = panel.rows().into_iter().map(|row| row.summary.id).collect();
+            let hidden = ids.iter().filter(|id| !visible.contains(id)).count();
+            (ids.len(), hidden)
+        });
         panel.set_mode(
             !self.filters.borrow().is_empty(),
             panel.search.stringValue().length() > 0,
-            count,
+            multi,
         );
     }
 
     pub fn toggle_multi(&self, id: i64, extend: bool) {
         self.panel().close_preview();
+        let panel_rows = self.panel().rows();
         {
             let mut selection = self.commands.selection.borrow_mut();
             let ids = selection.get_or_insert_with(Vec::new);
@@ -428,16 +442,22 @@ impl App {
                 .anchor
                 .get()
                 .filter(|last| extend && ids.contains(last));
-            let rows = if anchor.is_some() {
-                self.panel()
-                    .rows()
-                    .into_iter()
-                    .map(|row| row.summary.id)
-                    .collect()
+            let rows: Vec<i64> = if anchor.is_some() {
+                panel_rows.iter().map(|row| row.summary.id).collect()
             } else {
                 Vec::new()
             };
             select_ids(ids, id, anchor, &rows);
+            let selected_set: HashSet<i64> = ids.iter().copied().collect();
+            let mut entries = self.commands.selected_entries.borrow_mut();
+            entries.retain(|entry_id, _| selected_set.contains(entry_id));
+            for row in &panel_rows {
+                if selected_set.contains(&row.summary.id) {
+                    entries
+                        .entry(row.summary.id)
+                        .or_insert_with(|| row.summary.clone());
+                }
+            }
             self.commands.anchor.set(Some(id));
         }
         self.update_mode();
@@ -445,7 +465,7 @@ impl App {
     }
 
     pub fn cancel_multi(&self) {
-        self.commands.selection.take();
+        self.commands.clear_selection();
         self.update_mode();
         self.panel().update_rows(self.row_models());
         self.panel().focus_search();
@@ -462,17 +482,51 @@ impl App {
             return;
         };
         let rows = self.panel().rows();
-        let unsupported = rows
+        let visible_index: HashMap<i64, (usize, bool)> = rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| ids.contains(&row.summary.id) && !row.has_text())
-            .map(|(index, _)| (index + 1).to_string())
-            .collect::<Vec<_>>();
-        if !unsupported.is_empty() {
-            let message = if self.ui.strings.zh() {
-                format!("第 {} 条无纯文本，请取消勾选", unsupported.join("、"))
+            .map(|(index, row)| (row.summary.id, (index + 1, row.has_text())))
+            .collect();
+        let selected_entries = self.commands.selected_entries.borrow();
+        let fixed_history = self.fixed_history.borrow();
+        let mut unsupported_visible = Vec::new();
+        let mut unsupported_hidden = 0usize;
+        for &id in &ids {
+            if let Some(&(position, has_text)) = visible_index.get(&id) {
+                if !has_text {
+                    unsupported_visible.push(position.to_string());
+                }
             } else {
-                format!("Deselect #{} (no plain text)", unsupported.join(", #"))
+                let has_text = selected_entries
+                    .get(&id)
+                    .or_else(|| fixed_history.iter().find(|row| row.id == id))
+                    .is_none_or(|row| row.has_text);
+                if !has_text {
+                    unsupported_hidden += 1;
+                }
+            }
+        }
+        drop(selected_entries);
+        drop(fixed_history);
+        if !unsupported_visible.is_empty() || unsupported_hidden > 0 {
+            let message = if unsupported_hidden > 0 {
+                if self.ui.strings.zh() {
+                    format!("已选记录含 {unsupported_hidden} 条无纯文本项（被当前搜索隐藏）")
+                } else {
+                    format!(
+                        "Selection includes {unsupported_hidden} non-text item(s) hidden by search"
+                    )
+                }
+            } else if self.ui.strings.zh() {
+                format!(
+                    "第 {} 条无纯文本，请取消勾选",
+                    unsupported_visible.join("、")
+                )
+            } else {
+                format!(
+                    "Deselect #{} (no plain text)",
+                    unsupported_visible.join(", #")
+                )
             };
             self.show_feedback(FeedbackKind::Warning, &message);
             return;
@@ -488,13 +542,33 @@ impl App {
             self.handle_paste_outcome(PasteOutcome::Failed);
             return;
         };
-        let times = self
-            .fixed_history
-            .borrow()
+        let selected_entries = self.commands.selected_entries.borrow();
+        let fixed_history = self.fixed_history.borrow();
+        let search_results = self.search_results.borrow();
+        let times = ids
             .iter()
-            .filter(|row| ids.contains(&row.id))
-            .map(|row| (row.id, row.created_at))
+            .filter_map(|&id| {
+                let created_at = selected_entries
+                    .get(&id)
+                    .map(|row| row.created_at)
+                    .or_else(|| {
+                        fixed_history
+                            .iter()
+                            .find(|row| row.id == id)
+                            .map(|row| row.created_at)
+                    })
+                    .or_else(|| {
+                        search_results
+                            .as_deref()
+                            .and_then(|rows| rows.iter().find(|row| row.summary.id == id))
+                            .map(|row| row.summary.created_at)
+                    })?;
+                Some((id, created_at))
+            })
             .collect();
+        drop(selected_entries);
+        drop(fixed_history);
+        drop(search_results);
         self.hide_panel_only();
         self.cancel_composition();
         let token = self.commands.token.get();
@@ -652,6 +726,10 @@ impl App {
         if let Some(ids) = self.commands.selection.borrow_mut().as_mut() {
             ids.retain(|id| !deleted.contains(id));
         }
+        self.commands
+            .selected_entries
+            .borrow_mut()
+            .retain(|id, _| !deleted.contains(id));
         self.update_mode();
     }
 
