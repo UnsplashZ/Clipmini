@@ -6135,14 +6135,27 @@ impl GeneratedListView {
                     let first = Rc::clone(&previous);
                     let offset_changed = Rc::clone(&offset_changed);
                     let notify = Rc::clone(&notify);
+                    let items = items.clone();
+                    let viewport = Rc::clone(&viewport);
                     let callback = native::DependencyPropertyChangedCallback::new(local::handler(
                         move |_, _| {
                             let callback = offset_changed.borrow().clone();
                             if let Some(callback) = callback {
                                 callback.call(());
                             }
-                            // Fractional scrolling can move every row without changing the first index.
-                            if let Some(index) = first.get() {
+                            if viewport.borrow().subscription.is_none() {
+                                first.set(None);
+                                return;
+                            }
+                            let current = items
+                                .ItemsPanelRoot()
+                                .ok()
+                                .and_then(|panel| panel.cast::<native::IItemsStackPanel>().ok())
+                                .and_then(|panel| panel.FirstVisibleIndex().ok())
+                                .and_then(|index| usize::try_from(index).ok());
+                            if first.replace(current) != current
+                                && let Some(index) = current
+                            {
                                 notify(index);
                             }
                         },

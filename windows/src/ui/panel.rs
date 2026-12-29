@@ -10,9 +10,10 @@ use windows_reactor::*;
 use crate::config::{
     DRAG_HANDLE_HEIGHT, FILTER_HEIGHT, FOOTER_BUTTON_HEIGHT, FOOTER_HEIGHT, LIST_VERTICAL_INSET,
     PANEL_BORDER, PANEL_CORNER_RADIUS, PANEL_HORIZONTAL_INSET, PANEL_WIDTH, ROW_HEIGHT, RowModel,
-    SEARCH_BOX_HEIGHT, Shortcut, ShortcutSettings, Thumbnail,
+    SEARCH_BOX_HEIGHT, Shortcut, ShortcutSettings,
 };
 use crate::core::filters::{self, Filters};
+use crate::core::thumbnail::Thumbnail;
 use crate::platform::panel_keys;
 use crate::ui::font::{self, WithUiFont};
 use crate::ui::strings::Strings;
@@ -137,7 +138,7 @@ pub struct PanelInput {
     pub generation: u64,
     pub rows: Rc<Vec<RowModel>>,
     pub sources: Rc<Vec<String>>,
-    pub thumbnails: Rc<std::collections::HashMap<i64, Rc<Thumbnail>>>,
+    pub thumbnails: Rc<std::collections::HashMap<i64, Arc<Thumbnail>>>,
     pub numbered_ids: Vec<i64>,
     pub list_generation: u64,
     pub checked_generation: u64,
@@ -623,14 +624,14 @@ impl Component for Panel {
                     return false;
                 }
                 if event.key == VirtualKey::ENTER {
-                    if !shift && multi_count >= 2 {
-                        if first_press(event) {
+                    if first_press(event) {
+                        if !shift && multi_count >= 2 {
                             on_event.call(PanelEvent::Compose(batch.clone()));
+                        } else if panel_keys::can_use_rows()
+                            && let Some(target) = selected_target
+                        {
+                            on_event.call(PanelEvent::Paste(target, shift));
                         }
-                    } else if panel_keys::can_use_rows()
-                        && let Some(target) = selected_target
-                    {
-                        on_event.call(PanelEvent::Paste(target, shift));
                     }
                     return true;
                 }
@@ -662,7 +663,8 @@ impl Component for Panel {
                         _ => None,
                     };
                     if let Some(number) = number {
-                        if multi_count == 0
+                        if first_press(event)
+                            && multi_count == 0
                             && panel_keys::can_use_rows()
                             && let Some(index) = crate::digit_row(
                                 number,
@@ -688,25 +690,33 @@ impl Component for Panel {
                             return true;
                         }
                         VirtualKey::F => {
-                            on_event.call(PanelEvent::Filters);
+                            if first_press(event) {
+                                on_event.call(PanelEvent::Filters);
+                            }
                             return true;
                         }
                         VirtualKey::K => {
-                            on_event.call(if multi_count >= 2 {
-                                PanelEvent::Compose(batch.clone())
-                            } else {
-                                PanelEvent::OpenActions(selected_target)
-                            });
+                            if first_press(event) {
+                                on_event.call(if multi_count >= 2 {
+                                    PanelEvent::Compose(batch.clone())
+                                } else {
+                                    PanelEvent::OpenActions(selected_target)
+                                });
+                            }
                             return true;
                         }
                         VirtualKey::Y => {
-                            if let Some(target) = selected_target {
+                            if first_press(event)
+                                && let Some(target) = selected_target
+                            {
                                 on_event.call(PanelEvent::QuickLook(target));
                             }
                             return true;
                         }
                         key if key.0 == 0xBC => {
-                            on_event.call(PanelEvent::Settings);
+                            if first_press(event) {
+                                on_event.call(PanelEvent::Settings);
+                            }
                             return true;
                         }
                         _ => {}
@@ -715,7 +725,9 @@ impl Component for Panel {
                 if event.key == VirtualKey::SPACE
                     && space_previews(focused, literal, query_empty, ctrl, quicklook_open)
                 {
-                    on_event.call(pointer.quicklook(generation, list_generation));
+                    if first_press(event) {
+                        on_event.call(pointer.quicklook(generation, list_generation));
+                    }
                     return true;
                 }
                 false
@@ -937,69 +949,83 @@ impl Component for Panel {
         // Deliver pointer changes directly to the root. A panel message would
         // rebuild every list item on each row crossing.
         let hover_enabled = !input.hide_previews && !self.help_open && input.details.is_none();
+        let show_list = input.search_failure.is_none() && !rows.is_empty();
         let mut visible_checked = 0;
-        let items: Vec<DataItem> = rows
-            .iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let (title, highlight) = row_title(row, strings, input.hide_previews);
-                let thumbnail = input.thumbnails.get(&row.summary.id).cloned();
-                let target = target(index, row);
-                let is_checked = checked.contains(&target.row_id);
-                visible_checked += usize::from(is_checked);
-                DataItem::new(row.list_key(), &title).content(row_view(
-                    row,
-                    RowViewParams {
-                        thumbnail,
-                        shortcut: input
-                            .numbered_ids
-                            .iter()
-                            .position(|&id| id == row.summary.id),
-                        target,
-                        checked: is_checked,
-                        multi_active,
-                        focus: Rc::clone(&self.focus),
-                        title,
-                        highlight,
-                        hide_previews: input.hide_previews,
-                        pointer: self.pointer.clone(),
-                        hover_enabled,
-                        hover_epoch: input.hover_epoch,
-                        on_hover: on_event.clone(),
-                        scale: s,
-                        strings,
-                    },
-                    menu_click(Some(target)),
-                    context,
-                ))
-            })
-            .collect();
-        let pointer = self.pointer.clone();
-        let selection_rows = rows.clone();
-        let list = ListView::new()
-            .element_ref(&self.list_ref)
-            .items(items)
-            .on_vertical_offset_changed_sync(move || pointer.scroll())
-            .on_viewport(Callback::new(move |index| {
-                if panel_keys::current(generation) {
-                    on_event.call(PanelEvent::Viewport(index));
-                }
-            }))
-            .selection_mode(ListViewSelectionMode::Single)
-            .selected_index(selected)
-            .on_selection_changed(context.callback(move |index: Option<usize>| {
-                index
-                    .and_then(|i| selection_rows.get(i).map(|row| target(i, row)))
-                    .map_or(PanelMessage::Noop, |t| {
-                        PanelMessage::Emit(PanelEvent::Select(t))
+        let list_view: Option<View> = if show_list {
+            let items: Vec<DataItem> = rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    let (title, highlight) = row_title(row, strings, input.hide_previews);
+                    let thumbnail = input.thumbnails.get(&row.summary.id).cloned();
+                    let target = target(index, row);
+                    let is_checked = checked.contains(&target.row_id);
+                    visible_checked += usize::from(is_checked);
+                    DataItem::new(row.list_key(), &title).content(row_view(
+                        row,
+                        RowViewParams {
+                            thumbnail,
+                            shortcut: input
+                                .numbered_ids
+                                .iter()
+                                .position(|&id| id == row.summary.id),
+                            target,
+                            checked: is_checked,
+                            multi_active,
+                            focus: Rc::clone(&self.focus),
+                            title,
+                            highlight,
+                            hide_previews: input.hide_previews,
+                            pointer: self.pointer.clone(),
+                            hover_enabled,
+                            hover_epoch: input.hover_epoch,
+                            on_hover: on_event.clone(),
+                            scale: s,
+                            strings,
+                        },
+                        menu_click(Some(target)),
+                        context,
+                    ))
+                })
+                .collect();
+            let pointer = self.pointer.clone();
+            let selection_rows = rows.clone();
+            Some(
+                ListView::new()
+                    .element_ref(&self.list_ref)
+                    .items(items)
+                    .on_vertical_offset_changed_sync(move || pointer.scroll())
+                    .on_viewport(Callback::new(move |index| {
+                        if panel_keys::current(generation) {
+                            on_event.call(PanelEvent::Viewport(index));
+                        }
+                    }))
+                    .selection_mode(ListViewSelectionMode::Single)
+                    .selected_index(selected)
+                    .on_selection_changed(context.callback(move |index: Option<usize>| {
+                        index
+                            .and_then(|i| selection_rows.get(i).map(|row| target(i, row)))
+                            .map_or(PanelMessage::Noop, |t| {
+                                PanelMessage::Emit(PanelEvent::Select(t))
+                            })
+                    }))
+                    .margin(Thickness {
+                        left: 8.0 * s,
+                        top: 0.0,
+                        right: 8.0 * s,
+                        bottom: 0.0,
                     })
-            }))
-            .margin(Thickness {
-                left: 8.0 * s,
-                top: 0.0,
-                right: 8.0 * s,
-                bottom: 0.0,
-            });
+                    .into(),
+            )
+        } else {
+            if !checked.is_empty() && !rows.is_empty() {
+                visible_checked = rows
+                    .iter()
+                    .filter(|row| checked.contains(&row.summary.id))
+                    .count();
+            }
+            None
+        };
         let (footer_text, count, feedback) = input.footer_lines(visible_checked);
         let footer_text = TextBlock::new()
             .automation_live_setting(AutomationLiveSetting::Polite)
@@ -1223,7 +1249,7 @@ impl Component for Panel {
                 ))
                 .into()
         } else {
-            list.into()
+            list_view.expect("list is built when rows are non-empty and search succeeded")
         };
         let drag_hwnd = Rc::clone(&self.hwnd);
         let drag_handle = Border::new()
@@ -1342,11 +1368,7 @@ fn row_title(
         .then(|| hit.range.clone());
         return (text, range);
     }
-    let raw = row.summary.summary.trim();
-    let line = raw.split_once(['\r', '\n']).map_or(raw, |(line, _)| line);
-    let text = line.replace('\t', " ");
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() {
+    if row.display_title.is_empty() {
         (
             strings
                 .mode_label(row.summary.mode, row.summary.kind)
@@ -1354,7 +1376,7 @@ fn row_title(
             None,
         )
     } else {
-        (text, None)
+        (row.display_title.clone(), None)
     }
 }
 
@@ -1640,7 +1662,7 @@ fn source_item(name: &str, active: Option<&str>) -> MenuItem {
 }
 
 struct RowViewParams {
-    thumbnail: Option<Rc<Thumbnail>>,
+    thumbnail: Option<Arc<Thumbnail>>,
     shortcut: Option<usize>,
     target: RowTarget,
     checked: bool,
@@ -1706,14 +1728,19 @@ fn row_view(
     };
     let title_view = row_title_view(&title, highlight, s);
     let thumbnail = thumbnail.as_deref().filter(|_| !hide_previews);
-    let size_suffix = thumbnail
-        .map(|thumb| format!(" · {} × {}", thumb.width, thumb.height))
-        .unwrap_or_default();
     let mode = row.mode_label(strings);
-    let meta = format!(
-        "{} · {} · {mode}{size_suffix}",
-        row.source_label, row.time_label
+    let mut meta = String::with_capacity(
+        row.source_label.len() + row.time_label.len() + mode.len() + 24,
     );
+    meta.push_str(&row.source_label);
+    meta.push_str(" · ");
+    meta.push_str(&row.time_label);
+    meta.push_str(" · ");
+    meta.push_str(&mode);
+    if let Some(thumb) = thumbnail {
+        use std::fmt::Write;
+        let _ = write!(meta, " · {} × {}", thumb.width, thumb.height);
+    }
     let description = if hide_previews {
         format!("{mode} · {}", row.source_label)
     } else {
@@ -1751,7 +1778,7 @@ fn row_view(
     let leading: View = if let Some(thumbnail) = thumbnail {
         Image::new()
             .automation_name(strings.t("图片缩略图", "Image thumbnail"))
-            .source_data(EncodedImage::new(thumbnail.png.as_slice()))
+            .source_data(thumbnail.encoded.clone())
             .stretch(Stretch::Uniform)
             .into()
     } else {
@@ -2073,6 +2100,7 @@ mod tests {
                 size_bytes: 7,
                 has_text: true,
             },
+            display_title: "private".into(),
             hit: Some(clipmini::history::SearchHit {
                 snippet: "match".into(),
                 range: 0..5,
@@ -2224,5 +2252,14 @@ mod tests {
             row_title(&row, strings, true),
             ("Preview hidden".into(), None)
         );
+    }
+
+    #[test]
+    fn normalize_single_line_collapses_whitespace_and_uses_first_line() {
+        assert_eq!(
+            crate::config::normalize_single_line("  hello\t\t world  \nsecond line"),
+            "hello world"
+        );
+        assert_eq!(crate::config::normalize_single_line("  \r\n  "), "");
     }
 }

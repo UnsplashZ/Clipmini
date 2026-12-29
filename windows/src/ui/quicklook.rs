@@ -29,7 +29,7 @@ const VK_F3: VirtualKey = VirtualKey(0x72);
 #[derive(Clone, PartialEq)]
 pub enum Preview {
     Text(String),
-    Image(Vec<u8>),
+    Image(EncodedImage),
     Table(String),
 }
 
@@ -967,8 +967,8 @@ impl QuickLookWindow {
             None
         };
         if let Preview::Image(data) = &*input.preview {
-            self.image = Some(EncodedImage::new(data.as_slice()));
-            self.image_size = crate::platform::image::dimensions(data);
+            self.image = Some(data.clone());
+            self.image_size = crate::platform::image::dimensions(data.as_bytes());
         }
         self.show_grid = self.grid.is_some() && matches!(*self.preview, Preview::Table(_));
         self.reset_surface(context);
@@ -1273,9 +1273,11 @@ impl QuickLookWindow {
             return;
         }
         if phase == DragPhase::Lost {
-            // External loss is not a release. Keep guarding until the next
-            // successful gesture, including when a late release is delivered.
+            // External capture loss (window switch, system UI, etc.) must not
+            // permanently lock out actions. Clear both active_drag and the drag
+            // guard so a late Release is rejected while commands recover.
             self.end_drag();
+            self.drag.commit(id);
             return;
         }
         match self.mode() {
@@ -1284,14 +1286,20 @@ impl QuickLookWindow {
             BodyMode::Grid => {
                 if let (Some(anchor), Some(grid)) = (self.grid_anchor, &self.grid) {
                     let cell = grid_point_to_cell(view.x + x, view.y + y, grid.rows, grid.cols);
-                    self.grid_selection = Some(anchor.region(cell, grid.rows, grid.cols));
+                    let next = Some(anchor.region(cell, grid.rows, grid.cols));
+                    if self.grid_selection != next {
+                        self.grid_selection = next;
+                    }
                 }
             }
             _ => {
                 if let Some(a) = self.text_anchor
                     && let Some(b) = self.document().and_then(|doc| doc.hit_test(view, x, y))
                 {
-                    self.selection = (a != b).then_some((a.min(b), a.max(b)));
+                    let next = (a != b).then_some((a.min(b), a.max(b)));
+                    if self.selection != next {
+                        self.selection = next;
+                    }
                 }
             }
         }
@@ -1369,7 +1377,10 @@ impl QuickLookWindow {
         if let Some((ax, ay)) = self.image_drag_anchor
             && let Some((px, py)) = self.image_point(x, y)
         {
-            self.image_drag_rect = Some((ax.min(px), ay.min(py), ax.max(px), ay.max(py)));
+            let next = Some((ax.min(px), ay.min(py), ax.max(px), ay.max(py)));
+            if self.image_drag_rect != next {
+                self.image_drag_rect = next;
+            }
         }
     }
 
@@ -1940,6 +1951,23 @@ impl QuickLookWindow {
                 self.search.index,
                 anchor.is_some(),
             );
+            if runs.len() == 1 && runs[0].1.kind == RunKind::Normal && !runs[0].1.bold {
+                let text = runs.into_iter().next().unwrap().0;
+                let block = TextBlock::new()
+                    .canvas_left(slice.local_x + offset.0)
+                    .canvas_top(slice.local_y + offset.1)
+                    .text(text)
+                    .font_family("Consolas")
+                    .font_size(TEXT_FONT_SIZE)
+                    .foreground(ThemeBrush::PrimaryText)
+                    .height(TEXT_LINE_HEIGHT)
+                    .line_height(TEXT_LINE_HEIGHT)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .text_wrapping(TextWrapping::NoWrap)
+                    .is_hit_test_visible(false);
+                lines.push(block.into());
+                continue;
+            }
             let mut run_views: Vec<View> = Vec::with_capacity(runs.len());
             for (text, style) in runs {
                 let background: Brush = match style.kind {
@@ -1991,7 +2019,6 @@ impl QuickLookWindow {
         let grid = self.grid.as_ref().unwrap();
         let (rows, cols) = (grid.rows, grid.cols);
         let (visible_rows, visible_cols) = grid.visible_cells(view);
-        let visible_rows = visible_rows.start.saturating_sub(6)..(visible_rows.end + 6).min(rows);
         let mut children = Vec::new();
         for row in visible_rows.clone() {
             for col in visible_cols.clone() {
@@ -2318,6 +2345,7 @@ impl KeyGate {
     }
 }
 
+#[cfg(test)]
 fn match_index_at(matches: &[(usize, usize)], position: usize) -> Option<usize> {
     if matches.is_empty() {
         return None;
@@ -2338,18 +2366,48 @@ fn text_line_runs(
     find_index: usize,
     query_active: bool,
 ) -> Vec<(String, RunStyle)> {
+    let line_end = line_start + line.len();
+    let sel_range = selection.and_then(|(start, end)| {
+        let (start, end) = (start.min(end), start.max(end));
+        (start < line_end && end > line_start).then_some((start, end))
+    });
+    let mut match_cursor = if query_active && !matches.is_empty() {
+        let next = matches.partition_point(|&(start, _)| start <= line_start);
+        let mut cursor = next.saturating_sub(1);
+        while cursor < matches.len() && matches[cursor].1 <= line_start {
+            cursor += 1;
+        }
+        cursor
+    } else {
+        matches.len()
+    };
+    let has_match = match_cursor < matches.len() && matches[match_cursor].0 < line_end;
+    if sel_range.is_none() && !has_match && !line.contains('\t') {
+        if line.is_empty() {
+            return Vec::new();
+        }
+        return vec![(
+            line.to_owned(),
+            RunStyle {
+                kind: RunKind::Normal,
+                bold: false,
+            },
+        )];
+    }
+
     let mut runs: Vec<(String, RunStyle)> = Vec::new();
     let mut previous = None;
     let mut text = String::new();
     for (byte_index, ch) in line.char_indices() {
         let position = line_start + byte_index;
-        let selected = selection.is_some_and(|(start, end)| {
-            let (start, end) = (start.min(end), start.max(end));
-            start <= position && position < end
-        });
-        let match_index = query_active
-            .then(|| match_index_at(matches, position))
-            .flatten();
+        let selected = sel_range.is_some_and(|(start, end)| start <= position && position < end);
+        while match_cursor < matches.len() && matches[match_cursor].1 <= position {
+            match_cursor += 1;
+        }
+        let match_index = (match_cursor < matches.len()
+            && matches[match_cursor].0 <= position
+            && position < matches[match_cursor].1)
+            .then_some(match_cursor);
         let is_current = match_index == Some(find_index);
         let kind = if selected {
             RunKind::Selected
@@ -3159,8 +3217,11 @@ mod tests {
         );
         assert!(w.drag.blocked());
         w.handle_drag(DragPhase::Lost, current, e, w.scroll.view);
+        assert!(!w.drag.blocked());
+        assert!(!w.blocked(&Msg::CopyKey));
+        assert!(!w.blocked(&Msg::ZoomIn));
         w.handle_drag(DragPhase::Release, current, e, w.scroll.view);
-        assert!(w.drag.blocked());
+        assert!(!w.drag.blocked());
         assert_eq!(w.focused_action.get(), Some("close"));
         let next = w.drag.press(9);
         w.handle_drag(DragPhase::Press, next, e, w.scroll.view);
@@ -3522,6 +3583,86 @@ mod tests {
         assert!(
             w.find_status(Strings::new(true))
                 .contains("50001 · 显示已截断")
+        );
+    }
+
+    #[test]
+    fn text_line_runs_fast_paths_plain_lines_and_scans_matches_linearly() {
+        let plain = text_line_runs("hello world", 10, None, &[(0, 5), (30, 35)], 0, true);
+        assert_eq!(
+            plain,
+            vec![(
+                "hello world".to_owned(),
+                RunStyle {
+                    kind: RunKind::Normal,
+                    bold: false,
+                }
+            )]
+        );
+
+        let tabbed = text_line_runs("a\tb", 0, None, &[], 0, false);
+        assert_eq!(
+            tabbed,
+            vec![(
+                format!("a{TAB_SPACES}b"),
+                RunStyle {
+                    kind: RunKind::Normal,
+                    bold: false,
+                }
+            )]
+        );
+
+        // Matches spanning before line_start, inside line, current, and selected overlap.
+        let line = "alpha beta gamma";
+        let line_start = 100;
+        let matches = [(90, 102), (106, 110), (111, 116)];
+        let runs = text_line_runs(line, line_start, Some((108, 113)), &matches, 1, true);
+        assert_eq!(
+            runs,
+            vec![
+                (
+                    "al".to_owned(),
+                    RunStyle {
+                        kind: RunKind::Find,
+                        bold: false,
+                    }
+                ),
+                (
+                    "pha ".to_owned(),
+                    RunStyle {
+                        kind: RunKind::Normal,
+                        bold: false,
+                    }
+                ),
+                (
+                    "be".to_owned(),
+                    RunStyle {
+                        kind: RunKind::Current,
+                        bold: true,
+                    }
+                ),
+                (
+                    "ta".to_owned(),
+                    RunStyle {
+                        kind: RunKind::Selected,
+                        bold: true,
+                    }
+                ),
+                (
+                    " ga".to_owned(),
+                    RunStyle {
+                        kind: RunKind::Selected,
+                        bold: false,
+                    }
+                ),
+                (
+                    "mma".to_owned(),
+                    RunStyle {
+                        kind: RunKind::Find,
+                        bold: false,
+                    }
+                ),
+            ]
         );
     }
 }

@@ -192,17 +192,45 @@ impl Filters {
         }
     }
 
+    /// Precomputes calendar bounds and case-folded source substring once per
+    /// search so matching every row avoids Win32 timezone calls and allocations.
+    pub fn compile(&self, now_ms: i64) -> CompiledFilters {
+        CompiledFilters {
+            kind: self.kind,
+            day_range: self.day.map(|day| day.range(now_ms)),
+            folded_source: self
+                .source
+                .as_deref()
+                .map(|s| folded(s.trim()).collect::<String>()),
+        }
+    }
+
     /// Intersects kind, source and calendar filters. `now_ms` anchors "today"
     /// so callers keep one clock reading for a whole result set.
     pub fn matches(&self, entry: &EntrySummary, now_ms: i64) -> bool {
+        self.compile(now_ms).matches(entry)
+    }
+}
+
+/// Precompiled [`Filters`] ready for matching across a full result set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledFilters {
+    pub kind: Option<Kind>,
+    pub day_range: Option<Range<i64>>,
+    pub folded_source: Option<String>,
+}
+
+impl CompiledFilters {
+    pub fn matches(&self, entry: &EntrySummary) -> bool {
         self.kind.is_none_or(|kind| kind == Kind::from_entry(entry))
             && self
-                .source
+                .folded_source
                 .as_deref()
-                .is_none_or(|source| source_matches(entry.source_app.as_deref(), source))
+                .is_none_or(|needle| source_matches_folded(entry.source_app.as_deref(), needle))
             && self
-                .day
-                .is_none_or(|day| day.range(now_ms).contains(&entry.created_at))
+                .day_range
+                .as_ref()
+                .is_none_or(|range| range.contains(&entry.created_at))
     }
 }
 
@@ -420,19 +448,23 @@ pub fn apply_filter(query: &str, token: &str, sources: &[String]) -> String {
 }
 
 pub fn source_matches(stored: Option<&str>, needle: &str) -> bool {
+    let needle: String = folded(needle.trim()).collect();
+    source_matches_folded(stored, &needle)
+}
+
+pub fn source_matches_folded(stored: Option<&str>, needle: &str) -> bool {
     let Some(stored) = stored else {
         return false;
     };
-    let needle: String = folded(needle.trim()).collect();
     if needle.is_empty() {
         return false;
     }
     // The full path already includes both the executable name and its stem.
     let file = stored.rsplit(['\\', '/']).next().unwrap_or(stored);
-    folded(stored).collect::<String>().contains(&needle)
+    folded(stored).collect::<String>().contains(needle)
         || app_names(file)
             .iter()
-            .any(|name| folded(name).collect::<String>().contains(&needle))
+            .any(|name| folded(name).collect::<String>().contains(needle))
 }
 
 #[cfg(test)]
@@ -755,5 +787,29 @@ mod tests {
         assert!(filters.contains(&Filter::Source("chrome".into())));
         assert!(!filters.is_empty());
         assert!(Filters::default().is_empty());
+    }
+
+    #[test]
+    fn compiled_filters_precompute_day_range_and_folded_source() {
+        let now = start_of_day(clipmini::now_millis()) + 12 * 3_600_000;
+        let midnight = start_of_day(now);
+        let filters = Filters {
+            kind: Some(Kind::Text),
+            day: Some(Day::Today),
+            source: Some("Straße".into()),
+        };
+        let compiled = filters.compile(now);
+        assert_eq!(compiled.day_range, Some(midnight..i64::MAX));
+        assert_eq!(compiled.folded_source.as_deref(), Some("strasse"));
+
+        let matching = entry(midnight, EntryKind::Text, SaveMode::Standard, Some("STRASSE.exe"));
+        let wrong_day = entry(midnight - 1, EntryKind::Text, SaveMode::Standard, Some("STRASSE.exe"));
+        let wrong_source = entry(midnight, EntryKind::Text, SaveMode::Standard, Some("other.exe"));
+        assert!(compiled.matches(&matching));
+        assert!(!compiled.matches(&wrong_day));
+        assert!(!compiled.matches(&wrong_source));
+        assert_eq!(compiled.matches(&matching), filters.matches(&matching, now));
+        assert_eq!(compiled.matches(&wrong_day), filters.matches(&wrong_day, now));
+        assert_eq!(compiled.matches(&wrong_source), filters.matches(&wrong_source, now));
     }
 }

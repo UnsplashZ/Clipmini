@@ -1,7 +1,10 @@
 //! Merge and transform preview window.
 
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use clipmini::History;
 
@@ -16,6 +19,7 @@ use crate::ui::font::{self, WithUiFont};
 use crate::ui::strings::Strings;
 
 const SOURCE_LINES: usize = 5;
+const SOURCE_MAX_LINES: i32 = (SOURCE_LINES + 2) as i32;
 const SNIPPET_BYTES: usize = 72;
 
 #[derive(Clone)]
@@ -64,7 +68,9 @@ pub struct ComposeWindow {
     hwnd: isize,
     custom: String,
     request: ComposeRequest,
-    task: Option<ComponentTask>,
+    preview_worker: Option<crate::LatestWorker>,
+    preview_gen: Arc<AtomicU64>,
+    pending_preview_id: Option<u64>,
     preview: Option<Result<ComposePreview, ComposeError>>,
     on_cancel: crate::WindowClose,
 }
@@ -82,7 +88,7 @@ pub enum ComposeMessage {
     Separator(Separator),
     Transform(Option<Transform>),
     Custom(String),
-    Ready(Result<ComposePreview, ComposeError>),
+    Ready(u64, Result<ComposePreview, ComposeError>),
     Copy,
     Paste,
     Cancel,
@@ -102,27 +108,43 @@ impl ComposeInput {
 
 impl ComposeWindow {
     fn cancel_task(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.cancel();
-        }
+        self.preview_gen.fetch_add(1, Ordering::AcqRel);
+        self.pending_preview_id = None;
     }
 
     fn start_preview(&mut self, context: &ComponentContext<Self>) {
-        // A cancelled transform may still be finishing. Don't allocate another
-        // full merge buffer for each edit to a custom separator.
-        static WORKER: Mutex<()> = Mutex::new(());
-        self.cancel_task();
+        // Reuse a single latest-request worker so rapid typing in the custom
+        // separator field never spawns unbounded OS threads.
+        let id = self.preview_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.pending_preview_id = Some(id);
         let request = self.request.clone();
         let history = Arc::clone(&context.input().history);
-        self.task = Some(context.spawn_background(move |token| {
-            let _guard = WORKER.lock().unwrap_or_else(|error| error.into_inner());
-            let result = request.load(&history, true, || token.is_cancelled());
-            ComposeMessage::Ready(result)
-        }));
+        let generation = Arc::clone(&self.preview_gen);
+        let completion = context.completion();
+        if self.preview_worker.is_none() {
+            self.preview_worker = crate::LatestWorker::start("clipmini-compose");
+        }
+        let queued = self.preview_worker.as_ref().is_some_and(|worker| {
+            worker.submit(Box::new(move || {
+                if generation.load(Ordering::Acquire) != id {
+                    return;
+                }
+                let result =
+                    request.load(&history, true, || generation.load(Ordering::Acquire) != id);
+                if generation.load(Ordering::Acquire) == id {
+                    let _ = completion.complete_with(move || ComposeMessage::Ready(id, result));
+                }
+            }))
+        });
+        if !queued {
+            self.preview_worker = None;
+            self.pending_preview_id = None;
+            self.preview = Some(Err(ComposeError::Unreadable));
+        }
     }
 
     fn can_submit(&self) -> bool {
-        self.task.is_none() && matches!(self.preview, Some(Ok(_)))
+        self.pending_preview_id.is_none() && matches!(self.preview, Some(Ok(_)))
     }
 }
 
@@ -139,7 +161,9 @@ impl Component for ComposeWindow {
                 _ => String::new(),
             },
             request: input.request(),
-            task: None,
+            preview_worker: None,
+            preview_gen: Arc::new(AtomicU64::new(0)),
+            pending_preview_id: None,
             preview: None,
             on_cancel: crate::WindowClose::new(&input.on_cancel),
         };
@@ -177,9 +201,11 @@ impl Component for ComposeWindow {
             ComposeMessage::Paste if self.can_submit() && !input.submitting => input
                 .on_submit
                 .call((Some(self.hwnd), self.request.clone())),
-            ComposeMessage::Ready(result) => {
-                self.task = None;
-                self.preview = Some(result);
+            ComposeMessage::Ready(id, result) => {
+                if self.pending_preview_id == Some(id) {
+                    self.pending_preview_id = None;
+                    self.preview = Some(result);
+                }
             }
             ComposeMessage::Cancel => {
                 self.cancel_task();
@@ -224,7 +250,7 @@ impl Component for ComposeWindow {
                 sources_text(&input.entries, input.order, strings)
             ))
             .font_size(11.0)
-            .max_lines((SOURCE_LINES + 1) as i32)
+            .max_lines(SOURCE_MAX_LINES)
             .foreground(ThemeBrush::PrimaryText)
             .opacity(0.7)
             .ui_font();
@@ -470,7 +496,9 @@ mod tests {
             hwnd: 0,
             custom: String::new(),
             request: ComposeRequest::new(&[], MergeOrder::Selection, "", None),
-            task: None,
+            preview_worker: None,
+            preview_gen: Arc::new(AtomicU64::new(0)),
+            pending_preview_id: None,
             preview: None,
             on_cancel: crate::WindowClose(None),
         };
@@ -487,5 +515,10 @@ mod tests {
             truncated: false,
         }));
         assert!(window.can_submit());
+    }
+
+    #[test]
+    fn sources_max_lines_fits_header_entries_and_ellipsis() {
+        assert_eq!(SOURCE_MAX_LINES, (SOURCE_LINES + 2) as i32);
     }
 }

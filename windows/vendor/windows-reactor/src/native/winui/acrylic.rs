@@ -9,6 +9,7 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
 use super::bindings as native;
+use std::cell::Cell;
 use windows_core::{GUID, HRESULT, IInspectable, IUnknown, Interface};
 
 windows_core::imp::define_winrt_interface!(
@@ -236,6 +237,7 @@ pub(crate) mod theme {
 pub(crate) struct InactiveAcrylic {
     controller: DesktopAcrylicController,
     configuration: ISystemBackdropConfiguration,
+    closed: Cell<bool>,
 }
 
 impl InactiveAcrylic {
@@ -250,6 +252,7 @@ impl InactiveAcrylic {
         let acrylic = Self {
             controller: DesktopAcrylicController::new()?,
             configuration,
+            closed: Cell::new(false),
         };
         let with_targets = acrylic
             .controller
@@ -266,18 +269,60 @@ impl InactiveAcrylic {
     pub(crate) fn set_theme(&self, theme: i32) {
         let _ = self.configuration.set_theme(theme);
     }
+
+    pub(crate) fn mark_closed(&self) {
+        self.closed.set(true);
+    }
+}
+
+fn drop_inactive_acrylic(
+    closed: bool,
+    remove_targets: impl FnOnce(),
+    close_controller: impl FnOnce(),
+) {
+    if !closed {
+        remove_targets();
+    }
+    close_controller();
 }
 
 impl Drop for InactiveAcrylic {
     fn drop(&mut self) {
-        if let Ok(with_targets) = self
-            .controller
-            .cast::<ISystemBackdropControllerWithTargets>()
-        {
-            let _ = with_targets.remove_all_system_backdrop_targets();
-        }
-        if let Ok(closable) = self.controller.cast::<IClosable>() {
-            let _ = closable.close();
-        }
+        drop_inactive_acrylic(
+            self.closed.get(),
+            || {
+                if let Ok(with_targets) = self
+                    .controller
+                    .cast::<ISystemBackdropControllerWithTargets>()
+                {
+                    let _ = with_targets.remove_all_system_backdrop_targets();
+                }
+            },
+            || {
+                if let Ok(closable) = self.controller.cast::<IClosable>() {
+                    let _ = closable.close();
+                }
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_guard_skips_removing_backdrop_targets() {
+        let mut removed = false;
+        let mut closed = false;
+        drop_inactive_acrylic(true, || removed = true, || closed = true);
+        assert!(!removed);
+        assert!(closed);
+
+        let mut removed = false;
+        let mut closed = false;
+        drop_inactive_acrylic(false, || removed = true, || closed = true);
+        assert!(removed);
+        assert!(closed);
     }
 }

@@ -709,6 +709,7 @@ mod tests {
                 };
                 RowModel {
                     kind: RowKind::from_entry(&summary),
+                    display_title: summary.summary.clone(),
                     summary,
                     hit: None,
                     source_label: String::new(),

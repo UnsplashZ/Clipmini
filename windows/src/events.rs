@@ -60,7 +60,7 @@ pub enum QuickLookPayload {
         grid: Option<Arc<crate::ui::quicklook_doc::GridIndex>>,
         table: bool,
     },
-    Image(Vec<u8>),
+    Image(windows_reactor::EncodedImage),
     Failed(String),
 }
 
@@ -154,7 +154,7 @@ pub enum UiEvent {
     ThumbnailReady {
         token: u64,
         id: i64,
-        image: Option<Thumbnail>,
+        image: Option<Arc<crate::core::thumbnail::Thumbnail>>,
     },
     PasteOutcome {
         feedback_seq: u64,

@@ -637,7 +637,7 @@ struct RootApp {
     quicklook_error: Option<String>,
     thumbnails: Option<Arc<core::thumbnail::ThumbnailQueue>>,
     thumbnail_token: Arc<AtomicU64>,
-    row_thumbnails: Rc<std::collections::HashMap<i64, Rc<config::Thumbnail>>>,
+    row_thumbnails: Rc<std::collections::HashMap<i64, Arc<core::thumbnail::Thumbnail>>>,
     ocr_text: Rc<str>,
     ocr_status: String,
     ocr_busy: bool,
@@ -808,6 +808,9 @@ impl RootApp {
             .chain(self.hover_target.map(|h| h.0))
             .chain(self.hover.iter().map(|h| h.id))
             .collect();
+        if tracked.is_empty() && !self.settings_open && self.next_expiration.is_some() {
+            return;
+        }
         let work = Box::new(move || {
             let result = (|| {
                 if !tracked.is_empty() {
@@ -923,7 +926,9 @@ impl RootApp {
             platform::process::hide_window(hwnd);
         }
         self.quicklook = None;
-        self.quicklook_copy_task = None;
+        if let Some(task) = self.quicklook_copy_task.take() {
+            self.cancel_text_paste(task);
+        }
         self.quicklook_copied_until = None;
         self.quicklook_error = None;
         self.quicklook_token.fetch_add(1, Ordering::SeqCst);
@@ -1228,7 +1233,7 @@ impl RootApp {
             }
         } else if is_image {
             if let Some(thumb) = self.row_thumbnails.get(&id).cloned() {
-                self.set_hover_image(&thumb);
+                self.set_hover_image(thumb.encoded.clone(), (thumb.width, thumb.height));
             }
             let tx = self.tx.clone();
             let history = self.runtime.history();
@@ -1266,14 +1271,13 @@ impl RootApp {
         }
     }
 
-    fn set_hover_image(&mut self, thumb: &config::Thumbnail) {
+    fn set_hover_image(&mut self, encoded: EncodedImage, source: (u32, u32)) {
         let Some(hover) = self.hover.as_ref() else {
             return;
         };
         let panel = self.panel_hwnd.get();
         let (work, dpi) = platform::process::window_work_area(panel)
             .unwrap_or_else(|| platform::process::work_area(self.panel_target.as_ref()));
-        let source = (thumb.width, thumb.height);
         let (width, height, display) = hover_image_metrics(
             source,
             hover.scale,
@@ -1284,7 +1288,7 @@ impl RootApp {
         let position = self.hover_geometry(hover.row_top, width, height);
         let indicator_side = self.hover_indicator_side(position, width);
         if let Some(hover) = self.hover.as_mut() {
-            hover.image = Some(EncodedImage::new(thumb.png.as_slice()));
+            hover.image = Some(encoded);
             hover.image_size = Some(source);
             hover.image_display = Some(display);
             hover.width = width;
@@ -2207,27 +2211,50 @@ impl RootApp {
         }
         let inactive = self.hotkeys.inactive(&settings.shortcuts);
         let mut recovered_inactive = false;
-        // Register changed shortcuts first before committing state, so a
-        // conflict leaves every setting and runtime flag untouched.
-        for action in Shortcut::ALL {
+        let changed: Vec<Shortcut> = Shortcut::ALL
+            .into_iter()
+            .filter(|&action| settings.shortcut(action) != previous.shortcut(action))
+            .collect();
+        if let Some(bad) = changed.iter().find_map(|&action| {
+            let next_key = settings.shortcut(action)?;
+            config::reserved_paste_shortcut(&next_key).then_some(next_key)
+        }) {
+            self.action_error = Some(self.strings.hotkey_unavailable(&display_hotkey(bad)));
+            return;
+        }
+        // Unregister every changed old shortcut BEFORE registering the new set
+        // so swapping two shortcuts in one update succeeds.
+        for &action in &changed {
+            let _ = self.hotkeys.register(action, None);
+        }
+        let mut failed_key = None;
+        for &action in &changed {
             let next_key = settings.shortcut(action);
-            if next_key == previous.shortcut(action) {
+            if self.hotkeys.register(action, next_key).is_err() {
+                failed_key = Some(next_key);
+                break;
+            }
+        }
+        if let Some(next_key) = failed_key {
+            for &action in &changed {
+                let _ = self.hotkeys.register(action, None);
+            }
+            for rollback in Shortcut::ALL {
+                let _ = self.hotkeys.register(rollback, previous.shortcut(rollback));
+            }
+            self.action_error = Some(
+                self.strings
+                    .hotkey_unavailable(&next_key.map(display_hotkey).unwrap_or_default()),
+            );
+            return;
+        }
+        for action in Shortcut::ALL {
+            if !changed.contains(&action) && inactive[action as usize] {
                 // Re-recording a previously unavailable shortcut retries it. A
                 // continuing conflict must not block unrelated settings edits.
-                if inactive[action as usize] && self.hotkeys.register(action, next_key).is_ok() {
+                if self.hotkeys.register(action, settings.shortcut(action)).is_ok() {
                     recovered_inactive = true;
                 }
-                continue;
-            }
-            if self.hotkeys.register(action, next_key).is_err() {
-                for rollback in Shortcut::ALL {
-                    let _ = self.hotkeys.register(rollback, previous.shortcut(rollback));
-                }
-                self.action_error = Some(
-                    self.strings
-                        .hotkey_unavailable(&next_key.map(display_hotkey).unwrap_or_default()),
-                );
-                return;
             }
         }
         if (settings.shortcuts != previous.shortcuts || recovered_inactive)
@@ -2523,7 +2550,9 @@ impl RootApp {
             return;
         };
         self.close_hover();
-        self.quicklook_copy_task = None;
+        if let Some(task) = self.quicklook_copy_task.take() {
+            self.cancel_text_paste(task);
+        }
         self.quicklook_copied_until = None;
         self.quicklook_error = None;
         let token = self.quicklook_token.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4076,7 +4105,10 @@ impl RootApp {
                 if let Some(hover) = self.hover.as_mut().filter(|h| h.id == id) {
                     hover.loaded = true;
                     if let Some(thumb) = image {
-                        self.set_hover_image(&thumb);
+                        self.set_hover_image(
+                            EncodedImage::new(thumb.png),
+                            (thumb.width, thumb.height),
+                        );
                     }
                 }
             }
@@ -4098,9 +4130,8 @@ impl RootApp {
             UiEvent::ThumbnailReady { id, image, token } => {
                 if self.panel_open && token == self.thumbnail_token.load(Ordering::SeqCst) {
                     let hover_thumb = match image {
-                        Some(image) => {
-                            let thumb = Rc::new(image);
-                            Rc::make_mut(&mut self.row_thumbnails).insert(id, Rc::clone(&thumb));
+                        Some(thumb) => {
+                            Rc::make_mut(&mut self.row_thumbnails).insert(id, Arc::clone(&thumb));
                             Some(thumb)
                         }
                         None => {
@@ -4114,7 +4145,7 @@ impl RootApp {
                             .as_ref()
                             .is_some_and(|h| h.id == id && h.image.is_none())
                     {
-                        self.set_hover_image(&thumb);
+                        self.set_hover_image(thumb.encoded.clone(), (thumb.width, thumb.height));
                     }
                 }
             }
@@ -5518,8 +5549,9 @@ fn search_snapshot(
                         sources.as_deref().unwrap_or(cached),
                     )
                 };
+                let compiled = filters.compile(now);
                 (text, move |entry: &clipmini::EntrySummary| {
-                    filters.matches(entry, now)
+                    compiled.matches(entry)
                 })
             },
             Some(&mut |source| {
@@ -5550,7 +5582,7 @@ fn build_preview(
             .find(|r| r.uti == clipmini::UTI_PNG)?;
         return Some(
             platform::image::preview_png(&png.data)
-                .map(QuickLookPayload::Image)
+                .map(|bytes| QuickLookPayload::Image(EncodedImage::new(bytes)))
                 .unwrap_or_else(|| {
                     QuickLookPayload::Failed(
                         strings
@@ -5793,6 +5825,7 @@ fn clear_paste_error_for_outcome(
 fn row_from_result(result: clipmini::history::SearchResult, strings: Strings) -> RowModel {
     let summary = result.summary;
     RowModel {
+        display_title: config::normalize_single_line(&summary.summary),
         source_label: summary
             .source_app
             .as_deref()
@@ -5807,36 +5840,41 @@ fn row_from_result(result: clipmini::history::SearchResult, strings: Strings) ->
 }
 
 pub(crate) fn icon_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let candidate = dir.join("Clipmini.ico");
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    // Portable builds may not carry the loose icon. Write the embedded copy
-    // somewhere writable instead of naming the build machine's source tree;
-    // NotifyIcon panics when the path it is given cannot be loaded.
-    let embedded = include_bytes!("../assets/Clipmini.ico");
-    let mut dirs = Vec::new();
-    if let Some(dir) = crate::platform::storage::data_dir() {
-        dirs.push(dir);
-    }
-    dirs.push(std::env::temp_dir());
-    for dir in dirs {
-        if std::fs::create_dir_all(&dir).is_err() {
-            continue;
-        }
-        let path = dir.join("Clipmini.ico");
-        if !path.exists() && std::fs::write(&path, embedded).is_err() {
-            continue;
-        }
-        if path.exists() {
-            return path;
-        }
-    }
-    std::env::temp_dir().join("Clipmini.ico")
+    static ICON_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ICON_PATH
+        .get_or_init(|| {
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(dir) = exe.parent()
+            {
+                let candidate = dir.join("Clipmini.ico");
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+            // Portable builds may not carry the loose icon. Write the embedded copy
+            // somewhere writable instead of naming the build machine's source tree;
+            // NotifyIcon panics when the path it is given cannot be loaded.
+            let embedded = include_bytes!("../assets/Clipmini.ico");
+            let mut dirs = Vec::new();
+            if let Some(dir) = crate::platform::storage::data_dir() {
+                dirs.push(dir);
+            }
+            dirs.push(std::env::temp_dir());
+            for dir in dirs {
+                if std::fs::create_dir_all(&dir).is_err() {
+                    continue;
+                }
+                let path = dir.join("Clipmini.ico");
+                if !path.exists() && std::fs::write(&path, embedded).is_err() {
+                    continue;
+                }
+                if path.exists() {
+                    return path;
+                }
+            }
+            std::env::temp_dir().join("Clipmini.ico")
+        })
+        .clone()
 }
 
 fn relative_time(millis: i64, strings: Strings) -> String {

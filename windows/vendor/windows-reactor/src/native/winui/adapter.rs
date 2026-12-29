@@ -841,18 +841,26 @@ impl WinUiAdapter {
                             else {
                                 return;
                             };
-                            let id = args.CorrelationId().unwrap();
+                            let Ok(id) = args.CorrelationId() else {
+                                return;
+                            };
                             let Some(requests) = requests.upgrade() else {
                                 return;
                             };
-                            let request = requests
-                                .borrow_mut()
-                                .get_mut(&object)
-                                .and_then(|requests| requests.tracking.pending.remove(&id));
+                            let (request, issuing) = {
+                                let mut scrolls = requests.borrow_mut();
+                                let Some(entry) = scrolls.get_mut(&object) else {
+                                    return;
+                                };
+                                (entry.tracking.pending.remove(&id), entry.tracking.issuing)
+                            };
+                            let result = scroll_view_metrics(sender).map_err(integration_error);
                             if let Some(request) = request {
-                                request
-                                    .completion
-                                    .call(scroll_view_metrics(sender).map_err(integration_error));
+                                request.completion.call(result);
+                            } else if issuing {
+                                SYNC_COMPLETED_SCROLLS.with(|completed| {
+                                    completed.borrow_mut().insert((object, id), result);
+                                });
                             }
                         },
                     ))?;
@@ -869,7 +877,8 @@ impl WinUiAdapter {
                 } else {
                     native::ScrollingAnimationMode::Disabled
                 };
-                // ViewChanged can re-enter during a native call, before we have an id.
+                // ViewChanged and ScrollCompleted can re-enter during ScrollToWithOptions,
+                // before we have a correlation id.
                 let requests = &self.scroll_requests;
                 requests
                     .borrow_mut()
@@ -880,31 +889,23 @@ impl WinUiAdapter {
                 let id = native::ScrollingScrollOptions::CreateInstance(mode).and_then(|options| {
                     control.ScrollToWithOptions(horizontal_offset, vertical_offset, &options)
                 });
-                let mut scrolls = requests.borrow_mut();
-                let tracking = &mut scrolls.get_mut(&object).unwrap().tracking;
-                tracking.issuing = false;
-                match id {
-                    // WinUI returns -1 without raising ScrollCompleted when it takes no action,
-                    // such as before the template is applied or when there is no content.
-                    Ok(-1) => {
-                        drop(scrolls);
-                        completion.call(Err(IntegrationError::Unavailable));
-                    }
-                    Ok(id) => {
-                        tracking.issued = Some(Instant::now());
-                        let previous = tracking.pending.insert(
+                let immediate = {
+                    let mut scrolls = requests.borrow_mut();
+                    let tracking = &mut scrolls.get_mut(&object).unwrap().tracking;
+                    SYNC_COMPLETED_SCROLLS.with(|completed| {
+                        resolve_scroll_id(
+                            object,
                             id,
-                            PendingScroll {
-                                target: (horizontal_offset, vertical_offset),
-                                completion,
-                            },
-                        );
-                        assert!(previous.is_none());
-                    }
-                    Err(error) => {
-                        drop(scrolls);
-                        completion.call(Err(integration_error(error)));
-                    }
+                            horizontal_offset,
+                            vertical_offset,
+                            tracking,
+                            &mut completed.borrow_mut(),
+                            completion,
+                        )
+                    })
+                };
+                if let Some((callback, result)) = immediate {
+                    callback.call(result);
                 }
             }
             ImperativeRequest::RevokeObservation {
@@ -943,5 +944,150 @@ impl WinUiAdapter {
             }
         }
         Ok(())
+    }
+}
+
+type SyncScrollCompletion = Result<ScrollViewMetrics, IntegrationError>;
+
+thread_local! {
+    static SYNC_COMPLETED_SCROLLS: RefCell<HashMap<(ObjectId, i32), SyncScrollCompletion>> =
+        RefCell::new(HashMap::new());
+}
+
+fn resolve_scroll_id(
+    object: ObjectId,
+    id: windows_core::Result<i32>,
+    horizontal_offset: f64,
+    vertical_offset: f64,
+    tracking: &mut ScrollTracking,
+    sync_completed: &mut HashMap<(ObjectId, i32), SyncScrollCompletion>,
+    completion: Callback<Result<ScrollViewMetrics, IntegrationError>>,
+) -> Option<(
+    Callback<Result<ScrollViewMetrics, IntegrationError>>,
+    SyncScrollCompletion,
+)> {
+    tracking.issuing = false;
+    match id {
+        // WinUI returns -1 without raising ScrollCompleted when it takes no action,
+        // such as before the template is applied or when there is no content.
+        Ok(-1) => {
+            sync_completed.retain(|&(obj, _), _| obj != object);
+            Some((completion, Err(IntegrationError::Unavailable)))
+        }
+        Ok(id) => {
+            if let Some(result) = sync_completed.remove(&(object, id)) {
+                return Some((completion, result));
+            }
+            tracking.issued = Some(Instant::now());
+            tracking
+                .pending
+                .insert(
+                    id,
+                    PendingScroll {
+                        target: (horizontal_offset, vertical_offset),
+                        completion,
+                    },
+                )
+                .map(|previous| (previous.completion, Err(IntegrationError::Unavailable)))
+        }
+        Err(error) => {
+            sync_completed.retain(|&(obj, _), _| obj != object);
+            Some((completion, Err(integration_error(error))))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_metrics() -> ScrollViewMetrics {
+        ScrollViewMetrics {
+            user_initiated: false,
+            horizontal_offset: 12.0,
+            vertical_offset: 34.0,
+            viewport_width: 200.0,
+            viewport_height: 150.0,
+            extent_width: 500.0,
+            extent_height: 600.0,
+        }
+    }
+
+    #[test]
+    fn scroll_to_dispatches_sync_completion_and_cancels_displaced_id() {
+        let object = ObjectId::test(7);
+        let mut tracking = ScrollTracking {
+            issuing: true,
+            ..Default::default()
+        };
+        let mut sync_completed = HashMap::new();
+        sync_completed.insert((object, 42), Ok(sample_metrics()));
+
+        let seen = Rc::new(RefCell::new(None));
+        let seen_copy = Rc::clone(&seen);
+        let immediate = resolve_scroll_id(
+            object,
+            Ok(42),
+            12.0,
+            34.0,
+            &mut tracking,
+            &mut sync_completed,
+            Callback::new(move |result| {
+                seen_copy.replace(Some(result));
+            }),
+        );
+        assert!(!tracking.issuing);
+        assert!(tracking.pending.is_empty());
+        assert!(sync_completed.is_empty());
+        let (cb, res) = immediate.expect("sync completion dispatched immediately");
+        cb.call(res);
+        assert_eq!(seen.borrow().as_ref().unwrap().unwrap().vertical_offset, 34.0);
+
+        let first_result = Rc::new(RefCell::new(None));
+        let first_copy = Rc::clone(&first_result);
+        tracking.issuing = true;
+        assert!(
+            resolve_scroll_id(
+                object,
+                Ok(9),
+                0.0,
+                10.0,
+                &mut tracking,
+                &mut sync_completed,
+                Callback::new(move |result| {
+                    first_copy.replace(Some(result));
+                }),
+            )
+            .is_none()
+        );
+        tracking.issuing = true;
+        let displaced = resolve_scroll_id(
+            object,
+            Ok(9),
+            0.0,
+            20.0,
+            &mut tracking,
+            &mut sync_completed,
+            Callback::new(|_| {}),
+        );
+        let (cb, res) = displaced.expect("displaced pending scroll cancelled");
+        cb.call(res);
+        assert_eq!(
+            first_result.borrow().as_ref().unwrap(),
+            &Err(IntegrationError::Unavailable)
+        );
+        assert_eq!(tracking.pending.get(&9).unwrap().target, (0.0, 20.0));
+
+        tracking.issuing = true;
+        let noop = resolve_scroll_id(
+            object,
+            Ok(-1),
+            0.0,
+            0.0,
+            &mut tracking,
+            &mut sync_completed,
+            Callback::new(|_| {}),
+        );
+        assert!(matches!(noop, Some((_, Err(IntegrationError::Unavailable)))));
     }
 }

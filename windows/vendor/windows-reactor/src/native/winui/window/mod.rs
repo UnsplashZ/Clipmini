@@ -35,6 +35,7 @@ pub(super) struct NativeWindowState {
     rendered: RefCell<Option<windows_core::EventRevoker>>,
     cloak_commit: RefCell<Option<windows_future::IAsyncAction>>,
     closed: Cell<bool>,
+    close_guard: RefCell<Option<windows_core::EventRevoker>>,
     maximize_on_first_show: Cell<bool>,
     placement_callback: RefCell<Option<Rc<dyn Fn(WindowPlacement)>>>,
     last_placement: Cell<Option<WindowPlacement>>,
@@ -475,11 +476,81 @@ impl NativeWindow {
         let state = Rc::downgrade(&self.state);
         self.closed = Some(self.state.window.Closed(local::handler(move |_, _| {
             if let Some(state) = state.upgrade() {
-                state.closed.set(true);
+                state.mark_closed();
             }
             callback();
         }))?);
         Ok(())
+    }
+}
+
+impl NativeWindowState {
+    fn mark_closed(&self) {
+        self.closed.set(true);
+        if let Ok(acrylic) = self.inactive_acrylic.try_borrow()
+            && let Some(acrylic) = acrylic.as_ref()
+        {
+            acrylic.mark_closed();
+        }
+    }
+}
+
+const WM_CLOSE: u32 = 0x0010;
+const WM_NCDESTROY: u32 = 0x0082;
+const CLOSE_SUBCLASS_ID: usize = 0x5752_434C; // "WRCL"
+
+type SubclassProc = Option<
+    unsafe extern "system" fn(
+        hwnd: native::HWND,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        subclass_id: usize,
+        ref_data: usize,
+    ) -> isize,
+>;
+
+windows_core::link!("comctl32.dll" "system" fn SetWindowSubclass(hwnd: native::HWND, subclass: SubclassProc, subclass_id: usize, ref_data: usize) -> windows_core::BOOL);
+windows_core::link!("comctl32.dll" "system" fn RemoveWindowSubclass(hwnd: native::HWND, subclass: SubclassProc, subclass_id: usize) -> windows_core::BOOL);
+windows_core::link!("comctl32.dll" "system" fn DefSubclassProc(hwnd: native::HWND, msg: u32, wparam: usize, lparam: isize) -> isize);
+
+unsafe extern "system" fn close_subclass_proc(
+    hwnd: native::HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    subclass_id: usize,
+    ref_data: usize,
+) -> isize {
+    if msg == WM_CLOSE {
+        let weak = unsafe { &*(ref_data as *const Weak<NativeWindowState>) };
+        if let Some(state) = weak.upgrade()
+            && let Ok(mut acrylic) = state.inactive_acrylic.try_borrow_mut()
+        {
+            acrylic.take();
+        }
+    } else if msg == WM_NCDESTROY {
+        let weak = unsafe { Box::from_raw(ref_data as *mut Weak<NativeWindowState>) };
+        if let Some(state) = weak.upgrade() {
+            state.mark_closed();
+        }
+        unsafe {
+            _ = RemoveWindowSubclass(hwnd, Some(close_subclass_proc), subclass_id);
+        }
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+fn install_close_subclass(hwnd: native::HWND, state: &Rc<NativeWindowState>) {
+    let data = Box::into_raw(Box::new(Rc::downgrade(state))) as usize;
+    let installed = unsafe {
+        SetWindowSubclass(hwnd, Some(close_subclass_proc), CLOSE_SUBCLASS_ID, data).as_bool()
+    };
+    if !installed {
+        unsafe {
+            drop(Box::from_raw(data as *mut Weak<NativeWindowState>));
+        }
     }
 }
 
@@ -670,11 +741,21 @@ impl WinUiAdapter {
             rendered: RefCell::new(None),
             cloak_commit: RefCell::new(None),
             closed: Cell::new(false),
+            close_guard: RefCell::new(None),
             maximize_on_first_show: Cell::new(false),
             placement_callback: RefCell::new(None),
             last_placement: Cell::new(None),
             initial_focus: RefCell::new(None),
         });
+        let weak = Rc::downgrade(&state);
+        *state.close_guard.borrow_mut() = Some(state.window.Closed(local::handler(move |_, _| {
+            if let Some(state) = weak.upgrade() {
+                state.mark_closed();
+            }
+        }))?);
+        if let Some(hwnd) = window_hwnd(&state.window) {
+            install_close_subclass(hwnd.cast(), &state);
+        }
         let weak = Rc::downgrade(&state);
         *state.initial_focus.borrow_mut() = Some(
             state

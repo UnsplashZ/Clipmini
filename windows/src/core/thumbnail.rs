@@ -5,16 +5,43 @@
 //! charged in decoded pixels, so encoded PNG size cannot hide memory use.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use clipmini::constants::THUMBNAIL_CACHE_BYTES;
 use clipmini::{History, UTI_PNG};
+use windows_reactor::EncodedImage;
 
-use crate::config::{RowKind, RowModel, Thumbnail, VISIBLE_ROWS};
+use crate::config::{RowKind, RowModel, Thumbnail as RawThumbnail, VISIBLE_ROWS};
 use crate::events::{UiEvent, UiSender};
 use crate::platform::image;
+
+/// Cached thumbnail storing a shared [`EncodedImage`] so `windows-reactor`
+/// hits its `Arc::ptr_eq` fast path and reuses decoded `BitmapImage`s.
+#[derive(Clone)]
+pub struct Thumbnail {
+    pub encoded: EncodedImage,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Thumbnail {
+    pub fn from_raw(raw: RawThumbnail) -> Self {
+        Self {
+            encoded: EncodedImage::new(raw.png),
+            width: raw.width,
+            height: raw.height,
+        }
+    }
+}
+
+impl PartialEq for Thumbnail {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.encoded == other.encoded
+    }
+}
 
 const PREFETCH_ROWS: usize = 2;
 
@@ -87,7 +114,7 @@ impl ThumbnailCache {
     pub fn insert(&mut self, id: i64, image: Thumbnail) -> Arc<Thumbnail> {
         let image = Arc::new(image);
         self.remove(id);
-        let bytes = decoded_bytes(&image.png).max(image.png.len());
+        let bytes = decoded_bytes(image.encoded.as_bytes()).max(image.encoded.as_bytes().len());
         if bytes > self.budget {
             return image;
         }
@@ -145,6 +172,7 @@ struct State {
     pending: VecDeque<ThumbnailJob>,
     running: Option<ThumbnailJob>,
     cache: ThumbnailCache,
+    failed: HashSet<i64>,
     stopped: bool,
 }
 
@@ -152,7 +180,7 @@ impl State {
     fn request(
         &mut self,
         rows: &[RowModel],
-        thumbnails: &HashMap<i64, Rc<Thumbnail>>,
+        thumbnails: &HashMap<i64, Arc<Thumbnail>>,
         first: usize,
         visible: usize,
         token: u64,
@@ -178,7 +206,10 @@ impl State {
         let indices = (first..end).chain(end..stop).chain((start..first).rev());
         for index in indices {
             let row = &rows[index];
-            if row.kind != RowKind::Image || thumbnails.contains_key(&row.summary.id) {
+            if row.kind != RowKind::Image
+                || thumbnails.contains_key(&row.summary.id)
+                || self.failed.contains(&row.summary.id)
+            {
                 continue;
             }
             let job = ThumbnailJob {
@@ -199,6 +230,7 @@ impl State {
             self.running = None;
         }
         self.cache.invalidate(id);
+        self.failed.remove(&id);
         self.pending.retain(|job| job.id != id);
     }
 
@@ -206,6 +238,7 @@ impl State {
         self.pending.clear();
         self.running = None;
         self.cache.clear();
+        self.failed.clear();
     }
 
     fn next(&mut self) -> Option<i64> {
@@ -216,7 +249,16 @@ impl State {
 
     fn finish(&mut self, decoded: Option<Thumbnail>) -> Option<UiEvent> {
         let ThumbnailJob { id, token } = self.running.take()?;
-        let image = decoded.map(|thumbnail| (*self.cache.insert(id, thumbnail)).clone());
+        let image = match decoded {
+            Some(thumbnail) => {
+                self.failed.remove(&id);
+                Some(self.cache.insert(id, thumbnail))
+            }
+            None => {
+                self.failed.insert(id);
+                None
+            }
+        };
         Some(UiEvent::ThumbnailReady { id, token, image })
     }
 }
@@ -246,7 +288,7 @@ impl ThumbnailQueue {
                         Some(UiEvent::ThumbnailReady {
                             id,
                             token: job.token,
-                            image: Some((*image).clone()),
+                            image: Some(image),
                         })
                     } else {
                         drop(guard);
@@ -277,7 +319,7 @@ impl ThumbnailQueue {
     pub fn request(
         &self,
         rows: &[RowModel],
-        thumbnails: &HashMap<i64, Rc<Thumbnail>>,
+        thumbnails: &HashMap<i64, Arc<Thumbnail>>,
         first: usize,
         visible: usize,
         token: u64,
@@ -321,7 +363,7 @@ fn load(history: &History, id: i64, state: &Mutex<State>) -> Option<Thumbnail> {
         .representations
         .iter()
         .find(|rep| rep.uti == UTI_PNG)?;
-    image::thumbnail_png(&png.data, image::default_thumbnail_edge())
+    image::thumbnail_png(&png.data, image::default_thumbnail_edge()).map(Thumbnail::from_raw)
 }
 
 #[cfg(test)]
@@ -335,7 +377,7 @@ mod tests {
             .write_to(&mut encoded, ::image::ImageFormat::Png)
             .expect("encode test thumbnail");
         Thumbnail {
-            png: encoded.into_inner(),
+            encoded: EncodedImage::new(encoded.into_inner()),
             width,
             height,
         }
@@ -419,6 +461,7 @@ mod tests {
                     size_bytes: 0,
                     has_text: false,
                 },
+                display_title: String::new(),
                 hit: None,
                 source_label: String::new(),
                 time_label: String::new(),
@@ -436,9 +479,9 @@ mod tests {
         assert_eq!(keep, (0..9).collect::<HashSet<_>>());
         assert_eq!(state.pending.len(), 9);
         assert_eq!(state.next(), Some(0));
-        thumbnails.insert(0, Rc::new(thumbnail(16, 16)));
+        thumbnails.insert(0, Arc::new(thumbnail(16, 16)));
         rows[51].kind = RowKind::Text;
-        thumbnails.insert(52, Rc::new(thumbnail(16, 16)));
+        thumbnails.insert(52, Arc::new(thumbnail(16, 16)));
         let keep = state.request(&rows, &thumbnails, 50, 5, 2);
         assert_eq!(
             keep,
@@ -498,7 +541,7 @@ mod tests {
         let mut rows = rows();
         rows[9].kind = RowKind::Text;
         let mut thumbnails = HashMap::new();
-        thumbnails.insert(20, Rc::new(thumbnail(16, 16)));
+        thumbnails.insert(20, Arc::new(thumbnail(16, 16)));
         let mut state = State::default();
         // first=10, visible=5, start=8, end=15, stop=17.
         let keep = state.request(&rows, &thumbnails, 10, 5, 1);
@@ -511,5 +554,58 @@ mod tests {
         assert!(!keep.contains(&20));
         assert!(!keep.contains(&7));
         assert!(keep.contains(&10));
+    }
+
+    #[test]
+    fn failed_ids_are_skipped_until_invalidated_or_cleared_and_share_arc() {
+        let rows = rows();
+        let thumbnails = HashMap::new();
+        let mut state = State::default();
+
+        // First request schedules id 0; genuine decode failure records it.
+        state.request(&rows, &thumbnails, 0, 2, 1);
+        assert_eq!(state.next(), Some(0));
+        let event = state.finish(None);
+        assert!(matches!(
+            event,
+            Some(UiEvent::ThumbnailReady {
+                id: 0,
+                token: 1,
+                image: None
+            })
+        ));
+        assert!(state.failed.contains(&0));
+
+        // Subsequent scroll skips failed id 0.
+        state.request(&rows, &thumbnails, 0, 2, 2);
+        assert!(state.pending.iter().all(|job| job.id != 0));
+
+        // Cancelled job does NOT record id as failed.
+        assert_eq!(state.next(), Some(1));
+        state.request(&rows, &thumbnails, 10, 1, 3); // outside prefetch window; clears running id 1
+        assert!(state.finish(None).is_none());
+        assert!(!state.failed.contains(&1));
+
+        // Invalidating failed id 0 allows retry.
+        state.invalidate(0);
+        assert!(!state.failed.contains(&0));
+        state.request(&rows, &thumbnails, 0, 1, 4);
+        assert_eq!(state.next(), Some(0));
+        let Some(UiEvent::ThumbnailReady {
+            id: 0,
+            image: Some(first),
+            ..
+        }) = state.finish(Some(thumbnail(16, 16)))
+        else {
+            panic!("expected cached Arc<Thumbnail>")
+        };
+        let cached = state.cache.get(0).expect("entry cached");
+        assert!(Arc::ptr_eq(&first, &cached));
+        assert!(first.encoded == cached.encoded);
+
+        // Clearing resets failed set too.
+        state.failed.insert(5);
+        state.clear();
+        assert!(state.failed.is_empty());
     }
 }

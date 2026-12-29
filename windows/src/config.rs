@@ -462,10 +462,28 @@ pub struct Thumbnail {
 #[derive(Clone, PartialEq)]
 pub struct RowModel {
     pub summary: EntrySummary,
+    pub display_title: String,
     pub hit: Option<clipmini::history::SearchHit>,
     pub source_label: String,
     pub time_label: String,
     pub kind: RowKind,
+}
+
+/// Normalizes the first line of an entry summary into a single whitespace-collapsed
+/// string once when building a `RowModel`.
+pub fn normalize_single_line(raw: &str) -> String {
+    let raw = raw.trim();
+    let line = raw.split_once(['\r', '\n']).map_or(raw, |(line, _)| line);
+    let mut out = String::with_capacity(line.len());
+    let mut need_space = false;
+    for word in line.split_whitespace() {
+        if need_space {
+            out.push(' ');
+        }
+        out.push_str(word);
+        need_space = true;
+    }
+    out
 }
 
 impl RowModel {
