@@ -49,9 +49,30 @@ struct Active {
 }
 
 impl Active {
-    fn expired(self, now: Instant, sequence: u32) -> bool {
-        now >= self.deadline || self.sequence.is_some_and(|expected| expected != sequence)
+    fn expired_with(self, now: Instant, matches: impl FnOnce(u32) -> bool) -> bool {
+        now >= self.deadline || self.sequence.is_some_and(|expected| !matches(expected))
     }
+
+    #[cfg(test)]
+    fn expired(self, now: Instant, sequence: u32) -> bool {
+        self.expired_with(now, |expected| expected == sequence)
+    }
+}
+
+fn sequence_matches_or_unavailable(
+    expected: u32,
+    current: Option<u32>,
+    matches: impl FnOnce(u32) -> bool,
+) -> bool {
+    current.is_none() || matches(expected)
+}
+
+fn clipboard_sequence_valid(expected: u32) -> bool {
+    sequence_matches_or_unavailable(
+        expected,
+        super::clipboard::sequence(),
+        super::clipboard::sequence_matches,
+    )
 }
 
 thread_local! {
@@ -80,7 +101,7 @@ pub fn hwnd() -> Option<isize> {
     (raw != 0).then_some(raw)
 }
 
-/// Return only after the first frame has been submitted or fallback is needed.
+/// Enqueue feedback on the toast thread without blocking the UI thread.
 pub fn show(spec: ToastSpec) -> Result<(), &'static str> {
     let mut worker = THREAD.lock().unwrap_or_else(|e| e.into_inner());
     if hwnd().is_none() {
@@ -95,8 +116,7 @@ pub fn show(spec: ToastSpec) -> Result<(), &'static str> {
     }
     let window = HWND(hwnd().ok_or("Feedback window closed")? as *mut _);
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(spec);
-    let result = unsafe { SendMessageW(window, SHOW, None, None) };
-    if result.0 == 0 {
+    if unsafe { PostMessageW(Some(window), SHOW, WPARAM(0), LPARAM(0)) }.is_err() {
         PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
         return Err("Cannot display feedback");
     }
@@ -105,8 +125,9 @@ pub fn show(spec: ToastSpec) -> Result<(), &'static str> {
 
 pub fn hide() {
     let _guard = THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(raw) = hwnd() {
-        unsafe { SendMessageW(HWND(raw as *mut _), HIDE, None, None) };
+        let _ = unsafe { PostMessageW(Some(HWND(raw as *mut _)), HIDE, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -198,10 +219,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                     sequence: spec.expected_sequence,
                 };
                 // A clipboard change while painting must not flash stale instructions.
-                if active.expired(
-                    Instant::now(),
-                    super::clipboard::sequence().unwrap_or_default(),
-                ) {
+                if active.expired_with(Instant::now(), clipboard_sequence_valid) {
                     return LRESULT(1);
                 }
                 if SetTimer(Some(window), TIMER, spec.duration_ms, None) == 0 {
@@ -215,7 +233,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             WM_TIMER | WM_CLIPBOARDUPDATE => {
                 if let Some(active) = ACTIVE.get() {
                     let now = Instant::now();
-                    if active.expired(now, super::clipboard::sequence().unwrap_or_default()) {
+                    if active.expired_with(now, clipboard_sequence_valid) {
                         dismiss(window);
                     } else if msg == WM_TIMER {
                         // An old queued timer may arrive after replacement.
@@ -451,6 +469,12 @@ mod tests {
             })
             .unwrap();
             let window = HWND(hwnd().unwrap() as *mut _);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
             let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
             let required = WS_EX_NOACTIVATE
                 | WS_EX_TOOLWINDOW
@@ -504,5 +528,14 @@ mod tests {
             }
             .expired(now, 10)
         );
+        assert!(sequence_matches_or_unavailable(9, None, |_| false));
+        assert!(sequence_matches_or_unavailable(9, Some(10), |_| true));
+        assert!(!sequence_matches_or_unavailable(9, Some(10), |_| false));
+        assert!(!manual.expired_with(now, |expected| {
+            sequence_matches_or_unavailable(expected, None, |_| false)
+        }));
+        assert!(!manual.expired_with(now, |expected| {
+            sequence_matches_or_unavailable(expected, Some(10), |s| s == 9)
+        }));
     }
 }

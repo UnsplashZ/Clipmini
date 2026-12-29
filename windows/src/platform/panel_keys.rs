@@ -13,15 +13,17 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect, IsWindow,
-    KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, STYLESTRUCT,
-    SW_HIDE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_ACTIVATE, WM_APP, WM_EXITSIZEMOVE,
+    CallNextHookEx, EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUPOPUPSTART, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowRect, IsWindow, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE,
+    PeekMessageW, PostMessageW, PostThreadMessageW, STYLESTRUCT, SW_HIDE, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_EXITSIZEMOVE,
     WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_NCDESTROY, WM_QUIT,
     WM_STYLECHANGING, WM_SYSKEYDOWN,
 };
@@ -92,11 +94,11 @@ fn freeze(
 }
 
 fn dispatch_key(generation: u64, key: PanelKey, panel: isize) -> bool {
-    // Capture before querying IME/menu state on another thread. Release
-    // both locks before calling Win32 or enqueueing an event.
+    // Only read lock-free atomics from the WH_KEYBOARD_LL hook thread; never
+    // call cross-thread IMM or desktop-wide EnumWindows here.
     let snapshot = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let ready = can_use_rows();
-    if composing(panel) || crate::platform::process::menu_active() || !current(generation) {
+    if composing(panel) || menu_active() || !current(generation) {
         return false;
     }
     let sink = KEY_SINK.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -125,6 +127,9 @@ static DEACTIVATED: AtomicBool = AtomicBool::new(false);
 static DETAILS_OPEN: AtomicBool = AtomicBool::new(false);
 static ROWS_READY: AtomicBool = AtomicBool::new(true);
 static COMPOSING: AtomicBool = AtomicBool::new(false);
+static MENU_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MENU_HOOK: AtomicIsize = AtomicIsize::new(0);
+static MENU_HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 const SUBCLASS_ID: usize = 0x50414E4C;
 static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 static STOP_HOOK: AtomicBool = AtomicBool::new(false);
@@ -137,11 +142,24 @@ thread_local! {
     static READY: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
+pub fn panel_hwnd() -> isize {
+    PANEL_HWND.load(Ordering::SeqCst)
+}
+
+pub fn set_menu_active(active: bool) {
+    MENU_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+pub fn menu_active() -> bool {
+    MENU_ACTIVE.load(Ordering::SeqCst)
+}
+
 pub fn mark_panel_opened(generation: u64) {
     rows_ready(false);
     DEACTIVATED.store(false, Ordering::SeqCst);
     set_details(false);
     COMPOSING.store(false, Ordering::SeqCst);
+    MENU_ACTIVE.store(false, Ordering::SeqCst);
     GENERATION.store(generation, Ordering::SeqCst);
 }
 
@@ -154,14 +172,17 @@ pub fn can_use_rows() -> bool {
 }
 
 pub fn composing(hwnd: isize) -> bool {
-    // Only the panel subclass reports WM_IME_START/ENDCOMPOSITION.
-    (hwnd != 0 && hwnd == PANEL_HWND.load(Ordering::SeqCst) && COMPOSING.load(Ordering::SeqCst))
-        || crate::platform::process::ime_composing(hwnd)
+    // Only read the atomic updated by WM_IME_START/ENDCOMPOSITION on the UI
+    // thread so callers on the WH_KEYBOARD_LL thread never cross-thread IME.
+    hwnd != 0 && hwnd == PANEL_HWND.load(Ordering::SeqCst) && COMPOSING.load(Ordering::SeqCst)
 }
 
 pub fn ime_owns_key(hwnd: isize, event: windows_reactor::KeyEventInfo) -> bool {
     const VK_PROCESSKEY: windows_reactor::VirtualKey = windows_reactor::VirtualKey(0xE5);
-    event.key == VK_PROCESSKEY || event.original_key == VK_PROCESSKEY || composing(hwnd)
+    event.key == VK_PROCESSKEY
+        || event.original_key == VK_PROCESSKEY
+        || composing(hwnd)
+        || crate::platform::process::ime_composing(hwnd)
 }
 
 pub fn set_details(open: bool) {
@@ -195,6 +216,17 @@ pub fn detach(generation: u64) {
     rows_ready(false);
     READY.set(None);
     DRAG_GENERATION.fetch_add(1, Ordering::SeqCst);
+    MENU_ACTIVE.store(false, Ordering::SeqCst);
+    let current_thread = unsafe { GetCurrentThreadId() };
+    if MENU_HOOK_THREAD.load(Ordering::SeqCst) == current_thread {
+        let hook = MENU_HOOK.swap(0, Ordering::SeqCst);
+        MENU_HOOK_THREAD.store(0, Ordering::SeqCst);
+        if hook != 0 {
+            unsafe {
+                let _ = UnhookWinEvent(HWINEVENTHOOK(hook as *mut _));
+            }
+        }
+    }
     let hwnd = PANEL_HWND.swap(0, Ordering::SeqCst);
     if hwnd != 0 {
         unsafe {
@@ -233,7 +265,7 @@ pub fn begin_drag(hwnd: isize) {
                 if DRAG_GENERATION.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000 != 0 };
+                let down = crate::platform::process::primary_mouse_button_down();
                 if !down {
                     break;
                 }
@@ -363,6 +395,41 @@ pub fn attach(hwnd: isize, generation: u64) {
             SUBCLASS_ID,
             generation as usize,
         );
+        if MENU_HOOK.load(Ordering::SeqCst) == 0 {
+            let thread = GetCurrentThreadId();
+            let hook = SetWinEventHook(
+                EVENT_SYSTEM_MENUPOPUPSTART,
+                EVENT_SYSTEM_MENUPOPUPEND,
+                None,
+                Some(menu_event_proc),
+                crate::platform::process::own_pid(),
+                thread,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            if !hook.0.is_null() {
+                MENU_HOOK_THREAD.store(thread, Ordering::SeqCst);
+                MENU_HOOK.store(hook.0 as isize, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn menu_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _event_time: u32,
+) {
+    match event {
+        EVENT_SYSTEM_MENUPOPUPSTART => set_menu_active(true),
+        EVENT_SYSTEM_MENUPOPUPEND => {
+            let active = crate::platform::process::menu_active();
+            set_menu_active(active);
+        }
+        _ => {}
     }
 }
 
@@ -550,6 +617,25 @@ mod tests {
         event.original_key = VirtualKey::ESCAPE;
         event.key = VirtualKey(0xE5);
         assert!(ime_owns_key(0, event));
+    }
+
+    #[test]
+    fn menu_active_and_composing_are_lock_free_atomics() {
+        mark_panel_opened(99);
+        assert!(!menu_active());
+        assert!(!composing(0));
+        set_menu_active(true);
+        assert!(menu_active());
+        set_menu_active(false);
+        assert!(!menu_active());
+        COMPOSING.store(true, Ordering::SeqCst);
+        PANEL_HWND.store(42, Ordering::SeqCst);
+        assert!(composing(42));
+        assert!(!composing(43));
+        assert!(!composing(0));
+        COMPOSING.store(false, Ordering::SeqCst);
+        detach(99);
+        assert!(!menu_active());
     }
 
     #[test]

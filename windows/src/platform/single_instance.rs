@@ -155,6 +155,10 @@ fn is_other_instance(
     session != current && name.eq_ignore_ascii_case("clipmini.exe") && same_account()
 }
 
+fn same_user_sid(other_is_null: bool, equal: impl FnOnce() -> bool) -> bool {
+    !other_is_null && equal()
+}
+
 fn other_session_running() -> Option<bool> {
     use windows::Win32::Security::EqualSid;
     use windows::Win32::System::RemoteDesktop::{WTSEnumerateProcessesW, WTSFreeMemory};
@@ -175,8 +179,9 @@ fn other_session_running() -> Option<bool> {
                         && !p.pProcessName.is_null()
                         && p.pProcessName.to_string().is_ok_and(|name| {
                             is_other_instance(p.SessionId, current.SessionId, &name, || {
-                                p.pUserSid.0.is_null()
-                                    || EqualSid(p.pUserSid, current.pUserSid).is_ok()
+                                same_user_sid(p.pUserSid.0.is_null(), || {
+                                    EqualSid(p.pUserSid, current.pUserSid).is_ok()
+                                })
                             })
                         })
                 })
@@ -186,16 +191,20 @@ fn other_session_running() -> Option<bool> {
     }
 }
 
+fn should_reject_other_session(result: Option<bool>) -> bool {
+    result == Some(true)
+}
+
 pub fn acquire_checked() -> InstanceResult {
     let mut instance = match acquire_local() {
         Ok(Some(instance)) => instance,
         Ok(None) => return InstanceResult::AlreadyRunningHere,
         Err(()) => return InstanceResult::Unavailable,
     };
-    match other_session_running() {
-        Some(true) => return InstanceResult::AlreadyRunningOtherSession,
-        None => return InstanceResult::Unavailable,
-        Some(false) => {}
+    // Fall back to the directory lock when WTSEnumerateProcessesW is
+    // unavailable (for example when TermService is disabled).
+    if should_reject_other_session(other_session_running()) {
+        return InstanceResult::AlreadyRunningOtherSession;
     }
     let Some(dir) = super::storage::data_dir() else {
         return InstanceResult::Unavailable;
@@ -405,6 +414,16 @@ fn exclusive_lock_is_released_by_its_guard() {
     drop(lock_directory(&dir).ok().unwrap());
     std::fs::remove_file(dir.join(".instance.lock")).unwrap();
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn null_sid_is_not_treated_as_same_user_and_wts_failure_falls_back() {
+    assert!(!same_user_sid(true, || panic!("must not call EqualSid")));
+    assert!(same_user_sid(false, || true));
+    assert!(!same_user_sid(false, || false));
+    assert!(should_reject_other_session(Some(true)));
+    assert!(!should_reject_other_session(Some(false)));
+    assert!(!should_reject_other_session(None));
 }
 
 #[test]

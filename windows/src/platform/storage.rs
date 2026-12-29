@@ -28,6 +28,11 @@ const KEY_MAGIC: &[u8; 8] = b"CLIPKEY1";
 const KEY_LEN: usize = 32;
 
 pub fn data_dir() -> Option<PathBuf> {
+    static DATA_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DATA_DIR.get_or_init(resolve_data_dir).clone()
+}
+
+fn resolve_data_dir() -> Option<PathBuf> {
     unsafe {
         let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let result = (|| {

@@ -43,6 +43,9 @@ const OPEN_ATTEMPTS: usize = 12;
 const OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
 const WRITE_OPEN_ATTEMPTS: usize = 20;
 const WRITE_OPEN_RETRY_DELAY: Duration = Duration::from_millis(25);
+const VERIFY_OPEN_BACKOFF_MS: [u64; 14] =
+    [5, 10, 15, 20, 25, 30, 35, 40, 50, 50, 50, 50, 50, 50];
+const VERIFY_SEQUENCE_RETRIES: usize = 3;
 static CLIPBOARD_SECTION: Mutex<()> = Mutex::new(());
 
 thread_local! {
@@ -102,11 +105,12 @@ pub struct Formats {
     pub dib: u32,
     pub dibv5: u32,
     pub hdrop: u32,
+    pub wps_spreadsheet: u32,
 }
 
 impl Formats {
     fn register() -> Self {
-        Self {
+        static CACHED: LazyLock<Formats> = LazyLock::new(|| Formats {
             unicode: CF_UNICODETEXT.0 as u32,
             ole_text: CF_TEXT.0 as u32,
             rtf: register("Rich Text Format"),
@@ -115,7 +119,9 @@ impl Formats {
             dib: CF_DIB.0 as u32,
             dibv5: CF_DIBV5.0 as u32,
             hdrop: CF_HDROP.0 as u32,
-        }
+            wps_spreadsheet: register("WPS Spreadsheets 6.0 Format"),
+        });
+        *CACHED
     }
 
     fn text_format(&self, available: &[u32], settings: &Settings) -> Result<u32, PasteOutcome> {
@@ -330,6 +336,18 @@ fn retry_open<T>(
     mut attempt: impl FnMut() -> Option<T>,
     mut wait: impl FnMut(),
 ) -> Option<(SectionGuard, T)> {
+    let mut index = 0;
+    retry_open_with_index(attempts, &mut attempt, |_| {
+        wait();
+        index += 1;
+    })
+}
+
+fn retry_open_with_index<T>(
+    attempts: usize,
+    mut attempt: impl FnMut() -> Option<T>,
+    mut wait: impl FnMut(usize),
+) -> Option<(SectionGuard, T)> {
     for index in 0..attempts {
         {
             let guard = SectionGuard::lock();
@@ -338,7 +356,7 @@ fn retry_open<T>(
             }
         }
         if index + 1 < attempts {
-            wait();
+            wait(index);
         }
     }
     None
@@ -351,6 +369,18 @@ impl Board {
 
     fn open_for_write(owner: Option<HWND>) -> Option<Self> {
         Self::open_with(owner, WRITE_OPEN_ATTEMPTS, WRITE_OPEN_RETRY_DELAY)
+    }
+
+    fn open_for_verify(owner: Option<HWND>) -> Option<Self> {
+        let (section, ()) = retry_open_with_index(
+            VERIFY_OPEN_BACKOFF_MS.len() + 1,
+            || unsafe { OpenClipboard(owner) }.ok(),
+            |index| std::thread::sleep(Duration::from_millis(VERIFY_OPEN_BACKOFF_MS[index])),
+        )?;
+        Some(Self {
+            _section: section,
+            open: true,
+        })
     }
 
     fn open_with(owner: Option<HWND>, attempts: usize, delay: Duration) -> Option<Self> {
@@ -733,27 +763,24 @@ fn dib_pixel_evidence(bytes: &[u8]) -> Option<[u8; 32]> {
 }
 
 fn own_content_matches(formats: &Formats, format: u32, bytes: &[u8], own: &WrittenBoard) -> bool {
+    let is_dib = format != 0 && (format == formats.dib || format == formats.dibv5);
+    if is_dib && let Some(hash) = own.dib_image_hash {
+        return dib_pixel_evidence(bytes) == Some(hash);
+    }
     if let Some(record) = own
         .content_hashes
         .iter()
         .find(|record| record.format == format)
     {
         let normalized = normalized_content(formats, format, bytes);
-        let matches = if format_has_text_terminator(formats, format) {
+        return if format_has_text_terminator(formats, format) {
             normalized.len() == record.len && hash_bytes(normalized) == record.hash
         } else {
             // Binary formats may carry arbitrary GlobalSize padding after our bytes.
             normalized.len() >= record.len && hash_bytes(&normalized[..record.len]) == record.hash
         };
-        if matches {
-            return true;
-        }
     }
-    format == formats.dibv5
-        && formats.dibv5 != 0
-        && own
-            .dib_image_hash
-            .is_some_and(|hash| dib_pixel_evidence(bytes) == Some(hash))
+    false
 }
 
 /// Remove only formats whose bytes still match our own previous write.
@@ -941,31 +968,69 @@ fn is_image_copy_text(data: &[u8]) -> bool {
     if !data.len().is_multiple_of(2) {
         return false;
     }
-    let text = String::from_utf16_lossy(
-        &data
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect::<Vec<_>>(),
-    );
-    let value = text.trim_start_matches('\u{feff}').trim();
-    if value.is_empty() {
+    let units = data
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+    let mut chars = char::decode_utf16(units).map(|res| res.unwrap_or(char::REPLACEMENT_CHARACTER));
+    // Match `text.trim_start_matches('\u{feff}').trim()`: strip leading BOMs,
+    // then leading whitespace.
+    let first = loop {
+        match chars.next() {
+            Some('\u{feff}') => continue,
+            other => break other,
+        }
+    };
+    let first = match first {
+        Some(c) if c.is_whitespace() => chars.find(|c| !c.is_whitespace()),
+        other => other,
+    };
+    let Some(first) = first else {
         return true;
+    };
+    // Short-circuit immediately without allocating for non-http(s) text.
+    if !matches!(first, 'h' | 'H') {
+        return false;
     }
-    let Some((scheme, rest)) = value.split_once("://") else {
+    let mut prefix = [0u8; 8];
+    prefix[0] = (first as u8).to_ascii_lowercase();
+    let mut len = 1;
+    while len < 8 {
+        let Some(c) = chars.next() else {
+            return false;
+        };
+        if !c.is_ascii() {
+            return false;
+        }
+        prefix[len] = (c as u8).to_ascii_lowercase();
+        len += 1;
+        if len == 7 && &prefix[..7] == b"http://" {
+            break;
+        }
+    }
+    if !((len == 7 && &prefix[..7] == b"http://") || (len == 8 && &prefix[..8] == b"https://")) {
+        return false;
+    }
+    let Some(rest_first) = chars.next() else {
         return false;
     };
-    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-        && !rest.is_empty()
-        && !rest.starts_with(['/', '?', '#'])
-        && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
+    if matches!(rest_first, '/' | '?' | '#') || rest_first.is_whitespace() || rest_first.is_control()
+    {
+        return false;
+    }
+    let mut saw_trailing_ws = false;
+    for c in chars {
+        if c.is_whitespace() {
+            saw_trailing_ws = true;
+        } else if c.is_control() || saw_trailing_ws {
+            return false;
+        }
+    }
+    true
 }
 
-fn table_source(source: Option<&FrontmostApp>, names: &[String]) -> bool {
+fn table_source_fast(source: Option<&FrontmostApp>, has_wps_spreadsheet: bool) -> bool {
     // XML Spreadsheet can also be advertised by non-spreadsheet applications.
-    if names
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case("WPS Spreadsheets 6.0 Format"))
-    {
+    if has_wps_spreadsheet {
         return true;
     }
     let executable = source
@@ -973,6 +1038,14 @@ fn table_source(source: Option<&FrontmostApp>, names: &[String]) -> bool {
         .and_then(|path| std::path::Path::new(path).file_name())
         .and_then(|name| name.to_str());
     Settings::is_table_source(executable)
+}
+
+#[cfg(test)]
+fn table_source(source: Option<&FrontmostApp>, names: &[String]) -> bool {
+    let has_wps = names
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case("WPS Spreadsheets 6.0 Format"));
+    table_source_fast(source, has_wps)
 }
 
 fn office_source(source: Option<&FrontmostApp>) -> bool {
@@ -1166,6 +1239,10 @@ fn owner_allowed(settings: &Settings, owner: Option<&FrontmostApp>, own_owner: b
     })
 }
 
+fn plain_text_owner_allowed(settings: &Settings, owner: Option<&FrontmostApp>) -> bool {
+    !owner.is_some_and(|app| excluded_source(settings, app))
+}
+
 fn allowed_formats_under_board(
     settings: &Settings,
     formats: &Formats,
@@ -1204,7 +1281,7 @@ pub fn read_current_plain_text(
     let (current, own_owner) = notification_owner();
     let owner = checked_owner(&initial, current.pid(), settings)
         .map_err(|_| PasteOutcome::ClipboardProtected)?;
-    if !owner_allowed(settings, owner.as_ref(), own_owner) {
+    if !plain_text_owner_allowed(settings, owner.as_ref()) {
         return Err(PasteOutcome::ClipboardProtected);
     }
     let own = last_write();
@@ -1497,11 +1574,8 @@ pub fn capture(
     // During an add-only external update the clipboard owner is still our
     // persistent window, so use the foreground snapshot as the source.
     let source = capture_source(if own_owner { None } else { owner.clone() }, source);
-    let names: Vec<String> = available
-        .iter()
-        .filter_map(|format| format_name(*format))
-        .collect();
-    let table = table_source(source.as_ref(), &names);
+    let has_wps = formats.wps_spreadsheet != 0 && available.contains(&formats.wps_spreadsheet);
+    let table = table_source_fast(source.as_ref(), has_wps);
 
     let mut produced = false;
     let mut missing_declared = false;
@@ -1677,7 +1751,12 @@ pub fn capture(
 
 fn set_bytes(format: u32, bytes: &[u8]) -> bool {
     unsafe {
-        let Ok(handle) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1)) else {
+        let flags = if bytes.is_empty() {
+            GMEM_MOVEABLE | GMEM_ZEROINIT
+        } else {
+            GMEM_MOVEABLE
+        };
+        let Ok(handle) = GlobalAlloc(flags, bytes.len().max(1)) else {
             return false;
         };
         let pointer = GlobalLock(handle);
@@ -1685,7 +1764,9 @@ fn set_bytes(format: u32, bytes: &[u8]) -> bool {
             let _ = windows::Win32::Foundation::GlobalFree(Some(handle));
             return false;
         }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer as *mut u8, bytes.len());
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer as *mut u8, bytes.len());
+        }
         let _ = GlobalUnlock(handle);
         if SetClipboardData(format, Some(HANDLE(handle.0))).is_err() {
             let _ = windows::Win32::Foundation::GlobalFree(Some(handle));
@@ -1693,6 +1774,12 @@ fn set_bytes(format: u32, bytes: &[u8]) -> bool {
         }
         true
     }
+}
+
+fn cached_privacy_markers() -> Result<[u32; 3], PasteOutcome> {
+    static CACHED: LazyLock<Result<[u32; 3], PasteOutcome>> =
+        LazyLock::new(|| privacy_markers(register));
+    *CACHED
 }
 
 fn privacy_markers(register_format: impl Fn(&str) -> u32) -> Result<[u32; 3], PasteOutcome> {
@@ -1789,13 +1876,16 @@ pub fn prepare_content_with_origin(
         if normalized.is_empty() {
             return;
         }
-        if format == formats.dib {
+        let hash = if format == formats.dib {
             dib_image_hash = dib_pixel_evidence(&bytes);
-        }
+            dib_image_hash.unwrap_or_else(|| hash_bytes(normalized))
+        } else {
+            hash_bytes(normalized)
+        };
         let content = WrittenContent {
             format,
             len: normalized.len(),
-            hash: hash_bytes(normalized),
+            hash,
         };
         entries.push((content, bytes));
     };
@@ -1919,20 +2009,43 @@ fn matches_written_formats(written: &[u32], available: &[u32]) -> bool {
         })
 }
 
+fn verify_write_sequence(
+    before: u32,
+    after: u32,
+    written: &[u32],
+    mut inspect: impl FnMut() -> Option<(u32, Vec<u32>)>,
+) -> Result<u32, PasteOutcome> {
+    if before == after {
+        return Ok(after);
+    }
+    let (verified_sequence, formats) = inspect().ok_or(PasteOutcome::CancelClipboardChanged)?;
+    if !matches_written_formats(written, &formats) {
+        return Err(PasteOutcome::CancelClipboardChanged);
+    }
+    Ok(verified_sequence)
+}
+
+#[cfg(test)]
 fn verified_write_sequence(
     before: u32,
     after: u32,
     written: &[u32],
     inspect: impl FnOnce() -> Option<Vec<u32>>,
 ) -> Result<u32, PasteOutcome> {
-    if before == after {
-        return Ok(after);
+    let mut inspect = Some(inspect);
+    verify_write_sequence(before, after, written, || {
+        inspect.take()?().map(|formats| (after, formats))
+    })
+}
+
+fn update_last_write_sequence(before: u32, final_sequence: u32) {
+    if before != final_sequence {
+        let mut last = LAST_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(write) = last.as_mut().filter(|w| w.sequence == before) {
+            write.sequence = final_sequence;
+        }
+        record_trusted_transition(before, final_sequence);
     }
-    let formats = inspect().ok_or(PasteOutcome::CancelClipboardChanged)?;
-    if !matches_written_formats(written, &formats) {
-        return Err(PasteOutcome::CancelClipboardChanged);
-    }
-    Ok(after)
 }
 
 // A synthesised sequence can arrive before the post-close inspection.
@@ -1964,7 +2077,7 @@ pub fn write(
     if prepared.entries.is_empty() {
         return Err(PasteOutcome::Failed);
     }
-    let markers = privacy_markers(register)?;
+    let markers = cached_privacy_markers()?;
     let owner = clipboard_owner_hwnd().ok_or(PasteOutcome::Failed)?;
     let board = Board::open_for_write(Some(owner)).ok_or(PasteOutcome::Failed)?;
     // OpenClipboard already serializes publishers. Only bracket actual
@@ -2005,23 +2118,26 @@ pub fn write(
     if owner_window() != Some(owner) {
         return Err(PasteOutcome::CancelClipboardChanged);
     }
-    let final_sequence = verified_write_sequence(before, after, &written_formats, || {
-        let board = Board::open(None)?;
-        if owner_window() != Some(owner) {
-            return None;
+    let final_sequence = verify_write_sequence(before, after, &written_formats, || {
+        for _ in 0..VERIFY_SEQUENCE_RETRIES {
+            let board = Board::open_for_verify(None)?;
+            if owner_window() != Some(owner) {
+                return None;
+            }
+            let current = sequence()?;
+            let formats = list_formats()?;
+            let settled = sequence() == Some(current) && owner_window() == Some(owner);
+            let _ = board.close();
+            if settled {
+                return Some((current, formats));
+            }
+            if owner_window() != Some(owner) {
+                return None;
+            }
         }
-        let formats = list_formats()?;
-        if sequence() != Some(after) || owner_window() != Some(owner) {
-            return None;
-        }
-        board.close().then_some(formats)
+        None
     })?;
-    if before != final_sequence {
-        let mut last = LAST_WRITE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(write) = last.as_mut().filter(|w| w.sequence == before) {
-            write.sequence = final_sequence;
-        }
-    }
+    update_last_write_sequence(before, final_sequence);
     Ok(final_sequence)
 }
 
@@ -3049,5 +3165,99 @@ mod tests {
         assert_eq!(unicode_read_cap(1024, 11), 12);
         assert_eq!(unicode_read_cap(8, 10), 8);
         assert_eq!(unicode_read_cap(8, 0), 2);
+    }
+
+    #[test]
+    fn plain_text_paste_allows_own_ui_window_unless_excluded() {
+        let own_app = FrontmostApp {
+            pid: process::own_pid(),
+            identity: Some(r"C:\Apps\clipmini.exe".into()),
+            exe: Some(r"C:\Apps\clipmini.exe".into()),
+            name: Some("Clipmini".into()),
+        };
+        let settings = Settings::default();
+        assert!(!owner_allowed(&settings, Some(&own_app), false));
+        assert!(plain_text_owner_allowed(&settings, Some(&own_app)));
+        let excluded = Settings {
+            excluded_apps: vec!["clipmini.exe".into()],
+            ..Default::default()
+        };
+        assert!(!plain_text_owner_allowed(&excluded, Some(&own_app)));
+    }
+
+    #[test]
+    fn image_copy_text_streams_and_matches_url_rules() {
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        assert!(is_image_copy_text(&utf16("")));
+        assert!(is_image_copy_text(&utf16("\u{feff}   \t\n")));
+        assert!(is_image_copy_text(&utf16("http://example.com/a.png")));
+        assert!(is_image_copy_text(&utf16("HTTPS://example.com/a.png  ")));
+        assert!(is_image_copy_text(&utf16(
+            "\u{feff}  https://example.com/img"
+        )));
+        assert!(!is_image_copy_text(&utf16("  \u{feff}https://example.com")));
+        assert!(!is_image_copy_text(&utf16("https://")));
+        assert!(!is_image_copy_text(&utf16("https:///path")));
+        assert!(!is_image_copy_text(&utf16("https://?q=1")));
+        assert!(!is_image_copy_text(&utf16("https://#frag")));
+        assert!(!is_image_copy_text(&utf16("https://example.com extra")));
+        assert!(!is_image_copy_text(&utf16("https://example.com\x07")));
+        assert!(!is_image_copy_text(&utf16("ftp://example.com/file")));
+        assert!(!is_image_copy_text(&utf16(&"plain text ".repeat(50_000))));
+        assert!(!is_image_copy_text(&[0x41]));
+    }
+
+    #[test]
+    fn verify_write_updates_last_write_when_synthesis_advances_sequence() {
+        let result = verify_write_sequence(10, 11, &[13, 1], || {
+            Some((12, vec![13, 1, 16, 7]))
+        });
+        assert_eq!(result, Ok(12));
+        remember_write(WrittenBoard {
+            sequence: 10,
+            owner: 0x9999,
+            markers: Vec::new(),
+            content_hashes: Vec::new(),
+            dib_image_hash: None,
+        });
+        update_last_write_sequence(10, 12);
+        assert_eq!(last_write_sequence(), Some(12));
+        forget_write();
+    }
+
+    #[test]
+    fn dib_content_hash_reuses_canonical_pixel_evidence() {
+        let formats = Formats {
+            png: 100,
+            dib: 8,
+            dibv5: 17,
+            ..Formats::default()
+        };
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        let png = crate::platform::image::encode_png(&image::DynamicImage::ImageRgba8(img)).unwrap();
+        let prepared = prepare_content(
+            &formats,
+            &[Representation {
+                uti: UTI_PNG.into(),
+                data: png,
+            }],
+        );
+        let dib_entry = prepared
+            .entries
+            .iter()
+            .find(|(content, _)| content.format == formats.dib)
+            .unwrap();
+        assert_eq!(Some(dib_entry.0.hash), prepared.dib_image_hash);
+        let own = WrittenBoard {
+            sequence: 1,
+            owner: 1,
+            markers: Vec::new(),
+            content_hashes: vec![dib_entry.0.clone()],
+            dib_image_hash: prepared.dib_image_hash,
+        };
+        assert!(own_content_matches(&formats, formats.dib, &dib_entry.1, &own));
+        let mut modified = dib_entry.1.clone();
+        modified[40] ^= 0xff;
+        assert!(!own_content_matches(&formats, formats.dib, &modified, &own));
     }
 }

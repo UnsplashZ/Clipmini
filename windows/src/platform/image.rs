@@ -1,10 +1,11 @@
 //! Image decoding, bounded thumbnails and DIB/PNG conversion.
 
-use std::io::Cursor;
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::Mutex;
 
 use clipmini::constants::{MAX_IMAGE_PIXELS, MIB, OCR_INPUT_MAX_EDGE_PX, THUMBNAIL_MAX_EDGE_PX};
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits, RgbaImage};
 
 use crate::config::Thumbnail;
 
@@ -43,7 +44,15 @@ fn with_decoded<T>(
     format: ImageFormat,
     consume: impl FnOnce(DynamicImage) -> Option<T>,
 ) -> Option<T> {
-    let mut reader = ImageReader::with_format(Cursor::new(data), format);
+    with_decoded_reader(Cursor::new(data), format, consume)
+}
+
+fn with_decoded_reader<R: BufRead + Seek, T>(
+    stream: R,
+    format: ImageFormat,
+    consume: impl FnOnce(DynamicImage) -> Option<T>,
+) -> Option<T> {
+    let mut reader = ImageReader::with_format(stream, format);
     reader.limits(limits());
     let mut decoder = reader.into_decoder().ok()?;
     let (width, height) = decoder.dimensions();
@@ -62,6 +71,52 @@ fn with_decoded<T>(
                 .unwrap_or_else(|error| error.into_inner())
         });
     consume(DynamicImage::from_decoder(decoder).ok()?)
+}
+
+struct BmpPrefixReader<'a> {
+    header: [u8; 14],
+    data: &'a [u8],
+    pos: u64,
+}
+
+impl Read for BmpPrefixReader<'_> {
+    fn read(&mut self, mut buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut total = 0;
+        if self.pos < 14 && !buf.is_empty() {
+            let start = self.pos as usize;
+            let count = (14 - start).min(buf.len());
+            buf[..count].copy_from_slice(&self.header[start..start + count]);
+            buf = &mut buf[count..];
+            self.pos += count as u64;
+            total += count;
+        }
+        if self.pos >= 14 && !buf.is_empty() {
+            let start = (self.pos - 14) as usize;
+            if start < self.data.len() {
+                let count = (self.data.len() - start).min(buf.len());
+                buf[..count].copy_from_slice(&self.data[start..start + count]);
+                self.pos += count as u64;
+                total += count;
+            }
+        }
+        Ok(total)
+    }
+}
+
+impl Seek for BmpPrefixReader<'_> {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let len = 14u64
+            .checked_add(self.data.len() as u64)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let next = match style {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::End(offset) => len.checked_add_signed(offset),
+            SeekFrom::Current(offset) => self.pos.checked_add_signed(offset),
+        }
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+        self.pos = next;
+        Ok(next)
+    }
 }
 
 fn fitted_size(width: u32, height: u32, edge: u32) -> (u32, u32) {
@@ -88,7 +143,7 @@ pub fn thumbnail_png(data: &[u8], max_edge: u32) -> Option<Thumbnail> {
     with_decoded(data, image::guess_format(data).ok()?, |image| {
         let (width, height) = (image.width(), image.height());
         let thumb = resized(image, max_edge.clamp(1, PREVIEW_EDGE));
-        let png = encode_png(&thumb)?;
+        let png = encode_png_fast(&thumb)?;
         Some(Thumbnail { png, width, height })
     })
 }
@@ -97,16 +152,49 @@ pub fn preview_png(data: &[u8]) -> Option<Vec<u8>> {
     thumbnail_png(data, PREVIEW_EDGE).map(|thumbnail| thumbnail.png)
 }
 
-pub fn thumbnail_for_ocr(data: &[u8], max_edge: u32) -> Option<RgbaImage> {
-    with_decoded(data, image::guess_format(data).ok()?, |image| {
+/// Decodes, optionally crops, and resizes an image for OCR in a single pass.
+pub fn image_for_ocr(
+    data: &[u8],
+    selection: Option<[u32; 4]>,
+    max_edge: u32,
+) -> Option<RgbaImage> {
+    with_decoded(data, image::guess_format(data).ok()?, |mut image| {
+        if let Some([x, y, width, height]) = selection {
+            let width = width.min(image.width().saturating_sub(x));
+            let height = height.min(image.height().saturating_sub(y));
+            if width == 0 || height == 0 {
+                return None;
+            }
+            if (width, height) != (image.width(), image.height()) {
+                image = image.crop_imm(x, y, width, height);
+            }
+        }
         Some(resized(image, max_edge.clamp(1, OCR_INPUT_MAX_EDGE_PX)).into_rgba8())
     })
+}
+
+pub fn thumbnail_for_ocr(data: &[u8], max_edge: u32) -> Option<RgbaImage> {
+    image_for_ocr(data, None, max_edge)
 }
 
 pub fn encode_png(image: &DynamicImage) -> Option<Vec<u8>> {
     let mut output = Cursor::new(Vec::new());
     image.write_to(&mut output, ImageFormat::Png).ok()?;
     Some(output.into_inner())
+}
+
+pub fn encode_png_fast(image: &DynamicImage) -> Option<Vec<u8>> {
+    let mut output = Vec::new();
+    let encoder = PngEncoder::new_with_quality(&mut output, CompressionType::Fast, FilterType::Sub);
+    encoder
+        .write_image(
+            image.as_bytes(),
+            image.width(),
+            image.height(),
+            image.color().into(),
+        )
+        .ok()?;
+    Some(output)
 }
 
 /// Cover the entire preview selection, including partially covered source pixels.
@@ -194,13 +282,16 @@ pub fn dib_to_png(data: &[u8]) -> Option<Vec<u8>> {
     if pixel_offset > 14 + data.len() {
         return None;
     }
-    let mut bmp = Vec::with_capacity(14 + data.len());
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&((14 + data.len()) as u32).to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&(pixel_offset as u32).to_le_bytes());
-    bmp.extend_from_slice(data);
-    with_decoded(&bmp, ImageFormat::Bmp, |image| encode_png(&image))
+    let mut header = [0u8; 14];
+    header[0..2].copy_from_slice(b"BM");
+    header[2..6].copy_from_slice(&((14 + data.len()) as u32).to_le_bytes());
+    header[10..14].copy_from_slice(&(pixel_offset as u32).to_le_bytes());
+    let reader = BufReader::new(BmpPrefixReader {
+        header,
+        data,
+        pos: 0,
+    });
+    with_decoded_reader(reader, ImageFormat::Bmp, |image| encode_png(&image))
 }
 
 pub fn png_to_dib(data: &[u8]) -> Option<Vec<u8>> {
@@ -208,9 +299,8 @@ pub fn png_to_dib(data: &[u8]) -> Option<Vec<u8>> {
         let image = image.into_rgba8();
         let width = image.width();
         let height = image.height();
-        let pixel_bytes = (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(4)?;
+        let row_bytes = (width as usize).checked_mul(4)?;
+        let pixel_bytes = row_bytes.checked_mul(height as usize)?;
         let mut output = Vec::with_capacity(40 + pixel_bytes);
         output.extend_from_slice(&40u32.to_le_bytes());
         output.extend_from_slice(&(width as i32).to_le_bytes());
@@ -223,10 +313,17 @@ pub fn png_to_dib(data: &[u8]) -> Option<Vec<u8>> {
         output.extend_from_slice(&0i32.to_le_bytes());
         output.extend_from_slice(&0u32.to_le_bytes());
         output.extend_from_slice(&0u32.to_le_bytes());
-        for y in (0..height).rev() {
-            for x in 0..width {
-                let pixel = image.get_pixel(x, y).0;
-                output.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        output.resize(40 + pixel_bytes, 0);
+        let src = image.as_raw();
+        for (dst_row, src_row) in output[40..]
+            .chunks_exact_mut(row_bytes)
+            .zip(src.chunks_exact(row_bytes).rev())
+        {
+            for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
             }
         }
         Some(output)
@@ -324,6 +421,10 @@ mod tests {
         let pixels = image::load_from_memory(&cropped).unwrap().into_rgba8();
         assert_eq!(pixels.dimensions(), (2, 2));
         assert_eq!(pixels.get_pixel(1, 1).0, [7, 15, 255, 255]);
+        let cropped_ocr = image_for_ocr(&png, Some([4094, 254, 2, 2]), 512).unwrap();
+        assert_eq!(cropped_ocr.dimensions(), (2, 2));
+        assert_eq!(cropped_ocr.get_pixel(1, 1).0, [7, 15, 255, 255]);
+        assert!(image_for_ocr(&png, Some([4096, 0, 1, 1]), 512).is_none());
         let dib = png_to_dib(&png).unwrap();
         let last_in_bottom_row = 40 + 4095 * 4;
         assert_eq!(

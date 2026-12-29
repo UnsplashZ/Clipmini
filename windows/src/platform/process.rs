@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
@@ -30,20 +30,20 @@ use windows::Win32::UI::Input::Ime::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, IsWindowEnabled, KEYBD_EVENT_FLAGS,
     KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN,
-    VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
+    VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::Shell::ITaskbarList;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GA_ROOT, GUI_INMENUMODE, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE,
-    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IDYES, IsIconic,
-    IsWindow, IsWindowVisible, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG,
-    MessageBoxW, PM_NOREMOVE, PeekMessageW, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, ShowWindowAsync, WM_CANCELMODE, WM_NULL, WS_CAPTION, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    BringWindowToTop, EnumThreadWindows, GA_ROOT, GUI_INMENUMODE, GUITHREADINFO, GWL_EXSTYLE,
+    GWL_STYLE, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST,
+    IDYES, IsIconic, IsWindow, IsWindowVisible, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST,
+    MB_YESNO, MSG, MessageBoxW, PM_NOREMOVE, PeekMessageW, SM_SWAPBUTTON, SMTO_ABORTIFHUNG,
+    SMTO_ERRORONEXIT, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, WM_CANCELMODE, WM_NULL,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows_reactor::ScreenPoint;
@@ -302,17 +302,31 @@ fn start_foreground_watch() {
     });
 }
 
+fn watch_hwnd_changed(last: &mut isize, current: isize) -> bool {
+    if current == 0 {
+        *last = 0;
+        return false;
+    }
+    if *last == current {
+        return false;
+    }
+    *last = current;
+    true
+}
+
 /// Polls the foreground window so the remembered external application stays
 /// fresh while it remains focused and is cleared once focus moves to a desktop
-/// or blocked shell surface. The thread lives until process exit.
+/// or blocked shell surface. Short-circuits when the foreground HWND has not
+/// changed to avoid OpenProcess/QueryFullProcessImageNameW while idle.
 fn watch_foreground() {
+    let mut last_hwnd = 0isize;
     loop {
         thread::sleep(FOREGROUND_POLL_INTERVAL);
-        let mut slot = lock_remembered();
         let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.0.is_null() {
+        if !watch_hwnd_changed(&mut last_hwnd, hwnd.0 as isize) {
             continue;
         }
+        let mut slot = lock_remembered();
         let Inspected { kind, pid, exe } = inspect_window(hwnd);
         record_watch(&mut slot, kind, || snapshot(hwnd, pid, exe));
     }
@@ -734,6 +748,16 @@ fn target_focus_ready(
     true
 }
 
+fn primary_mouse_button_vk(swapped: bool) -> VIRTUAL_KEY {
+    if swapped { VK_RBUTTON } else { VK_LBUTTON }
+}
+
+pub fn primary_mouse_button_down() -> bool {
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 };
+    let vk = primary_mouse_button_vk(swapped);
+    unsafe { GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000 != 0 }
+}
+
 /// Waits for the target window's UI thread to process activation, clears any
 /// stray menu mode, and restores child input focus if the target lost it.
 pub fn wait_target_ready_for_paste(target: &TargetSnapshot) -> bool {
@@ -742,8 +766,8 @@ pub fn wait_target_ready_for_paste(target: &TargetSnapshot) -> bool {
     }
     let started = Instant::now();
     loop {
-        let left_down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000 != 0 };
-        if !left_down {
+        let primary_down = primary_mouse_button_down();
+        if !primary_down {
             break;
         }
         if started.elapsed() >= MOUSE_BUTTON_RELEASE_TIMEOUT || !is_foreground(target) {
@@ -870,7 +894,21 @@ pub fn settle_restored_focus(target: &TargetSnapshot) {
 }
 
 thread_local! {
-    static TASKBAR: std::cell::RefCell<Option<ITaskbarList>> = const { std::cell::RefCell::new(None) };
+    static TASKBAR: std::cell::RefCell<Option<std::mem::ManuallyDrop<ITaskbarList>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+const CLSID_TASKBAR_LIST: windows::core::GUID =
+    windows::core::GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
+
+/// Explicitly releases the thread-local `ITaskbarList` COM object while COM is
+/// still initialized on the UI thread.
+pub fn release_taskbar_list() {
+    TASKBAR.with(|slot| {
+        if let Some(mut taskbar) = slot.borrow_mut().take() {
+            unsafe { std::mem::ManuallyDrop::drop(&mut taskbar) };
+        }
+    });
 }
 
 /// Removes the taskbar button even if the runtime rewrites the tool-window
@@ -880,21 +918,40 @@ pub fn hide_from_taskbar(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
+    let target = HWND(hwnd as *mut _);
     TASKBAR.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                let class = windows::core::GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
-                if let Ok(taskbar) = CoCreateInstance::<_, ITaskbarList>(&class, None, CLSCTX_ALL)
-                    && taskbar.HrInit().is_ok()
-                {
-                    *slot = Some(taskbar);
+                match CoCreateInstance::<_, ITaskbarList>(&CLSID_TASKBAR_LIST, None, CLSCTX_ALL) {
+                    Ok(taskbar) if taskbar.HrInit().is_ok() => {
+                        *slot = Some(std::mem::ManuallyDrop::new(taskbar));
+                    }
+                    Err(error)
+                        if error.code() == windows::Win32::Foundation::CO_E_NOTINITIALIZED =>
+                    {
+                        // Initialize COM only when the calling thread has none,
+                        // and balance it immediately without caching the pointer.
+                        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() {
+                            if let Ok(taskbar) = CoCreateInstance::<_, ITaskbarList>(
+                                &CLSID_TASKBAR_LIST,
+                                None,
+                                CLSCTX_ALL,
+                            ) && taskbar.HrInit().is_ok()
+                            {
+                                let _ = taskbar.DeleteTab(target);
+                                drop(taskbar);
+                            }
+                            CoUninitialize();
+                        }
+                        return;
+                    }
+                    _ => return,
                 }
             }
         }
         if let Some(taskbar) = slot.as_ref() {
-            let _ = unsafe { taskbar.DeleteTab(HWND(hwnd as *mut _)) };
+            let _ = unsafe { taskbar.DeleteTab(target) };
         }
     });
 }
@@ -1036,59 +1093,76 @@ pub fn foreground_is_tray() -> bool {
     !hwnd.0.is_null() && window_class(hwnd).as_deref().is_some_and(tray_class)
 }
 
+const fn utf16_ascii<const N: usize>(bytes: &[u8; N]) -> [u16; N] {
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+const POPUP_BRIDGE_CLASS: [u16; 42] =
+    utf16_ascii(b"Microsoft.UI.Content.PopupWindowSiteBridge");
+
 struct PopupSearch {
-    pid: u32,
     found: bool,
 }
 
 unsafe extern "system" fn find_popup(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let state = unsafe { &mut *(lparam.0 as *mut PopupSearch) };
     if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid == state.pid {
-            let mut buffer = [0u16; 64];
-            let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
-            if len > 0 {
-                let class = String::from_utf16_lossy(&buffer[..len as usize]);
-                if class == "Microsoft.UI.Content.PopupWindowSiteBridge" {
-                    state.found = true;
-                    return BOOL(0);
-                }
-            }
+        let mut buffer = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
+        if len > 0 && &buffer[..len as usize] == POPUP_BRIDGE_CLASS.as_slice() {
+            state.found = true;
+            return BOOL(0);
         }
     }
     BOOL(1)
 }
 
 pub fn menu_active() -> bool {
-    unsafe {
-        let mut state = PopupSearch {
-            pid: own_pid(),
-            found: false,
+    let active = unsafe {
+        let mut state = PopupSearch { found: false };
+        let panel = crate::platform::panel_keys::panel_hwnd();
+        let ui_thread = if panel != 0 {
+            GetWindowThreadProcessId(HWND(panel as *mut _), None)
+        } else {
+            GetCurrentThreadId()
         };
-        let _ = EnumWindows(Some(find_popup), LPARAM(&mut state as *mut _ as isize));
+        if ui_thread != 0 {
+            let _ = EnumThreadWindows(
+                ui_thread,
+                Some(find_popup),
+                LPARAM(&mut state as *mut _ as isize),
+            );
+        }
         if state.found {
-            return true;
+            true
+        } else {
+            let foreground = GetForegroundWindow();
+            if foreground.0.is_null() {
+                false
+            } else {
+                let mut pid = 0;
+                let thread = GetWindowThreadProcessId(foreground, Some(&mut pid));
+                if thread == 0 || pid != own_pid() {
+                    false
+                } else {
+                    let mut info = GUITHREADINFO {
+                        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                        ..Default::default()
+                    };
+                    GetGUIThreadInfo(thread, &mut info).is_ok()
+                        && info.flags.0 & GUI_INMENUMODE.0 != 0
+                }
+            }
         }
-        let foreground = GetForegroundWindow();
-        if foreground.0.is_null() {
-            return false;
-        }
-        let mut pid = 0;
-        let thread = GetWindowThreadProcessId(foreground, Some(&mut pid));
-        if thread == 0 || pid != own_pid() {
-            return false;
-        }
-        let mut info = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        if GetGUIThreadInfo(thread, &mut info).is_ok() {
-            return info.flags.0 & GUI_INMENUMODE.0 != 0;
-        }
-    }
-    false
+    };
+    crate::platform::panel_keys::set_menu_active(active);
+    active
 }
 
 pub fn cursor_point() -> Option<(i32, i32)> {
@@ -1434,7 +1508,7 @@ fn pending_keyups(sent: usize) -> std::ops::Range<usize> {
 }
 
 pub fn send_paste() -> bool {
-    if modifier_down() || unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 } {
+    if modifier_down() || primary_mouse_button_down() {
         return false;
     }
     let inputs = [
@@ -1702,6 +1776,24 @@ mod tests {
             ..test_target(0, 0)
         };
         assert!(!hand_off_foreground(&destroyed));
+    }
+
+    #[test]
+    fn primary_mouse_button_respects_swap_setting() {
+        assert_eq!(primary_mouse_button_vk(false), VK_LBUTTON);
+        assert_eq!(primary_mouse_button_vk(true), VK_RBUTTON);
+    }
+
+    #[test]
+    fn watch_hwnd_short_circuits_unchanged_and_resets_on_null() {
+        let mut last = 0isize;
+        assert!(!watch_hwnd_changed(&mut last, 0));
+        assert!(watch_hwnd_changed(&mut last, 100));
+        assert!(!watch_hwnd_changed(&mut last, 100));
+        assert!(watch_hwnd_changed(&mut last, 200));
+        assert!(!watch_hwnd_changed(&mut last, 0));
+        assert_eq!(last, 0);
+        assert!(watch_hwnd_changed(&mut last, 200));
     }
 
     #[test]

@@ -3,11 +3,11 @@
 use std::sync::Arc;
 use std::thread;
 
-use windows::Graphics::Imaging::BitmapDecoder;
+use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
-use windows::Storage::Streams::{DataWriter, IRandomAccessStream, InMemoryRandomAccessStream};
+use windows::Storage::Streams::DataWriter;
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::core::Interface;
 
 use crate::config::OcrOutcome;
 use crate::events::UiEvent;
@@ -99,41 +99,45 @@ fn run_job(png: Vec<u8>, selection: Option<[u32; 4]>) -> OcrOutcome {
     outcome
 }
 
+fn premultiply_rgba(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
+        let a = u16::from(px[3]);
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else {
+            px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
+            px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
+            px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
+        }
+    }
+}
+
+fn software_bitmap_from_rgba(mut rgba: image::RgbaImage) -> windows::core::Result<SoftwareBitmap> {
+    let width = i32::try_from(rgba.width()).map_err(|_| windows::core::Error::from(E_INVALIDARG))?;
+    let height =
+        i32::try_from(rgba.height()).map_err(|_| windows::core::Error::from(E_INVALIDARG))?;
+    premultiply_rgba(rgba.as_mut());
+    let writer = DataWriter::new()?;
+    writer.WriteBytes(rgba.as_raw())?;
+    let buffer = writer.DetachBuffer()?;
+    SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+        &buffer,
+        BitmapPixelFormat::Rgba8,
+        width,
+        height,
+        BitmapAlphaMode::Premultiplied,
+    )
+}
+
 fn recognize_png(png: &[u8], selection: Option<[u32; 4]>) -> Result<Option<String>, String> {
-    let cropped;
-    let source = if let Some([x, y, width, height]) = selection {
-        cropped = imaging::crop_png(png, x, y, width, height).ok_or_else(msg_image_unreadable)?;
-        cropped.as_slice()
-    } else {
-        png
-    };
-    let rgba = imaging::thumbnail_for_ocr(source, OCR_MAX_EDGE).ok_or_else(msg_image_unreadable)?;
-    let resized = imaging::encode_png(&image::DynamicImage::ImageRgba8(rgba))
-        .ok_or_else(msg_image_unreadable)?;
-
-    let stream = InMemoryRandomAccessStream::new().map_err(|_| msg_image_unreadable())?;
-    let output = stream
-        .GetOutputStreamAt(0)
-        .map_err(|_| msg_image_unreadable())?;
-    let writer = DataWriter::CreateDataWriter(&output).map_err(|_| msg_image_unreadable())?;
-    writer
-        .WriteBytes(&resized)
-        .map_err(|_| msg_image_unreadable())?;
-    writer
-        .StoreAsync()
-        .and_then(|operation| operation.join())
-        .map_err(|_| msg_image_unreadable())?;
-    drop(writer);
-    stream.Seek(0).map_err(|_| msg_image_unreadable())?;
-
-    let stream: IRandomAccessStream = stream.cast().map_err(|_| msg_image_unreadable())?;
-    let decoder = BitmapDecoder::CreateAsync(&stream)
-        .and_then(|operation| operation.join())
-        .map_err(|_| msg_image_unreadable())?;
-    let bitmap = decoder
-        .GetSoftwareBitmapAsync()
-        .and_then(|operation| operation.join())
-        .map_err(|_| msg_image_unreadable())?;
+    let rgba =
+        imaging::image_for_ocr(png, selection, OCR_MAX_EDGE).ok_or_else(msg_image_unreadable)?;
+    let bitmap = software_bitmap_from_rgba(rgba).map_err(|_| msg_image_unreadable())?;
 
     let engine =
         OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| msg_language_missing())?;
@@ -188,5 +192,35 @@ mod tests {
     #[test]
     fn blank_lines_have_no_text() {
         assert_eq!(join_lines(vec!["   ".to_string(), String::new()]), None);
+    }
+
+    #[test]
+    fn builds_software_bitmap_directly_from_rgba_pixels() {
+        let mut pixels = vec![200u8, 100, 50, 128, 255, 255, 255, 255, 10, 20, 30, 0];
+        super::premultiply_rgba(&mut pixels);
+        assert_eq!(&pixels[0..4], &[100, 50, 25, 128]);
+        assert_eq!(&pixels[4..8], &[255, 255, 255, 255]);
+        assert_eq!(&pixels[8..12], &[0, 0, 0, 0]);
+
+        let img = image::RgbaImage::from_pixel(4, 2, image::Rgba([255, 255, 255, 255]));
+        let bitmap = super::software_bitmap_from_rgba(img).expect("SoftwareBitmap from RGBA8");
+        assert_eq!(bitmap.PixelWidth().unwrap(), 4);
+        assert_eq!(bitmap.PixelHeight().unwrap(), 2);
+        assert_eq!(
+            bitmap.BitmapPixelFormat().unwrap(),
+            windows::Graphics::Imaging::BitmapPixelFormat::Rgba8
+        );
+        assert_eq!(
+            bitmap.BitmapAlphaMode().unwrap(),
+            windows::Graphics::Imaging::BitmapAlphaMode::Premultiplied
+        );
+        // Empirically verify OcrEngine accepts Rgba8 + Premultiplied directly
+        // when an OCR language is installed on this machine.
+        if let Ok(engine) = windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages() {
+            let result = engine
+                .RecognizeAsync(&bitmap)
+                .and_then(|op| op.join());
+            assert!(result.is_ok(), "OcrEngine rejected Rgba8 Premultiplied: {result:?}");
+        }
     }
 }
