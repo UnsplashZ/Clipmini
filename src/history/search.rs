@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use rusqlite::{params, Statement};
 
-use super::{entry_summary_from_row, readable, History, REPRESENTATION_AAD};
+use super::{readable, search_entry_from_row, History, REPRESENTATION_AAD};
 use crate::model::{
     self, EntrySummary, UTI_NS_STRING_PBOARD_TYPE, UTI_PLAIN_TEXT, UTI_UTF16_EXTERNAL_PLAIN_TEXT,
     UTI_UTF16_PLAIN_TEXT, UTI_UTF8_PLAIN_TEXT,
@@ -125,7 +125,7 @@ impl History {
         let conn = self.reader()?;
         let mut entries_stmt = conn.prepare(
             "SELECT id, created_at, source_app, kind, mode,
-                    summary_header, summary, size_bytes, has_text
+                    summary_header, summary, size_bytes, has_text, summary_complete
              FROM entries WHERE created_at >= ?1 ORDER BY id DESC",
         )?;
         let mut text_search = if query.is_empty() {
@@ -143,7 +143,9 @@ impl History {
             if !include_id(row.get::<_, i64>(0)?) {
                 continue;
             }
-            let Some(summary) = readable(entry_summary_from_row(row, &self.cipher))? else {
+            let Some((summary, summary_complete)) =
+                readable(search_entry_from_row(row, &self.cipher))?
+            else {
                 continue;
             };
             if !include(&summary) {
@@ -156,6 +158,7 @@ impl History {
             let hit = if let Some((matcher, representations)) = &mut text_search {
                 match self.entry_hit(
                     &summary,
+                    summary_complete,
                     representations,
                     matcher,
                     &mut resolve_source,
@@ -180,6 +183,7 @@ impl History {
     fn entry_hit(
         &self,
         summary: &EntrySummary,
+        summary_complete: bool,
         representations: &mut Statement<'_>,
         matcher: &mut SearchMatcher,
         resolve_source: &mut Option<&mut SourceNameResolver<'_>>,
@@ -197,7 +201,7 @@ impl History {
             }
         }
 
-        if summary.has_text && !complete_summary(summary) {
+        if summary.has_text && !(summary_complete || complete_summary(summary)) {
             let mut rows = representations.query(params![
                 summary.id,
                 UTI_UTF8_PLAIN_TEXT,
@@ -308,15 +312,41 @@ impl SearchMatcher {
         } else {
             let body = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
             if body.len() >= SEARCH_CANCEL_CHECK_CHARS {
+                let first = self.needle[0];
+                let mut ascii_matched = 0;
+                let mut ascii_end = 0usize;
                 for chunk in body.chunks(256 * 1024) {
                     if !is_current() {
                         return None;
                     }
                     if !chunk.is_ascii() {
-                        return self.find(model::utf8_chars(data, false), false, is_current);
+                        if ascii_end == 0 {
+                            return self.find(model::utf8_chars(data, false), false, is_current);
+                        }
+                        let overlap = self.needle.len().saturating_sub(1) + SNIPPET_CONTEXT_CHARS;
+                        let fallback_start = ascii_end.saturating_sub(overlap);
+                        return self.find(
+                            model::utf8_chars(&body[fallback_start..], false),
+                            false,
+                            is_current,
+                        );
                     }
+                    let chunk_end = ascii_end + chunk.len();
+                    if first.is_ascii() {
+                        let hit = self.find_ascii_chunk(
+                            body,
+                            ascii_end,
+                            chunk_end,
+                            &mut ascii_matched,
+                            is_current,
+                        )?;
+                        if hit.is_some() {
+                            return Some(hit);
+                        }
+                    }
+                    ascii_end = chunk_end;
                 }
-                return self.find_ascii(body, is_current);
+                return Some(None);
             }
             self.find(model::utf8_chars(data, false), false, is_current)
         }
@@ -324,35 +354,48 @@ impl SearchMatcher {
 
     // In ASCII the folded offsets are the original byte offsets. Copy context
     // only when we have a match, even for very long lines without delimiters.
-    fn find_ascii(
+    fn find_ascii_chunk(
         &self,
         body: &[u8],
+        chunk_start: usize,
+        chunk_end: usize,
+        matched: &mut usize,
         is_current: &mut impl FnMut() -> bool,
     ) -> Option<Option<SearchHit>> {
         let first = self.needle[0];
-        if !first.is_ascii() {
-            return Some(None);
-        }
-        let mut matched = 0;
-        for (block, bytes) in body.chunks(SEARCH_CANCEL_CHECK_CHARS).enumerate() {
+        let first_lower = first as u8;
+        let first_upper = first
+            .is_ascii_alphabetic()
+            .then(|| first_lower.to_ascii_uppercase());
+        let chunk = &body[chunk_start..chunk_end];
+        for (block, bytes) in chunk.chunks(SEARCH_CANCEL_CHECK_CHARS).enumerate() {
             if !is_current() {
                 return None;
             }
-            if matched == 0
-                && !bytes.contains(&(first as u8))
-                && !bytes.contains(&(first.to_ascii_uppercase() as u8))
+            if *matched == 0
+                && !bytes.contains(&first_lower)
+                && !first_upper.is_some_and(|upper| bytes.contains(&upper))
             {
                 continue;
             }
             for (index, byte) in bytes.iter().enumerate() {
-                if self.advance(&mut matched, byte.to_ascii_lowercase() as char) {
-                    let end = block * SEARCH_CANCEL_CHECK_CHARS + index + 1;
+                if self.advance(matched, byte.to_ascii_lowercase() as char) {
+                    let end = chunk_start + block * SEARCH_CANCEL_CHECK_CHARS + index + 1;
                     let start = end - self.needle.len();
                     let left = start.saturating_sub(SNIPPET_CONTEXT_CHARS);
+                    let mut snippet = String::from_utf8(body[left..end].to_vec()).expect("ASCII");
+                    let range = start - left..snippet.len();
                     let right = body.len().min(end + SNIPPET_CONTEXT_CHARS);
+                    if right <= chunk_end {
+                        snippet.push_str(std::str::from_utf8(&body[end..right]).expect("ASCII"));
+                    } else {
+                        snippet.extend(
+                            model::utf8_chars(&body[end..], false).take(SNIPPET_CONTEXT_CHARS),
+                        );
+                    }
                     return Some(Some(SearchHit {
-                        snippet: String::from_utf8(body[left..right].to_vec()).expect("ASCII"),
-                        range: start - left..end - left,
+                        snippet,
+                        range,
                         source: false,
                     }));
                 }
@@ -488,5 +531,61 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn ascii_search_handles_digits_punctuation_and_late_non_ascii_without_losing_matches() {
+        let digit_text = format!(
+            "{}42-99{}",
+            "x".repeat(SEARCH_CANCEL_CHECK_CHARS + 10),
+            "y".repeat(40)
+        );
+        let hit = SearchMatcher::new("42-99")
+            .find_in_representation(digit_text.as_bytes(), UTI_UTF8_PLAIN_TEXT, &mut || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&hit.snippet[hit.range], "42-99");
+
+        // >256 KiB ASCII prefix followed by a non-ASCII tail.
+        let mut mixed = "a".repeat(256 * 1024);
+        mixed.push_str("NEEDLE中文");
+        let bytes = mixed.as_bytes();
+
+        // Match right at the chunk boundary with right context in the non-ASCII chunk.
+        let mut matcher = SearchMatcher::new("aaaaneedle");
+        let hit = matcher
+            .find_in_representation(bytes, UTI_UTF8_PLAIN_TEXT, &mut || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&hit.snippet[hit.range], "aaaaNEEDLE");
+        assert!(hit.snippet.ends_with("中文"));
+
+        // Match crossing from the ASCII chunk into a non-ASCII character.
+        let mut cross_matcher = SearchMatcher::new("needle中");
+        let cross_hit = cross_matcher
+            .find_in_representation(bytes, UTI_UTF8_PLAIN_TEXT, &mut || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&cross_hit.snippet[cross_hit.range], "NEEDLE中");
+        assert!(cross_hit.snippet.starts_with(&"a".repeat(SNIPPET_CONTEXT_CHARS)));
+
+        // Non-ASCII query misses cleanly.
+        assert_eq!(
+            SearchMatcher::new("不存在")
+                .find_in_representation(bytes, UTI_UTF8_PLAIN_TEXT, &mut || true),
+            Some(None)
+        );
+
+        // Early ASCII match with non-ASCII right context at the 256 KiB boundary.
+        let mut boundary_right = "a".repeat(256 * 1024 - 10);
+        boundary_right.push_str("HIT");
+        boundary_right.push_str(&"a".repeat(7));
+        boundary_right.push_str("中文尾");
+        let right_hit = SearchMatcher::new("hit")
+            .find_in_representation(boundary_right.as_bytes(), UTI_UTF8_PLAIN_TEXT, &mut || true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&right_hit.snippet[right_hit.range], "HIT");
+        assert!(right_hit.snippet.contains("中文尾"));
     }
 }

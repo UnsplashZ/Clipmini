@@ -1,27 +1,107 @@
-use super::{output_len, INVALID_JSON};
+use super::{output_len, INVALID_JSON, OUTPUT_TOO_LARGE};
+use crate::table::MAX_OUTPUT_BYTES;
 
 const INDENT: &str = "                                ";
 
 pub(super) fn format(text: &str) -> Result<String, &'static str> {
+    use Expected::*;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    validate(text)?;
-    let mut bytes = 0;
-    layout(text, |part, spaces| {
-        bytes = output_len([bytes, part.len(), spaces])?;
-        Ok(())
-    })?;
-    let mut output = String::with_capacity(bytes);
-    layout(text, |part, spaces| {
-        output.push_str(part);
-        if spaces != 0 {
-            for _ in 0..spaces / INDENT.len() {
-                output.push_str(INDENT);
+    // Keep one continuation per container, validating and formatting in a single pass.
+    // On budget overflow, keep validating so invalid JSON always reports INVALID_JSON.
+    let mut pending = vec![Value];
+    let mut output = String::new();
+    let mut exceeded_budget = false;
+    let mut tokens = Tokens(text).peekable();
+    let mut depth: usize = 0;
+
+    while let Some(token) = tokens.next() {
+        let token = token?;
+        let expected = pending.pop().ok_or(INVALID_JSON)?;
+        match (expected, token) {
+            (FirstElement | ArraySeparator, "]") | (FirstKey | ObjectSeparator, "}") => {
+                depth -= 1;
+                push_part(&mut output, "\n", depth * 2, &mut exceeded_budget);
+                push_part(&mut output, token, 0, &mut exceeded_budget);
             }
-            output.push_str(&INDENT[..spaces % INDENT.len()]);
+            (ArraySeparator, ",") => {
+                pending.extend([ArraySeparator, Value]);
+                push_part(&mut output, ",\n", depth * 2, &mut exceeded_budget);
+            }
+            (ObjectSeparator, ",") => {
+                pending.push(Key);
+                push_part(&mut output, ",\n", depth * 2, &mut exceeded_budget);
+            }
+            (FirstKey | Key, key) if key.starts_with('"') => {
+                validate_string(key)?;
+                pending.push(Colon);
+                push_part(&mut output, key, 0, &mut exceeded_budget);
+            }
+            (Colon, ":") => {
+                pending.extend([ObjectSeparator, Value]);
+                push_part(&mut output, ": ", 0, &mut exceeded_budget);
+            }
+            (state @ (Value | FirstElement), value) => {
+                if matches!(state, FirstElement) {
+                    pending.push(ArraySeparator);
+                }
+                match value {
+                    open @ ("[" | "{") => {
+                        let close = if open == "[" { "]" } else { "}" };
+                        push_part(&mut output, open, 0, &mut exceeded_budget);
+                        if tokens.peek() == Some(&Ok(close)) {
+                            tokens.next();
+                            push_part(&mut output, close, 0, &mut exceeded_budget);
+                        } else {
+                            pending.push(if open == "[" { FirstElement } else { FirstKey });
+                            depth += 1;
+                            push_part(&mut output, "\n", depth * 2, &mut exceeded_budget);
+                        }
+                    }
+                    "true" | "false" | "null" => {
+                        push_part(&mut output, value, 0, &mut exceeded_budget);
+                    }
+                    string if string.starts_with('"') => {
+                        validate_string(string)?;
+                        push_part(&mut output, string, 0, &mut exceeded_budget);
+                    }
+                    number if valid_number(number) => {
+                        push_part(&mut output, number, 0, &mut exceeded_budget);
+                    }
+                    _ => return Err(INVALID_JSON),
+                }
+            }
+            _ => return Err(INVALID_JSON),
         }
-        Ok(())
-    })?;
+    }
+    if !pending.is_empty() {
+        return Err(INVALID_JSON);
+    }
+    if exceeded_budget {
+        return Err(OUTPUT_TOO_LARGE);
+    }
     Ok(output)
+}
+
+fn push_part(output: &mut String, part: &str, spaces: usize, exceeded_budget: &mut bool) {
+    if *exceeded_budget {
+        return;
+    }
+    let Ok(needed) = output_len([output.len(), part.len(), spaces]) else {
+        *exceeded_budget = true;
+        *output = String::new();
+        return;
+    };
+    if needed > output.capacity() {
+        let capacity = (2 * output.capacity()).clamp(needed, MAX_OUTPUT_BYTES);
+        output.reserve_exact(capacity - output.len());
+    }
+    output.push_str(part);
+    if spaces != 0 {
+        for _ in 0..spaces / INDENT.len() {
+            output.push_str(INDENT);
+        }
+        output.push_str(&INDENT[..spaces % INDENT.len()]);
+    }
 }
 
 enum Expected {
@@ -32,41 +112,6 @@ enum Expected {
     Key,
     Colon,
     ObjectSeparator,
-}
-
-// Keep one continuation per container, without recursing or materializing values.
-fn validate(text: &str) -> Result<(), &'static str> {
-    use Expected::*;
-    let mut pending = vec![Value];
-    for token in Tokens(text) {
-        let token = token?;
-        let expected = pending.pop().ok_or(INVALID_JSON)?;
-        match (expected, token) {
-            (FirstElement | ArraySeparator, "]") | (FirstKey | ObjectSeparator, "}") => {}
-            (ArraySeparator, ",") => pending.extend([ArraySeparator, Value]),
-            (ObjectSeparator, ",") => pending.push(Key),
-            (FirstKey | Key, key) if key.starts_with('"') => {
-                validate_string(key)?;
-                pending.push(Colon);
-            }
-            (Colon, ":") => pending.extend([ObjectSeparator, Value]),
-            (state @ (Value | FirstElement), value) => {
-                if matches!(state, FirstElement) {
-                    pending.push(ArraySeparator);
-                }
-                match value {
-                    "[" => pending.push(FirstElement),
-                    "{" => pending.push(FirstKey),
-                    "true" | "false" | "null" => {}
-                    string if string.starts_with('"') => validate_string(string)?,
-                    number if valid_number(number) => {}
-                    _ => return Err(INVALID_JSON),
-                }
-            }
-            _ => return Err(INVALID_JSON),
-        }
-    }
-    pending.is_empty().then_some(()).ok_or(INVALID_JSON)
 }
 
 fn validate_string(token: &str) -> Result<(), &'static str> {
@@ -130,39 +175,6 @@ fn valid_number(token: &str) -> bool {
         }
     }
     bytes.next().is_none()
-}
-
-fn layout(
-    text: &str,
-    mut write: impl FnMut(&str, usize) -> Result<(), &'static str>,
-) -> Result<(), &'static str> {
-    // Source tokens preserve precision, key order, duplicate keys and escapes.
-    let mut tokens = Tokens(text).peekable();
-    let mut depth: usize = 0;
-    while let Some(token) = tokens.next() {
-        match token? {
-            open @ ("[" | "{") => {
-                write(open, 0)?;
-                let expected_close = if open == "[" { "]" } else { "}" };
-                if tokens.peek() == Some(&Ok(expected_close)) {
-                    tokens.next();
-                    write(expected_close, 0)?;
-                } else {
-                    depth += 1;
-                    write("\n", depth * 2)?;
-                }
-            }
-            close @ ("]" | "}") => {
-                depth -= 1;
-                write("\n", depth * 2)?;
-                write(close, 0)?;
-            }
-            "," => write(",\n", depth * 2)?,
-            ":" => write(": ", 0)?,
-            token => write(token, 0)?,
-        }
-    }
-    Ok(())
 }
 
 struct Tokens<'a>(&'a str);
@@ -308,5 +320,23 @@ mod tests {
         ] {
             assert_eq!(format(text), Err(INVALID_JSON), "{text:?}");
         }
+    }
+
+    #[test]
+    fn single_pass_format_handles_edge_cases_and_trailing_errors() {
+        assert_eq!(format("{}").unwrap(), "{}");
+        assert_eq!(format("[]").unwrap(), "[]");
+        assert_eq!(
+            format(r#"{"empty":{},"arr":[],"nested":[{"k":"v"}]}"#).unwrap(),
+            "{\n  \"empty\": {},\n  \"arr\": [],\n  \"nested\": [\n    {\n      \"k\": \"v\"\n    }\n  ]\n}"
+        );
+        assert_eq!(
+            format(&format!("{}{}", "[".repeat(10_000), "]".repeat(9_999))),
+            Err(INVALID_JSON)
+        );
+        assert_eq!(format(r#"{"a":1} garbage"#), Err(INVALID_JSON));
+        assert_eq!(format("{\"a\":1"), Err(INVALID_JSON));
+        assert_eq!(format("{"), Err(INVALID_JSON));
+        assert_eq!(format("["), Err(INVALID_JSON));
     }
 }

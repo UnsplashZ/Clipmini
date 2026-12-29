@@ -96,6 +96,10 @@ impl Transform {
                 Ok(output)
             }
             Self::Uppercase => {
+                if text.is_ascii() {
+                    output_len([text.len()])?;
+                    return Ok(text.to_ascii_uppercase());
+                }
                 let bytes = output_len(
                     text.chars()
                         .flat_map(char::to_uppercase)
@@ -106,6 +110,10 @@ impl Transform {
                 Ok(output)
             }
             Self::Lowercase => {
+                if text.is_ascii() {
+                    output_len([text.len()])?;
+                    return Ok(text.to_ascii_lowercase());
+                }
                 output_len(
                     text.chars()
                         .flat_map(char::to_lowercase)
@@ -328,5 +336,23 @@ mod tests {
             output_len([MAX_OUTPUT_BYTES - 3, "😺".len()]),
             Err(OUTPUT_TOO_LARGE)
         );
+    }
+
+    #[test]
+    fn ascii_case_fast_path_preserves_output_and_checks_budget() {
+        let ascii = "Hello, Clipmini 123!\r\n\t_~";
+        assert_eq!(
+            Transform::Uppercase.apply(ascii),
+            Ok("HELLO, CLIPMINI 123!\r\n\t_~".into())
+        );
+        assert_eq!(
+            Transform::Lowercase.apply(ascii),
+            Ok("hello, clipmini 123!\r\n\t_~".into())
+        );
+        assert_eq!(Transform::Uppercase.apply(""), Ok(String::new()));
+        assert_eq!(Transform::Lowercase.apply(""), Ok(String::new()));
+        let too_large = "a".repeat(MAX_OUTPUT_BYTES + 1);
+        assert_eq!(Transform::Uppercase.apply(&too_large), Err(OUTPUT_TOO_LARGE));
+        assert_eq!(Transform::Lowercase.apply(&too_large), Err(OUTPUT_TOO_LARGE));
     }
 }

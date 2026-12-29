@@ -11,6 +11,8 @@ pub(super) struct UndoSlot {
     state: Mutex<UndoState>,
     generation: AtomicU64,
     available_until: AtomicU64,
+    needs_wal_truncate: AtomicBool,
+    writer: OnceLock<Weak<Mutex<Connection>>>,
 }
 
 fn ticks(at: Instant) -> u64 {
@@ -44,6 +46,7 @@ struct DeletedEntry {
     encrypted_summary: Vec<u8>,
     size_bytes: i64,
     has_text: i64,
+    summary_complete: i64,
     formats: Vec<StoredFormat>,
 }
 
@@ -59,7 +62,7 @@ impl DeletedEntry {
     fn read(tx: &Transaction<'_>, id: i64) -> Result<Option<Self>> {
         let entry = tx
             .query_row(
-                "SELECT created_at, kind, source_app, mode, summary_header, summary, size_bytes, has_text
+                "SELECT created_at, kind, source_app, mode, summary_header, summary, size_bytes, has_text, summary_complete
                  FROM entries WHERE id = ?1",
                 [id],
                 |row| {
@@ -73,6 +76,7 @@ impl DeletedEntry {
                         encrypted_summary: row.get(5)?,
                         size_bytes: row.get(6)?,
                         has_text: row.get(7)?,
+                        summary_complete: row.get(8)?,
                         formats: Vec::new(),
                     })
                 },
@@ -99,8 +103,8 @@ impl DeletedEntry {
     fn insert_entry(&self, tx: &Transaction<'_>) -> Result<()> {
         tx.execute(
             "INSERT INTO entries
-                (id, created_at, kind, source_app, mode, summary_header, summary, size_bytes, has_text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                (id, created_at, kind, source_app, mode, summary_header, summary, size_bytes, has_text, summary_complete)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 self.id,
                 self.created_at,
@@ -110,7 +114,8 @@ impl DeletedEntry {
                 self.summary_header,
                 self.encrypted_summary,
                 self.size_bytes,
-                self.has_text
+                self.has_text,
+                self.summary_complete
             ],
         )?;
         Ok(())
@@ -135,6 +140,36 @@ impl DeletedEntry {
 }
 
 impl UndoSlot {
+    pub(super) fn new(writer: Weak<Mutex<Connection>>) -> Self {
+        let slot = Self::default();
+        let _ = slot.writer.set(writer);
+        slot
+    }
+
+    pub(super) fn take_wal_truncate(&self) -> bool {
+        self.needs_wal_truncate.load(Ordering::Acquire)
+    }
+
+    pub(super) fn clear_wal_truncate(&self) {
+        self.needs_wal_truncate.store(false, Ordering::Release);
+    }
+
+    // Never call while holding `self.state` (lock order: writer -> undo.state).
+    // Uses `try_lock` so callers invoked under the writer lock cannot deadlock.
+    fn try_truncate_wal(&self) {
+        if !self.needs_wal_truncate.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(writer_arc) = self.writer.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        if let Ok(writer) = writer_arc.try_lock() {
+            if self.needs_wal_truncate.swap(false, Ordering::AcqRel) {
+                truncate_wal(&writer);
+            }
+        };
+    }
+
     fn lock(&self) -> MutexGuard<'_, UndoState> {
         loop {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -147,6 +182,9 @@ impl UndoSlot {
             }
             self.available_until.store(0, Ordering::Release);
             let expired = state.pending.take();
+            if expired.is_some() {
+                self.needs_wal_truncate.store(true, Ordering::Release);
+            }
             drop(state);
             drop(expired);
         }
@@ -166,6 +204,8 @@ impl UndoSlot {
                     let mut state = slot.lock();
                     let Some(pending) = &state.pending else {
                         state.timer_running = false;
+                        drop(state);
+                        slot.try_truncate_wal();
                         break;
                     };
                     deadline = pending.expires;
@@ -174,7 +214,9 @@ impl UndoSlot {
         if result.is_err() {
             let mut state = self.lock();
             state.timer_running = false;
-            state.pending = None;
+            if state.pending.take().is_some() {
+                self.needs_wal_truncate.store(true, Ordering::Release);
+            }
             self.available_until.store(0, Ordering::Release);
         }
     }
@@ -190,32 +232,47 @@ impl History {
     }
 
     pub fn undo_available(&self) -> bool {
-        self.undo
+        let available = self
+            .undo
             .lock()
             .pending
             .as_ref()
-            .is_some_and(|p| !p.restoring)
+            .is_some_and(|p| !p.restoring);
+        self.undo.try_truncate_wal();
+        available
     }
 
     pub fn discard_undo(&self) {
-        self.discard_undo_through(u64::MAX);
+        self.discard_undo_through_locked(u64::MAX);
+        self.undo.try_truncate_wal();
     }
 
-    pub(super) fn discard_undo_through(&self, generation: u64) {
+    pub(super) fn discard_undo_locked(&self, generation: u64) -> bool {
+        self.discard_undo_through_locked(generation)
+    }
+
+    pub(super) fn discard_undo_through_locked(&self, generation: u64) -> bool {
         let mut state = self.undo.lock();
         if self.undo_gen() <= generation {
             state.discard_epoch = state.discard_epoch.wrapping_add(1);
             self.undo.available_until.store(0, Ordering::Release);
             let discarded = state.pending.take();
+            let had_pending = discarded.is_some();
+            if had_pending {
+                self.undo.needs_wal_truncate.store(true, Ordering::Release);
+            }
             drop(state);
             drop(discarded);
+            had_pending
+        } else {
+            false
         }
     }
 
     pub(super) fn lock_privacy_writer(&self) -> Result<MutexGuard<'_, Connection>> {
-        self.discard_undo();
+        self.discard_undo_locked(u64::MAX);
         let writer = self.lock_writer()?;
-        self.discard_undo();
+        self.discard_undo_locked(u64::MAX);
         Ok(writer)
     }
 
@@ -232,13 +289,19 @@ impl History {
         let mut writer = self.lock_writer()?;
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(entry) = DeletedEntry::read(&tx, id)? else {
+            drop(tx);
             if !preserve_missing {
-                self.discard_undo();
+                let discarded = self.discard_undo_locked(u64::MAX);
+                if discarded || self.undo.take_wal_truncate() {
+                    self.undo.clear_wal_truncate();
+                    truncate_wal(&writer);
+                }
             }
             return Ok(DeleteOutcome::AlreadyMissing);
         };
         delete_entries(&tx, std::iter::once(id))?;
         tx.commit()?;
+        self.account_write(entry.size_bytes.max(0) as u64);
         let mutation_gen = self.mutations().remove(&id).unwrap_or_default();
         let expires = Instant::now() + UNDO_WINDOW;
         let eligible = !entry.formats.is_empty() && entry.created_at >= self.cutoff();
@@ -248,11 +311,13 @@ impl History {
             mutation_gen,
             entry: Arc::new(entry),
         });
+        let mut replaced = false;
         let mut state = self.undo.lock();
         if state.discard_epoch == epoch {
             self.undo.available_until.store(0, Ordering::Release);
             self.undo.generation.fetch_add(1, Ordering::Release);
             let previous = std::mem::replace(&mut state.pending, pending);
+            replaced = previous.is_some();
             let start_timer = eligible && !state.timer_running;
             if eligible {
                 self.undo
@@ -265,6 +330,12 @@ impl History {
             if start_timer {
                 self.undo.start_timer(expires);
             }
+        } else {
+            drop(state);
+        }
+        if !eligible || replaced || self.undo.take_wal_truncate() {
+            self.undo.clear_wal_truncate();
+            truncate_wal(&writer);
         }
         Ok(DeleteOutcome::Deleted)
     }
@@ -360,7 +431,10 @@ impl History {
                 drop(state);
                 drop(completed);
             }
+        } else {
+            drop(state);
         }
+        self.undo.try_truncate_wal();
         result
     }
 }
@@ -708,5 +782,55 @@ mod tests {
         history.delete_with_undo(fresh_id).unwrap();
         assert!(history.undo_delete(&policy).unwrap());
         assert!(history.load(fresh_id).unwrap().is_some());
+    }
+
+    #[test]
+    fn delete_single_accounts_write_and_truncates_wal_when_ineligible_discarded_or_expired() {
+        let db = TempDb::new();
+        let history = db.open();
+        let wal_len = || fs::metadata(db.dir.join("history.db-wal")).unwrap().len();
+
+        let id = save_search_text(&history, None, "single");
+        let before_charge = history.pending_checkpoint_bytes.load(Ordering::Relaxed);
+        history.delete_with_undo(id).unwrap();
+        assert!(
+            history.pending_checkpoint_bytes.load(Ordering::Relaxed)
+                >= before_charge + 64 * constants::KIB as u32
+        );
+        // Eligible undo kept; discard_undo scrubs the WAL.
+        assert!(wal_len() > 0);
+        history.discard_undo();
+        assert_eq!(wal_len(), 0);
+
+        // Ineligible (expired) single delete truncates immediately.
+        let expired = save_search_text(&history, None, "old");
+        db.raw()
+            .execute("UPDATE entries SET created_at = 0 WHERE id = ?1", [expired])
+            .unwrap();
+        assert!(wal_len() > 0);
+        history.delete_with_undo(expired).unwrap();
+        assert!(!history.undo_available());
+        assert_eq!(wal_len(), 0);
+
+        // Replacing a previous pending undo scrubs the superseded entry's WAL frames.
+        let first = save_search_text(&history, None, "first");
+        let second = save_search_text(&history, None, "second");
+        history.delete_with_undo(first).unwrap();
+        assert!(wal_len() > 0);
+        history.delete_with_undo(second).unwrap();
+        assert_eq!(wal_len(), 0);
+        assert!(history.undo_available());
+
+        // Expiry cleared via undo_available() triggers WAL truncation.
+        history.discard_undo();
+        let expiring = save_search_text(&history, None, "expiring");
+        history.delete_with_undo(expiring).unwrap();
+        assert!(wal_len() > 0);
+        {
+            let mut state = history.undo.lock();
+            state.pending.as_mut().unwrap().expires = Instant::now();
+        }
+        assert!(!history.undo_available());
+        assert_eq!(wal_len(), 0);
     }
 }

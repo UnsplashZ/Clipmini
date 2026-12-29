@@ -7,11 +7,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use rusqlite::{
@@ -74,7 +73,7 @@ mod search {
             };
             let mut stmt = tx.prepare(
                 "SELECT id, created_at, source_app, kind, mode,
-                        summary_header, summary, size_bytes, has_text
+                        summary_header, summary, size_bytes, has_text, summary_complete
                  FROM entries WHERE id <= ?1 AND created_at >= ?2 ORDER BY id DESC",
             )?;
             let mut entries = stmt.query([bound, cutoff])?;
@@ -84,18 +83,22 @@ mod search {
                     return Ok(None);
                 }
                 let Some(row) = entries.next()? else { break };
-                let summary = match readable(entry_summary_from_row(row, &self.cipher)) {
-                    Ok(Some(summary)) => summary,
-                    Ok(None)
-                    | Err(crate::Error::Sqlite(rusqlite::Error::InvalidColumnType(..))) => continue,
-                    Err(error) => return Err(error),
-                };
+                let (summary, summary_complete) =
+                    match readable(search_entry_from_row(row, &self.cipher)) {
+                        Ok(Some(entry)) => entry,
+                        Ok(None)
+                        | Err(crate::Error::Sqlite(rusqlite::Error::InvalidColumnType(..))) => {
+                            continue
+                        }
+                        Err(error) => return Err(error),
+                    };
                 if !include(&summary) {
                     continue;
                 }
                 let hit = if let Some((matcher, reps)) = &mut search {
                     match self.entry_hit(
                         &summary,
+                        summary_complete,
                         reps,
                         matcher,
                         &mut resolve_source,
@@ -124,7 +127,7 @@ mod undo;
 
 pub use search::{SearchHit, SearchResult, SourceNameResolver};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const MILLIS_PER_DAY: i64 = 86_400_000;
@@ -133,6 +136,17 @@ const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 const SUMMARY_AAD: &[u8] = b"clipmini/entry-summary/v1";
 const REPRESENTATION_AAD: &[u8] = b"clipmini/representation/v1";
 
+const ENTRY_COLUMNS_V2: &[&str] = &[
+    "id",
+    "created_at",
+    "kind",
+    "source_app",
+    "mode",
+    "summary_header",
+    "summary",
+    "size_bytes",
+    "has_text",
+];
 const ENTRY_COLUMNS: &[&str] = &[
     "id",
     "created_at",
@@ -143,6 +157,7 @@ const ENTRY_COLUMNS: &[&str] = &[
     "summary",
     "size_bytes",
     "has_text",
+    "summary_complete",
 ];
 const REPRESENTATION_COLUMNS: &[&str] = &["entry_id", "ord", "uti", "header", "data"];
 
@@ -156,7 +171,8 @@ CREATE TABLE entries (
     summary_header BLOB NOT NULL,
     summary BLOB NOT NULL,
     size_bytes INTEGER NOT NULL,
-    has_text INTEGER NOT NULL
+    has_text INTEGER NOT NULL,
+    summary_complete INTEGER NOT NULL DEFAULT 0
 );";
 const REPRESENTATIONS_SQL: &str = "\
 CREATE TABLE representations (
@@ -232,9 +248,9 @@ pub struct History {
     path: PathBuf,
     cipher: Cipher,
     readers: Mutex<Vec<Connection>>,
-    writer: Mutex<Connection>,
+    writer: Arc<Mutex<Connection>>,
     pending_checkpoint_bytes: AtomicU32,
-    undo: std::sync::Arc<undo::UndoSlot>,
+    undo: Arc<undo::UndoSlot>,
     mutations: Mutex<HashMap<i64, u64>>,
     max_age_days: AtomicU32,
 }
@@ -269,10 +285,10 @@ impl History {
             // Fewer WAL frames per large image or table. Existing files keep their page size.
             writer.execute_batch("PRAGMA page_size = 16384;")?;
             init_schema(&mut writer)?;
-        } else if version == 1 || version == SCHEMA_VERSION {
+        } else if version == 1 || version == 2 || version == SCHEMA_VERSION {
             validate_schema(&writer, version)?;
             verify_key(&writer, &cipher)?;
-            if version == 1 {
+            if version == 1 || version == 2 {
                 migrate_entries(&mut writer)?;
             }
         } else {
@@ -281,13 +297,16 @@ impl History {
 
         enable_wal(&writer)?;
 
+        let writer = Arc::new(Mutex::new(writer));
+        let undo = Arc::new(undo::UndoSlot::new(Arc::downgrade(&writer)));
+
         Ok(Self {
             path: path.to_path_buf(),
             cipher,
             readers: Mutex::new(Vec::new()),
-            writer: Mutex::new(writer),
+            writer,
             pending_checkpoint_bytes: AtomicU32::new(0),
-            undo: Default::default(),
+            undo,
             mutations: Mutex::default(),
             max_age_days: AtomicU32::new(Retention::default().max_age_days),
         })
@@ -395,12 +414,16 @@ impl History {
         let size_bytes = i64::try_from(meta.charged_bytes)
             .map_err(|_| Error::InvalidCapture("capture exceeds storage limits"))?;
         let has_text = if meta.has_text { 1i64 } else { 0i64 };
+        let summary_complete = i64::from(is_summary_complete(
+            &capture.representations,
+            &meta.summary,
+        ));
         let sealed_summary = self.cipher.seal(SUMMARY_AAD, meta.summary.into_bytes())?;
 
         tx.execute(
             "INSERT INTO entries
-                (created_at, kind, source_app, mode, summary_header, summary, size_bytes, has_text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (created_at, kind, source_app, mode, summary_header, summary, size_bytes, has_text, summary_complete)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 created_at,
                 kind_code,
@@ -410,6 +433,7 @@ impl History {
                 sealed_summary.ciphertext.as_slice(),
                 size_bytes,
                 has_text,
+                summary_complete,
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -627,6 +651,55 @@ impl History {
         }))
     }
 
+    /// Loads entry metadata and decrypts only the first matching representation
+    /// by stored `ord`. Returns an empty `representations` list when `utis` is
+    /// empty or none of the requested UTIs exist on the entry.
+    pub fn load_first_matching(&self, id: i64, utis: &[&str]) -> Result<Option<Capture>> {
+        let mut conn = self.reader()?;
+        let tx = conn.transaction()?;
+        let entry: Option<(i64, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT created_at, source_app, mode FROM entries WHERE id = ?1 AND created_at >= ?2",
+                params![id, self.cutoff()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((created_at, source_app, mode)) = entry else {
+            return Ok(None);
+        };
+        let mode = SaveMode::from_code(mode).ok_or(Error::Corrupt("invalid save mode"))?;
+
+        let mut representations = Vec::new();
+        if !utis.is_empty() {
+            let placeholders = std::iter::repeat_n("?", utis.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT uti, header, data FROM representations
+                 WHERE entry_id = ?1 AND uti IN ({placeholders}) ORDER BY ord LIMIT 1"
+            );
+            let params = std::iter::once(&id as &dyn rusqlite::ToSql)
+                .chain(utis.iter().map(|uti| uti as &dyn rusqlite::ToSql));
+            let row: Option<(String, Vec<u8>, Vec<u8>)> = tx
+                .query_row(&sql, rusqlite::params_from_iter(params), |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .optional()?;
+            if let Some((uti, header, data)) = row {
+                let data = self.cipher.open(REPRESENTATION_AAD, &header, data)?;
+                representations.push(Representation { uti, data });
+            }
+        }
+        tx.commit()?;
+
+        Ok(Some(Capture {
+            created_at,
+            source_app,
+            mode,
+            representations,
+        }))
+    }
+
     pub fn delete(&self, id: i64) -> Result<()> {
         self.delete_ids(&[id], i64::MIN, i64::MAX).map(|_| ())
     }
@@ -656,7 +729,8 @@ impl History {
         }
         tx.commit()?;
         self.forget_mutations(&deleted);
-        if !deleted.is_empty() {
+        if !deleted.is_empty() || self.undo.take_wal_truncate() {
+            self.undo.clear_wal_truncate();
             truncate_wal(&writer);
         }
         Ok(deleted)
@@ -668,6 +742,7 @@ impl History {
         delete_all(&tx)?;
         tx.commit()?;
         self.mutations().clear();
+        self.undo.clear_wal_truncate();
         truncate_wal(&writer);
         Ok(())
     }
@@ -783,6 +858,7 @@ impl History {
             let mut rows = current.query([])?;
             let mut index = 0;
             let mut identical = true;
+            let mutations = self.mutations();
             while let Some(row) = rows.next()? {
                 if index % 128 == 0 && !should_proceed() {
                     return Ok(None);
@@ -793,14 +869,14 @@ impl History {
                 };
                 if item.id != row.get::<_, i64>(0)?
                     || item.created_at != row.get::<_, i64>(1)?
-                    || item.mutation_gen
-                        != self.mutations().get(&item.id).copied().unwrap_or_default()
+                    || item.mutation_gen != mutations.get(&item.id).copied().unwrap_or_default()
                 {
                     identical = false;
                     break;
                 }
                 index += 1;
             }
+            drop(mutations);
             drop(rows);
             if identical && index == snapshot.len() {
                 if !should_proceed() {
@@ -817,8 +893,9 @@ impl History {
                 if !should_proceed() {
                     return Ok(None);
                 }
+                let mutations = self.mutations();
                 for item in batch {
-                    let generation = self.mutations().get(&item.id).copied().unwrap_or_default();
+                    let generation = mutations.get(&item.id).copied().unwrap_or_default();
                     if generation == item.mutation_gen
                         && entry.execute([item.id, item.created_at])? != 0
                     {
@@ -833,9 +910,10 @@ impl History {
         }
         tx.commit()?;
         committed(&deleted);
-        self.discard_undo_through(expected_undo_gen);
+        let discarded = self.discard_undo_through_locked(expected_undo_gen);
         self.forget_mutations(&deleted);
-        if !deleted.is_empty() {
+        if !deleted.is_empty() || discarded || self.undo.take_wal_truncate() {
+            self.undo.clear_wal_truncate();
             truncate_wal(&writer);
         }
         Ok(Some(deleted))
@@ -913,11 +991,14 @@ impl History {
         tx.commit()?;
         self.set_max_age_days(retention.max_age_days);
         publish(&plan.ids);
-        if retention.keeps_nothing() {
-            self.discard_undo();
-        }
+        let discarded = if retention.keeps_nothing() {
+            self.discard_undo_locked(u64::MAX)
+        } else {
+            false
+        };
         self.forget_mutations(&plan.ids);
-        if !plan.ids.is_empty() {
+        if !plan.ids.is_empty() || discarded || self.undo.take_wal_truncate() {
+            self.undo.clear_wal_truncate();
             truncate_wal(&writer);
         }
         Ok(PruneOutcome::Applied(plan))
@@ -934,6 +1015,7 @@ impl History {
         delete_entries(&tx, deleted.iter().copied())?;
         tx.commit()?;
         self.forget_mutations(&deleted);
+        self.undo.clear_wal_truncate();
         truncate_wal(&writer);
         Ok(())
     }
@@ -1055,16 +1137,13 @@ fn inspect_existing_file(path: &Path) -> Result<()> {
                 return Err(Error::ForeignDatabase);
             }
 
-            let version = i64::from(u32::from_be_bytes([
+            // SQLite stores user_version as a signed 32-bit integer at offset 60.
+            // Defer rejecting it until any non-empty WAL has been checked, since
+            // a committed page-one frame in the WAL may update user_version.
+            let main_version = i64::from(i32::from_be_bytes([
                 header[60], header[61], header[62], header[63],
             ]));
-            if version > SCHEMA_VERSION {
-                return Err(Error::UnsupportedSchemaVersion { found: version });
-            }
-            let version = read_existing_version(path)?;
-            // SQLite exposes user_version as a signed 32-bit integer, including
-            // when page one exists only in the WAL. Reject before a writer can
-            // checkpoint the original on close.
+            let version = read_existing_version(path, main_version)?;
             if !(0..=SCHEMA_VERSION).contains(&version) {
                 return Err(Error::UnsupportedSchemaVersion { found: version });
             }
@@ -1075,7 +1154,89 @@ fn inspect_existing_file(path: &Path) -> Result<()> {
     }
 }
 
-fn read_existing_version(path: &Path) -> Result<i64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalPage1Scan {
+    NoPage1,
+    MayModifyPage1,
+    Unknown,
+}
+
+fn wal_checksum(data: &[u8], mut s0: u32, mut s1: u32, big_endian: bool) -> (u32, u32) {
+    debug_assert!(data.len().is_multiple_of(8));
+    for chunk in data.chunks_exact(8) {
+        let (a, b) = if big_endian {
+            (
+                u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            )
+        } else {
+            (
+                u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            )
+        };
+        s0 = s0.wrapping_add(a).wrapping_add(s1);
+        s1 = s1.wrapping_add(b).wrapping_add(s0);
+    }
+    (s0, s1)
+}
+
+fn scan_wal_for_page_one(wal_path: &Path) -> std::io::Result<WalPage1Scan> {
+    let mut file = File::open(wal_path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 32 {
+        return Ok(WalPage1Scan::Unknown);
+    }
+    let mut header = [0u8; 32];
+    file.read_exact(&mut header)?;
+
+    let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let big_endian = match magic {
+        0x377f_0682 => false,
+        0x377f_0683 => true,
+        _ => return Ok(WalPage1Scan::Unknown),
+    };
+    let format_version = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    if format_version != 3_007_000 {
+        return Ok(WalPage1Scan::Unknown);
+    }
+    let page_size = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+        return Ok(WalPage1Scan::Unknown);
+    }
+    let expected_s0 = u32::from_be_bytes([header[24], header[25], header[26], header[27]]);
+    let expected_s1 = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
+    let (s0, s1) = wal_checksum(&header[..24], 0, 0, big_endian);
+    if s0 != expected_s0 || s1 != expected_s1 {
+        return Ok(WalPage1Scan::Unknown);
+    }
+
+    let header_salt = &header[16..24];
+    let frame_size = 24u64 + u64::from(page_size);
+    let mut offset = 32u64;
+    let mut frame = [0u8; 24];
+    while offset.saturating_add(frame_size) <= file_len {
+        file.read_exact(&mut frame)?;
+        if &frame[8..16] != header_salt {
+            // Remaining frames belong to an older WAL generation.
+            break;
+        }
+        let pgno = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        if pgno == 0 {
+            return Ok(WalPage1Scan::Unknown);
+        }
+        if pgno == 1 {
+            return Ok(WalPage1Scan::MayModifyPage1);
+        }
+        offset += frame_size;
+        if offset.saturating_add(frame_size) <= file_len {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+    }
+    Ok(WalPage1Scan::NoPage1)
+}
+
+fn read_existing_version(path: &Path, main_version: i64) -> Result<i64> {
     fn read(path: &Path) -> Result<i64> {
         Ok(open_read_only(path)?.query_row("PRAGMA user_version", [], |row| row.get(0))?)
     }
@@ -1084,8 +1245,19 @@ fn read_existing_version(path: &Path) -> Result<i64> {
     wal.push("-wal");
     match fs::metadata(&wal) {
         Ok(metadata) if metadata.len() > 0 => {}
-        Ok(_) => return read(path),
+        Ok(_) => return Ok(main_version),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(main_version),
+        Err(error) => return Err(error.into()),
+    }
+
+    // Scan WAL frame headers in read-only mode without reading payload bytes or
+    // touching shared memory. Only copy the WAL to temp if an active frame may
+    // modify page one or the WAL header/frame format is unrecognized.
+    match scan_wal_for_page_one(Path::new(&wal)) {
+        Ok(WalPage1Scan::NoPage1) => return Ok(main_version),
+        Ok(WalPage1Scan::MayModifyPage1 | WalPage1Scan::Unknown) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => return read(path),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => {}
         Err(error) => return Err(error.into()),
     }
 
@@ -1149,15 +1321,25 @@ fn migrate_entries(conn: &mut Connection) -> Result<()> {
     if version == SCHEMA_VERSION {
         return Ok(());
     }
-    if version != 1 {
-        return Err(Error::UnsupportedSchemaVersion { found: version });
+    match version {
+        1 => {
+            tx.execute_batch("ALTER TABLE entries RENAME TO old_entries;")?;
+            tx.execute_batch(ENTRIES_SQL)?;
+            tx.execute_batch(
+                "INSERT INTO entries
+                    (id, created_at, kind, source_app, mode, summary_header, summary, size_bytes, has_text)
+                 SELECT id, created_at, kind, source_app, mode, summary_header, summary, size_bytes, has_text
+                 FROM old_entries;
+                 DROP TABLE old_entries;",
+            )?;
+        }
+        2 => {
+            tx.execute_batch(
+                "ALTER TABLE entries ADD COLUMN summary_complete INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        _ => return Err(Error::UnsupportedSchemaVersion { found: version }),
     }
-    tx.execute_batch("ALTER TABLE entries RENAME TO old_entries;")?;
-    tx.execute_batch(ENTRIES_SQL)?;
-    tx.execute_batch(
-        "INSERT INTO entries SELECT * FROM old_entries;
-         DROP TABLE old_entries;",
-    )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -1176,7 +1358,7 @@ fn validate_schema(conn: &Connection, version: i64) -> Result<()> {
     };
 
     let mut tables = vec!["entries", "representations"];
-    if version == SCHEMA_VERSION {
+    if version >= 2 {
         tables.push("sqlite_sequence");
     }
     if !objects
@@ -1187,7 +1369,12 @@ fn validate_schema(conn: &Connection, version: i64) -> Result<()> {
         return Err(Error::Corrupt("unexpected database schema"));
     }
 
-    validate_columns(conn, "entries", ENTRY_COLUMNS)?;
+    let entry_columns = if version == SCHEMA_VERSION {
+        ENTRY_COLUMNS
+    } else {
+        ENTRY_COLUMNS_V2
+    };
+    validate_columns(conn, "entries", entry_columns)?;
     validate_columns(conn, "representations", REPRESENTATION_COLUMNS)?;
     Ok(())
 }
@@ -1270,6 +1457,29 @@ fn decrypt_summary(cipher: &Cipher, header: &[u8], ciphertext: Vec<u8>) -> Resul
         return Err(Error::Corrupt("summary exceeds its bound"));
     }
     String::from_utf8(plaintext).map_err(|_| Error::Corrupt("summary is not valid UTF-8"))
+}
+
+fn is_summary_complete(representations: &[Representation], summary: &str) -> bool {
+    if summary.chars().count() >= constants::SUMMARY_MAX_CHARS {
+        return false;
+    }
+    let mut plain = representations
+        .iter()
+        .filter(|rep| model::is_plain_text_uti(&rep.uti));
+    let Some(first) = plain.next() else {
+        return false;
+    };
+    plain.next().is_none() && first.data.len() <= constants::SUMMARY_PREFIX_BYTES
+}
+
+fn search_entry_from_row(row: &Row<'_>, cipher: &Cipher) -> Result<(EntrySummary, bool)> {
+    let summary = entry_summary_from_row(row, cipher)?;
+    let summary_complete = match row.get::<_, i64>(9)? {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::Corrupt("invalid summary_complete flag")),
+    };
+    Ok((summary, summary_complete))
 }
 
 fn entry_summary_from_row(row: &Row<'_>, cipher: &Cipher) -> Result<EntrySummary> {
@@ -1504,7 +1714,7 @@ mod tests {
     use std::fs;
 
     pub(super) struct TempDb {
-        dir: PathBuf,
+        pub(super) dir: PathBuf,
         path: PathBuf,
     }
 
@@ -2396,21 +2606,57 @@ mod tests {
         let db = TempDb::new();
         let legacy = db.raw();
         legacy
-            .execute_batch(&ENTRIES_SQL.replace(" AUTOINCREMENT", ""))
+            .execute_batch(
+                "CREATE TABLE entries (
+                    id INTEGER PRIMARY KEY,
+                    created_at INTEGER NOT NULL,
+                    kind INTEGER NOT NULL,
+                    source_app TEXT,
+                    mode INTEGER NOT NULL,
+                    summary_header BLOB NOT NULL,
+                    summary BLOB NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    has_text INTEGER NOT NULL
+                );",
+            )
             .unwrap();
         legacy.execute_batch(REPRESENTATIONS_SQL).unwrap();
         legacy.pragma_update(None, "user_version", 1).unwrap();
         let policy = Retention::default();
-        let history = History {
-            path: db.path.clone(),
-            cipher: Cipher::new(&[0x5A; 32]),
-            readers: Mutex::new(Vec::new()),
-            writer: Mutex::new(legacy),
-            pending_checkpoint_bytes: AtomicU32::new(0),
-            undo: Default::default(),
-            mutations: Mutex::default(),
-            max_age_days: AtomicU32::new(policy.max_age_days),
-        };
+        let legacy_cipher = Cipher::new(&[0x5A; 32]);
+        let sealed = legacy_cipher.seal(SUMMARY_AAD, b"original".to_vec()).unwrap();
+        let sealed_body = legacy_cipher
+            .seal(REPRESENTATION_AAD, b"original".to_vec())
+            .unwrap();
+        legacy
+            .execute(
+                "INSERT INTO entries
+                    (created_at, kind, source_app, mode, summary_header, summary, size_bytes, has_text)
+                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, 1)",
+                params![
+                    model::now_millis(),
+                    EntryKind::Text.code(),
+                    SaveMode::TextOnly.code(),
+                    sealed.header.as_slice(),
+                    sealed.ciphertext.as_slice(),
+                    16i64,
+                ],
+            )
+            .unwrap();
+        let original = legacy.last_insert_rowid();
+        legacy
+            .execute(
+                "INSERT INTO representations (entry_id, ord, uti, header, data)
+                 VALUES (?1, 0, ?2, ?3, ?4)",
+                params![
+                    original,
+                    UTI_UTF8_PLAIN_TEXT,
+                    sealed_body.header.as_slice(),
+                    sealed_body.ciphertext.as_slice(),
+                ],
+            )
+            .unwrap();
+        drop(legacy);
         let save = |store: &History| {
             store
                 .save(
@@ -2427,8 +2673,6 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        let original = save(&history);
-        drop(history);
         assert!(matches!(
             History::open(&db.path, [0; 32]),
             Err(Error::Decryption)
@@ -3768,7 +4012,7 @@ mod tests {
                 .unwrap();
             raw.execute(
                 "UPDATE entries SET size_bytes = size_bytes - length(summary) + length(?2),
-                    summary_header = ?1, summary = ?2 WHERE id = ?3",
+                    summary_header = ?1, summary = ?2, summary_complete = 0 WHERE id = ?3",
                 params![sealed.header, sealed.ciphertext, id],
             )
             .unwrap();
@@ -4169,5 +4413,362 @@ mod tests {
         history.prune(&strict).unwrap();
         assert!(history.load(old).unwrap().is_none());
         assert!(history.load(newest).unwrap().is_some());
+    }
+
+    #[test]
+    fn cjk_and_short_rich_text_skip_representation_queries_on_search_miss() {
+        let db = TempDb::new();
+        let history = db.open();
+        let now = model::now_millis();
+        let save = |mode, reps| {
+            history
+                .save(
+                    capture(now, Some("notes"), mode, reps),
+                    &Retention::default(),
+                    0,
+                    &Default::default(),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let cjk = save(
+            SaveMode::TextOnly,
+            vec![rep(UTI_UTF8_PLAIN_TEXT, "你好世界测试中文".as_bytes().to_vec())],
+        );
+        let cjk_bom = save(
+            SaveMode::TextOnly,
+            vec![rep(
+                UTI_UTF8_PLAIN_TEXT,
+                [b"\xef\xbb\xbf".as_slice(), "中文摘要".as_bytes()].concat(),
+            )],
+        );
+        let rich = save(
+            SaveMode::Standard,
+            vec![
+                rep(UTI_HTML, b"<b>hello</b>".repeat(1024)),
+                rep(UTI_UTF8_PLAIN_TEXT, "短富文本你好".as_bytes().to_vec()),
+            ],
+        );
+        let utf16_bom = save(
+            SaveMode::TextOnly,
+            vec![rep(
+                UTI_UTF16_EXTERNAL_PLAIN_TEXT,
+                [0xfe, 0xff]
+                    .into_iter()
+                    .chain("日本語".encode_utf16().flat_map(u16::to_be_bytes))
+                    .collect(),
+            )],
+        );
+        // Multiple plain-text reps must still scan bodies even when CJK.
+        let multi = save(
+            SaveMode::TableText,
+            vec![
+                rep(
+                    UTI_UTF16_EXTERNAL_PLAIN_TEXT,
+                    "中".encode_utf16().flat_map(u16::to_be_bytes).collect(),
+                ),
+                rep(UTI_UTF8_PLAIN_TEXT, b"z".to_vec()),
+            ],
+        );
+        // Overflowing expression triggers only if SQLite reads representations.
+        db.raw()
+            .execute_batch(
+                "ALTER TABLE representations RENAME TO bodies;
+                 CREATE VIEW representations AS
+                 SELECT entry_id, ord, uti, header, abs(-9223372036854775808) AS data FROM bodies;",
+            )
+            .unwrap();
+        let search = |query: &str, allowed: &[i64]| {
+            history.search_hits_filtered(
+                query,
+                10,
+                |id| allowed.contains(&id),
+                None,
+                || true,
+            )
+        };
+        let fast = [cjk, cjk_bom, rich, utf16_bom];
+        assert!(search("absent", &fast).unwrap().unwrap().is_empty());
+        assert_eq!(search("你好", &fast).unwrap().unwrap().len(), 2);
+        assert_eq!(search("notes", &fast).unwrap().unwrap().len(), 4);
+        assert!(matches!(search("z", &[multi]), Err(Error::Sqlite(_))));
+    }
+
+    #[test]
+    fn upgrade_from_v2_adds_summary_complete_defaulting_to_zero() {
+        let db = TempDb::new();
+        let v2 = db.raw();
+        v2.execute_batch(
+            "CREATE TABLE entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at INTEGER NOT NULL,
+                kind INTEGER NOT NULL,
+                source_app TEXT,
+                mode INTEGER NOT NULL,
+                summary_header BLOB NOT NULL,
+                summary BLOB NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                has_text INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+        v2.execute_batch(REPRESENTATIONS_SQL).unwrap();
+        v2.pragma_update(None, "user_version", 2).unwrap();
+        let cipher = Cipher::new(&[0x5A; 32]);
+        let sealed_summary = cipher.seal(SUMMARY_AAD, "旧记录".as_bytes().to_vec()).unwrap();
+        let sealed_body = cipher
+            .seal(REPRESENTATION_AAD, "旧记录".as_bytes().to_vec())
+            .unwrap();
+        v2.execute(
+            "INSERT INTO entries
+                (created_at, kind, source_app, mode, summary_header, summary, size_bytes, has_text)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, 1)",
+            params![
+                model::now_millis(),
+                EntryKind::Text.code(),
+                SaveMode::TextOnly.code(),
+                sealed_summary.header.as_slice(),
+                sealed_summary.ciphertext.as_slice(),
+                18i64,
+            ],
+        )
+        .unwrap();
+        let old_id = v2.last_insert_rowid();
+        v2.execute(
+            "INSERT INTO representations (entry_id, ord, uti, header, data)
+             VALUES (?1, 0, ?2, ?3, ?4)",
+            params![
+                old_id,
+                UTI_UTF8_PLAIN_TEXT,
+                sealed_body.header.as_slice(),
+                sealed_body.ciphertext.as_slice(),
+            ],
+        )
+        .unwrap();
+        drop(v2);
+
+        assert!(matches!(
+            History::open(&db.path, [0; 32]),
+            Err(Error::Decryption)
+        ));
+        let history = db.open();
+        let new_id = save_search_text(&history, None, "新中文");
+        let raw = db.raw();
+        let version: i64 = raw
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let old_flag: i64 = raw
+            .query_row(
+                "SELECT summary_complete FROM entries WHERE id = ?1",
+                [old_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let new_flag: i64 = raw
+            .query_row(
+                "SELECT summary_complete FROM entries WHERE id = ?1",
+                [new_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_flag, 0);
+        assert_eq!(new_flag, 1);
+        assert_eq!(
+            history.load(old_id).unwrap().unwrap().representations[0].data,
+            "旧记录".as_bytes()
+        );
+    }
+
+    #[test]
+    fn wal_header_scan_and_signed_main_header_version() {
+        fn build_wal(big_endian: bool, page_size: u32, salt: [u8; 8], frames: &[(u32, [u8; 8])]) -> Vec<u8> {
+            let magic: u32 = if big_endian { 0x377f_0683 } else { 0x377f_0682 };
+            let mut buf = Vec::with_capacity(32 + frames.len() * (24 + page_size as usize));
+            buf.extend_from_slice(&magic.to_be_bytes());
+            buf.extend_from_slice(&3_007_000u32.to_be_bytes());
+            buf.extend_from_slice(&page_size.to_be_bytes());
+            buf.extend_from_slice(&1u32.to_be_bytes());
+            buf.extend_from_slice(&salt);
+            let (s0, s1) = wal_checksum(&buf[..24], 0, 0, big_endian);
+            buf.extend_from_slice(&s0.to_be_bytes());
+            buf.extend_from_slice(&s1.to_be_bytes());
+            for &(pgno, frame_salt) in frames {
+                buf.extend_from_slice(&pgno.to_be_bytes());
+                buf.extend_from_slice(&0u32.to_be_bytes());
+                buf.extend_from_slice(&frame_salt);
+                buf.extend_from_slice(&[0u8; 8]);
+                buf.resize(buf.len() + page_size as usize, 0xaa);
+            }
+            buf
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "clipmini-wal-scan-test-{}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("test.db-wal");
+        let active_salt = [1, 2, 3, 4, 5, 6, 7, 8];
+        let old_salt = [9, 9, 9, 9, 9, 9, 9, 9];
+
+        for big_endian in [false, true] {
+            let wal = build_wal(big_endian, 4096, active_salt, &[(2, active_salt), (3, active_salt)]);
+            fs::write(&wal_path, wal).unwrap();
+            assert_eq!(scan_wal_for_page_one(&wal_path).unwrap(), WalPage1Scan::NoPage1);
+
+            let wal = build_wal(big_endian, 4096, active_salt, &[(2, active_salt), (1, old_salt)]);
+            fs::write(&wal_path, wal).unwrap();
+            assert_eq!(scan_wal_for_page_one(&wal_path).unwrap(), WalPage1Scan::NoPage1);
+
+            let wal = build_wal(big_endian, 4096, active_salt, &[(2, active_salt), (1, active_salt)]);
+            fs::write(&wal_path, wal).unwrap();
+            assert_eq!(
+                scan_wal_for_page_one(&wal_path).unwrap(),
+                WalPage1Scan::MayModifyPage1
+            );
+
+            let mut bad_cksum = build_wal(big_endian, 4096, active_salt, &[(2, active_salt)]);
+            bad_cksum[30] ^= 1;
+            fs::write(&wal_path, bad_cksum).unwrap();
+            assert_eq!(scan_wal_for_page_one(&wal_path).unwrap(), WalPage1Scan::Unknown);
+
+            let zero_pgno = build_wal(big_endian, 4096, active_salt, &[(0, active_salt)]);
+            fs::write(&wal_path, zero_pgno).unwrap();
+            assert_eq!(scan_wal_for_page_one(&wal_path).unwrap(), WalPage1Scan::Unknown);
+        }
+
+        fs::write(&wal_path, vec![0u8; 16]).unwrap();
+        assert_eq!(scan_wal_for_page_one(&wal_path).unwrap(), WalPage1Scan::Unknown);
+
+        let mut bad_magic = build_wal(false, 4096, active_salt, &[(2, active_salt)]);
+        bad_magic[0] = 0xff;
+        fs::write(&wal_path, bad_magic).unwrap();
+        assert_eq!(scan_wal_for_page_one(&wal_path).unwrap(), WalPage1Scan::Unknown);
+        fs::remove_dir_all(&dir).ok();
+
+        // Signed negative user_version in main DB header (no WAL).
+        let neg = TempDb::new();
+        neg.raw()
+            .execute_batch("PRAGMA user_version = -1;")
+            .unwrap();
+        assert!(matches!(
+            History::open(&neg.path, [0x5a; 32]),
+            Err(Error::UnsupportedSchemaVersion { found: -1 })
+        ));
+
+        // Main DB with future user_version overridden by valid version in WAL must open.
+        let live = TempDb::new();
+        let conn = live.raw();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at INTEGER NOT NULL,
+                kind INTEGER NOT NULL,
+                source_app TEXT,
+                mode INTEGER NOT NULL,
+                summary_header BLOB NOT NULL,
+                summary BLOB NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                has_text INTEGER NOT NULL,
+                summary_complete INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE representations (
+                entry_id INTEGER NOT NULL,
+                ord INTEGER NOT NULL,
+                uti TEXT NOT NULL,
+                header BLOB NOT NULL,
+                data BLOB NOT NULL,
+                PRIMARY KEY (entry_id, ord)
+             );
+             PRAGMA user_version = 99;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .unwrap();
+        let copy = TempDb::new();
+        for name in ["history.db", "history.db-wal"] {
+            fs::copy(live.dir.join(name), copy.dir.join(name)).unwrap();
+        }
+        assert_eq!(
+            &fs::read(&copy.path).unwrap()[60..64],
+            &99i32.to_be_bytes()
+        );
+        // Should inspect WAL before rejecting main DB header's version 99.
+        inspect_existing_file(&copy.path).unwrap();
+        assert!(!copy.dir.join("history.db-shm").exists());
+    }
+
+    #[test]
+    fn load_first_matching_decrypts_only_first_matching_rep_by_ord() {
+        let db = TempDb::new();
+        let history = db.open();
+        let now = model::now_millis();
+        let id = history
+            .save(
+                capture(
+                    now,
+                    Some("app"),
+                    SaveMode::Standard,
+                    vec![
+                        rep(UTI_HTML, b"<b>first</b>".to_vec()),
+                        rep(UTI_UTF8_PLAIN_TEXT, b"second".to_vec()),
+                        rep(UTI_UTF16_EXTERNAL_PLAIN_TEXT, b"\x00t\x00h\x00i\x00r\x00d".to_vec()),
+                    ],
+                ),
+                &Retention::default(),
+                0,
+                &Default::default(),
+            )
+            .unwrap()
+            .unwrap();
+
+        // Corrupt non-matching reps (ord 0 and ord 2).
+        let raw = db.raw();
+        raw.execute(
+            "UPDATE representations SET data = X'00' WHERE entry_id = ?1 AND ord IN (0, 2)",
+            [id],
+        )
+        .unwrap();
+
+        let matched = history
+            .load_first_matching(id, &[UTI_UTF16_EXTERNAL_PLAIN_TEXT, UTI_UTF8_PLAIN_TEXT])
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched.created_at, now);
+        assert_eq!(matched.source_app.as_deref(), Some("app"));
+        assert_eq!(matched.mode, SaveMode::Standard);
+        assert_eq!(matched.representations.len(), 1);
+        assert_eq!(matched.representations[0].uti, UTI_UTF8_PLAIN_TEXT);
+        assert_eq!(matched.representations[0].data, b"second");
+
+        let empty_utis = history.load_first_matching(id, &[]).unwrap().unwrap();
+        assert!(empty_utis.representations.is_empty());
+
+        let no_match = history
+            .load_first_matching(id, &[UTI_PNG])
+            .unwrap()
+            .unwrap();
+        assert!(no_match.representations.is_empty());
+
+        assert!(matches!(
+            history.load_first_matching(id, &[UTI_HTML]),
+            Err(Error::Decryption)
+        ));
+
+        assert!(history
+            .load_first_matching(id + 99, &[UTI_UTF8_PLAIN_TEXT])
+            .unwrap()
+            .is_none());
+
+        raw.execute("UPDATE entries SET created_at = 0 WHERE id = ?1", [id])
+            .unwrap();
+        assert!(history
+            .load_first_matching(id, &[UTI_UTF8_PLAIN_TEXT])
+            .unwrap()
+            .is_none());
     }
 }
