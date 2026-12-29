@@ -25,10 +25,27 @@ const AUTOSTART_ARG: &str = " --autostart";
 /// (a stale path) reports `false` and can be repaired with
 /// [`set_enabled(true)`](set_enabled).
 pub fn enabled() -> bool {
-    let Some(expected) = expected_command() else {
+    let Some(executable) = std::env::current_exe().ok() else {
         return false;
     };
-    read_value().is_some_and(|actual| actual == expected)
+    read_value().is_some_and(|actual| matches_command(&actual, &executable))
+}
+
+fn matches_command(actual: &[u16], executable: &Path) -> bool {
+    let Ok(actual) = String::from_utf16(actual) else {
+        return false;
+    };
+    let Some(actual_exe) = actual
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix(AUTOSTART_ARG))
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return false;
+    };
+    let Some(expected_exe) = executable.to_str() else {
+        return actual.encode_utf16().eq(command_line(executable));
+    };
+    actual_exe.to_lowercase() == expected_exe.to_lowercase()
 }
 
 /// Writes or removes the `Clipmini` autostart value.
@@ -140,5 +157,36 @@ mod tests {
             String::from_utf16(&line).unwrap(),
             r#""C:\Program Files\Clipmini\clipmini.exe" --autostart"#
         );
+    }
+
+    #[test]
+    fn matches_command_compares_paths_case_insensitively() {
+        let exe = PathBuf::from(r"C:\Users\Test\AppData\Local\Programs\Clipmini\clipmini.exe");
+        let same_lower: Vec<u16> =
+            r#""c:\users\test\appdata\local\programs\clipmini\CLIPMINI.EXE" --autostart"#
+                .encode_utf16()
+                .collect();
+        let exact = command_line(&exe);
+        assert!(matches_command(&exact, &exe));
+        assert!(matches_command(&same_lower, &exe));
+
+        let wrong_path: Vec<u16> = r#""C:\Other\Clipmini\clipmini.exe" --autostart"#
+            .encode_utf16()
+            .collect();
+        let missing_flag: Vec<u16> = r#""C:\Users\Test\AppData\Local\Programs\Clipmini\clipmini.exe""#
+            .encode_utf16()
+            .collect();
+        let extra_arg: Vec<u16> =
+            r#""C:\Users\Test\AppData\Local\Programs\Clipmini\clipmini.exe" --autostart --extra"#
+                .encode_utf16()
+                .collect();
+        let unquoted: Vec<u16> =
+            r#"C:\Users\Test\AppData\Local\Programs\Clipmini\clipmini.exe --autostart"#
+                .encode_utf16()
+                .collect();
+        assert!(!matches_command(&wrong_path, &exe));
+        assert!(!matches_command(&missing_flag, &exe));
+        assert!(!matches_command(&extra_arg, &exe));
+        assert!(!matches_command(&unquoted, &exe));
     }
 }

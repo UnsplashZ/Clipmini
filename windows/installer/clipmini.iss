@@ -109,7 +109,7 @@ type
   TInstallKind = (Fresh, InnoUpgrade, PsTakeover);
 
 var
-  PackageLines, InstalledDirs: TArrayOfString;
+  PackageLines, PreviousLines, InstalledDirs: TArrayOfString;
   InstallKind: TInstallKind;
   VerifiedLegacyMarker: Boolean;
   FinalizationSucceeded: Boolean;
@@ -404,6 +404,7 @@ begin
   ProblemPath := Root;
   InstallKind := Fresh;
   VerifiedLegacyMarker := False;
+  SetArrayLength(PreviousLines, 0);
   if not SeparateDirectories(Root) then Exit;
   if not DirExists(Root) then
   begin
@@ -436,10 +437,16 @@ begin
         Allowed.Add('unins000.exe');
         Allowed.Add('unins000.dat');
       end;
+      SetArrayLength(PreviousLines, GetArrayLength(Lines));
       for I := 0 to GetArrayLength(Lines) - 1 do
       begin
+        PreviousLines[I] := Lines[I];
         Previous.Add(Lines[I]);
-        if not Upgrading then Allowed.Add(PackagePath(Lines[I]));
+        // Allow verified entries from the previous install (including unins000.msg
+        // when listed and files removed in the new release) during both upgrade and uninstall.
+        // PsTakeover still rejects any leftover unins000.* entries.
+        if not ((InstallKind = PsTakeover) and (Pos('unins000.', LowerCase(PackagePath(Lines[I]))) = 1)) then
+          Allowed.Add(PackagePath(Lines[I]));
       end;
     end else if not Upgrading then Exit;
     if Upgrading then
@@ -461,7 +468,7 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Root: String;
+  Root, CanonicalRoot: String;
 begin
   Root := AddBackslash(ExpandConstant('{app}'));
   Result := CustomMessage('UnsafeFolder') + #13#10 + Root;
@@ -470,34 +477,44 @@ begin
     ExtractTemporaryFile('clipmini-package.txt');
     if not LoadStringsFromFile(ExpandConstant('{tmp}\clipmini-package.txt'), PackageLines) then Exit;
   end;
-  if not CheckDestination(Root, True) then
+  if not SafeDirectory(Root, CanonicalRoot) then Exit;
+  CanonicalRoot := AddBackslash(CanonicalRoot);
+  if not CheckDestination(CanonicalRoot, True) then
   begin
     Result := CustomMessage('UnsafeFolder') + #13#10 + ProblemPath;
     Exit;
   end;
   Result := CustomMessage('CloseSessions');
-  if StopRunningClipmini(Root) then Result := '';
+  if StopRunningClipmini(CanonicalRoot) then Result := '';
 end;
 
 function InitializeUninstall(): Boolean;
 var
-  Root: String;
+  Root, CanonicalRoot: String;
 begin
   Root := AddBackslash(ExpandConstant('{app}'));
-  Result := CheckDestination(Root, False);
+  ProblemPath := Root;
+  Result := SafeDirectory(Root, CanonicalRoot);
+  if Result then
+  begin
+    CanonicalRoot := AddBackslash(CanonicalRoot);
+    Result := CheckDestination(CanonicalRoot, False);
+  end;
   if not Result then
     SuppressibleMsgBox(CustomMessage('UnsafeFolder') + #13#10 + ProblemPath, mbError, MB_OK, IDOK)
   else begin
-    Result := StopRunningClipmini(Root);
+    Result := StopRunningClipmini(CanonicalRoot);
     if not Result then SuppressibleMsgBox(CustomMessage('CloseSessions'), mbError, MB_OK, IDOK);
   end;
 end;
 
 function FinalizeInstallation(const Root: String): Boolean;
 var
-  Path, Tmp, Uninstaller: String;
-  I, Count: Integer;
+  Path, Tmp, Uninstaller, Rel, Digest: String;
+  I, J, Count, DirCount: Integer;
   Value: Cardinal;
+  NewPaths: TStringList;
+  ObsoleteDirs: TArrayOfString;
 begin
   Result := False;
   ProblemPath := Root;
@@ -510,24 +527,84 @@ begin
     if not RegDeleteKeyIncludingSubkeys(HKCU, PsKey) then Exit;
   end;
   Count := GetArrayLength(PackageLines);
-  for I := 0 to Count - 1 do
-  begin
-    Path := PackagePath(PackageLines[I]);
-    StringChangeEx(Path, '/', '\', True);
-    Path := Root + Path;
-    ProblemPath := Path;
-    if Copy(PackageLines[I], 1, 4) = 'dir ' then
+  NewPaths := TStringList.Create;
+  try
+    for I := 0 to Count - 1 do
     begin
-      if not DirExists(Path) or ((FileAttributes(Path) and ReparsePoint) <> 0) then Exit;
-    end else if not SafeFile(Path) or
-      (LowerCase(GetSHA256OfFile(Path)) <> Copy(PackageLines[I], 1, 64)) then Exit;
+      Path := PackagePath(PackageLines[I]);
+      NewPaths.Add(Path);
+      StringChangeEx(Path, '/', '\', True);
+      Path := Root + Path;
+      ProblemPath := Path;
+      if Copy(PackageLines[I], 1, 4) = 'dir ' then
+      begin
+        if not DirExists(Path) or ((FileAttributes(Path) and ReparsePoint) <> 0) then Exit;
+      end else if not SafeFile(Path) or
+        (LowerCase(GetSHA256OfFile(Path)) <> Copy(PackageLines[I], 1, 64)) then Exit;
+    end;
+    NewPaths.Add('unins000.exe');
+    NewPaths.Add('unins000.dat');
+    NewPaths.Add('unins000.msg');
+    // Remove verified obsolete files/dirs from Previous \ PackageLines.
+    DirCount := 0;
+    for I := 0 to GetArrayLength(PreviousLines) - 1 do
+    begin
+      Rel := PackagePath(PreviousLines[I]);
+      if (InstallKind = PsTakeover) and (CompareText(Rel, LegacyScript) = 0) then Continue;
+      if NewPaths.IndexOf(Rel) >= 0 then Continue;
+      Path := Rel;
+      StringChangeEx(Path, '/', '\', True);
+      Path := Root + Path;
+      ProblemPath := Path;
+      if Copy(PreviousLines[I], 1, 4) = 'dir ' then
+      begin
+        SetArrayLength(ObsoleteDirs, DirCount + 1);
+        ObsoleteDirs[DirCount] := Path;
+        DirCount := DirCount + 1;
+      end else if FileExists(Path) then
+      begin
+        Digest := Copy(PreviousLines[I], 1, 64);
+        if not SafeFile(Path) or (LowerCase(GetSHA256OfFile(Path)) <> Digest) or
+           not DeleteFile(Path) then Exit;
+      end;
+    end;
+    // Remove obsolete directories deepest-first (longest path first).
+    for I := 0 to DirCount - 2 do
+      for J := I + 1 to DirCount - 1 do
+        if Length(ObsoleteDirs[J]) > Length(ObsoleteDirs[I]) then
+        begin
+          Tmp := ObsoleteDirs[I];
+          ObsoleteDirs[I] := ObsoleteDirs[J];
+          ObsoleteDirs[J] := Tmp;
+        end;
+    for I := 0 to DirCount - 1 do
+    begin
+      Path := ObsoleteDirs[I];
+      ProblemPath := Path;
+      if DirExists(Path) then
+      begin
+        if (FileAttributes(Path) and ReparsePoint) <> 0 then Exit;
+        if not RemoveDir(Path) then Exit;
+      end;
+    end;
+  finally
+    NewPaths.Free;
   end;
   Uninstaller := ExpandConstant('{uninstallexe}');
   if (CompareText(Uninstaller, Root + 'unins000.exe') <> 0) or
      not SafeFile(Uninstaller) or not SafeFile(Root + 'unins000.dat') then Exit;
-  SetArrayLength(PackageLines, Count + 2);
-  PackageLines[Count] := LowerCase(GetSHA256OfFile(Uninstaller)) + ' unins000.exe';
-  PackageLines[Count + 1] := LowerCase(GetSHA256OfFile(Root + 'unins000.dat')) + ' unins000.dat';
+  if FileExists(Root + 'unins000.msg') then
+  begin
+    if not SafeFile(Root + 'unins000.msg') then Exit;
+    SetArrayLength(PackageLines, Count + 3);
+    PackageLines[Count] := LowerCase(GetSHA256OfFile(Uninstaller)) + ' unins000.exe';
+    PackageLines[Count + 1] := LowerCase(GetSHA256OfFile(Root + 'unins000.dat')) + ' unins000.dat';
+    PackageLines[Count + 2] := LowerCase(GetSHA256OfFile(Root + 'unins000.msg')) + ' unins000.msg';
+  end else begin
+    SetArrayLength(PackageLines, Count + 2);
+    PackageLines[Count] := LowerCase(GetSHA256OfFile(Uninstaller)) + ' unins000.exe';
+    PackageLines[Count + 1] := LowerCase(GetSHA256OfFile(Root + 'unins000.dat')) + ' unins000.dat';
+  end;
   ProblemPath := Root + Marker;
   Tmp := ProblemPath + '.tmp';
   if FileAttributes(Tmp) <> InvalidAttributes then Exit;

@@ -152,11 +152,20 @@ function Test-InnoUpgrade([string]$Fixture) {
     if (!$iscc) { Write-Warning 'Skipping Inno upgrade test (ISCC.exe unavailable)'; return }
 
     $stage = "$Fixture\stage"
+    $stage2 = "$Fixture\stage2"
     $app = "$Fixture\app"
-    [IO.Directory]::CreateDirectory($stage) | Out-Null
+    [IO.Directory]::CreateDirectory("$stage\olddir") | Out-Null
     [IO.File]::WriteAllText("$stage\clipmini.exe", 'fixture')
+    [IO.File]::WriteAllText("$stage\obsolete.txt", 'old-file')
+    [IO.File]::WriteAllText("$stage\olddir\nested.txt", 'old-nested')
     $list = "$Fixture\clipmini-package.txt"
     [IO.File]::WriteAllLines($list, [string[]]@(Get-Inventory $stage))
+
+    [IO.Directory]::CreateDirectory($stage2) | Out-Null
+    [IO.File]::WriteAllText("$stage2\clipmini.exe", 'fixture-v2')
+    [IO.Directory]::CreateDirectory("$Fixture\v2") | Out-Null
+    $list2 = "$Fixture\v2\clipmini-package.txt"
+    [IO.File]::WriteAllLines($list2, [string[]]@(Get-Inventory $stage2))
 
     # Use a unique uninstall registration and omit shortcuts and sign-in entries.
     $iss = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'clipmini.iss'))
@@ -167,6 +176,8 @@ function Test-InnoUpgrade([string]$Fixture) {
     [IO.File]::WriteAllText("$Fixture\test.iss", $iss, [Text.Encoding]::UTF8)
     & $iscc /Q /Fsetup "/O$Fixture" "/DMyStageDir=$stage" "/DMyPackageList=$list" "$Fixture\test.iss"
     if ($LASTEXITCODE) { throw 'Inno test compilation failed' }
+    & $iscc /Q /Fsetup2 "/O$Fixture" "/DMyStageDir=$stage2" "/DMyPackageList=$list2" "$Fixture\test.iss"
+    if ($LASTEXITCODE) { throw 'Inno test v2 compilation failed' }
 
     $silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
     $legacy = "$app\.clipmini-install-v1"
@@ -179,6 +190,11 @@ function Test-InnoUpgrade([string]$Fixture) {
             }
             # Both generations inventory the same package and generated uninstaller.
             if ($step -eq 'install') { [IO.File]::Move($marker, $legacy) }
+        }
+        # Upgrade to a release that removes obsolete.txt and olddir\nested.txt.
+        $run = Start-Process "$Fixture\setup2.exe" "$silent /DIR=`"$app`"" -WindowStyle Hidden -Wait -PassThru
+        if ($run.ExitCode -or [IO.File]::Exists("$app\obsolete.txt") -or (Test-Path -LiteralPath "$app\olddir") -or ![IO.File]::Exists($marker)) {
+            throw "Inno upgrade removing obsolete files failed (exit $($run.ExitCode))"
         }
         $run = Start-Process "$app\unins000.exe" $silent -WindowStyle Hidden -Wait -PassThru
         if ($run.ExitCode -or (Test-Path -LiteralPath $app)) { throw 'Inno uninstall failed' }

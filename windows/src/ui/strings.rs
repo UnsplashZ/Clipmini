@@ -603,6 +603,24 @@ impl Strings {
         self.t("检测到旧版卸载器。请下载新版 Windows 安装程序，在原目录升级一次，以保护卸载时的数据。", "An older uninstaller was detected. Run the latest Windows installer once in the same folder to protect your data during uninstall.")
     }
 
+    pub fn legacy_uninstaller_auto(&self) -> &'static str {
+        self.t(
+            "检测到旧版卸载器。点击“升级卸载器”即可自动原地升级，以保护卸载时的数据。",
+            "An older uninstaller was detected. Click Upgrade uninstaller to upgrade it in place and protect your data during uninstall.",
+        )
+    }
+
+    pub fn legacy_uninstaller_with_update(&self) -> &'static str {
+        self.t(
+            "检测到旧版卸载器。下载并安装此更新时将自动升级卸载器，以保护卸载时的数据。",
+            "An older uninstaller was detected. Downloading and installing this update will automatically upgrade it to protect your data during uninstall.",
+        )
+    }
+
+    pub fn upgrade_uninstaller(&self) -> &'static str {
+        self.t("升级卸载器", "Upgrade uninstaller")
+    }
+
     pub fn release_page(&self) -> &'static str {
         self.t("打开发布页", "Open releases")
     }

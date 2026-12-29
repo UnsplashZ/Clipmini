@@ -89,6 +89,7 @@ enum RootMsg {
     ClearHistory,
     CheckUpdates,
     InstallUpdate,
+    RepairUninstaller,
 }
 
 enum Selection {
@@ -620,6 +621,7 @@ struct RootApp {
     update_status: String,
     update_release: Option<platform::update::ReleaseInfo>,
     update_busy: bool,
+    update_manual_check: bool,
     update_error: Option<String>,
     next_expiration: Option<i64>,
     usage_text: String,
@@ -1850,7 +1852,9 @@ impl RootApp {
 
     fn show_settings(&mut self, context: &ApplicationContext<Self>) {
         self.settings_open = true;
-        self.probe_installation();
+        if self.install_probe.is_none() {
+            self.probe_installation();
+        }
         context.show_window("settings");
     }
 
@@ -1876,7 +1880,7 @@ impl RootApp {
     fn update_state(&self) -> UpdateUiState {
         UpdateUiState::derive(
             self.update_outcome.as_ref(),
-            self.install_probe.as_ref().map(|p| &p.mode),
+            self.install_probe.as_ref(),
             self.update_busy && self.update_release.is_none(),
             self.update_release
                 .as_ref()
@@ -1888,20 +1892,22 @@ impl RootApp {
         if self.update_busy || !self.ready() {
             return;
         }
-        let mut settings = self.settings();
+        let settings = self.settings();
         let now = now_millis();
         if !manual && update_deadline(&settings, now).is_none_or(|deadline| deadline > now) {
             return;
         }
-        settings.last_update_check_ms = Some(now);
-        self.runtime.update_preferences(settings);
-        self.persist_settings();
+        self.update_manual_check = manual;
         self.update_status = self.strings.checking_updates().to_string();
-        self.update_error = None;
+        if manual {
+            self.update_error = None;
+        }
         self.update_release = None;
         self.update_outcome = None;
         self.update_busy = true;
-        self.probe_installation();
+        if manual || self.install_probe.is_none() {
+            self.probe_installation();
+        }
         update::spawn_check(self.runtime.clone());
     }
 
@@ -4168,10 +4174,13 @@ impl RootApp {
                     status
                 };
                 self.update_status = status.clone();
-                self.set_transient_status(status);
+                if self.update_manual_check {
+                    self.set_transient_status(status);
+                }
             }
             UiEvent::UpdateFailed(message) => {
                 self.update_busy = false;
+                let manual = std::mem::take(&mut self.update_manual_check);
                 if message == "Update cancelled." {
                     self.update_status = self
                         .strings
@@ -4179,7 +4188,9 @@ impl RootApp {
                         .to_string();
                 } else {
                     self.update_status = message;
-                    self.update_error = Some(self.update_status.clone());
+                    if manual {
+                        self.update_error = Some(self.update_status.clone());
+                    }
                 }
             }
             UiEvent::InstallProbeReady(probe) => {
@@ -4188,23 +4199,37 @@ impl RootApp {
             }
             UiEvent::UpdateChecked(outcome) => {
                 self.update_busy = false;
+                let manual = std::mem::take(&mut self.update_manual_check);
+                let mut settings = self.settings();
+                settings.last_update_check_ms = Some(now_millis());
+                self.runtime.update_preferences(settings);
+                self.persist_settings();
                 self.update_release = match &outcome {
                     UpdateCheckOutcome::Available(release) => Some(release.clone()),
                     _ => None,
                 };
                 self.update_outcome = Some(outcome);
+                let mut show_transient = manual;
                 self.update_status = match self.update_outcome.as_ref() {
                     Some(UpdateCheckOutcome::Failed { stage, message }) => {
                         let error = format!("{stage} · {message}");
-                        self.update_error = Some(error.clone());
+                        if manual {
+                            self.update_error = Some(error.clone());
+                        } else {
+                            show_transient = false;
+                        }
                         error
                     }
-                    Some(UpdateCheckOutcome::Available(release)) => self
-                        .strings
-                        .settings_with_update(&release.version.to_string()),
+                    Some(UpdateCheckOutcome::Available(release)) => {
+                        show_transient = true;
+                        self.strings
+                            .settings_with_update(&release.version.to_string())
+                    }
                     _ => self.strings.update_state(self.update_state()).into(),
                 };
-                self.set_transient_status(self.update_status.clone());
+                if show_transient {
+                    self.set_transient_status(self.update_status.clone());
+                }
             }
             UiEvent::UpdateInstalled => {
                 self.update_busy = false;
@@ -4430,6 +4455,7 @@ impl Application for RootApp {
             update_status: String::new(),
             update_release: None,
             update_busy: false,
+            update_manual_check: false,
             update_error: None,
             next_expiration: None,
             usage_text: String::new(),
@@ -4884,9 +4910,6 @@ impl Application for RootApp {
             RootMsg::ClearHistory => self.clear_all(),
             RootMsg::CheckUpdates => self.check_for_updates(true),
             RootMsg::InstallUpdate => {
-                let Some(release) = self.update_release.clone() else {
-                    return;
-                };
                 if self.update_busy {
                     if platform::update::cancel_install() {
                         self.update_status = self
@@ -4896,16 +4919,47 @@ impl Application for RootApp {
                     }
                     return;
                 }
+                let Some(release) = self.update_release.clone() else {
+                    return;
+                };
                 if !self.ready() || self.update_state() != UpdateUiState::Installable {
                     return;
                 }
                 self.update_error = None;
+                self.update_manual_check = true;
                 self.update_busy = true;
                 self.update_status = self
                     .strings
                     .t("正在下载更新…", "Downloading update…")
                     .to_string();
                 platform::update::spawn_install(Arc::clone(&self.runtime), release);
+            }
+            RootMsg::RepairUninstaller => {
+                if self.update_busy {
+                    if platform::update::cancel_install() {
+                        self.update_status = self
+                            .strings
+                            .t("正在取消更新…", "Cancelling update…")
+                            .to_string();
+                    }
+                    return;
+                }
+                let can_repair = self.ready()
+                    && self.install_probe.as_ref().is_some_and(|probe| {
+                        probe.legacy_uninstaller
+                            && probe.mode == update::UpdateMode::Automatic
+                    });
+                if !can_repair {
+                    return;
+                }
+                self.update_error = None;
+                self.update_manual_check = true;
+                self.update_busy = true;
+                self.update_status = self
+                    .strings
+                    .t("正在下载更新…", "Downloading update…")
+                    .to_string();
+                platform::update::spawn_repair_uninstaller(Arc::clone(&self.runtime));
             }
             RootMsg::OnboardingDone(outcome) => {
                 if !self.onboarding_open || !self.ready() {
@@ -5125,12 +5179,18 @@ impl Application for RootApp {
                     on_clear: context.callback(|_| RootMsg::ClearHistory),
                     on_check_updates: context.callback(|_| RootMsg::CheckUpdates),
                     on_install_update: context.callback(|_| RootMsg::InstallUpdate),
+                    on_repair_uninstaller: context.callback(|_| RootMsg::RepairUninstaller),
                     update_state: self.update_state(),
                     update_release: self.update_release.clone(),
                     legacy_uninstaller: self
                         .install_probe
                         .as_ref()
                         .is_some_and(|probe| probe.legacy_uninstaller),
+                    can_repair_uninstaller: self.ready()
+                        && self.install_probe.as_ref().is_some_and(|probe| {
+                            probe.legacy_uninstaller
+                                && probe.mode == update::UpdateMode::Automatic
+                        }),
                     can_cancel_install: platform::update::can_cancel_install(),
                     update_status: self.update_status.clone(),
                     usage: if self.storage_error.is_some() {

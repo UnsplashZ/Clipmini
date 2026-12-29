@@ -132,9 +132,11 @@ pub struct SettingsInput {
     pub on_cleanup_source: Callback<String>,
     pub on_check_updates: Callback<()>,
     pub on_install_update: Callback<()>,
+    pub on_repair_uninstaller: Callback<()>,
     pub update_state: UpdateUiState,
     pub update_release: Option<ReleaseInfo>,
     pub legacy_uninstaller: bool,
+    pub can_repair_uninstaller: bool,
     pub can_cancel_install: bool,
     pub update_status: String,
     pub usage: String,
@@ -746,10 +748,7 @@ impl SettingsWindow {
         if let Some(error) = &self.autostart_error {
             startup.push(
                 TextBlock::new()
-                    .text(format!(
-                        "{}: {error}",
-                        strings.t("无法更新开机启动", "Couldn't update startup")
-                    ))
+                    .text(error.clone())
                     .foreground(ThemeBrush::SystemCritical)
                     .text_wrapping(TextWrapping::Wrap)
                     .ui_font()
@@ -791,14 +790,7 @@ impl SettingsWindow {
                     .position(|family| font::same_family(family, saved))
             })
             .map_or(0, |index| index + 1);
-        let font_items: Vec<Rc<str>> =
-            std::iter::once(Rc::from(strings.t("系统默认", "System default")))
-                .chain(
-                    families
-                        .iter()
-                        .map(|family| Rc::<str>::from(family.as_str())),
-                )
-                .collect();
+        let font_items = cached_font_items(strings, &families);
         let theme_setting = settings.clone();
         let theme_event = input.on_event.clone();
         let theme_combo = ComboBox::new()
@@ -843,7 +835,7 @@ impl SettingsWindow {
                     .text(strings.t("界面字体", "UI font"))
                     .ui_font(),
             )
-            .items_source(font_items)
+            .items_source(font_items.iter().cloned())
             .selected_index(selected_family)
             .width(CONTROL_WIDTH)
             .on_selection_changed(Callback::new(move |index: Option<usize>| {
@@ -1256,6 +1248,15 @@ impl SettingsWindow {
             strings.update_state(state)
         };
         let action = UpdateAction::for_state(state, input.can_cancel_install);
+        let busy = matches!(
+            state,
+            UpdateUiState::Checking
+                | UpdateUiState::Probing
+                | UpdateUiState::Downloading
+                | UpdateUiState::Installing
+        );
+        let show_repair_button =
+            input.legacy_uninstaller && input.can_repair_uninstaller && action == UpdateAction::None && !busy;
         match action {
             UpdateAction::Install | UpdateAction::Cancel => {
                 let label = if action == UpdateAction::Cancel {
@@ -1277,7 +1278,18 @@ impl SettingsWindow {
                 let verified = release.filter(|_| state != UpdateUiState::Truncated);
                 buttons.push(releases_link(strings, verified));
             }
-            UpdateAction::None => {}
+            UpdateAction::None => {
+                if show_repair_button {
+                    buttons.push(
+                        Button::new()
+                            .style(ButtonStyle::Accent)
+                            .content(font::label(strings.upgrade_uninstaller()))
+                            .is_enabled(!protected)
+                            .on_click(input.on_repair_uninstaller.clone())
+                            .into(),
+                    );
+                }
+            }
         }
         updates.push(
             StackPanel::new()
@@ -1296,7 +1308,14 @@ impl SettingsWindow {
             updates.push(hint(input.update_status.clone()));
         }
         if input.legacy_uninstaller {
-            updates.push(hint(strings.legacy_uninstaller()));
+            let legacy_hint = if action == UpdateAction::Install {
+                strings.legacy_uninstaller_with_update()
+            } else if show_repair_button {
+                strings.legacy_uninstaller_auto()
+            } else {
+                strings.legacy_uninstaller()
+            };
+            updates.push(hint(legacy_hint));
             if action != UpdateAction::Manual {
                 updates.push(releases_link(strings, release));
             }
@@ -1353,6 +1372,30 @@ impl UpdateAction {
             _ => Self::None,
         }
     }
+}
+
+fn cached_font_items(strings: Strings, families: &[String]) -> Rc<[Rc<str>]> {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE_EN: RefCell<Option<Rc<[Rc<str>]>>> = const { RefCell::new(None) };
+        static CACHE_ZH: RefCell<Option<Rc<[Rc<str>]>>> = const { RefCell::new(None) };
+    }
+    let cache = if strings.zh() { &CACHE_ZH } else { &CACHE_EN };
+    cache.with(|slot| {
+        if let Some(items) = slot.borrow().as_ref() {
+            return Rc::clone(items);
+        }
+        let items: Rc<[Rc<str>]> =
+            std::iter::once(Rc::from(strings.t("系统默认", "System default")))
+                .chain(
+                    families
+                        .iter()
+                        .map(|family| Rc::<str>::from(family.as_str())),
+                )
+                .collect();
+        *slot.borrow_mut() = Some(Rc::clone(&items));
+        items
+    })
 }
 
 fn releases_url(release: Option<&ReleaseInfo>) -> String {
@@ -1691,6 +1734,8 @@ mod tests {
             tag: "v1.2.3".into(),
             download_name: None,
             download_url: None,
+            setup_name: None,
+            setup_url: None,
             checksums_url: None,
             invalid_checksums: false,
         };
