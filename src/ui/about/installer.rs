@@ -369,10 +369,10 @@ fn prepare_replacement(
     let mode = install_mode(
         current,
         signature(&incoming).ok_or(invalid_update)?,
-        &matches_requirement,
+        matches_requirement,
         |authority| {
             !cancelled.load(Ordering::Acquire)
-                && resign(&staged, authority, cancelled, &matches_requirement)
+                && resign(&staged, authority, cancelled, matches_requirement)
         },
         strings,
     )?;

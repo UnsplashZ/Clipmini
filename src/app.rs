@@ -5052,6 +5052,7 @@ fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Arc<Runtime>, history: &H
                         // A privacy boundary may have occurred while the writer was queued or deleting.
                         if !runtime.undo_current(*generation) {
                             history.discard_undo();
+                            history.scrub_wal_if_needed();
                         }
                         result
                     }
@@ -5085,6 +5086,7 @@ fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Arc<Runtime>, history: &H
             }
             WriterMsg::Shutdown(ack) => {
                 history.discard_undo();
+                history.scrub_wal_if_needed();
                 let _ = ack.send(());
                 break;
             }
@@ -5945,6 +5947,11 @@ mod settings_tests {
         app.runtime.secure_input.store(false, Ordering::SeqCst);
         assert_eq!(
             app.status_text().as_deref(),
+            Some(app.ui.strings.loading_history())
+        );
+        app.runtime.storage_ready.store(true, Ordering::SeqCst);
+        assert_eq!(
+            app.status_text().as_deref(),
             Some(
                 app.ui
                     .strings
@@ -5961,8 +5968,8 @@ mod settings_tests {
         app.refresh_pause_menu();
         app.handle_ui_event(UiEvent::CaptureSaved(Ok(())));
         assert!(!app.has_error(Recovery::Save));
-        app.handle_ui_event(UiEvent::CaptureSaved(Err(())));
         app.handle_paste_outcome(PasteOutcome::Failed);
+        app.handle_ui_event(UiEvent::CaptureSaved(Err(())));
         app.show_feedback(FeedbackKind::Success, "done");
         app.transient.take();
         assert_eq!(

@@ -5,9 +5,11 @@ impl Runtime {
         self.undo_generation.fetch_add(1, Ordering::SeqCst);
         if let Some(history) = self.history.get() {
             history.discard_undo();
-        }
-        if let Some(writer) = self.writer.get() {
-            let _ = writer.send(WriterMsg::TruncateWal);
+            if history.needs_wal_truncate() {
+                if let Some(writer) = self.writer.get() {
+                    let _ = writer.send(WriterMsg::TruncateWal);
+                }
+            }
         }
     }
 
@@ -57,6 +59,14 @@ impl App {
                 .is_some_and(|history| history.can_undo())
         {
             self.set_undo(None);
+            if let Some(history) = self.runtime.history.get() {
+                let _ = history.undo_available();
+                if history.needs_wal_truncate() {
+                    if let Some(writer) = self.runtime.writer.get() {
+                        let _ = writer.send(WriterMsg::TruncateWal);
+                    }
+                }
+            }
         }
     }
 
@@ -244,6 +254,7 @@ pub(super) mod tests {
         assert!(!history.undo_available());
         app.undo_delete();
         app.runtime.stop_writer();
+        assert!(!history.needs_wal_truncate());
         assert_eq!(history.existing_ids().unwrap(), [newer, first]);
         drop(app);
         drop(history);

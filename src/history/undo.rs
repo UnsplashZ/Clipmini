@@ -247,6 +247,11 @@ impl History {
         self.discard_undo_through_locked(u64::MAX);
     }
 
+    /// Returns whether a deleted entry's WAL frames still need scrubbing.
+    pub fn needs_wal_truncate(&self) -> bool {
+        self.undo.needs_wal_truncate()
+    }
+
     /// Truncates the WAL if a prior delete, expiry, discard, or refused undo
     /// flagged it for scrubbing. Intended for background worker threads only.
     pub fn scrub_wal_if_needed(&self) {

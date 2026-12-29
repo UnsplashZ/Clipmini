@@ -931,10 +931,6 @@ impl PanelDataSource {
         self.ivars().rows.borrow().get(index).cloned()
     }
 
-    pub fn rows(&self) -> Vec<crate::config::RowModel> {
-        self.ivars().rows.borrow().clone()
-    }
-
     pub fn with_rows<R>(&self, f: impl FnOnce(&[crate::config::RowModel]) -> R) -> R {
         let rows = self.ivars().rows.borrow();
         f(&rows)
@@ -1632,24 +1628,6 @@ impl Panel {
         self.update_controls();
     }
 
-    pub fn update_rows(&self, rows: Vec<RowModel>) {
-        let same_order = {
-            let previous = self.controller.ivars().rows.borrow();
-            previous.len() == rows.len()
-                && previous
-                    .iter()
-                    .zip(&rows)
-                    .all(|(old, new)| old.summary.id == new.summary.id)
-        };
-        if same_order {
-            self.controller.set_rows(rows);
-            self.refresh_rows();
-        } else {
-            self.set_rows(rows);
-            self.layout();
-        }
-    }
-
     /// Updates multi-select checkbox and shortcut digit badges in place.
     pub fn update_checked_state(
         &self,
@@ -2230,10 +2208,6 @@ impl Panel {
 
     pub fn row_count(&self) -> usize {
         self.controller.len()
-    }
-
-    pub fn rows(&self) -> Vec<crate::config::RowModel> {
-        self.controller.rows()
     }
 
     pub fn with_rows<R>(&self, f: impl FnOnce(&[crate::config::RowModel]) -> R) -> R {

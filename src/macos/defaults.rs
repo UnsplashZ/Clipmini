@@ -26,7 +26,7 @@ fn read_integer(defaults: &NSUserDefaults, key: &NSString) -> Option<isize> {
     if let Some(number) = object.downcast_ref::<NSNumber>() {
         // CFBoolean is toll-free bridged as NSNumber; exclude booleans so
         // malformed plist bools never parse as 0 (Unlimited) or 1.
-        let cf_obj: &CFType = unsafe { &*(&*number as *const NSNumber as *const CFType) };
+        let cf_obj: &CFType = unsafe { &*(number as *const NSNumber as *const CFType) };
         if CFGetTypeID(Some(cf_obj)) == CFBoolean::type_id() {
             return None;
         }
@@ -412,5 +412,39 @@ mod tests {
         assert!(!prefers_chinese(["ja", "en-GB", "zh-Hans"]));
         assert!(!prefers_chinese(["de", "fr"]));
         assert!(!prefers_chinese(std::iter::empty::<&str>()));
+    }
+
+    #[test]
+    fn read_integer_rejects_booleans_and_parses_numbers_and_strings() {
+        use objc2::AnyThread;
+
+        let suite = NSString::from_str(&format!(
+            "com.clipmini.tests.defaults.{}",
+            std::process::id()
+        ));
+        let defaults = NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&suite))
+            .expect("isolated test suite");
+        let key = ns_string!("testInteger");
+
+        defaults.setBool_forKey(false, key);
+        assert_eq!(read_integer(&defaults, key), None);
+        defaults.setBool_forKey(true, key);
+        assert_eq!(read_integer(&defaults, key), None);
+
+        defaults.setInteger_forKey(0, key);
+        assert_eq!(read_integer(&defaults, key), Some(0));
+        defaults.setInteger_forKey(256, key);
+        assert_eq!(read_integer(&defaults, key), Some(256));
+
+        unsafe {
+            defaults.setObject_forKey(Some(&as_object(NSString::from_str(" 42 "))), key);
+        }
+        assert_eq!(read_integer(&defaults, key), Some(42));
+        unsafe {
+            defaults.setObject_forKey(Some(&as_object(NSString::from_str("invalid"))), key);
+        }
+        assert_eq!(read_integer(&defaults, key), None);
+
+        defaults.removePersistentDomainForName(&suite);
     }
 }

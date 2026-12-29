@@ -28,13 +28,11 @@ use crate::ui::onboarding::OnboardingWindow;
 use crate::ui::panel::Panel;
 use crate::ui::settings::SettingsWindow;
 use crate::ui::strings::Strings;
-use crate::ui::time::TimeFormatter;
 
 pub struct Ui {
     pub strings: Strings,
     pub panel: RefCell<Option<Rc<Panel>>>,
     pub menu: StatusMenu,
-    pub time: TimeFormatter,
     pub settings: RefCell<Option<SettingsWindow>>,
     pub onboarding: RefCell<Option<OnboardingWindow>>,
     pub ocr: RefCell<Option<OcrWindow>>,
@@ -47,7 +45,6 @@ impl Ui {
             strings,
             panel: RefCell::default(),
             menu,
-            time: TimeFormatter::new(),
             settings: RefCell::new(None),
             onboarding: RefCell::new(None),
             ocr: RefCell::new(None),

@@ -98,14 +98,6 @@ fn array_strings(array: &NSArray<NSString>) -> Vec<String> {
     values
 }
 
-fn first_item(pasteboard: &NSPasteboard) -> Option<objc2::rc::Retained<NSPasteboardItem>> {
-    let items = pasteboard.pasteboardItems()?;
-    if items.count() != 1 {
-        return None;
-    }
-    Some(items.objectAtIndex(0))
-}
-
 /// One fetched pasteboard item snapshot for a single capture pass, avoiding
 /// repeated `pasteboardItems()` IPC calls.
 pub struct CaptureItem {
@@ -144,11 +136,6 @@ pub fn read_meta_for_capture(pasteboard: &NSPasteboard) -> Option<(BoardMeta, Op
         })
         .flatten()
     })
-}
-
-/// Metadata-only read: item count, first item's types, and change count.
-pub fn read_meta(pasteboard: &NSPasteboard) -> Option<BoardMeta> {
-    read_meta_for_capture(pasteboard).map(|(meta, _)| meta)
 }
 
 pub fn has_sensitive_marker(types: &[String]) -> bool {
@@ -203,23 +190,6 @@ fn read_item_type_bytes(item: &NSPasteboardItem, uti: &str, max_bytes: u64) -> R
 /// Reads one representation from an already-fetched pasteboard item.
 pub fn read_type_bytes_from_item(item: &CaptureItem, uti: &str, max_bytes: u64) -> ReadBytes {
     pool(|| guard(|| read_item_type_bytes(&item.item, uti, max_bytes)).unwrap_or(ReadBytes::Missing))
-}
-
-/// Reads one representation from the single pasteboard item, enforcing the
-/// remaining byte budget before allocating the Rust buffer.
-///
-/// `Missing` covers a missing item/type, an exception, or a failed
-/// conversion. The caller must still verify the change count afterwards.
-pub fn read_type_bytes(pasteboard: &NSPasteboard, uti: &str, max_bytes: u64) -> ReadBytes {
-    pool(|| {
-        guard(|| {
-            let Some(item) = first_item(pasteboard) else {
-                return ReadBytes::Missing;
-            };
-            read_item_type_bytes(&item, uti, max_bytes)
-        })
-        .unwrap_or(ReadBytes::Missing)
-    })
 }
 
 fn read_item_source_hint(item: &NSPasteboardItem) -> Option<String> {
@@ -351,6 +321,7 @@ pub fn write_prepared(pasteboard: &NSPasteboard, prepared: PreparedItem) -> Past
 ///
 /// The caller serializes this with clipboard metadata observation and
 /// validates task/generation/change count before entering.
+#[cfg(test)]
 pub fn write_representations(
     pasteboard: &NSPasteboard,
     representations: Vec<(String, Vec<u8>)>,
