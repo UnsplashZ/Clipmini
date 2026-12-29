@@ -120,7 +120,8 @@ impl AboutTab {
         }
         match ui.prepared.take() {
             Some(PreparedInstall::Ready(install)) => {
-                if let Err((install, _)) = installer::launch_installer_and_quit(install, self.mtm()) {
+                if let Err(boxed) = installer::launch_installer_and_quit(install, self.mtm()) {
+                    let (install, _) = *boxed;
                     ui.prepared.replace(Some(PreparedInstall::Ready(install)));
                     self.update_error(strings.t(
                         "无法启动安装程序，请重试",

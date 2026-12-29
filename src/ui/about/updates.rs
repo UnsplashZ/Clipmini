@@ -491,6 +491,7 @@ fn releases_url(page: u8) -> String {
     format!("{RELEASES_API}?per_page=100&page={page}")
 }
 
+#[cfg(test)]
 fn page_request(page: u8) -> Retained<NSMutableURLRequest> {
     page_request_with_etag(page, None)
 }

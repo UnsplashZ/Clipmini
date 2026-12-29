@@ -523,6 +523,7 @@ fn wps_table_source(types: &[String]) -> Option<&'static str> {
 
 // prepareForNewContents advances changeCount before the producer publishes
 // its first item. Retry only that empty interval, on the capture worker.
+#[cfg(test)]
 fn capture_metadata(
     expected_count: i64,
     mut read_current: impl FnMut() -> Option<pasteboard::BoardMeta>,
