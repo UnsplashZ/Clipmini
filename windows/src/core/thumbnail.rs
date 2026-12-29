@@ -122,7 +122,9 @@ impl ThumbnailCache {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            self.remove(oldest);
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(entry.bytes);
+            }
         }
         self.bytes = self.bytes.saturating_add(bytes);
         self.order.push_back(id);
@@ -184,7 +186,7 @@ impl State {
         first: usize,
         visible: usize,
         token: u64,
-    ) -> HashSet<i64> {
+    ) -> (HashSet<i64>, Vec<(i64, Arc<Thumbnail>)>) {
         self.pending.clear();
         let first = first.min(rows.len());
         // A partially visible row can straddle either edge of the viewport.
@@ -193,7 +195,7 @@ impl State {
         let stop = (end + PREFETCH_ROWS).min(rows.len());
         if first == end {
             self.running = None;
-            return HashSet::new();
+            return (HashSet::new(), Vec::new());
         }
         let keep = rows[start..stop]
             .iter()
@@ -203,26 +205,34 @@ impl State {
 
         // Reuse a decode across scroll events only while the same ID remains wanted.
         let running = self.running.take();
+        let mut cached_hits = Vec::new();
         let indices = (first..end).chain(end..stop).chain((start..first).rev());
         for index in indices {
             let row = &rows[index];
+            let id = row.summary.id;
             if row.kind != RowKind::Image
-                || thumbnails.contains_key(&row.summary.id)
-                || self.failed.contains(&row.summary.id)
+                || thumbnails.contains_key(&id)
+                || self.failed.contains(&id)
             {
                 continue;
             }
-            let job = ThumbnailJob {
-                id: row.summary.id,
-                token,
-            };
+            if let Some(image) = self.cache.get(id) {
+                cached_hits.push((id, image));
+                continue;
+            }
+            let job = ThumbnailJob { id, token };
             if running.is_some_and(|active| active.id == job.id) {
                 self.running = Some(job);
             } else {
                 self.pending.push_back(job);
             }
         }
-        keep
+        (keep, cached_hits)
+    }
+
+    fn cancel(&mut self) {
+        self.pending.clear();
+        self.running = None;
     }
 
     fn invalidate(&mut self, id: i64) {
@@ -323,16 +333,20 @@ impl ThumbnailQueue {
         first: usize,
         visible: usize,
         token: u64,
-    ) -> HashSet<i64> {
+    ) -> (HashSet<i64>, Vec<(i64, Arc<Thumbnail>)>) {
         let mut state = self.lock();
         if state.stopped {
-            return HashSet::new();
+            return (HashSet::new(), Vec::new());
         }
-        let keep = state.request(rows, thumbnails, first, visible, token);
+        let result = state.request(rows, thumbnails, first, visible, token);
         if !state.pending.is_empty() {
             self.ready.notify_one();
         }
-        keep
+        result
+    }
+
+    pub fn cancel(&self) {
+        self.lock().cancel();
     }
 
     pub fn invalidate(&self, id: i64) {
@@ -475,14 +489,16 @@ mod tests {
         let mut rows = rows();
         let mut thumbnails = HashMap::new();
         let mut state = State::default();
-        let keep = state.request(&rows, &thumbnails, 0, 7, 1);
+        let (keep, hits) = state.request(&rows, &thumbnails, 0, 7, 1);
+        assert!(hits.is_empty());
         assert_eq!(keep, (0..9).collect::<HashSet<_>>());
         assert_eq!(state.pending.len(), 9);
         assert_eq!(state.next(), Some(0));
         thumbnails.insert(0, Arc::new(thumbnail(16, 16)));
         rows[51].kind = RowKind::Text;
         thumbnails.insert(52, Arc::new(thumbnail(16, 16)));
-        let keep = state.request(&rows, &thumbnails, 50, 5, 2);
+        let (keep, hits) = state.request(&rows, &thumbnails, 50, 5, 2);
+        assert!(hits.is_empty());
         assert_eq!(
             keep,
             [48, 49, 50, 52, 53, 54, 55, 56]
@@ -495,11 +511,12 @@ mod tests {
         );
         assert!(state.finish(Some(thumbnail(16, 16))).is_none());
         assert!(state.cache.is_empty());
-        let keep = state.request(&rows, &thumbnails, 99, 7, 3);
+        let (keep, _) = state.request(&rows, &thumbnails, 99, 7, 3);
         assert_eq!(keep, [97, 98, 99].into_iter().collect::<HashSet<_>>());
         assert_eq!(state.pending.len(), 3);
-        let keep = state.request(&rows, &thumbnails, 0, 0, 4);
+        let (keep, hits) = state.request(&rows, &thumbnails, 0, 0, 4);
         assert!(keep.is_empty());
+        assert!(hits.is_empty());
         assert!(state.pending.is_empty());
         assert_eq!(thumbnails.len(), 2);
     }
@@ -509,10 +526,10 @@ mod tests {
         let rows = rows();
         let mut state = State::default();
         let thumbnails = HashMap::new();
-        let keep = state.request(&rows, &thumbnails, 0, 7, 1);
+        let (keep, _) = state.request(&rows, &thumbnails, 0, 7, 1);
         assert_eq!(keep, (0..9).collect::<HashSet<_>>());
         assert_eq!(state.next(), Some(0));
-        let keep = state.request(&rows, &thumbnails, 1, 7, 2);
+        let (keep, _) = state.request(&rows, &thumbnails, 1, 7, 2);
         assert_eq!(keep, (0..10).collect::<HashSet<_>>());
         assert!(state.pending.iter().all(|job| job.id != 0));
         assert!(matches!(
@@ -525,11 +542,13 @@ mod tests {
         ));
         assert_eq!(state.next(), Some(1));
         state.invalidate(1);
-        let keep = state.request(&rows, &thumbnails, 0, 4, 3);
+        let (keep, hits) = state.request(&rows, &thumbnails, 0, 4, 3);
         assert_eq!(keep, (0..6).collect::<HashSet<_>>());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 0);
         assert!(state.finish(Some(thumbnail(32, 32))).is_none());
         assert_eq!(state.cache.len(), 1);
-        assert_eq!(state.next(), Some(0));
+        assert_eq!(state.next(), Some(1));
         state.clear();
         assert!(state.finish(Some(thumbnail(32, 32))).is_none());
         assert!(state.pending.is_empty());
@@ -544,7 +563,7 @@ mod tests {
         thumbnails.insert(20, Arc::new(thumbnail(16, 16)));
         let mut state = State::default();
         // first=10, visible=5, start=8, end=15, stop=17.
-        let keep = state.request(&rows, &thumbnails, 10, 5, 1);
+        let (keep, _) = state.request(&rows, &thumbnails, 10, 5, 1);
         assert_eq!(
             keep,
             (8..17)
@@ -554,6 +573,39 @@ mod tests {
         assert!(!keep.contains(&20));
         assert!(!keep.contains(&7));
         assert!(keep.contains(&10));
+    }
+
+    #[test]
+    fn cancel_preserves_cache_and_failed_while_warm_hits_skip_queue() {
+        let rows = rows();
+        let mut thumbnails = HashMap::new();
+        let mut state = State::default();
+        let cached = state.cache.insert(1, thumbnail(16, 16));
+        state.failed.insert(2);
+
+        let (keep, hits) = state.request(&rows, &thumbnails, 0, 4, 1);
+        assert_eq!(keep, (0..6).collect::<HashSet<_>>());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 1);
+        assert!(Arc::ptr_eq(&hits[0].1, &cached));
+        // Cached id 1 and failed id 2 must not be queued.
+        assert_eq!(
+            state.pending.iter().map(|job| job.id).collect::<Vec<_>>(),
+            [0, 3, 4, 5]
+        );
+
+        // If caller already holds id 1, it is not returned again as a hit.
+        thumbnails.insert(1, Arc::clone(&cached));
+        let (_, hits) = state.request(&rows, &thumbnails, 0, 4, 2);
+        assert!(hits.is_empty());
+
+        assert_eq!(state.next(), Some(0));
+        state.cancel();
+        assert!(state.pending.is_empty());
+        assert!(state.running.is_none());
+        assert!(state.finish(Some(thumbnail(16, 16))).is_none());
+        assert!(state.cache.get(1).is_some());
+        assert!(state.failed.contains(&2));
     }
 
     #[test]

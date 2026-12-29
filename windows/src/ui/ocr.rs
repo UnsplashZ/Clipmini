@@ -59,11 +59,11 @@ pub enum OcrMessage {
 }
 
 impl OcrWindow {
-    fn sync_text(&mut self, text: &Rc<str>, failed: bool) {
+    fn sync_text(&mut self, text: &Rc<str>, failed: bool, busy: bool) {
         if !Rc::ptr_eq(&self.source, text) {
             // A failed write can echo the submitted text after a newer edit.
             self.source = Rc::clone(text);
-            if !failed {
+            if !failed && !busy {
                 self.edited = Rc::clone(text);
             }
         }
@@ -89,7 +89,7 @@ impl Component for OcrWindow {
 
     fn input_changed(&mut self, input: &Self::Input, _: &ComponentContext<Self>) {
         self.on_close.update(&input.on_close);
-        self.sync_text(&input.text, input.error.is_some());
+        self.sync_text(&input.text, input.error.is_some(), input.busy);
     }
 
     fn update(&mut self, message: OcrMessage, context: &ComponentContext<Self>) {
@@ -215,10 +215,13 @@ mod tests {
             on_close: crate::WindowClose(None),
         };
         let submitted = Rc::from("submitted");
-        window.sync_text(&submitted, true);
-        window.sync_text(&submitted, false);
+        window.sync_text(&submitted, true, false);
+        window.sync_text(&submitted, false, false);
         assert_eq!(window.edited.as_ref(), "more edits");
-        window.sync_text(&Rc::from("new result"), false);
+        let busy_text = Rc::from("busy echo");
+        window.sync_text(&busy_text, false, true);
+        assert_eq!(window.edited.as_ref(), "more edits");
+        window.sync_text(&Rc::from("new result"), false, false);
         assert_eq!(window.edited.as_ref(), "new result");
     }
 }

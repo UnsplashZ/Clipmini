@@ -7,8 +7,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use clipmini::now_millis;
 use clipmini::{History, Retention};
+#[cfg(test)]
+use clipmini::now_millis;
 
 use crate::config::{
     CaptureProblem, FrontmostApp, POLL_INTERVAL, PasteOutcome, SLOW_READ_THRESHOLD, Settings,
@@ -88,16 +89,23 @@ impl Coord {
     }
 
     fn adopt_sequence(&mut self, old: u32, new: u32, generation: u64) -> bool {
-        if generation != self.baseline_generation || !self.in_flight.contains(&old) {
+        if generation != self.baseline_generation {
             return false;
         }
-        self.forget_in_flight(old);
-        // A delayed read must not requeue a sequence already skipped or ignored.
-        if self.last_seen == new {
+        let Some(pos) = self.in_flight.iter().position(|&pending| pending == old) else {
+            return false;
+        };
+        // A delayed read must not requeue a sequence already seen, skipped, or ignored.
+        if self.baseline_ready
+            && (new == self.last_seen || self.last_seen.wrapping_sub(new) < 0x8000_0000)
+        {
+            self.in_flight.remove(pos);
             return false;
         }
-        if !self.in_flight.contains(&new) {
-            self.in_flight.push(new);
+        if self.in_flight.contains(&new) {
+            self.in_flight.remove(pos);
+        } else {
+            self.in_flight[pos] = new;
         }
         true
     }
@@ -106,10 +114,19 @@ impl Coord {
         self.in_flight.retain(|pending| *pending != sequence);
     }
 
+    #[cfg(test)]
     fn observe(
         &mut self,
         sequence: u32,
         classify: impl FnOnce() -> NotificationClass,
+    ) -> Observation {
+        self.observe_with_in_flight(sequence, |_| classify())
+    }
+
+    fn observe_with_in_flight(
+        &mut self,
+        sequence: u32,
+        classify: impl FnOnce(&[u32]) -> NotificationClass,
     ) -> Observation {
         // A replay can publish several intermediate sequences. Its final sequence
         // is recorded by note_self_write while holding this same lock.
@@ -130,7 +147,7 @@ impl Coord {
             self.advance_seen(sequence);
             return Observation::Ignore;
         }
-        let classification = classify();
+        let classification = classify(&self.in_flight);
         if classification != NotificationClass::Unknown {
             self.self_write = None;
         }
@@ -736,6 +753,7 @@ impl Runtime {
         if outcome == DeleteOutcome::Deleted {
             if !self.session_current(session) {
                 history.discard_undo();
+                self.request_checkpoint();
             }
             self.cancel_tasks_for_ids(&[id]);
             self.invalidate();
@@ -891,6 +909,7 @@ impl Runtime {
         self.session_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(history) = self.history() {
             history.discard_undo();
+            self.request_checkpoint();
         }
     }
 
@@ -968,15 +987,28 @@ impl Runtime {
     }
 
     fn observe_clipboard(&self, job: impl FnOnce(u32, u64) -> CaptureJob) -> Option<u32> {
+        if clipboard::has_pending_verify() {
+            clipboard::try_reconcile_pending_verify();
+        }
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
         if !self.gate_open() || self.stopped.load(Ordering::SeqCst) {
             return None;
         }
         let sequence = clipboard_sequence()?;
         let mut initial = clipboard::InitialOwnerEvidence::NoOwner;
-        let observation = coord.observe(sequence, || {
+        let observation = coord.observe_with_in_flight(sequence, |in_flight| {
+            // Leave last_seen and skip_once untouched while another thread is
+            // reading the clipboard (delayed rendering can advance the sequence)
+            // or while this sequence is a known delayed-render transition of an
+            // in-flight capture.
+            if clipboard::reading_clipboard()
+                || clipboard::trusted_transition_source(sequence)
+                    .is_some_and(|old| in_flight.contains(&old))
+            {
+                return NotificationClass::Unknown;
+            }
             let (owner, persistent) = clipboard::notification_owner();
-            if persistent && clipboard::verifying_write() {
+            if persistent && (clipboard::verifying_write() || clipboard::has_pending_verify()) {
                 return NotificationClass::Unknown;
             }
             let pid = owner.pid();
@@ -1191,6 +1223,10 @@ impl Runtime {
         coord.adopt_sequence(old, new, generation)
     }
 
+    pub fn wake_checkpoint(&self) {
+        self.request_checkpoint();
+    }
+
     fn request_checkpoint(&self) {
         let mut pending = self
             .checkpoint
@@ -1207,6 +1243,7 @@ impl Runtime {
         {
             drop(pending);
             if let Some(history) = self.history() {
+                history.scrub_wal_if_needed();
                 history.checkpoint_if_needed();
             }
             return;
@@ -1260,12 +1297,19 @@ fn enqueue_capture(coord: &mut Coord, queue: &CaptureQueue, job: CaptureJob) {
     }
 }
 
+fn monotonic_millis() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
 fn monitor(runtime: Arc<Runtime>) {
-    let _ = runtime.monitor.set(thread::current());
+    let current = thread::current();
+    let _ = runtime.monitor.set(current.clone());
+    clipboard::register_monitor_thread(current);
     while !runtime.stopped.load(Ordering::SeqCst) {
         if runtime.capture_busy.load(Ordering::SeqCst) {
             let started = runtime.capture_started_ms.load(Ordering::SeqCst);
-            let elapsed = (now_millis().max(0) as u64).saturating_sub(started);
+            let elapsed = monotonic_millis().saturating_sub(started);
             if elapsed > SLOW_READ_THRESHOLD.as_millis() as u64
                 && !runtime.slow_reported.swap(true, Ordering::SeqCst)
             {
@@ -1306,6 +1350,7 @@ fn checkpoint_worker(runtime: Arc<Runtime>) {
         *pending = false;
         drop(pending);
         if let Some(history) = runtime.history() {
+            history.scrub_wal_if_needed();
             history.checkpoint_if_needed();
         }
     }
@@ -1505,7 +1550,7 @@ fn worker(runtime: Arc<Runtime>) {
         }
         runtime
             .capture_started_ms
-            .store(now_millis().max(0) as u64, Ordering::SeqCst);
+            .store(monotonic_millis(), Ordering::SeqCst);
         runtime.slow_reported.store(false, Ordering::SeqCst);
         runtime.capture_busy.store(true, Ordering::SeqCst);
         runtime.wake_monitor();
@@ -1555,6 +1600,10 @@ fn worker(runtime: Arc<Runtime>) {
         }
         match result {
             clipboard::CaptureResult::Captured { .. } | clipboard::CaptureResult::Image { .. } => {
+                if !job.still_valid(&runtime) {
+                    runtime.complete_capture(job.sequence, job.generation, true);
+                    continue;
+                }
                 // The board was held while reading. Newer copies cannot invalidate
                 // this snapshot once the delayed-render sequence was adopted.
                 runtime.pending_save.store(job.sequence, Ordering::Release);
@@ -2203,6 +2252,38 @@ mod tests {
         coord.complete_capture(101, 3, true);
         assert_eq!(coord.last_seen, 101);
         assert!(coord.in_flight.is_empty());
+    }
+
+    #[test]
+    fn adopt_sequence_replaces_in_place_and_rejects_older_wrapping_sequences() {
+        let mut coord = Coord {
+            baseline_ready: true,
+            last_seen: 99,
+            baseline_generation: 5,
+            ..Coord::default()
+        };
+        assert_eq!(
+            coord.observe(100, || NotificationClass::External),
+            Observation::Capture
+        );
+        assert_eq!(
+            coord.observe(102, || NotificationClass::External),
+            Observation::Capture
+        );
+        // Replacing 100 with 101 keeps 102 as the newest element (in_flight.last()).
+        assert!(coord.adopt_sequence(100, 101, 5));
+        assert_eq!(coord.in_flight, vec![101, 102]);
+
+        // A sequence behind last_seen (including across u32 wraparound) is rejected.
+        let mut wrap = Coord {
+            baseline_ready: true,
+            last_seen: 2,
+            baseline_generation: 1,
+            in_flight: vec![10],
+            ..Coord::default()
+        };
+        assert!(!wrap.adopt_sequence(10, u32::MAX, 1));
+        assert!(wrap.in_flight.is_empty());
     }
 
     #[test]

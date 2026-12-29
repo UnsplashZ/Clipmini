@@ -440,7 +440,8 @@ pub fn load_or_create_history() -> Result<History, HistoryOpenError> {
 }
 
 /// A rebuild is allowed only for an orphaned WAL/SHM. Move the original
-/// files together so an interrupted rebuild still leaves recoverable copies.
+/// files together (database/sidecars first, key last) so an interrupted
+/// rebuild rolls back cleanly and leaves recoverable copies.
 pub fn rebuild_incomplete(dir: &Path) -> std::io::Result<()> {
     let files = inspect_storage_files(dir);
     if files.unreadable || !files.incomplete() {
@@ -448,17 +449,38 @@ pub fn rebuild_incomplete(dir: &Path) -> std::io::Result<()> {
             "Storage changed. Recheck the data directory.",
         ));
     }
-    let backup = dir.join(format!("incomplete-{}", clipmini::now_millis()));
+    let suffix = getrandom::u64().map_err(std::io::Error::other)?;
+    let backup = dir.join(format!("incomplete-{}-{suffix:016x}", clipmini::now_millis()));
     fs::create_dir(&backup)?;
-    for file in [
-        "history.key",
-        HISTORY_DB_FILE,
-        "history.db-shm",
+    let order = [
         "history.db-wal",
-    ] {
+        "history.db-shm",
+        HISTORY_DB_FILE,
+        "history.key",
+    ];
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(order.len());
+    for file in order {
         let source = dir.join(file);
-        if source.try_exists()? {
-            fs::rename(source, backup.join(file))?;
+        match source.try_exists() {
+            Ok(true) => {
+                let dest = backup.join(file);
+                if let Err(error) = fs::rename(&source, &dest) {
+                    for (orig, dst) in moved.into_iter().rev() {
+                        let _ = fs::rename(dst, orig);
+                    }
+                    let _ = fs::remove_dir(&backup);
+                    return Err(error);
+                }
+                moved.push((source, dest));
+            }
+            Ok(false) => {}
+            Err(error) => {
+                for (orig, dst) in moved.into_iter().rev() {
+                    let _ = fs::rename(dst, orig);
+                }
+                let _ = fs::remove_dir(&backup);
+                return Err(error);
+            }
         }
     }
     Ok(())
@@ -588,9 +610,33 @@ fn unprotect(data: &[u8]) -> Result<[u8; KEY_LEN], HistoryOpenError> {
     }
 }
 
+fn windows_explorer_path() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let dir = if len == 0 {
+        return None;
+    } else if len < buf.len() {
+        std::ffi::OsString::from_wide(&buf[..len])
+    } else {
+        let mut expanded = vec![0u16; len];
+        let written =
+            unsafe { GetWindowsDirectoryW(expanded.as_mut_ptr(), expanded.len() as u32) } as usize;
+        if written == 0 || written >= expanded.len() {
+            return None;
+        }
+        std::ffi::OsString::from_wide(&expanded[..written])
+    };
+    Some(PathBuf::from(dir).join("explorer.exe"))
+}
+
 pub fn open_data_dir() {
-    if let Some(dir) = data_dir() {
-        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    if let (Some(dir), Some(explorer)) = (data_dir(), windows_explorer_path()) {
+        let _ = std::process::Command::new(explorer).arg(dir).spawn();
     }
 }
 
@@ -808,6 +854,34 @@ mod settings_tests {
         };
         assert_eq!(reloaded.shortcuts, saved.shortcuts);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn windows_explorer_path_is_absolute_and_rebuild_uses_random_backup_suffix() {
+        let explorer = windows_explorer_path().expect("WINDIR explorer path");
+        assert!(explorer.is_absolute());
+        assert!(explorer.file_name().is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe")));
+
+        let dir = std::env::temp_dir().join(format!("clipmini-rebuild-{}", getrandom::u64().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("history.db-wal"), b"wal").unwrap();
+        fs::write(dir.join("history.key"), b"key").unwrap();
+        rebuild_incomplete(&dir).unwrap();
+        assert!(!dir.join("history.db-wal").exists());
+        assert!(!dir.join("history.key").exists());
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("incomplete-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let name = backups[0].file_name().to_string_lossy().into_owned();
+        let parts: Vec<_> = name.split('-').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[2].len(), 16);
+        assert_eq!(fs::read(backups[0].path().join("history.db-wal")).unwrap(), b"wal");
+        assert_eq!(fs::read(backups[0].path().join("history.key")).unwrap(), b"key");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

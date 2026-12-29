@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
@@ -19,7 +21,9 @@ use windows::Win32::System::Power::{
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, OpenEventW, SYNCHRONIZATION_ACCESS_RIGHTS, WaitForSingleObject,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG,
@@ -30,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF, WTS_SESSION_LOGON,
     WTS_SESSION_TERMINATE, WTS_SESSION_UNLOCK,
 };
-use windows::core::PCWSTR;
+use windows::core::{HRESULT, PCWSTR};
 
 use crate::runtime::Runtime;
 
@@ -123,6 +127,60 @@ pub fn stop(runtime: &Runtime) {
     }
 }
 
+const RPC_S_INVALID_BINDING: HRESULT = HRESULT(0x8007_06BAu32 as i32);
+const TERMSRV_WAIT_BUDGET: Duration = Duration::from_secs(10);
+const TERMSRV_WAIT_SLICE_MS: u32 = 200;
+const WTS_RETRY_DELAYS_MS: [u64; 5] = [100, 250, 500, 1000, 2000];
+
+fn is_termsrv_not_ready(code: HRESULT) -> bool {
+    code == RPC_S_INVALID_BINDING
+}
+
+fn wait_for_termsrv_ready(runtime: &Runtime) {
+    let name = wide(r"Global\TermSrvReadyEvent");
+    let Ok(event) = (unsafe { OpenEventW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), false, PCWSTR(name.as_ptr())) }) else {
+        return;
+    };
+    let deadline = Instant::now() + TERMSRV_WAIT_BUDGET;
+    while !runtime.stopped.load(Ordering::Acquire) && Instant::now() < deadline {
+        // WAIT_OBJECT_0 (0) means TermService is ready; WAIT_TIMEOUT (0x102) keeps waiting.
+        let status = unsafe { WaitForSingleObject(event, TERMSRV_WAIT_SLICE_MS) };
+        if status.0 == 0 || status.0 != 0x102 {
+            break;
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(event);
+    }
+}
+
+fn register_wts_with_retry(window: HWND, runtime: &Runtime) -> bool {
+    match unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) } {
+        Ok(()) => return true,
+        Err(error) if is_termsrv_not_ready(error.code()) => {}
+        Err(_) => return false,
+    }
+    wait_for_termsrv_ready(runtime);
+    for delay_ms in WTS_RETRY_DELAYS_MS {
+        if runtime.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        match unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) } {
+            Ok(()) => return true,
+            Err(error) if is_termsrv_not_ready(error.code()) => {
+                let mut remaining = delay_ms;
+                while remaining > 0 && !runtime.stopped.load(Ordering::Acquire) {
+                    let step = remaining.min(100);
+                    thread::sleep(Duration::from_millis(step));
+                    remaining -= step;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) }.is_ok()
+}
+
 fn run(runtime: &Arc<Runtime>) {
     unsafe {
         let Ok(module) = GetModuleHandleW(PCWSTR::null()) else {
@@ -157,8 +215,7 @@ fn run(runtime: &Arc<Runtime>) {
         ) else {
             return;
         };
-        let wts_registered =
-            WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION).is_ok();
+        let wts_registered = register_wts_with_retry(window, runtime);
         // Targeted suspend/resume notifications work for message-only windows
         // where a plain WM_POWERBROADCAST broadcast would not reach us.
         let power_handle =
@@ -332,5 +389,11 @@ mod tests {
         runtime.set_power_active(true);
         assert!(active());
         assert_eq!(epoch(), 4);
+    }
+
+    #[test]
+    fn recognizes_rpc_invalid_binding_for_termsrv_retry() {
+        assert!(is_termsrv_not_ready(RPC_S_INVALID_BINDING));
+        assert!(!is_termsrv_not_ready(HRESULT(0x8007_0005u32 as i32)));
     }
 }

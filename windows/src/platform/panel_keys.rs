@@ -24,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PeekMessageW, PostMessageW, PostThreadMessageW, STYLESTRUCT, SW_HIDE, SWP_NOACTIVATE,
     SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
     WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_EXITSIZEMOVE,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_NCDESTROY, WM_QUIT,
-    WM_STYLECHANGING, WM_SYSKEYDOWN,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_NCDESTROY, WM_QUIT,
+    WM_STYLECHANGING, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
@@ -519,43 +519,122 @@ extern "system" fn panel_proc(
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
+#[derive(Default)]
+struct SwallowedKeys {
+    bits: [u64; 4],
+    generation: u64,
+}
+
+impl SwallowedKeys {
+    fn sync(&mut self, generation: u64, active: bool) {
+        if !active || self.generation != generation {
+            self.bits = [0; 4];
+            self.generation = generation;
+        }
+    }
+
+    fn contains(&self, vk: u32) -> bool {
+        if vk >= 256 {
+            return false;
+        }
+        let word = (vk / 64) as usize;
+        let bit = 1u64 << (vk % 64);
+        self.bits[word] & bit != 0
+    }
+
+    fn insert(&mut self, vk: u32) {
+        if vk < 256 {
+            let word = (vk / 64) as usize;
+            let bit = 1u64 << (vk % 64);
+            self.bits[word] |= bit;
+        }
+    }
+
+    fn remove(&mut self, vk: u32) -> bool {
+        if vk >= 256 {
+            return false;
+        }
+        let word = (vk / 64) as usize;
+        let bit = 1u64 << (vk % 64);
+        let was_set = self.bits[word] & bit != 0;
+        self.bits[word] &= !bit;
+        was_set
+    }
+}
+
+thread_local! {
+    static SWALLOWED_KEYS: std::cell::RefCell<SwallowedKeys> =
+        std::cell::RefCell::new(SwallowedKeys::default());
+}
+
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
-        if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
-            let generation = GENERATION.load(Ordering::SeqCst);
-            let panel = PANEL_HWND.load(Ordering::SeqCst);
-            let foreground = GetForegroundWindow().0 as isize;
-            if panel != 0
-                && !DEACTIVATED.load(Ordering::SeqCst)
-                && foreground == panel
-                && IsWindow(Some(HWND(panel as *mut core::ffi::c_void))).as_bool()
-            {
-                // Low-level hook runs on its own non-GUI thread; GetAsyncKeyState
-                // reads the real hardware modifier state rather than a thread queue.
-                let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-                let win = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
-                    || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
-                if ctrl && !alt && !win {
-                    let key = (*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode;
-                    // Leave Ctrl+C unhandled at the hook level so TextBox and
-                    // ContentDialog text selection keep standard clipboard copy.
-                    let event = match key {
-                        0x31..=0x39 => Some(PanelKey::Digit((key - 0x30) as u8, shift)),
-                        0x30 => Some(PanelKey::Digit(10, shift)),
-                        0x46 => Some(PanelKey::Filters),
-                        0x4B => Some(PanelKey::Actions),
-                        0x59 => Some(PanelKey::QuickLook),
-                        0xBC => Some(PanelKey::Settings),
-                        _ => None,
-                    };
-                    if let Some(event) = event
-                        && current(generation)
-                        && !DETAILS_OPEN.load(Ordering::SeqCst)
-                        && dispatch_key(generation, event, panel)
+        if code >= 0 {
+            let msg = wparam.0 as u32;
+            let generation = GENERATION.load(Ordering::Acquire);
+            let panel = PANEL_HWND.load(Ordering::Acquire);
+            let active = panel != 0 && !DEACTIVATED.load(Ordering::Acquire);
+            if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
+                let key = (*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode;
+                let was_swallowed = SWALLOWED_KEYS.with(|slot| {
+                    let mut state = slot.borrow_mut();
+                    state.sync(generation, active);
+                    state.remove(key)
+                });
+                if was_swallowed {
+                    return LRESULT(1);
+                }
+            } else if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                if !active {
+                    SWALLOWED_KEYS.with(|slot| slot.borrow_mut().sync(generation, false));
+                } else {
+                    let foreground = GetForegroundWindow().0 as isize;
+                    if foreground == panel
+                        && IsWindow(Some(HWND(panel as *mut core::ffi::c_void))).as_bool()
                     {
-                        return LRESULT(1);
+                        let key = (*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode;
+                        let already_swallowed = SWALLOWED_KEYS.with(|slot| {
+                            let mut state = slot.borrow_mut();
+                            state.sync(generation, true);
+                            state.contains(key)
+                        });
+                        if already_swallowed {
+                            return LRESULT(1);
+                        }
+                        // Low-level hook runs on its own non-GUI thread; GetAsyncKeyState
+                        // reads the real hardware modifier state rather than a thread queue.
+                        let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                        let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                        let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                        let win = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                            || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+                        if ctrl && !alt && !win {
+                            // Leave Ctrl+C unhandled at the hook level so TextBox and
+                            // ContentDialog text selection keep standard clipboard copy.
+                            let event = match key {
+                                0x31..=0x39 => Some(PanelKey::Digit((key - 0x30) as u8, shift)),
+                                0x30 => Some(PanelKey::Digit(10, shift)),
+                                0x46 => Some(PanelKey::Filters),
+                                0x4B => Some(PanelKey::Actions),
+                                0x59 => Some(PanelKey::QuickLook),
+                                0xBC => Some(PanelKey::Settings),
+                                _ => None,
+                            };
+                            if let Some(event) = event
+                                && current(generation)
+                                && !DETAILS_OPEN.load(Ordering::SeqCst)
+                                && dispatch_key(generation, event, panel)
+                            {
+                                SWALLOWED_KEYS.with(|slot| {
+                                    let mut state = slot.borrow_mut();
+                                    state.sync(generation, true);
+                                    state.insert(key);
+                                });
+                                return LRESULT(1);
+                            }
+                        }
+                    } else {
+                        SWALLOWED_KEYS.with(|slot| slot.borrow_mut().sync(generation, false));
                     }
                 }
             }
@@ -664,5 +743,27 @@ mod tests {
         detach(2);
         assert!(!current(2));
         assert_eq!(PANEL_HWND.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn swallowed_key_bitset_suppresses_repeats_and_clears_on_keyup_or_generation_change() {
+        let mut keys = SwallowedKeys::default();
+        keys.sync(1, true);
+        keys.insert(0x46); // Ctrl+F
+        keys.insert(0x59); // Ctrl+Y
+        keys.insert(0xBC); // Ctrl+,
+        assert!(keys.contains(0x46));
+        assert!(keys.contains(0x59));
+        assert!(keys.contains(0xBC));
+        assert!(!keys.contains(0x4B));
+        assert!(keys.remove(0x46));
+        assert!(!keys.contains(0x46));
+        assert!(!keys.remove(0x46));
+        keys.sync(2, true);
+        assert!(!keys.contains(0x59));
+        assert!(!keys.contains(0xBC));
+        keys.insert(0x46);
+        keys.sync(2, false);
+        assert!(!keys.contains(0x46));
     }
 }

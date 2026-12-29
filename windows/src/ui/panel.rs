@@ -163,7 +163,7 @@ pub struct PanelInput {
     pub navigation_serial: u64,
     pub actions_serial: u64,
     pub visual_epoch: u64,
-    pub hover_epoch: u64,
+    pub hover_epoch: Rc<Cell<u64>>,
     pub details: Option<String>,
     pub position: ScreenPoint,
     pub strings: Strings,
@@ -201,7 +201,7 @@ impl PartialEq for PanelInput {
             && self.actions_serial == other.actions_serial
             && self.visual_epoch == other.visual_epoch
             && Rc::ptr_eq(&self.thumbnails, &other.thumbnails)
-            && self.hover_epoch == other.hover_epoch
+            && Rc::ptr_eq(&self.hover_epoch, &other.hover_epoch)
             && self.details == other.details
             && self.position == other.position
             && self.strings == other.strings
@@ -227,7 +227,7 @@ enum PanelFocus {
     Search,
     List,
     Button,
-    Checkbox(RowTarget),
+    Checkbox(i64),
 }
 
 fn focus_region(
@@ -599,14 +599,18 @@ impl Component for Panel {
                         VirtualKey::ENTER | VirtualKey::SPACE | VirtualKey::UP | VirtualKey::DOWN
                     )
                 {
-                    if let PanelFocus::Checkbox(target) = focused
+                    if let PanelFocus::Checkbox(row_id) = focused
                         && matches!(event.key, VirtualKey::ENTER | VirtualKey::SPACE)
                     {
                         if event.modifiers == InputModifiers::NONE
                             && first_press(event)
                             && panel_keys::can_use_rows()
+                            && let Some((index, row)) = displayed_rows
+                                .iter()
+                                .enumerate()
+                                .find(|(_, row)| row.summary.id == row_id)
                         {
-                            on_event.call(PanelEvent::Toggle(target));
+                            on_event.call(PanelEvent::Toggle(target(index, row)));
                         }
                         return true;
                     }
@@ -643,7 +647,9 @@ impl Component for Panel {
                         } else {
                             (current + 1).min(row_count - 1)
                         };
-                        on_event.call(PanelEvent::Navigate(target(next, &displayed_rows[next])));
+                        if selected != Some(next) {
+                            on_event.call(PanelEvent::Navigate(target(next, &displayed_rows[next])));
+                        }
                     }
                     return true;
                 }
@@ -978,7 +984,7 @@ impl Component for Panel {
                             hide_previews: input.hide_previews,
                             pointer: self.pointer.clone(),
                             hover_enabled,
-                            hover_epoch: input.hover_epoch,
+                            hover_epoch: Rc::clone(&input.hover_epoch),
                             on_hover: on_event.clone(),
                             scale: s,
                             strings,
@@ -990,11 +996,15 @@ impl Component for Panel {
                 .collect();
             let pointer = self.pointer.clone();
             let selection_rows = rows.clone();
+            let scroll_event = on_event.clone();
             Some(
                 ListView::new()
                     .element_ref(&self.list_ref)
                     .items(items)
-                    .on_vertical_offset_changed_sync(move || pointer.scroll())
+                    .on_vertical_offset_changed_sync(move || {
+                        pointer.scroll();
+                        scroll_event.call(PanelEvent::CloseHover);
+                    })
                     .on_viewport(Callback::new(move |index| {
                         if panel_keys::current(generation) {
                             on_event.call(PanelEvent::Viewport(index));
@@ -1673,7 +1683,7 @@ struct RowViewParams {
     hide_previews: bool,
     pointer: PointerState,
     hover_enabled: bool,
-    hover_epoch: u64,
+    hover_epoch: Rc<Cell<u64>>,
     on_hover: Callback<PanelEvent>,
     scale: f64,
     strings: Strings,
@@ -1801,7 +1811,7 @@ fn row_view(
             GridLength::Auto,
         ])
         .children((
-            focus_region(checkbox, &focus, PanelFocus::Checkbox(target)).grid_column(0),
+            focus_region(checkbox, &focus, PanelFocus::Checkbox(target.row_id)).grid_column(0),
             Border::new()
                 .width(32.0 * s)
                 .height(32.0 * s)
@@ -1842,7 +1852,7 @@ fn row_view(
     let hover = RoutedCallback::new(move |event: PointerEventInfo| {
         if hover_enabled
             && panel_keys::current(target.panel_generation)
-            && pointed.enter(target, hover_epoch)
+            && pointed.enter(target, hover_epoch.get())
         {
             enter.call(PanelEvent::RowHover(target, event.window_y - event.y));
         }
@@ -1944,7 +1954,7 @@ mod tests {
             navigation_serial: 0,
             actions_serial: 0,
             visual_epoch: 0,
-            hover_epoch: 0,
+            hover_epoch: Rc::new(Cell::new(0)),
             details: None,
             position: ScreenPoint::new(0, 0),
             strings: Strings::new(false),
@@ -1957,9 +1967,12 @@ mod tests {
     fn panel_input_compares_hover_epoch_and_shared_collections_by_pointer() {
         let input = panel_input();
         assert!(input == input.clone());
-        let mut hovered = input.clone();
-        hovered.hover_epoch = 1;
-        assert!(!(input == hovered));
+        let hovered = input.clone();
+        hovered.hover_epoch.set(1);
+        assert!(input == hovered);
+        let mut replaced_epoch = input.clone();
+        replaced_epoch.hover_epoch = Rc::new(Cell::new(1));
+        assert!(!(input == replaced_epoch));
         let mut rows = input.clone();
         rows.rows = Rc::new(Vec::new());
         assert!(!(input == rows));

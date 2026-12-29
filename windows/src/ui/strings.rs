@@ -410,6 +410,14 @@ impl Strings {
         }
     }
 
+    pub fn update_available(&self, version: &str) -> String {
+        if self.zh {
+            format!("新版本 v{version} 可用")
+        } else {
+            format!("Version v{version} is available")
+        }
+    }
+
     pub fn unsupported_null_text(&self) -> &'static str {
         ComposeError::ContainsNull.message(self.zh)
     }
@@ -911,5 +919,15 @@ mod tests {
         let names = ["Straße.exe", "STRASSE.exe", "Web.exe"].map(String::from);
         let summary = Strings::new(false).cleanup_sources(&names, 9);
         assert!(summary.contains("9 entries from 2 sources"));
+    }
+
+    #[test]
+    fn update_available_is_distinct_from_tray_settings_label() {
+        for zh in [false, true] {
+            let strings = Strings::new(zh);
+            let status = strings.update_available("1.2.3");
+            assert!(status.contains("v1.2.3"));
+            assert_ne!(status, strings.settings_with_update("1.2.3"));
+        }
     }
 }

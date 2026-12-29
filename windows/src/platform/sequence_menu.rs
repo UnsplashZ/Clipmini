@@ -5,8 +5,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetCursorPos, GetForegroundWindow, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW,
-    RegisterClassW, SetForegroundWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
-    TrackPopupMenuEx, WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    RegisterClassW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx,
+    WM_NULL, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -58,6 +58,22 @@ fn create_menu_owner(x: i32, y: i32) -> Option<HWND> {
     }
 }
 
+fn format_menu_label(label: &str) -> Vec<u16> {
+    let mut wide = Vec::with_capacity(label.len() + 1);
+    for ch in label.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        if ch == '&' {
+            wide.push(b'&' as u16);
+        }
+        let mut buf = [0u16; 2];
+        wide.extend_from_slice(ch.encode_utf16(&mut buf));
+    }
+    wide.push(0);
+    wide
+}
+
 /// Called synchronously with true before entering the modal loop and false
 /// on return, including cancellation. Re-check the clipboard before restoring
 /// any suspended HUD or tray guidance.
@@ -83,8 +99,7 @@ pub fn show_with_visibility(
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 }
                 Some(command) => {
-                    let mut wide: Vec<u16> = entry.label.encode_utf16().collect();
-                    wide.push(0);
+                    let wide = format_menu_label(&entry.label);
                     let flags = if entry.enabled {
                         MF_STRING
                     } else {
@@ -95,7 +110,7 @@ pub fn show_with_visibility(
             }
         }
         visible(true);
-        let _ = SetForegroundWindow(owner);
+        let _ = crate::platform::process::activate_window(owner.0 as isize);
         let selected = TrackPopupMenuEx(
             menu,
             (TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN).0,
@@ -117,5 +132,18 @@ pub fn show_with_visibility(
         }
         let command = selected.0 as u32;
         (command != 0).then_some(command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_menu_label;
+
+    #[test]
+    fn menu_labels_strip_nuls_and_escape_ampersands() {
+        let wide = format_menu_label("R&D\0 & QA\0");
+        assert_eq!(wide.last(), Some(&0));
+        let text = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+        assert_eq!(text, "R&&D && QA");
     }
 }

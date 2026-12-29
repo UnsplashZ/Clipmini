@@ -9,19 +9,45 @@ const CF_HTML_HEADER: &str = "Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\
 const START_FRAGMENT: &str = "<!--StartFragment-->";
 const END_FRAGMENT: &str = "<!--EndFragment-->";
 
+const CF_HTML_HEADER_SCAN_LIMIT: usize = 4096;
+
 fn field(data: &[u8], name: &str) -> Option<usize> {
-    // Only the ASCII header needs to be parsed; a clipboard GlobalAlloc block
-    // can carry trailing non-UTF-8 bytes past the HTML body.
-    let head_len = data.len().min(512);
-    let text = String::from_utf8_lossy(&data[..head_len]);
-    let marker = format!("{name}:");
-    let start = text.find(&marker)? + marker.len();
-    let digits: String = text[start..]
-        .chars()
-        .skip_while(|c| *c == ' ')
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse().ok()
+    // Only the ASCII header before the first `<` needs to be parsed; a
+    // clipboard GlobalAlloc block can carry trailing non-UTF-8 bytes past the
+    // HTML body, and SourceURL/HTML text must not spoof header fields.
+    let cap = data.len().min(CF_HTML_HEADER_SCAN_LIMIT);
+    let head_end = data[..cap]
+        .iter()
+        .position(|&byte| byte == b'<')
+        .unwrap_or(cap);
+    let header = &data[..head_end];
+    let name_bytes = name.as_bytes();
+    for line in header.split(|&byte| byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(rest) = line.strip_prefix(name_bytes) else {
+            continue;
+        };
+        let Some(rest) = rest.strip_prefix(b":") else {
+            continue;
+        };
+        let digits_start = rest.iter().position(|&b| b != b' ').unwrap_or(rest.len());
+        let digits_end = rest[digits_start..]
+            .iter()
+            .position(|b| !b.is_ascii_digit())
+            .map_or(rest.len(), |rel| digits_start + rel);
+        let digits = std::str::from_utf8(&rest[digits_start..digits_end]).ok()?;
+        return digits.parse().ok();
+    }
+    None
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 /// Extracts the UTF-8 fragment from a CF_HTML payload. If the payload has no
@@ -29,31 +55,25 @@ fn field(data: &[u8], name: &str) -> Option<usize> {
 /// returned unchanged.
 pub fn fragment(data: &[u8]) -> Option<&[u8]> {
     let data = data.split(|byte| *byte == 0).next()?;
-    let start = if data.starts_with(b"Version:") {
-        field(data, "StartFragment")
-    } else {
-        None
-    };
-    let end = if data.starts_with(b"Version:") {
-        field(data, "EndFragment")
-    } else {
-        None
-    };
-    match (start, end) {
-        (Some(start), Some(end)) if start <= end && end <= data.len() => Some(&data[start..end]),
-        _ => {
-            if data.starts_with(b"Version:") {
-                let text = std::str::from_utf8(data).ok()?;
-                let start = text
-                    .find(START_FRAGMENT)?
-                    .checked_add(START_FRAGMENT.len())?;
-                let end = text[start..].find(END_FRAGMENT)?.checked_add(start)?;
-                Some(&data[start..end])
-            } else {
-                Some(data)
-            }
-        }
+    if !data.starts_with(b"Version:") {
+        return Some(data);
     }
+    let marked = find_subslice(data, START_FRAGMENT.as_bytes()).and_then(|marker| {
+        let start = marker.checked_add(START_FRAGMENT.len())?;
+        let rel_end = find_subslice(&data[start..], END_FRAGMENT.as_bytes())?;
+        let end = start.checked_add(rel_end)?;
+        Some(&data[start..end])
+    });
+    if let (Some(start), Some(end)) = (field(data, "StartFragment"), field(data, "EndFragment"))
+        && start <= end
+        && end <= data.len()
+        && let slice = &data[start..end]
+        && std::str::from_utf8(slice).is_ok()
+        && marked.is_none_or(|value| value == slice)
+    {
+        return Some(slice);
+    }
+    marked.filter(|slice| std::str::from_utf8(slice).is_ok())
 }
 
 pub fn replay_html(data: &[u8]) -> Vec<u8> {
@@ -657,26 +677,28 @@ fn extract_rtf(data: &[u8], max_bytes: usize) -> ExtractResult<Output> {
         }
         let word = &data[start..pos];
         let start = pos;
-        if data.get(pos) == Some(&b'-') {
+        if data.get(pos) == Some(&b'-') && data.get(pos + 1).is_some_and(u8::is_ascii_digit) {
             pos += 1;
         }
         while data.get(pos).is_some_and(u8::is_ascii_digit) {
             pos += 1;
         }
-        let number: Option<i32> = if start == pos {
-            None
-        } else {
-            Some(
-                std::str::from_utf8(&data[start..pos])
-                    .map_err(|_| Malformed)?
-                    .parse()
-                    .map_err(|_| Malformed)?,
-            )
-        };
+        let num_bytes = &data[start..pos];
         if data.get(pos) == Some(&b' ') {
             pos += 1;
         }
+        let parse_number = || -> ExtractResult<Option<i32>> {
+            if num_bytes.is_empty() {
+                return Ok(None);
+            }
+            std::str::from_utf8(num_bytes)
+                .map_err(|_| Malformed)?
+                .parse()
+                .map(Some)
+                .map_err(|_| Malformed)
+        };
         if word == b"bin" {
+            let number = parse_number()?;
             let len = usize::try_from(number.ok_or(Malformed)?).map_err(|_| Malformed)?;
             pos = pos
                 .checked_add(len)
@@ -695,7 +717,7 @@ fn extract_rtf(data: &[u8], max_bytes: usize) -> ExtractResult<Output> {
         if group.skip {
             continue;
         }
-        let param = || number.ok_or(Malformed);
+        let param = || -> ExtractResult<i32> { parse_number()?.ok_or(Malformed) };
         let code_page = || {
             let page = u32::try_from(param()?).map_err(|_| Malformed)?;
             Ok::<_, RichTextExtract>(
@@ -718,8 +740,8 @@ fn extract_rtf(data: &[u8], max_bytes: usize) -> ExtractResult<Output> {
             }
             b"ansicpg" => group.ansi = code_page()?.unwrap_or(1252),
             b"upr" => group.upr = true,
-            b"v" => group.hidden = number != Some(0),
-            b"deleted" => group.deleted = number != Some(0),
+            b"v" => group.hidden = parse_number()? != Some(0),
+            b"deleted" => group.deleted = parse_number()? != Some(0),
             b"plain" => {
                 group.hidden = false;
                 group.deleted = false;
@@ -946,5 +968,56 @@ mod tests {
     #[test]
     fn raw_html_is_tolerated() {
         assert_eq!(fragment(b"<b>raw</b>").unwrap(), b"<b>raw</b>");
+    }
+
+    #[test]
+    fn cf_html_anchors_header_fields_and_validates_utf8_and_markers() {
+        // SourceURL or body text containing StartFragment:/EndFragment: must not hijack offsets.
+        let spoofed = concat!(
+            "Version:0.9\r\n",
+            "SourceURL:https://example.com/?StartFragment:0000000000&EndFragment:0000000001\r\n",
+            "<html><body><!--StartFragment--><b>ok</b><!--EndFragment--></body></html>"
+        );
+        assert_eq!(fragment(spoofed.as_bytes()), Some(b"<b>ok</b>".as_slice()));
+
+        // Bogus offsets that split a UTF-8 CJK code point fall back to comment markers.
+        let body = "<html><body><!--StartFragment-->中文<!--EndFragment--></body></html>";
+        let mid_cjk = body.find('中').unwrap() + 1;
+        let header_placeholder = format!(
+            "Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\nStartFragment:{:010}\r\nEndFragment:{:010}\r\n",
+            0, 0, 0, 0
+        );
+        let base = header_placeholder.len();
+        let bad_utf8_offsets = format!(
+            "Version:0.9\r\nStartHTML:{base:010}\r\nEndHTML:{:010}\r\nStartFragment:{:010}\r\nEndFragment:{:010}\r\n{body}",
+            base + body.len(),
+            base + mid_cjk,
+            base + mid_cjk + 3
+        );
+        assert_eq!(
+            fragment(bad_utf8_offsets.as_bytes()),
+            Some("中文".as_bytes())
+        );
+
+        // Valid UTF-8 offsets that disagree with comment markers fall back to comment markers.
+        let disagree = format!(
+            "Version:0.9\r\nStartHTML:{base:010}\r\nEndHTML:{:010}\r\nStartFragment:{base:010}\r\nEndFragment:{:010}\r\n{body}",
+            base + body.len(),
+            base + 6
+        );
+        assert_eq!(fragment(disagree.as_bytes()), Some("中文".as_bytes()));
+
+        // Header fields past 4 KiB or after `<` are ignored.
+        let raw_with_field = b"<html>StartFragment:0000000000\r\nEndFragment:0000000004</html>";
+        assert_eq!(field(raw_with_field, "StartFragment"), None);
+    }
+
+    #[test]
+    fn rtf_ignores_unsigned_32bit_unused_params_and_stray_hyphens() {
+        let word_rtf = br"{\rtf1\ansi{\*\listtable{\list\listtemplateid2500000000{\listlevel}}}\rsidroot4294967295 Hello\foo-bar}";
+        assert_eq!(
+            rtf_plain_text(word_rtf, MAX_TEXT),
+            RichTextExtract::Text("Hello-bar".into())
+        );
     }
 }

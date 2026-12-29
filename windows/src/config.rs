@@ -40,6 +40,8 @@ pub const VISIBLE_ROWS: std::ops::RangeInclusive<usize> = 4..=10;
 pub const EMPTY_LIST_HEIGHT: f64 = 132.0;
 pub const FOOTER_HEIGHT: f64 = 50.0;
 pub const FOOTER_BUTTON_HEIGHT: f64 = 32.0;
+pub const MULTI_FOOTER_EXTRA_HEIGHT: f64 = 20.0;
+pub const FEEDBACK_FOOTER_EXTRA_HEIGHT: f64 = 22.0;
 pub const PANEL_CORNER_RADIUS: f64 = 8.0;
 
 pub const fn panel_fixed_height(filter_height: f64) -> f64 {
@@ -125,7 +127,17 @@ pub fn storage_hotkey(hotkey: HotKey) -> String {
 }
 
 pub fn parse_hotkey(text: &str) -> Option<HotKey> {
-    let normalized = text.replace("Win+", "Meta+").replace("win+", "meta+");
+    let normalized = text
+        .split('+')
+        .map(|part| {
+            if part.trim().eq_ignore_ascii_case("win") {
+                "Meta"
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+");
     HotKey::from_str(&normalized).ok()
 }
 
@@ -755,6 +767,14 @@ mod tests {
             HotKey::new(None, Code::KeyV),
         ] {
             assert!(!reserved_paste_shortcut(&hotkey), "{hotkey:?}");
+        }
+    }
+
+    #[test]
+    fn parse_hotkey_normalizes_win_modifier_case_insensitively() {
+        let expected = HotKey::new(Some(Modifiers::META | Modifiers::ALT), Code::KeyV);
+        for raw in ["Win+Alt+V", "win+Alt+V", "WIN+Alt+V", "wIn+alt+v"] {
+            assert_eq!(parse_hotkey(raw), Some(expected), "{raw}");
         }
     }
 }

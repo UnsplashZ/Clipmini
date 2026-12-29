@@ -21,6 +21,7 @@ type TickCallback = Rc<RefCell<dyn FnMut()>>;
 static REGISTER: Once = Once::new();
 static WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+static REWAKE_NEEDED: AtomicBool = AtomicBool::new(false);
 const WM_WAKE: u32 = WM_APP + 1;
 
 /// Wakes the event pump from any thread. Safe before the ticker exists: the
@@ -123,6 +124,7 @@ impl Drop for Ticker {
                 .is_ok()
             {
                 WAKE_PENDING.store(false, Ordering::SeqCst);
+                REWAKE_NEEDED.store(false, Ordering::SeqCst);
             }
             let _ = KillTimer(Some(self.hwnd), 1);
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -147,6 +149,12 @@ unsafe extern "system" fn wnd_proc(
             let callback = unsafe { Rc::clone(&*ptr) };
             if let Ok(mut tick) = callback.try_borrow_mut() {
                 tick();
+                drop(tick);
+                if REWAKE_NEEDED.swap(false, Ordering::SeqCst) {
+                    wake();
+                }
+            } else {
+                REWAKE_NEEDED.store(true, Ordering::SeqCst);
             }
         }
         return LRESULT(0);

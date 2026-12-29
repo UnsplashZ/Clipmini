@@ -106,6 +106,8 @@ impl RecoveryReason {
     }
 }
 
+type SettingsChangeCallback = Callback<(Box<Settings>, Box<Settings>)>;
+
 #[derive(Clone, PartialEq)]
 pub struct SettingsInput {
     /// The owner supplies the isolated draft during recovery.
@@ -125,7 +127,7 @@ pub struct SettingsInput {
     pub on_recover: Callback<()>,
     pub settings: Settings,
     pub strings: Strings,
-    pub on_event: Callback<Box<Settings>>,
+    pub on_event: SettingsChangeCallback,
     pub on_close: Callback<()>,
     pub on_open_dir: Callback<()>,
     pub on_clear: Callback<()>,
@@ -140,6 +142,13 @@ pub struct SettingsInput {
     pub can_cancel_install: bool,
     pub update_status: String,
     pub usage: String,
+}
+
+impl SettingsInput {
+    fn emit(&self, next: Settings) {
+        self.on_event
+            .call((Box::new(self.settings.clone()), Box::new(next)));
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -165,14 +174,34 @@ pub struct SettingsWindow {
     app_input: String,
     picker_error: Option<String>,
     file_types_input: String,
+    file_types_dirty: bool,
+    file_types_timer: Option<ComponentTimer>,
+    file_types_flush_target: Option<(SettingsChangeCallback, Box<Settings>)>,
     confirmation: Option<Confirmation>,
     on_close: crate::WindowClose,
+}
+
+impl Drop for SettingsWindow {
+    fn drop(&mut self) {
+        self.file_types_timer = None;
+        if self.file_types_dirty
+            && let Some((on_event, base)) = self.file_types_flush_target.take()
+        {
+            self.file_types_dirty = false;
+            let types = parse_excluded_file_types(&self.file_types_input);
+            if types != base.excluded_file_types {
+                let mut next = (*base).clone();
+                next.excluded_file_types = types;
+                on_event.call((base, Box::new(next)));
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 pub enum SettingsMessage {
     Close,
-    SelectPage(Option<Rc<str>>),
+    SelectPage(Option<String>),
     ToggleAutostart(bool),
     Record(Shortcut),
     Key(Shortcut, KeyEventInfo),
@@ -183,8 +212,9 @@ pub enum SettingsMessage {
     ConfirmationClosed(ContentDialogResult),
     AskRebuild,
     Retention(u64, RetentionChange),
-    AppInput(Rc<str>),
-    FileTypesInput(u64, Rc<str>),
+    AppInput(String),
+    FileTypesInput(u64, String),
+    FileTypesFlush(u64),
     AddApp,
     RemoveApp(String),
 }
@@ -203,6 +233,9 @@ impl Component for SettingsWindow {
             app_input: String::new(),
             picker_error: None,
             file_types_input: format_excluded_file_types(&input.settings.excluded_file_types),
+            file_types_dirty: false,
+            file_types_timer: None,
+            file_types_flush_target: None,
             confirmation: None,
             settings_revision: input.settings_revision,
             on_close: crate::WindowClose::new(&input.on_close),
@@ -217,12 +250,16 @@ impl Component for SettingsWindow {
     fn update(&mut self, message: SettingsMessage, context: &ComponentContext<Self>) {
         let input = context.input().clone();
         match message {
-            SettingsMessage::Close => self.on_close.notify(),
+            SettingsMessage::Close => {
+                self.flush_file_types(&input);
+                self.on_close.notify();
+            }
             SettingsMessage::SelectPage(tag) => {
                 let Some(tag) = tag else { return };
+                self.flush_file_types(&input);
                 self.recording = None;
                 self.record_hint = None;
-                self.page = match tag.as_ref() {
+                self.page = match tag.as_str() {
                     "history" => SettingsPage::History,
                     "privacy" => SettingsPage::Privacy,
                     "about" => SettingsPage::About,
@@ -331,20 +368,26 @@ impl Component for SettingsWindow {
                     && revision == self.settings_revision
                     && let Some(next) = change.apply(&input.settings)
                 {
-                    input.on_event.call(Box::new(next));
+                    input.emit(next);
                 }
             }
-            SettingsMessage::AppInput(value) => self.app_input = value.to_string(),
+            SettingsMessage::AppInput(value) => self.app_input = value,
             SettingsMessage::FileTypesInput(revision, value) => {
-                if revision != self.settings_revision || self.file_types_input == value.as_ref() {
+                if revision != self.settings_revision || self.file_types_input == value {
                     return;
                 }
-                self.file_types_input = value.to_string();
-                let types = parse_excluded_file_types(&self.file_types_input);
-                if types != input.settings.excluded_file_types {
-                    let mut next = input.settings.clone();
-                    next.excluded_file_types = types;
-                    input.on_event.call(Box::new(next));
+                self.file_types_input = value;
+                self.file_types_dirty = true;
+                self.file_types_flush_target =
+                    Some((input.on_event.clone(), Box::new(input.settings.clone())));
+                self.file_types_timer = Some(context.set_timeout(
+                    std::time::Duration::from_millis(350),
+                    SettingsMessage::FileTypesFlush(revision),
+                ));
+            }
+            SettingsMessage::FileTypesFlush(revision) => {
+                if revision == self.settings_revision {
+                    self.flush_file_types(&input);
                 }
             }
             SettingsMessage::AddApp => {
@@ -357,7 +400,7 @@ impl Component for SettingsWindow {
                 next.excluded_apps
                     .retain(|value| !value.eq_ignore_ascii_case(&app));
                 if next.excluded_apps.len() != len {
-                    input.on_event.call(Box::new(next));
+                    input.emit(next);
                 }
             }
         }
@@ -422,9 +465,9 @@ impl Component for SettingsWindow {
                     .is_selected(self.page == SettingsPage::About),
             ))
             .content(ScrollViewer::new().content(page))
-            .on_selected_tag_changed(
-                context.callback(|tag: Option<Rc<str>>| SettingsMessage::SelectPage(tag)),
-            );
+            .on_selected_tag_changed(context.callback(|tag: Option<Rc<str>>| {
+                SettingsMessage::SelectPage(tag.map(|tag| tag.to_string()))
+            }));
 
         let dialog = ContentDialog::new()
             .title(strings.rebuild_history())
@@ -434,7 +477,7 @@ impl Component for SettingsWindow {
                     .text_wrapping(TextWrapping::Wrap)
                     .ui_font(),
             )
-            .primary_button_text(strings.rebuild_history())
+            .primary_button_text(strings.t("重建历史库", "Rebuild history"))
             .close_button_text(strings.cancel())
             .default_button(ContentDialogButton::Close)
             .is_open(self.confirmation.is_some())
@@ -503,15 +546,13 @@ impl Component for SettingsWindow {
                     .into(),
             );
         }
-        if let Some(error) = &input.action_error {
-            let action_label = if input.retryable {
-                strings.retry()
-            } else {
-                strings.t("知道了", "Dismiss")
-            };
+        if let Some(error) = &input.storage_error
+            && input.recovery != Some(RecoveryReason::IncompleteStorage)
+        {
             banner_items.push(
                 Grid::new()
                     .columns([GridLength::STAR, GridLength::Auto])
+                    .column_spacing(8.0)
                     .margin(Thickness::new(16.0, 12.0, 16.0, 4.0))
                     .children((
                         TextBlock::new()
@@ -522,12 +563,51 @@ impl Component for SettingsWindow {
                             .ui_font()
                             .grid_column(0),
                         Button::new()
-                            .content(font::label(action_label))
-                            .on_click(input.on_retry.clone())
+                            .content(font::label(strings.retry_history()))
+                            .on_click(input.on_retry_history.clone())
                             .grid_column(1),
                     ))
                     .into(),
             );
+        }
+        if let Some(error) = &input.action_error {
+            let persistent = !input.retryable && error == strings.session_listener_failed();
+            if persistent {
+                banner_items.push(
+                    TextBlock::new()
+                        .text(error.clone())
+                        .foreground(ThemeBrush::SystemCritical)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .margin(Thickness::new(16.0, 12.0, 16.0, 4.0))
+                        .ui_font()
+                        .into(),
+                );
+            } else {
+                let action_label = if input.retryable {
+                    strings.retry()
+                } else {
+                    strings.t("知道了", "Dismiss")
+                };
+                banner_items.push(
+                    Grid::new()
+                        .columns([GridLength::STAR, GridLength::Auto])
+                        .margin(Thickness::new(16.0, 12.0, 16.0, 4.0))
+                        .children((
+                            TextBlock::new()
+                                .text(error.clone())
+                                .foreground(ThemeBrush::SystemCritical)
+                                .text_wrapping(TextWrapping::Wrap)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .ui_font()
+                                .grid_column(0),
+                            Button::new()
+                                .content(font::label(action_label))
+                                .on_click(input.on_retry.clone())
+                                .grid_column(1),
+                        ))
+                        .into(),
+                );
+            }
         }
         let banner = StackPanel::new().children(banner_items);
         let root = Grid::new()
@@ -554,6 +634,24 @@ impl SettingsWindow {
         self.app_input.clear();
         self.picker_error = None;
         self.file_types_input = format_excluded_file_types(&settings.excluded_file_types);
+        self.file_types_dirty = false;
+        self.file_types_timer = None;
+        self.file_types_flush_target = None;
+    }
+
+    fn flush_file_types(&mut self, input: &SettingsInput) {
+        self.file_types_timer = None;
+        if !self.file_types_dirty {
+            return;
+        }
+        self.file_types_dirty = false;
+        self.file_types_flush_target = None;
+        let types = parse_excluded_file_types(&self.file_types_input);
+        if types != input.settings.excluded_file_types {
+            let mut next = input.settings.clone();
+            next.excluded_file_types = types;
+            input.emit(next);
+        }
     }
 
     fn add_app(&mut self, value: &str, input: &SettingsInput) {
@@ -569,7 +667,7 @@ impl SettingsWindow {
         }
         let mut next = input.settings.clone();
         next.excluded_apps.push(value.to_owned());
-        input.on_event.call(Box::new(next));
+        input.emit(next);
     }
 
     fn clear_shortcut(&mut self, action: Shortcut, input: &SettingsInput) {
@@ -578,7 +676,7 @@ impl SettingsWindow {
         if input.settings.shortcut(action).is_some() {
             let mut next = input.settings.clone();
             next.set_shortcut(action, None);
-            input.on_event.call(Box::new(next));
+            input.emit(next);
         }
     }
 
@@ -608,7 +706,9 @@ impl SettingsWindow {
             self.record_hint = None;
             return;
         }
-        if event.key == VirtualKey::BACK || event.key == VirtualKey::DELETE {
+        if event.modifiers == InputModifiers::NONE
+            && (event.key == VirtualKey::BACK || event.key == VirtualKey::DELETE)
+        {
             self.clear_shortcut(action, input);
             return;
         }
@@ -666,7 +766,7 @@ impl SettingsWindow {
         }
         let mut next = input.settings.clone();
         next.set_shortcut(action, Some(hotkey));
-        input.on_event.call(Box::new(next));
+        input.emit(next);
         self.recording = None;
         self.record_hint = None;
     }
@@ -712,7 +812,7 @@ impl SettingsWindow {
                 }
                 let mut next = visible_setting.clone();
                 next.visible_rows = rows;
-                visible_event.call(Box::new(next));
+                visible_event.call((Box::new(visible_setting.clone()), Box::new(next)));
             }));
 
         let scale = settings.panel_scale.clamp(SCALE_MIN, SCALE_MAX);
@@ -741,7 +841,7 @@ impl SettingsWindow {
                 }
                 let mut next = scale_setting.clone();
                 next.panel_scale = snapped;
-                scale_event.call(Box::new(next));
+                scale_event.call((Box::new(scale_setting.clone()), Box::new(next)));
             }));
 
         let mut startup = vec![autostart_toggle.into()];
@@ -823,7 +923,7 @@ impl SettingsWindow {
                 }
                 let mut next = theme_setting.clone();
                 next.theme = theme;
-                theme_event.call(Box::new(next));
+                theme_event.call((Box::new(theme_setting.clone()), Box::new(next)));
             }));
         let font_setting = settings.clone();
         let font_event = input.on_event.clone();
@@ -848,7 +948,7 @@ impl SettingsWindow {
                 }
                 let mut next = font_setting.clone();
                 next.font_family = family;
-                font_event.call(Box::new(next));
+                font_event.call((Box::new(font_setting.clone()), Box::new(next)));
             }));
         let scale_row = StackPanel::new()
             .orientation(Orientation::Horizontal)
@@ -964,6 +1064,7 @@ impl SettingsWindow {
             "历史总容量上限 (MiB，0 为不限)",
             "Total history limit (MiB, 0 = unlimited)",
         ))
+        .maximum((u64::MAX / MIB) as f64)
         .value(settings.retention.max_bytes.unwrap_or(0) as f64 / MIB as f64)
         .on_value_changed(context.callback(move |value| {
             SettingsMessage::Retention(revision, RetentionChange::Capacity(value))
@@ -999,29 +1100,10 @@ impl SettingsWindow {
                 }
                 let mut next = table_setting.clone();
                 next.table_mode = mode;
-                table_event.call(Box::new(next));
+                table_event.call((Box::new(table_setting.clone()), Box::new(next)));
             }));
 
         let mut items = vec![page_title(strings.t("历史", "History"))];
-        if let Some(error) = &input.storage_error
-            && input.recovery != Some(RecoveryReason::IncompleteStorage)
-        {
-            items.push(
-                StackPanel::new()
-                    .spacing(8.0)
-                    .children((
-                        TextBlock::new()
-                            .text(error)
-                            .foreground(ThemeBrush::SystemCritical)
-                            .text_wrapping(TextWrapping::Wrap)
-                            .ui_font(),
-                        Button::new()
-                            .content(font::label(strings.retry_history()))
-                            .on_click(input.on_retry_history.clone()),
-                    ))
-                    .into(),
-            );
-        }
         let retention = section(
             strings.t("保留规则", "Retention"),
             vec![
@@ -1099,7 +1181,9 @@ impl SettingsWindow {
             .placeholder_text(strings.t("应用名或 .exe 路径", "App name or .exe path"))
             .text(self.app_input.clone())
             .width(CONTROL_WIDTH)
-            .on_text_changed(context.callback(SettingsMessage::AppInput));
+            .on_text_changed(
+                context.callback(|text: Rc<str>| SettingsMessage::AppInput(text.to_string())),
+            );
 
         let capture_setting = settings.clone();
         let capture_event = input.on_event.clone();
@@ -1119,22 +1203,28 @@ impl SettingsWindow {
                 }
                 let mut next = capture_setting.clone();
                 next.capture_enabled = value;
-                capture_event.call(Box::new(next));
+                capture_event.call((Box::new(capture_setting.clone()), Box::new(next)));
             }));
 
         let revision = input.settings_revision;
-        let file_box = TextBox::new()
-            .is_enabled(input.editable)
-            .automation_name(strings.t("排除文件类型", "Excluded file types"))
-            .placeholder_text(strings.t(
-                "逗号分隔，如 png, html, pdf",
-                "Comma-separated, e.g. png, html, pdf",
-            ))
-            .text(self.file_types_input.clone())
-            .width(CONTROL_WIDTH)
+        let file_box = Border::new()
             .horizontal_alignment(HorizontalAlignment::Left)
-            .on_text_changed(
-                context.callback(move |text| SettingsMessage::FileTypesInput(revision, text)),
+            .content(
+                TextBox::new()
+                    .is_enabled(input.editable)
+                    .automation_name(strings.t("排除文件类型", "Excluded file types"))
+                    .placeholder_text(strings.t(
+                        "逗号分隔，如 png, html, pdf",
+                        "Comma-separated, e.g. png, html, pdf",
+                    ))
+                    .text(self.file_types_input.clone())
+                    .width(CONTROL_WIDTH)
+                    .on_text_changed(context.callback(move |text: Rc<str>| {
+                        SettingsMessage::FileTypesInput(revision, text.to_string())
+                    })),
+            )
+            .on_lost_focus(
+                context.callback(move |_: FocusEventInfo| SettingsMessage::FileTypesFlush(revision)),
             );
 
         let mut excluded_apps = vec![
@@ -1158,7 +1248,15 @@ impl SettingsWindow {
                 .into(),
         );
         if let Some(error) = &self.picker_error {
-            excluded_apps.push(hint(error.clone()));
+            excluded_apps.push(
+                TextBlock::new()
+                    .text(error.clone())
+                    .font_size(13.0)
+                    .foreground(ThemeBrush::SystemCritical)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .ui_font()
+                    .into(),
+            );
         }
         excluded_apps.extend(app_children);
         let mut data_children: Vec<View> = vec![capture_toggle.into()];
@@ -1177,7 +1275,7 @@ impl SettingsWindow {
         }
         data_children.push(
             Button::new()
-                .content(font::label(strings.t("打开数据文件夹", "Open data folder")))
+                .content(font::label(strings.open_data_dir()))
                 .on_click(input.on_open_dir.clone())
                 .into(),
         );
@@ -1218,7 +1316,7 @@ impl SettingsWindow {
                 }
                 let mut next = auto_setting.clone();
                 next.auto_check_updates = value;
-                auto_event.call(Box::new(next));
+                auto_event.call((Box::new(auto_setting.clone()), Box::new(next)));
             }));
 
         let state = input.update_state;
@@ -1513,8 +1611,10 @@ impl RetentionChange {
                     Limit::Days => next.retention.max_age_days = value as u32,
                 }
             }
-            Self::Size(Some(n)) if n.is_finite() && n >= 0.0 => {
-                next.max_entry_mib = n.round() as u32;
+            Self::Size(Some(n))
+                if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u32::MAX as f64 =>
+            {
+                next.max_entry_mib = n as u32;
             }
             Self::Capacity(Some(0.0)) => next.retention.max_bytes = None,
             Self::Capacity(Some(n)) if n > 0.0 && n.fract() == 0.0 => {
@@ -1658,6 +1758,7 @@ mod tests {
             (u64::MAX / MIB + 1) as f64,
         ] {
             assert!(capacity(invalid).apply(&custom).is_none());
+            assert!(size(invalid).apply(&custom).is_none());
         }
     }
 
@@ -1673,6 +1774,9 @@ mod tests {
             app_input: "draft".into(),
             picker_error: Some("error".into()),
             file_types_input: "tmp, ".into(),
+            file_types_dirty: true,
+            file_types_timer: None,
+            file_types_flush_target: None,
             confirmation: Some(Confirmation::Rebuild),
             on_close: crate::WindowClose(None),
         };
@@ -1682,8 +1786,10 @@ mod tests {
         };
         window.sync_revision(10, &settings);
         assert_eq!(window.file_types_input, "tmp, ");
+        assert!(window.file_types_dirty);
         window.sync_revision(11, &settings);
         assert_eq!(window.file_types_input, "png, html");
+        assert!(!window.file_types_dirty);
         assert!(window.app_input.is_empty() && window.picker_error.is_none());
         assert!(window.recording.is_none() && window.record_hint.is_none());
         assert!(window.confirmation.is_none());

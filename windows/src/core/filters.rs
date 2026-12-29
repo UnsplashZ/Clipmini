@@ -109,6 +109,24 @@ pub struct FilterSpans {
     pub source: Vec<Range<usize>>,
 }
 
+/// Known executable names whose localized aliases live in `platform::process::APP_NAMES`.
+const KNOWN_ALIAS_EXES: &[&str] = &[
+    "excel.exe",
+    "winword.exe",
+    "et.exe",
+    "wps.exe",
+    "notepad.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "code.exe",
+    "windowsterminal.exe",
+    "wt.exe",
+    "explorer.exe",
+    "1password.exe",
+    "bitwarden.exe",
+];
+
 impl Filters {
     #[cfg(test)]
     pub fn parse_query(query: &str) -> (String, Self) {
@@ -192,16 +210,35 @@ impl Filters {
         }
     }
 
-    /// Precomputes calendar bounds and case-folded source substring once per
-    /// search so matching every row avoids Win32 timezone calls and allocations.
+    /// Precomputes calendar bounds, case-folded source substring, and matched
+    /// static app-name aliases once per search so matching every row avoids
+    /// Win32 timezone calls and per-row allocations.
     pub fn compile(&self, now_ms: i64) -> CompiledFilters {
+        let folded_source = self
+            .source
+            .as_deref()
+            .map(|s| folded(s.trim()).collect::<String>());
+        let matched_alias_exes = match folded_source.as_deref() {
+            Some(needle) if !needle.is_empty() => KNOWN_ALIAS_EXES
+                .iter()
+                .enumerate()
+                .fold(0u32, |mask, (idx, exe)| {
+                    if app_names(exe)
+                        .iter()
+                        .any(|name| contains_folded(name, needle))
+                    {
+                        mask | (1u32 << idx)
+                    } else {
+                        mask
+                    }
+                }),
+            _ => 0,
+        };
         CompiledFilters {
             kind: self.kind,
             day_range: self.day.map(|day| day.range(now_ms)),
-            folded_source: self
-                .source
-                .as_deref()
-                .map(|s| folded(s.trim()).collect::<String>()),
+            folded_source,
+            matched_alias_exes,
         }
     }
 
@@ -219,6 +256,7 @@ pub struct CompiledFilters {
     pub kind: Option<Kind>,
     pub day_range: Option<Range<i64>>,
     pub folded_source: Option<String>,
+    matched_alias_exes: u32,
 }
 
 impl CompiledFilters {
@@ -227,11 +265,30 @@ impl CompiledFilters {
             && self
                 .folded_source
                 .as_deref()
-                .is_none_or(|needle| source_matches_folded(entry.source_app.as_deref(), needle))
+                .is_none_or(|needle| self.matches_source(entry.source_app.as_deref(), needle))
             && self
                 .day_range
                 .as_ref()
                 .is_none_or(|range| range.contains(&entry.created_at))
+    }
+
+    fn matches_source(&self, stored: Option<&str>, needle: &str) -> bool {
+        let Some(stored) = stored else {
+            return false;
+        };
+        if needle.is_empty() {
+            return false;
+        }
+        if contains_folded(stored, needle) {
+            return true;
+        }
+        if self.matched_alias_exes == 0 {
+            return false;
+        }
+        let file = stored.rsplit(['\\', '/']).next().unwrap_or(stored);
+        KNOWN_ALIAS_EXES.iter().enumerate().any(|(idx, exe)| {
+            (self.matched_alias_exes & (1u32 << idx)) != 0 && exe.eq_ignore_ascii_case(file)
+        })
     }
 }
 
@@ -448,12 +505,26 @@ pub fn apply_filter(query: &str, token: &str, sources: &[String]) -> String {
     result
 }
 
+fn contains_folded(haystack: &str, needle: &str) -> bool {
+    if haystack.is_ascii() {
+        if !needle.is_ascii() {
+            return false;
+        }
+        return haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()));
+    }
+    folded(haystack).collect::<String>().contains(needle)
+}
+
 #[cfg(test)]
 pub fn source_matches(stored: Option<&str>, needle: &str) -> bool {
     let needle: String = folded(needle.trim()).collect();
     source_matches_folded(stored, &needle)
 }
 
+#[cfg(test)]
 pub fn source_matches_folded(stored: Option<&str>, needle: &str) -> bool {
     let Some(stored) = stored else {
         return false;
@@ -461,12 +532,14 @@ pub fn source_matches_folded(stored: Option<&str>, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
     }
+    if contains_folded(stored, needle) {
+        return true;
+    }
     // The full path already includes both the executable name and its stem.
     let file = stored.rsplit(['\\', '/']).next().unwrap_or(stored);
-    folded(stored).collect::<String>().contains(needle)
-        || app_names(file)
-            .iter()
-            .any(|name| folded(name).collect::<String>().contains(needle))
+    app_names(file)
+        .iter()
+        .any(|name| contains_folded(name, needle))
 }
 
 #[cfg(test)]
@@ -813,5 +886,58 @@ mod tests {
         assert_eq!(compiled.matches(&matching), filters.matches(&matching, now));
         assert_eq!(compiled.matches(&wrong_day), filters.matches(&wrong_day, now));
         assert_eq!(compiled.matches(&wrong_source), filters.matches(&wrong_source, now));
+    }
+
+    #[test]
+    fn compiled_filters_match_ascii_unicode_and_all_known_aliases_equivalently() {
+        let covered: std::collections::HashSet<&str> = KNOWN_ALIAS_EXES
+            .iter()
+            .flat_map(|exe| app_names(exe).iter().copied())
+            .collect();
+        for name in known_app_names() {
+            assert!(
+                covered.contains(name),
+                "KNOWN_ALIAS_EXES missing alias {name}"
+            );
+        }
+
+        let now = start_of_day(clipmini::now_millis()) + 12 * 3_600_000;
+        let sources = [
+            None,
+            Some(r"C:\Apps\ET.EXE"),
+            Some(r"C:\Windows\System32\notepad.exe"),
+            Some(r"C:\Apps\chrome.exe"),
+            Some(r"C:\Apps\Éditeur.exe"),
+            Some("custom-app.exe"),
+            Some("WPS 表格"),
+        ];
+        for needle in [
+            "",
+            "   ",
+            "chrome",
+            "oogle",
+            "表格",
+            "记事本",
+            "SpReAdShEeTs",
+            "éditeur",
+            "custom",
+            "wps",
+            "missing",
+        ] {
+            let filters = Filters {
+                source: Some(needle.into()),
+                ..Default::default()
+            };
+            let compiled = filters.compile(now);
+            let folded_needle = folded(needle.trim()).collect::<String>();
+            for source in sources {
+                let item = entry(now, EntryKind::Text, SaveMode::Standard, source);
+                assert_eq!(
+                    compiled.matches(&item),
+                    source_matches_folded(source, &folded_needle),
+                    "needle={needle:?} source={source:?}"
+                );
+            }
+        }
     }
 }

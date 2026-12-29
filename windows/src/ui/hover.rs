@@ -98,10 +98,13 @@ impl Component for HoverWindow {
 
     fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
         let hwnd = Rc::clone(&input.hwnd);
+        let width = input.width;
+        let height = input.height;
         let _ = context.run_window(move |handle| {
             let raw = handle.as_raw() as isize;
             hwnd.set(raw);
             crate::platform::process::make_preview_window(raw);
+            crate::platform::process::set_client_size(raw, width, height);
         });
         Self
     }

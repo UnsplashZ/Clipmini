@@ -54,15 +54,15 @@ fn with_decoded_reader<R: BufRead + Seek, T>(
 ) -> Option<T> {
     let mut reader = ImageReader::with_format(stream, format);
     reader.limits(limits());
-    let mut decoder = reader.into_decoder().ok()?;
+    let decoder = reader.into_decoder().ok()?;
     let (width, height) = decoder.dimensions();
     let decoded = decoder.total_bytes();
     if !fits_budget(width, height, decoded) {
         return None;
     }
-    let mut budget = limits();
-    budget.reserve(decoded).ok()?;
-    decoder.set_limits(budget).ok()?;
+    // `reader.limits(limits())` already installed the 128 MiB cap on the
+    // decoder; reserving `decoded` here would double-charge decoders such as
+    // TiffDecoder against that same budget.
     // Hover, thumbnails, Quick Look and OCR can race on one large capture.
     let _guard = (u64::from(width) * u64::from(height) * 4 >= 16 * MIB || decoded >= 16 * MIB)
         .then(|| {
@@ -140,9 +140,18 @@ fn resized(image: DynamicImage, edge: u32) -> DynamicImage {
 }
 
 pub fn thumbnail_png(data: &[u8], max_edge: u32) -> Option<Thumbnail> {
-    with_decoded(data, image::guess_format(data).ok()?, |image| {
+    let format = image::guess_format(data).ok()?;
+    with_decoded(data, format, |image| {
         let (width, height) = (image.width(), image.height());
-        let thumb = resized(image, max_edge.clamp(1, PREVIEW_EDGE));
+        let edge = max_edge.clamp(1, PREVIEW_EDGE);
+        if format == ImageFormat::Png && fitted_size(width, height, edge) == (width, height) {
+            return Some(Thumbnail {
+                png: data.to_vec(),
+                width,
+                height,
+            });
+        }
+        let thumb = resized(image, edge);
         let png = encode_png_fast(&thumb)?;
         Some(Thumbnail { png, width, height })
     })
@@ -230,7 +239,7 @@ pub fn crop_png(data: &[u8], x: u32, y: u32, width: u32, height: u32) -> Option<
             return None;
         }
         if (width, height) == (image.width(), image.height()) {
-            return encode_png(&image);
+            return Some(data.to_vec());
         }
         let cropped = image.crop_imm(x, y, width, height);
         drop(image);
@@ -262,7 +271,7 @@ pub fn dib_to_png(data: &[u8]) -> Option<Vec<u8>> {
     }
     let width = i32::from_le_bytes(data[4..8].try_into().ok()?).unsigned_abs();
     let height = i32::from_le_bytes(data[8..12].try_into().ok()?).unsigned_abs();
-    if !fits_budget(width, height, data.len() as u64) {
+    if !fits_budget(width, height, 0) {
         return None;
     }
     let bit_count = u16::from_le_bytes(data[14..16].try_into().ok()?);
@@ -280,13 +289,16 @@ pub fn dib_to_png(data: &[u8]) -> Option<Vec<u8>> {
         .checked_add(header_size)?
         .checked_add(mask_bytes)?
         .checked_add(palette_bytes)?;
-    if pixel_offset > 14 + data.len() {
+    let file_size = 14usize.checked_add(data.len())?;
+    if pixel_offset > file_size {
         return None;
     }
+    let bf_size = u32::try_from(file_size).ok()?;
+    let bf_off_bits = u32::try_from(pixel_offset).ok()?;
     let mut header = [0u8; 14];
     header[0..2].copy_from_slice(b"BM");
-    header[2..6].copy_from_slice(&((14 + data.len()) as u32).to_le_bytes());
-    header[10..14].copy_from_slice(&(pixel_offset as u32).to_le_bytes());
+    header[2..6].copy_from_slice(&bf_size.to_le_bytes());
+    header[10..14].copy_from_slice(&bf_off_bits.to_le_bytes());
     let reader = BufReader::new(BmpPrefixReader {
         header,
         data,
@@ -433,5 +445,29 @@ mod tests {
             &[255, 15, 7, 255]
         );
         assert_eq!(dimensions(&dib_to_png(&dib).unwrap()), Some((4096, 256)));
+    }
+
+    #[test]
+    fn unchanged_png_thumbnail_and_full_crop_reuse_original_bytes() {
+        let img = RgbaImage::from_pixel(16, 12, image::Rgba([12, 34, 56, 255]));
+        let png = encode_png(&DynamicImage::ImageRgba8(img)).unwrap();
+        let thumb = thumbnail_png(&png, 160).unwrap();
+        assert_eq!((thumb.width, thumb.height), (16, 12));
+        assert_eq!(thumb.png, png);
+        assert_eq!(crop_png(&png, 0, 0, 16, 12).as_deref(), Some(png.as_slice()));
+    }
+
+    #[test]
+    fn large_tiff_does_not_double_charge_decode_budget() {
+        use image::codecs::tiff::TiffEncoder;
+        let width = 4096u32;
+        let height = 4352u32; // 4096 * 4352 * 4 = 71,303,168 bytes (> 64 MiB, < 128 MiB)
+        let raw = vec![0u8; (width * height * 4) as usize];
+        let mut tiff = Vec::new();
+        TiffEncoder::new(Cursor::new(&mut tiff))
+            .write_image(&raw, width, height, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let dims = with_decoded(&tiff, ImageFormat::Tiff, |img| Some((img.width(), img.height())));
+        assert_eq!(dims, Some((width, height)));
     }
 }

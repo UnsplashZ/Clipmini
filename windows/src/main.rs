@@ -25,9 +25,10 @@ use clipmini::history::{
     CleanupCandidate, DeleteOutcome, HistorySnapshot, PruneEstimate, PruneOutcome, SearchResult,
 };
 use config::{
-    CaptureProblem, EMPTY_LIST_HEIGHT, FILTER_HEIGHT, HOVER_HEADER_GAP, HOVER_HEADER_HEIGHT,
-    HOVER_IMAGE_HEIGHT, HOVER_IMAGE_WIDTH, HOVER_LEAVE_DELAY_MS, HOVER_MIN_WIDTH, HOVER_PADDING,
-    HOVER_SHOW_DELAY_MS, HOVER_SWITCH_DELAY_MS, HOVER_TEXT_HEIGHT, HOVER_WIDTH, OCR_HEIGHT,
+    CaptureProblem, EMPTY_LIST_HEIGHT, FEEDBACK_FOOTER_EXTRA_HEIGHT, FILTER_HEIGHT,
+    HOVER_HEADER_GAP, HOVER_HEADER_HEIGHT, HOVER_IMAGE_HEIGHT, HOVER_IMAGE_WIDTH,
+    HOVER_LEAVE_DELAY_MS, HOVER_MIN_WIDTH, HOVER_PADDING, HOVER_SHOW_DELAY_MS,
+    HOVER_SWITCH_DELAY_MS, HOVER_TEXT_HEIGHT, HOVER_WIDTH, MULTI_FOOTER_EXTRA_HEIGHT, OCR_HEIGHT,
     OCR_WIDTH, PANEL_SIDE_MARGIN, PANEL_TOP_MARGIN, PANEL_WIDTH, PanelPosition, QUICKLOOK_HEIGHT,
     QUICKLOOK_WIDTH, ROW_HEIGHT, RowKind, RowModel, SNAPSHOT_LIMIT, STATUS_TRANSIENT_DURATION,
     Settings, Shortcut, UI_TICK_INTERVAL, display_hotkey, panel_fixed_height,
@@ -538,6 +539,8 @@ struct RootApp {
     tx: UiSender,
     rx: Receiver<UiEvent>,
     ticker: Option<Ticker>,
+    tick_pending: Rc<Cell<bool>>,
+    last_can_undo: bool,
     hotkeys: Hotkeys,
     panel_open: bool,
     panel_target: Option<config::TargetSnapshot>,
@@ -555,9 +558,10 @@ struct RootApp {
     hover_due: Option<i64>,
     hover_leave_at: Option<i64>,
     hover_hwnd: Rc<Cell<isize>>,
-    hover_epoch: u64,
+    hover_epoch: Rc<Cell<u64>>,
     hover_token: Arc<AtomicU64>,
     ocr_hwnd: Rc<Cell<isize>>,
+    ocr_position: ScreenPoint,
     ocr_target: Option<config::TargetSnapshot>,
     rows: Rc<Vec<RowModel>>,
     sources: Rc<Vec<String>>,
@@ -780,7 +784,9 @@ impl RootApp {
         self.selected = (!self.rows.is_empty()).then_some(0);
         let visible: std::collections::HashSet<_> =
             self.rows.iter().map(|r| r.summary.id).collect();
-        Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| visible.contains(id));
+        if self.row_thumbnails.keys().any(|id| !visible.contains(id)) {
+            Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| visible.contains(id));
+        }
         self.request_thumbnails();
         self.assign_numbers();
     }
@@ -808,7 +814,9 @@ impl RootApp {
             .chain(self.hover_target.map(|h| h.0))
             .chain(self.hover.iter().map(|h| h.id))
             .collect();
-        if tracked.is_empty() && !self.settings_open && self.next_expiration.is_some() {
+        let expiration_known =
+            self.next_expiration.is_some() || self.settings().retention.max_age_days == 0;
+        if tracked.is_empty() && !self.settings_open && expiration_known {
             return;
         }
         let work = Box::new(move || {
@@ -855,19 +863,31 @@ impl RootApp {
         };
         let token = self.thumbnail_token.fetch_add(1, Ordering::SeqCst) + 1;
         let settings = self.settings();
-        if !self.panel_open || settings.hide_previews || self.searching {
+        if !self.panel_open || settings.hide_previews {
             queue.clear();
-            self.row_thumbnails = Rc::default();
+            if !self.row_thumbnails.is_empty() {
+                self.row_thumbnails = Rc::default();
+            }
             return;
         }
-        let keep = queue.request(
+        if self.searching {
+            queue.cancel();
+            return;
+        }
+        let (keep, hits) = queue.request(
             self.rows.as_slice(),
             &self.row_thumbnails,
             self.thumbnail_anchor,
             settings.visible_rows,
             token,
         );
-        Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| keep.contains(id));
+        if !hits.is_empty() || self.row_thumbnails.keys().any(|id| !keep.contains(id)) {
+            let map = Rc::make_mut(&mut self.row_thumbnails);
+            map.retain(|id, _| keep.contains(id));
+            for (id, thumb) in hits {
+                map.insert(id, thumb);
+            }
+        }
     }
 
     fn standalone_window_open(&self) -> bool {
@@ -1006,7 +1026,7 @@ impl RootApp {
         self.hover_target = None;
         self.hover_due = None;
         self.hover_leave_at = None;
-        self.hover_epoch = self.hover_epoch.wrapping_add(1);
+        self.hover_epoch.set(self.hover_epoch.get().wrapping_add(1));
         if hover_hwnd != 0 {
             platform::process::hide_window(hover_hwnd);
         }
@@ -1087,6 +1107,9 @@ impl RootApp {
     }
 
     fn poll_hover(&mut self) {
+        if self.hover.is_none() && self.hover_target.is_none() {
+            return;
+        }
         if !self.panel_open || self.quicklook.is_some() {
             return;
         }
@@ -1244,7 +1267,12 @@ impl RootApp {
                     return;
                 }
                 let image = history
-                    .and_then(|history| history.load(id).ok().flatten())
+                    .and_then(|history| {
+                        history
+                            .load_first_matching(id, &[clipmini::UTI_PNG])
+                            .ok()
+                            .flatten()
+                    })
                     .filter(|_| current())
                     .and_then(|capture| {
                         capture
@@ -1514,7 +1542,7 @@ impl RootApp {
         let time = platform::time::format_datetime(row.summary.created_at);
         let mode = strings.mode_label(row.summary.mode, row.summary.kind);
         let id = row.summary.id;
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("clipmini-details".into())
             .spawn(move || {
                 let text = history
@@ -1523,7 +1551,12 @@ impl RootApp {
                     .flatten()
                     .map(|capture| details_text(&capture, &source, &time, &mode, strings));
                 let _ = tx.send(UiEvent::DetailsReady { id, token, text });
-            });
+            })
+            .is_err()
+        {
+            self.details_id = None;
+            self.set_transient_status(self.strings.history_error());
+        }
     }
 
     fn start_ocr(
@@ -1549,6 +1582,7 @@ impl RootApp {
             .to_owned();
         self.ocr_busy = true;
         self.ocr_error = None;
+        self.ocr_position = self.ocr_geometry();
         self.close_hover();
         context.show_window("ocr");
         let runtime = Arc::clone(&self.runtime);
@@ -1572,7 +1606,7 @@ impl RootApp {
                     fail(strings.storage_unavailable());
                     return;
                 };
-                let Ok(Some(capture)) = history.load(id) else {
+                let Ok(Some(capture)) = history.load_first_matching(id, &[clipmini::UTI_PNG]) else {
                     fail(strings.t(
                         "无法读取图片，原图已保留",
                         "Couldn't read image; original kept",
@@ -1838,10 +1872,6 @@ impl RootApp {
         if self.history_ready
             || self.storage_error_kind != Some(HistoryOpenErrorKind::IncompleteStorage)
             || self.startup_gate != StartupGate::Recovery(RecoveryReason::IncompleteStorage)
-            || !process::confirm_dialog(
-                self.strings.rebuild_history(),
-                self.strings.rebuild_warning(),
-            )
         {
             return;
         }
@@ -1856,6 +1886,9 @@ impl RootApp {
 
     fn show_settings(&mut self, context: &ApplicationContext<Self>) {
         self.settings_open = true;
+        if self.history_ready {
+            self.reconcile_history();
+        }
         if self.install_probe.is_none() {
             self.probe_installation();
         }
@@ -2142,7 +2175,6 @@ impl RootApp {
         };
         let recovery = !self.ready();
         self.retention_pending = Some(settings.clone());
-        self.settings_commit_version += 1;
         if !self.runtime.enqueue_history_write(move |runtime| {
             let result = commit_retention(
                 runtime,
@@ -2280,6 +2312,9 @@ impl RootApp {
         }
         if settings.hide_previews != previous.hide_previews {
             self.close_hover();
+            if settings.hide_previews {
+                self.close_quicklook();
+            }
             self.request_thumbnails();
         }
         if settings.font_family != previous.font_family || settings.theme != previous.theme {
@@ -2388,7 +2423,7 @@ impl RootApp {
                 text,
                 monitor_work_area,
                 dpi,
-                dark: self.settings().theme != config::AppTheme::Light,
+                dark: toast_dark_theme(self.settings().theme),
                 high_contrast: toast::high_contrast(),
                 duration_ms: duration.as_millis() as u32,
                 expected_sequence: expected,
@@ -2594,7 +2629,12 @@ impl RootApp {
             if cancel() {
                 return;
             }
-            let preview = match history.load(id) {
+            let loaded = if kind == RowKind::Image {
+                history.load_first_matching(id, &[clipmini::UTI_PNG])
+            } else {
+                history.load(id)
+            };
+            let preview = match loaded {
                 Ok(Some(capture)) if !cancel() => build_preview(capture, kind, strings, cancel),
                 _ => None,
             };
@@ -2739,7 +2779,11 @@ impl RootApp {
     }
 
     fn show_compose(&mut self, entries: Vec<ComposeEntry>, context: &ApplicationContext<Self>) {
-        self.compose_skipped_images = self.checked.len() - entries.len();
+        self.compose_skipped_images = self
+            .checked
+            .iter()
+            .filter(|item| item.kind == RowKind::Image)
+            .count();
         self.compose_entries = Rc::new(entries);
         self.compose_order = MergeOrder::Selection;
         self.compose_separator = Separator::Newline;
@@ -2941,7 +2985,12 @@ impl RootApp {
                 Selection::Image([x, y, width, height]) => {
                     let Some(data) = runtime
                         .history()
-                        .and_then(|history| history.load(id).ok().flatten())
+                        .and_then(|history| {
+                            history
+                                .load_first_matching(id, &[clipmini::UTI_PNG])
+                                .ok()
+                                .flatten()
+                        })
                         .and_then(|capture| {
                             capture
                                 .representations
@@ -3224,6 +3273,10 @@ impl RootApp {
                     }
                 });
             let now = now_millis();
+            self.check_sequence();
+            if self.sequence.is_none() {
+                return;
+            }
             if command.is_none()
                 && let Some(((seq, text), until)) = suspended
                 && until > now
@@ -3234,10 +3287,6 @@ impl RootApp {
                     false,
                     Duration::from_millis((until - now) as u64),
                 );
-            }
-            self.check_sequence();
-            if self.sequence.is_none() {
-                return;
             }
             match command {
                 Some(SEQ_COPY_NEXT) => {
@@ -3305,7 +3354,9 @@ impl RootApp {
                 queue.invalidate(id);
             }
         }
-        Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| !removed.contains(id));
+        if self.row_thumbnails.keys().any(|id| removed.contains(id)) {
+            Rc::make_mut(&mut self.row_thumbnails).retain(|id, _| !removed.contains(id));
+        }
         self.runtime.cancel_tasks_for_ids(ids);
         let previous = self.checked.len();
         self.checked.retain(|item| !removed.contains(&item.id));
@@ -3384,13 +3435,12 @@ impl RootApp {
             return;
         }
         let removed: std::collections::HashSet<_> = commit.deleted_ids.into_iter().collect();
-        let selected = self
-            .selected
-            .and_then(|i| self.rows.get(i))
-            .map(|r| r.summary.id);
-        let old_len = self.rows.len();
-        Rc::make_mut(&mut self.rows).retain(|r| !removed.contains(&r.summary.id));
-        if old_len != self.rows.len() {
+        if self.rows.iter().any(|r| removed.contains(&r.summary.id)) {
+            let selected = self
+                .selected
+                .and_then(|i| self.rows.get(i))
+                .map(|r| r.summary.id);
+            Rc::make_mut(&mut self.rows).retain(|r| !removed.contains(&r.summary.id));
             platform::panel_keys::rows_ready(false);
             self.close_hover();
             self.selected = selected
@@ -3464,6 +3514,7 @@ impl RootApp {
     fn shutdown_and_exit(&mut self, context: &ApplicationContext<Self>) {
         if let Some(history) = self.runtime.history() {
             history.discard_undo();
+            self.runtime.wake_checkpoint();
         }
         toast::shutdown();
         self.runtime.shutdown();
@@ -4136,7 +4187,9 @@ impl RootApp {
                             Some(thumb)
                         }
                         None => {
-                            Rc::make_mut(&mut self.row_thumbnails).remove(&id);
+                            if self.row_thumbnails.contains_key(&id) {
+                                Rc::make_mut(&mut self.row_thumbnails).remove(&id);
+                            }
                             None
                         }
                     };
@@ -4255,7 +4308,7 @@ impl RootApp {
                     Some(UpdateCheckOutcome::Available(release)) => {
                         show_transient = true;
                         self.strings
-                            .settings_with_update(&release.version.to_string())
+                            .update_available(&release.version.to_string())
                     }
                     _ => self.strings.update_state(self.update_state()).into(),
                 };
@@ -4274,12 +4327,16 @@ impl RootApp {
         }
     }
 
-    fn panel_input(&self, context: &ApplicationViewContext<Self>) -> PanelInput {
+    fn panel_input(
+        &self,
+        settings: &Settings,
+        can_undo: bool,
+        context: &ApplicationViewContext<Self>,
+    ) -> PanelInput {
         let rows = Rc::clone(&self.rows);
         let strings = self.strings;
         let target = self.panel_target.clone();
         let (target_work, target_dpi) = platform::process::work_area(target.as_ref());
-        let settings = self.settings();
         let scale = settings.panel_scale as f64 / 100.0;
         let width = PANEL_WIDTH;
         let filter_height = if self.filters_open {
@@ -4287,6 +4344,16 @@ impl RootApp {
         } else {
             0.0
         };
+        let footer_extra = if self.checked_ids.is_empty() {
+            0.0
+        } else {
+            MULTI_FOOTER_EXTRA_HEIGHT
+        } + if self.batch_feedback.is_some() {
+            FEEDBACK_FOOTER_EXTRA_HEIGHT
+        } else {
+            0.0
+        };
+        let chrome_extra = filter_height + footer_extra;
         let body_height = if rows.is_empty() {
             EMPTY_LIST_HEIGHT
         } else {
@@ -4296,7 +4363,7 @@ impl RootApp {
                 .min(*config::VISIBLE_ROWS.end());
             visible as f64 * ROW_HEIGHT
         };
-        let height = panel_fixed_height(filter_height) + body_height;
+        let height = panel_fixed_height(chrome_extra) + body_height;
         let saved = settings.panel_position;
         let (work, dpi) = saved
             .and_then(|position| {
@@ -4310,7 +4377,7 @@ impl RootApp {
                 )
             })
             .unwrap_or((target_work, target_dpi));
-        let (scale, height) = fit_panel(work, dpi, scale, height, filter_height);
+        let (scale, height) = fit_panel(work, dpi, scale, height, chrome_extra);
         let physical_width = (width * scale * dpi as f64 / 96.0).round() as i32;
         let physical_height = (height * scale * dpi as f64 / 96.0).round() as i32;
         let min_x = work[0] + 8;
@@ -4334,7 +4401,7 @@ impl RootApp {
             thumbnails: Rc::clone(&self.row_thumbnails),
             numbered_ids: self.numbered_ids.clone(),
             hide_previews: settings.hide_previews,
-            can_undo: self.can_undo(),
+            can_undo,
             shortcuts: self.hotkeys.bindings(),
             list_generation: self.list_generation,
             checked_generation: self.checked_generation,
@@ -4374,7 +4441,7 @@ impl RootApp {
             navigation_serial: self.navigation_serial,
             actions_serial: self.actions_serial,
             visual_epoch: self.visual_epoch,
-            hover_epoch: self.hover_epoch,
+            hover_epoch: Rc::clone(&self.hover_epoch),
             details: self.details.clone(),
             position: ScreenPoint::new(x, y),
             strings,
@@ -4405,6 +4472,8 @@ impl Application for RootApp {
             tx: tx.clone(),
             rx,
             ticker: None,
+            tick_pending: Rc::new(Cell::new(false)),
+            last_can_undo: false,
             hotkeys,
             panel_open: false,
             panel_target: None,
@@ -4422,9 +4491,10 @@ impl Application for RootApp {
             hover_due: None,
             hover_leave_at: None,
             hover_hwnd: Rc::new(Cell::new(0)),
-            hover_epoch: 0,
+            hover_epoch: Rc::new(Cell::new(0)),
             hover_token: Arc::new(AtomicU64::new(0)),
             ocr_hwnd: Rc::new(Cell::new(0)),
+            ocr_position: ScreenPoint::new(0, 0),
             ocr_target: None,
             rows: Rc::default(),
             sources: Rc::default(),
@@ -4533,8 +4603,11 @@ impl Application for RootApp {
             app.enter_recovery(reason, context);
         }
         let sender = context.sender();
+        let tick_pending = Rc::clone(&app.tick_pending);
         app.ticker = Ticker::new(UI_TICK_INTERVAL, move || {
-            let _ = sender.send(RootMsg::Tick);
+            if !tick_pending.replace(true) && !sender.send(RootMsg::Tick) {
+                tick_pending.set(false);
+            }
         });
         if !matches!(
             startup_gate,
@@ -4548,6 +4621,7 @@ impl Application for RootApp {
     fn update(&mut self, message: RootMsg, context: &ApplicationContext<Self>) {
         match message {
             RootMsg::Tick => {
+                self.tick_pending.set(false);
                 if std::mem::take(&mut self.sequence_menu_pending) {
                     self.show_sequence_menu();
                 }
@@ -4831,12 +4905,16 @@ impl Application for RootApp {
                 }
             }
             RootMsg::QuickLookNavigate(delta) => {
-                if self.quicklook.is_some() && !self.rows.is_empty() {
+                if let Some(id) = self.quicklook.as_ref().map(|q| q.id)
+                    && !self.rows.is_empty()
+                {
                     let current = self.selected.unwrap_or(0) as i32;
                     let next = (current + delta).clamp(0, (self.rows.len() - 1) as i32) as usize;
-                    self.navigation_serial = self.navigation_serial.wrapping_add(1);
-                    self.selected = Some(next);
-                    self.open_quicklook(next, context, false);
+                    if self.selected != Some(next) || self.rows[next].summary.id != id {
+                        self.navigation_serial = self.navigation_serial.wrapping_add(1);
+                        self.selected = Some(next);
+                        self.open_quicklook(next, context, false);
+                    }
                 }
             }
             RootMsg::QuickLookCopy(id) | RootMsg::QuickLookPaste(id) => {
@@ -4926,7 +5004,6 @@ impl Application for RootApp {
                 }
                 self.ocr_error = None;
                 self.ocr_copied_until = None;
-                self.ocr_text = Rc::from(text.as_str());
                 self.paste_ocr(text);
                 if self.ocr_paste_task.is_none() {
                     self.ocr_error.clone_from(&self.action_error);
@@ -5033,7 +5110,7 @@ impl Application for RootApp {
                             .chain(self.ocr_copied_until)
                             .chain(self.quicklook_copied_until)
                             .min(),
-                        self.next_expiration.filter(|_| self.ready()),
+                        self.next_expiration.filter(|_| self.ready() && !self.prune_busy),
                         settings
                             .pause_until_ms
                             .filter(|_| self.ready() && settings.paused),
@@ -5041,7 +5118,12 @@ impl Application for RootApp {
                     ],
                 )
             };
-        let interval = if self.can_undo() {
+        let can_undo = self.can_undo();
+        if self.last_can_undo && !can_undo {
+            self.runtime.wake_checkpoint();
+        }
+        self.last_can_undo = can_undo;
+        let interval = if can_undo {
             interval.min(Duration::from_millis(250))
         } else {
             interval
@@ -5139,15 +5221,24 @@ impl Application for RootApp {
                 ),
             );
         }
+        let can_undo = self.can_undo();
         if let Some(text) = &error {
             let label = if self.settings_unsaved || self.cleanup_failed {
-                strings.retry()
+                Some(strings.retry())
+            } else if !self.runtime.session_listener_failed.load(Ordering::Acquire) {
+                Some(strings.t("知道了", "Dismiss"))
             } else {
-                strings.t("知道了", "Dismiss")
+                None
             };
-            items.insert(0, MenuItem::item("recover", format!("{text} · {label}")));
+            items.insert(
+                0,
+                match label {
+                    Some(label) => MenuItem::item("recover", format!("{text} · {label}")),
+                    None => MenuItem::disabled("recover", text.clone()),
+                },
+            );
         }
-        if self.can_undo() {
+        if can_undo {
             items.insert(
                 1,
                 MenuItem::item("undo_delete", strings.t("撤销删除", "Undo Delete")),
@@ -5179,11 +5270,10 @@ impl Application for RootApp {
             .menu(menu);
         let mut view = ApplicationView::new().notify_icon("tray", tray);
         if self.panel_open {
-            view = view.window::<Panel>("panel", self.panel_input(context));
+            view = view.window::<Panel>("panel", self.panel_input(&settings, can_undo, context));
         }
         if self.settings_open {
             let settings = self.recovery_draft.clone().unwrap_or(settings);
-            let base = Box::new(settings.clone());
             view = view.window::<ui::settings::SettingsWindow>(
                 "settings",
                 ui::settings::SettingsInput {
@@ -5204,7 +5294,7 @@ impl Application for RootApp {
                     settings,
                     strings,
                     on_event: context
-                        .callback(move |next| RootMsg::SettingsChanged(base.clone(), next)),
+                        .callback(|(base, next)| RootMsg::SettingsChanged(base, next)),
                     on_cleanup_source: context.callback(RootMsg::CleanupSource),
                     on_close: context.callback(|_| RootMsg::CloseSettings),
                     on_open_dir: context.callback(|_| RootMsg::OpenDataDir),
@@ -5281,7 +5371,7 @@ impl Application for RootApp {
                     },
                     busy: self.ocr_busy,
                     error: self.ocr_error.clone(),
-                    position: self.ocr_geometry(),
+                    position: self.ocr_position,
                     hwnd: Rc::clone(&self.ocr_hwnd),
                     strings,
                     on_copy: context.callback(RootMsg::OcrCopy),
@@ -5349,6 +5439,38 @@ impl Application for RootApp {
             );
         }
         view
+    }
+}
+
+fn toast_dark_theme(theme: config::AppTheme) -> bool {
+    match theme {
+        config::AppTheme::Dark => true,
+        config::AppTheme::Light => false,
+        config::AppTheme::System => system_prefers_dark(),
+    }
+}
+
+fn system_prefers_dark() -> bool {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if status == ERROR_SUCCESS {
+        value == 0
+    } else {
+        true
     }
 }
 
@@ -6307,15 +6429,15 @@ mod tests {
                 .unwrap();
             let capture = history.load(id).unwrap().unwrap();
             let Some(QuickLookPayload::Document {
-                doc,
-                grid: Some(_),
+                doc: _,
+                grid: Some(grid),
                 table: true,
             }) = build_preview(capture, RowKind::Table, strings, || false)
             else {
                 panic!()
             };
             let slice = ui::quicklook::ExportSlice::Grid {
-                doc,
+                grid,
                 rows: 0..1,
                 cols: 0..1,
             };

@@ -18,15 +18,17 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM,
+    LRESULT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetMessageW, GetWindowLongPtrW, HWND_BROADCAST, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage, WM_CLOSE,
-    WM_DESTROY, WM_NCCREATE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CREATESTRUCTW, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_BROADCAST, MSG,
+    MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetWindowLongPtrW, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_NCCREATE, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -227,7 +229,14 @@ pub fn acquire_checked() -> InstanceResult {
 /// returns `None`; the caller should exit without showing UI.
 fn acquire_local() -> Result<Option<SingleInstance>, ()> {
     let name = wide(MUTEX_NAME);
-    let mutex = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())).map_err(|_| ())? };
+    let mutex = match unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) } {
+        Ok(mutex) => mutex,
+        Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            broadcast_open();
+            return Ok(None);
+        }
+        Err(_) => return Err(()),
+    };
     // Read immediately: CreateMutexW is the last call that touches last-error.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         unsafe {
@@ -302,7 +311,7 @@ fn create_listener(callbacks: &Arc<Callbacks>) -> Option<HWND> {
         };
         // Ignore ERROR_CLASS_ALREADY_EXISTS on a repeated acquire.
         let _ = RegisterClassW(&window_class);
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
@@ -318,7 +327,12 @@ fn create_listener(callbacks: &Arc<Callbacks>) -> Option<HWND> {
             Some(hinstance),
             Some(Arc::as_ptr(callbacks) as *const core::ffi::c_void),
         )
-        .ok()
+        .ok()?;
+        let msg = open_message();
+        if msg != 0 {
+            let _ = ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, None);
+        }
+        Some(hwnd)
     }
 }
 

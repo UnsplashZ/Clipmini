@@ -249,36 +249,53 @@ impl ComposeRequest {
         preview: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<ComposePreview, ComposeError> {
+        const FALLBACK_PLAIN_UTIS: &[&str] = &[
+            clipmini::UTI_UTF8_PLAIN_TEXT,
+            clipmini::UTI_UTF16_EXTERNAL_PLAIN_TEXT,
+            clipmini::UTI_PLAIN_TEXT,
+            clipmini::UTI_NS_STRING_PBOARD_TYPE,
+        ];
         self.merge(
             preview,
-            |id| {
-                let mut capture = history
+            |id, remaining| {
+                let mut found = history
+                    .load_first_matching(id, &[clipmini::UTI_UTF16_PLAIN_TEXT])
+                    .map_err(|_| ComposeError::Unreadable)?
+                    .ok_or(ComposeError::Missing)?;
+                if cancelled() {
+                    return Err(ComposeError::Cancelled);
+                }
+                if found.representations.is_empty() {
+                    found = history
+                        .load_first_matching(id, FALLBACK_PLAIN_UTIS)
+                        .map_err(|_| ComposeError::Unreadable)?
+                        .ok_or(ComposeError::Missing)?;
+                    if cancelled() {
+                        return Err(ComposeError::Cancelled);
+                    }
+                }
+                if let Some(rep) = found.representations.first() {
+                    return clipmini::model::decode_plain_text_limited(rep, remaining).map_err(
+                        |error| match error {
+                            clipmini::model::BoundedTextError::TooLarge => ComposeError::TooLarge,
+                            clipmini::model::BoundedTextError::NulByte => {
+                                ComposeError::ContainsNull
+                            }
+                        },
+                    );
+                }
+                let capture = history
                     .load(id)
                     .map_err(|_| ComposeError::Unreadable)?
                     .ok_or(ComposeError::Missing)?;
                 if cancelled() {
                     return Err(ComposeError::Cancelled);
                 }
-                // Consume the preferred plain representation without cloning its body.
-                let reps = &mut capture.representations;
-                let plain = reps
-                    .iter()
-                    .position(|rep| rep.uti == clipmini::UTI_UTF16_PLAIN_TEXT)
-                    .or_else(|| {
-                        reps.iter()
-                            .position(|rep| clipmini::is_plain_text_uti(&rep.uti))
-                    });
-                if let Some(index) = plain {
-                    let rep = reps.swap_remove(index);
-                    drop(capture);
-                    Ok(clipmini::model::decode_plain_text(rep))
-                } else {
-                    match capture_text_result(&capture) {
-                        RichTextExtract::Text(text) => Ok(text),
-                        RichTextExtract::NoText => Err(ComposeError::NoExtractableText),
-                        RichTextExtract::Malformed => Err(ComposeError::Unreadable),
-                        RichTextExtract::TooLarge => Err(ComposeError::TooLarge),
-                    }
+                match capture_text_result(&capture) {
+                    RichTextExtract::Text(text) => Ok(text),
+                    RichTextExtract::NoText => Err(ComposeError::NoExtractableText),
+                    RichTextExtract::Malformed => Err(ComposeError::Unreadable),
+                    RichTextExtract::TooLarge => Err(ComposeError::TooLarge),
                 }
             },
             || {
@@ -293,7 +310,7 @@ impl ComposeRequest {
     fn merge(
         &self,
         preview: bool,
-        mut load: impl FnMut(i64) -> Result<String, ComposeError>,
+        mut load: impl FnMut(i64, usize) -> Result<String, ComposeError>,
         still_present: impl FnOnce() -> Result<bool, ComposeError>,
         cancelled: impl Fn() -> bool,
     ) -> Result<ComposePreview, ComposeError> {
@@ -317,12 +334,14 @@ impl ComposeRequest {
             .checked_mul(self.ids.len() - 1)
             .ok_or(ComposeError::TooLarge)?;
         let mut bytes = output_len([separators]).map_err(|_| ComposeError::TooLarge)?;
-        let needs_full_text = !preview || self.transform.is_some();
+        let needs_full_text =
+            !preview || matches!(self.transform, Some(t) if t != Transform::PlainText);
         let mut text = String::new();
         let mut prefix_complete = false;
         for (position, &id) in self.ids.iter().enumerate() {
             check()?;
-            let body = load(id)?;
+            let remaining = MAX_OUTPUT_BYTES.saturating_sub(bytes);
+            let body = load(id, remaining)?;
             check()?;
             if body.contains('\0') {
                 return Err(ComposeError::ContainsNull);
@@ -347,7 +366,9 @@ impl ComposeRequest {
             }
         }
         check()?;
-        if let Some(transform) = self.transform {
+        if let Some(transform) = self.transform
+            && transform != Transform::PlainText
+        {
             text = apply_transform(transform, &text).map_err(|error| match error {
                 OUTPUT_TOO_LARGE => ComposeError::TooLarge,
                 _ => ComposeError::Transform(error),
@@ -422,7 +443,7 @@ mod tests {
         ComposeRequest::new(entries, order, separator, None)
             .merge(
                 preview,
-                |id| {
+                |id, _| {
                     Ok(entries
                         .iter()
                         .find(|entry| entry.id == id)
@@ -459,7 +480,7 @@ mod tests {
             };
             for preview in [true, false] {
                 assert_eq!(
-                    request.merge(preview, |_| Ok(body.clone()), || Ok(true), || false),
+                    request.merge(preview, |_, _| Ok(body.clone()), || Ok(true), || false),
                     Err(ComposeError::ContainsNull)
                 );
             }
@@ -558,7 +579,7 @@ mod tests {
         let run = |extra: usize| {
             request.merge(
                 true,
-                |id| {
+                |id, _| {
                     Ok(if id == 4 {
                         "x".repeat(MAX_OUTPUT_BYTES - 5)
                     } else {
@@ -584,7 +605,7 @@ mod tests {
         let preview = request
             .merge(
                 true,
-                |_| Ok(" ".repeat(PREVIEW_BYTES) + "结果"),
+                |_, _| Ok(" ".repeat(PREVIEW_BYTES) + "结果"),
                 || Ok(true),
                 || false,
             )
@@ -594,11 +615,128 @@ mod tests {
         request.transform = Some(Transform::UrlEncode);
         let result = request.merge(
             true,
-            |_| Ok(" ".repeat(MAX_OUTPUT_BYTES / 3 + 1)),
+            |_, _| Ok(" ".repeat(MAX_OUTPUT_BYTES / 3 + 1)),
             || Ok(true),
             || false,
         );
         assert_eq!(result, Err(ComposeError::TooLarge));
+    }
+
+    #[test]
+    fn plain_text_transform_skips_full_preview_materialization_and_checks_budget() {
+        let request = ComposeRequest {
+            ids: vec![1, 2],
+            separator: "|".into(),
+            transform: Some(Transform::PlainText),
+        };
+        let mut seen_budgets = Vec::new();
+        let preview = request
+            .merge(
+                true,
+                |id, remaining| {
+                    seen_budgets.push((id, remaining));
+                    Ok(if id == 1 {
+                        "a".repeat(PREVIEW_BYTES + 10)
+                    } else {
+                        "b".into()
+                    })
+                },
+                || Ok(true),
+                || false,
+            )
+            .unwrap();
+        assert_eq!(
+            seen_budgets,
+            [
+                (1, MAX_OUTPUT_BYTES - 1),
+                (2, MAX_OUTPUT_BYTES - 1 - (PREVIEW_BYTES + 10)),
+            ]
+        );
+        assert!(preview.truncated);
+        assert_eq!(preview.text.len(), PREVIEW_BYTES);
+        assert_eq!(preview.bytes, PREVIEW_BYTES + 10 + 1 + 1);
+
+        let with_nul = request.merge(
+            true,
+            |_, _| Ok("a".repeat(PREVIEW_BYTES + 1) + "\0"),
+            || Ok(true),
+            || false,
+        );
+        assert_eq!(with_nul, Err(ComposeError::ContainsNull));
+
+        let oversized = request.merge(
+            false,
+            |_, remaining| Ok("x".repeat(remaining + 1)),
+            || Ok(true),
+            || false,
+        );
+        assert_eq!(oversized, Err(ComposeError::TooLarge));
+    }
+
+    #[test]
+    fn load_uses_bounded_plain_text_decoding_and_fallback_utis() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipmini-compose-bounded-{}",
+            getrandom::u64().unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let history = History::open(&dir.join("history.db"), [0x21; 32]).unwrap();
+        let save = |uti: &str, data: Vec<u8>| {
+            history
+                .save(
+                    clipmini::Capture {
+                        created_at: clipmini::now_millis(),
+                        source_app: None,
+                        mode: clipmini::SaveMode::TextOnly,
+                        representations: vec![clipmini::Representation {
+                            uti: uti.to_owned(),
+                            data,
+                        }],
+                    },
+                    &Default::default(),
+                    0,
+                    &Default::default(),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let half = MAX_OUTPUT_BYTES / 2;
+        let big_utf8 = save(clipmini::UTI_UTF8_PLAIN_TEXT, vec![b'a'; half + 1]);
+        let other_utf8 = save(clipmini::UTI_UTF8_PLAIN_TEXT, vec![b'b'; half]);
+        let nul_utf8 = save(clipmini::UTI_UTF8_PLAIN_TEXT, b"ok\0bad".to_vec());
+        let valid_utf8 = save(clipmini::UTI_UTF8_PLAIN_TEXT, b"hello".to_vec());
+
+        assert_eq!(
+            ComposeRequest {
+                ids: vec![big_utf8, other_utf8],
+                separator: String::new(),
+                transform: None,
+            }
+            .load(&history, true, || false),
+            Err(ComposeError::TooLarge)
+        );
+        assert_eq!(
+            ComposeRequest {
+                ids: vec![nul_utf8],
+                separator: String::new(),
+                transform: None,
+            }
+            .load(&history, true, || false),
+            Err(ComposeError::ContainsNull)
+        );
+        assert_eq!(
+            ComposeRequest {
+                ids: vec![valid_utf8],
+                separator: String::new(),
+                transform: Some(Transform::PlainText),
+            }
+            .load(&history, true, || false)
+            .unwrap()
+            .text,
+            "hello"
+        );
+        drop(history);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -612,7 +750,7 @@ mod tests {
         let mut read = Vec::new();
         let result = request.merge(
             false,
-            |id| {
+            |id, _| {
                 read.push(id);
                 cancelled.set(true);
                 Ok("ab".into())
@@ -624,7 +762,7 @@ mod tests {
         assert_eq!(read, [8]);
         let result = request.merge(
             false,
-            |id| {
+            |id, _| {
                 if id == 4 {
                     Err(ComposeError::Missing)
                 } else {
@@ -635,7 +773,7 @@ mod tests {
             || false,
         );
         assert_eq!(result, Err(ComposeError::Missing));
-        let result = request.merge(true, |id| Ok(id.to_string()), || Ok(false), || false);
+        let result = request.merge(true, |id, _| Ok(id.to_string()), || Ok(false), || false);
         assert_eq!(result, Err(ComposeError::Missing));
     }
 

@@ -1,6 +1,7 @@
 //! Foreground target capture, focus restoration, elevation checks and key injection.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,7 +16,10 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
     MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
+};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -23,6 +27,7 @@ use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::Ime::{
     GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
@@ -34,16 +39,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ITaskbarList;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumThreadWindows, GA_ROOT, GUI_INMENUMODE, GUITHREADINFO, GWL_EXSTYLE,
-    GWL_STYLE, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    BringWindowToTop, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EnumChildWindows,
+    EnumThreadWindows, GA_ROOT, GUI_INMENUMODE, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST,
     IDYES, IsIconic, IsWindow, IsWindowVisible, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST,
     MB_YESNO, MSG, MessageBoxW, PM_NOREMOVE, PeekMessageW, SM_SWAPBUTTON, SMTO_ABORTIFHUNG,
     SMTO_ERRORONEXIT, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, WM_CANCELMODE, WM_NULL,
-    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CANCELMODE, WM_NULL, WS_CAPTION,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows_reactor::ScreenPoint;
@@ -152,6 +159,51 @@ struct Inspected {
     exe: Option<String>,
 }
 
+fn is_application_frame_host(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("applicationframehost.exe"))
+}
+
+struct HostedChildSearch {
+    host_pid: u32,
+    core_pid: Option<u32>,
+    fallback_pid: Option<u32>,
+}
+
+unsafe extern "system" fn find_hosted_child(child: HWND, lparam: LPARAM) -> BOOL {
+    let state = unsafe { &mut *(lparam.0 as *mut HostedChildSearch) };
+    let mut child_pid = 0u32;
+    unsafe { GetWindowThreadProcessId(child, Some(&mut child_pid)) };
+    if child_pid != 0 && child_pid != state.host_pid {
+        if window_class(child).as_deref() == Some("Windows.UI.Core.CoreWindow") {
+            state.core_pid = Some(child_pid);
+            return BOOL(0);
+        }
+        if state.fallback_pid.is_none() {
+            state.fallback_pid = Some(child_pid);
+        }
+    }
+    BOOL(1)
+}
+
+fn hosted_uwp_pid(hwnd: HWND, host_pid: u32) -> Option<u32> {
+    let mut search = HostedChildSearch {
+        host_pid,
+        core_pid: None,
+        fallback_pid: None,
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(hwnd),
+            Some(find_hosted_child),
+            LPARAM(&mut search as *mut _ as isize),
+        );
+    }
+    search.core_pid.or(search.fallback_pid)
+}
+
 fn inspect_window(hwnd: HWND) -> Inspected {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
@@ -197,7 +249,12 @@ fn inspect_window(hwnd: HWND) -> Inspected {
             exe: None,
         };
     }
-    let exe = process_path(pid);
+    let mut exe = process_path(pid);
+    if (class == "ApplicationFrameWindow" || exe.as_deref().is_some_and(is_application_frame_host))
+        && let Some(child_pid) = hosted_uwp_pid(hwnd, pid)
+    {
+        exe = process_path(child_pid);
+    }
     if exe.as_deref().is_some_and(shell_block_process) {
         return Inspected {
             kind: WindowKind::ShellBlock,
@@ -314,11 +371,60 @@ fn watch_hwnd_changed(last: &mut isize, current: isize) -> bool {
     true
 }
 
-/// Polls the foreground window so the remembered external application stays
-/// fresh while it remains focused and is cleared once focus moves to a desktop
-/// or blocked shell surface. Short-circuits when the foreground HWND has not
-/// changed to avoid OpenProcess/QueryFullProcessImageNameW while idle.
+static LAST_INSPECTED_HWND: AtomicIsize = AtomicIsize::new(0);
+
+fn handle_foreground_event(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    if raw == 0 {
+        LAST_INSPECTED_HWND.store(0, Ordering::Release);
+        return;
+    }
+    LAST_INSPECTED_HWND.store(raw, Ordering::Release);
+    let mut slot = lock_remembered();
+    let Inspected { kind, pid, exe } = inspect_window(hwnd);
+    record_watch(&mut slot, kind, || snapshot(hwnd, pid, exe));
+}
+
+unsafe extern "system" fn foreground_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _event_time: u32,
+) {
+    if event == EVENT_SYSTEM_FOREGROUND {
+        handle_foreground_event(hwnd);
+    }
+}
+
+/// Watches foreground changes using an out-of-context `EVENT_SYSTEM_FOREGROUND`
+/// WinEvent hook so the remembered external application stays fresh with zero
+/// idle polling. Falls back to bounded polling only if hook installation fails.
 fn watch_foreground() {
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if !hook.0.is_null() {
+        let mut msg = MSG::default();
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            let _ = unsafe { TranslateMessage(&msg) };
+            unsafe { DispatchMessageW(&msg) };
+        }
+        unsafe {
+            let _ = UnhookWinEvent(hook);
+        }
+        return;
+    }
     let mut last_hwnd = 0isize;
     loop {
         thread::sleep(FOREGROUND_POLL_INTERVAL);
@@ -326,17 +432,31 @@ fn watch_foreground() {
         if !watch_hwnd_changed(&mut last_hwnd, hwnd.0 as isize) {
             continue;
         }
-        let mut slot = lock_remembered();
-        let Inspected { kind, pid, exe } = inspect_window(hwnd);
-        record_watch(&mut slot, kind, || snapshot(hwnd, pid, exe));
+        handle_foreground_event(hwnd);
     }
 }
 
 /// Resolves the current external foreground target and updates the remembered
-/// slot when one is found. Called from the UI tick so tray-opened panels can
-/// fall back to the last real application window.
+/// slot when one is found. Short-circuits when the foreground HWND has not
+/// changed to avoid `OpenProcess` / `QueryFullProcessImageNameW` on every tick.
 pub fn remember_external_foreground() -> Option<TargetSnapshot> {
-    foreground_target()
+    start_foreground_watch();
+    let hwnd = unsafe { GetForegroundWindow() };
+    let raw = hwnd.0 as isize;
+    if raw == 0 {
+        LAST_INSPECTED_HWND.store(0, Ordering::Release);
+        return None;
+    }
+    if LAST_INSPECTED_HWND.load(Ordering::Acquire) == raw {
+        let slot = lock_remembered();
+        return slot
+            .as_ref()
+            .filter(|remembered| remembered.target.hwnd == raw && is_alive(&remembered.target))
+            .map(|remembered| remembered.target.clone());
+    }
+    let target = foreground_target();
+    LAST_INSPECTED_HWND.store(raw, Ordering::Release);
+    target
 }
 
 /// Target for a panel opened from the current foreground state. External
@@ -1435,52 +1555,94 @@ pub fn wait_modifiers_released() -> bool {
     false
 }
 
-pub fn own_elevated() -> bool {
-    unsafe {
-        let process = windows::Win32::System::Threading::GetCurrentProcess();
-        token_elevated(process).unwrap_or(false)
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputPrivilege {
+    integrity_rid: u32,
+    ui_access: bool,
 }
 
-/// Returns `Some(true)` for an elevated (or higher-integrity inaccessible)
-/// target, `Some(false)` for a normal one, or `None` when the target could not
+fn blocks_input(source: InputPrivilege, target: InputPrivilege) -> bool {
+    if target.integrity_rid > source.integrity_rid {
+        return true;
+    }
+    target.integrity_rid == source.integrity_rid && target.ui_access && !source.ui_access
+}
+
+/// Returns `Some(true)` when UIPI blocks Clipmini from injecting input into
+/// `target` (higher integrity level, same integrity with `UIAccess`, or an
+/// alive target whose process token denies `PROCESS_QUERY_LIMITED_INFORMATION`),
+/// `Some(false)` when input is permitted, or `None` when the target could not
 /// be queried for another reason.
-pub fn target_elevated(target: &TargetSnapshot) -> Option<bool> {
+pub fn target_blocks_input(target: &TargetSnapshot) -> Option<bool> {
+    let own = unsafe {
+        let process = windows::Win32::System::Threading::GetCurrentProcess();
+        token_privilege(process).ok()?
+    };
+    let check_pid = {
+        let hwnd = HWND(target.hwnd as *mut _);
+        let class = window_class(hwnd);
+        if class.as_deref() == Some("ApplicationFrameWindow")
+            || target.exe.as_deref().is_some_and(is_application_frame_host)
+        {
+            hosted_uwp_pid(hwnd, target.pid).unwrap_or(target.pid)
+        } else {
+            target.pid
+        }
+    };
     let result = unsafe {
-        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target.pid).and_then(|process| {
-            let result = token_elevated(process);
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, check_pid).and_then(|process| {
+            let result = token_privilege(process);
             let _ = CloseHandle(process);
             result
         })
     };
     match result {
-        Ok(elevated) => Some(elevated),
-        Err(error)
-            if error.code() == ERROR_ACCESS_DENIED.into()
-                && !own_elevated()
-                && is_alive(target) =>
-        {
-            Some(true)
-        }
+        Ok(target_priv) => Some(blocks_input(own, target_priv)),
+        Err(error) if error.code() == ERROR_ACCESS_DENIED.into() && is_alive(target) => Some(true),
         Err(_) => None,
     }
 }
 
-unsafe fn token_elevated(process: HANDLE) -> windows::core::Result<bool> {
+unsafe fn token_privilege(process: HANDLE) -> windows::core::Result<InputPrivilege> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(process, TOKEN_QUERY, &mut token)?;
-        let mut elevation = TOKEN_ELEVATION::default();
-        let mut size = 0u32;
-        let result = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(&mut elevation as *mut _ as *mut _),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
-        );
+        let result = (|| {
+            let mut size = 0u32;
+            let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut size);
+            let mut buf = vec![0u64; (size as usize).div_ceil(size_of::<u64>()).max(1)];
+            GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                Some(buf.as_mut_ptr().cast()),
+                (buf.len() * size_of::<u64>()) as u32,
+                &mut size,
+            )?;
+            let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+            let count = *GetSidSubAuthorityCount(label.Label.Sid);
+            let integrity_rid = if count > 0 {
+                *GetSidSubAuthority(label.Label.Sid, u32::from(count - 1))
+            } else {
+                0
+            };
+            let mut ui_access_raw = 0u32;
+            let mut ui_size = 0u32;
+            let ui_access = GetTokenInformation(
+                token,
+                TokenUIAccess,
+                Some((&mut ui_access_raw as *mut u32).cast()),
+                size_of::<u32>() as u32,
+                &mut ui_size,
+            )
+            .is_ok()
+                && ui_access_raw != 0;
+            Ok(InputPrivilege {
+                integrity_rid,
+                ui_access,
+            })
+        })();
         let _ = CloseHandle(token);
-        result.map(|()| elevation.TokenIsElevated != 0)
+        result
     }
 }
 
@@ -1833,5 +1995,40 @@ mod tests {
             });
             assert!(slot.is_none(), "{kind:?} should clear remembered target");
         }
+    }
+
+    #[test]
+    fn uipi_compares_integrity_level_and_ui_access() {
+        let low = InputPrivilege {
+            integrity_rid: 0x1000,
+            ui_access: false,
+        };
+        let medium = InputPrivilege {
+            integrity_rid: 0x2000,
+            ui_access: false,
+        };
+        let medium_ui = InputPrivilege {
+            integrity_rid: 0x2000,
+            ui_access: true,
+        };
+        let high = InputPrivilege {
+            integrity_rid: 0x3000,
+            ui_access: false,
+        };
+        assert!(!blocks_input(medium, low));
+        assert!(!blocks_input(medium, medium));
+        assert!(blocks_input(medium, medium_ui));
+        assert!(!blocks_input(medium_ui, medium_ui));
+        assert!(blocks_input(medium, high));
+        assert!(blocks_input(medium_ui, high));
+        assert!(!blocks_input(high, medium_ui));
+    }
+
+    #[test]
+    fn detects_application_frame_host_exe() {
+        assert!(is_application_frame_host(
+            r"C:\Windows\System32\ApplicationFrameHost.exe"
+        ));
+        assert!(!is_application_frame_host(r"C:\Windows\explorer.exe"));
     }
 }

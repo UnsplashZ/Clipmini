@@ -1,7 +1,8 @@
 //! Win32 clipboard capture and replay.
 
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
@@ -140,7 +141,7 @@ impl Formats {
         let text = if format == self.unicode {
             text_from_utf16(data)
         } else {
-            text_from_ansi(&data)
+            text_from_ansi(&data, budget)?
         };
         if text
             .as_ref()
@@ -221,6 +222,14 @@ struct SequenceTransition {
 }
 
 static TRUSTED_TRANSITION: Mutex<Option<SequenceTransition>> = Mutex::new(None);
+
+pub(crate) fn trusted_transition_source(seq: u32) -> Option<u32> {
+    TRUSTED_TRANSITION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .filter(|t| t.new == seq)
+        .map(|t| t.old)
+}
 
 fn record_transition(slot: &mut Option<SequenceTransition>, old: u32, new: u32) {
     if old != new {
@@ -409,6 +418,17 @@ impl Drop for Board {
     }
 }
 
+static READING: AtomicUsize = AtomicUsize::new(0);
+static MONITOR_THREAD: Mutex<Option<std::thread::Thread>> = Mutex::new(None);
+
+pub(crate) fn register_monitor_thread(thread: std::thread::Thread) {
+    *MONITOR_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
+}
+
+pub(crate) fn reading_clipboard() -> bool {
+    READING.load(Ordering::Acquire) != 0
+}
+
 struct HeldBoard {
     _board: Board,
     expected: u32,
@@ -416,6 +436,7 @@ struct HeldBoard {
 
 impl HeldBoard {
     fn new(board: Board, expected: u32) -> Self {
+        READING.fetch_add(1, Ordering::AcqRel);
         Self {
             _board: board,
             expected,
@@ -438,6 +459,14 @@ impl HeldBoard {
 impl Drop for HeldBoard {
     fn drop(&mut self) {
         let _ = self.observe();
+        if READING.fetch_sub(1, Ordering::Release) == 1
+            && let Some(thread) = MONITOR_THREAD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        {
+            thread.unpark();
+        }
     }
 }
 
@@ -461,8 +490,87 @@ fn list_formats() -> Option<Vec<u32>> {
     }
 }
 
+struct GlobalLockGuard {
+    handle: HGLOBAL,
+    ptr: *mut core::ffi::c_void,
+}
+
+impl GlobalLockGuard {
+    fn lock(handle: HGLOBAL) -> Option<Self> {
+        let ptr = unsafe { GlobalLock(handle) };
+        (!ptr.is_null()).then_some(Self { handle, ptr })
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        self.ptr.cast()
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr.cast()
+    }
+}
+
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { GlobalUnlock(self.handle) };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextReadKind {
+    None,
+    Utf16,
+    ByteNul,
+}
+
+fn read_text_kind(format: u32) -> TextReadKind {
+    if format == CF_UNICODETEXT.0 as u32 {
+        TextReadKind::Utf16
+    } else if format == CF_TEXT.0 as u32 {
+        TextReadKind::ByteNul
+    } else {
+        let html = Formats::register().html;
+        if html != 0 && format == html {
+            TextReadKind::ByteNul
+        } else {
+            TextReadKind::None
+        }
+    }
+}
+
 fn unicode_read_cap(size: usize, limit: u64) -> usize {
     usize::try_from(limit).map_or(size, |cap| size.min((cap & !1).saturating_add(2)))
+}
+
+fn copy_slice_bounded(bytes: &[u8], kind: TextReadKind, limit: u64) -> Result<Vec<u8>, ReadError> {
+    let end = match kind {
+        TextReadKind::Utf16 => {
+            let cap = unicode_read_cap(bytes.len(), limit);
+            let usable = cap & !1;
+            bytes[..usable]
+                .chunks_exact(2)
+                .position(|pair| pair == [0, 0])
+                .map(|units| units * 2)
+                .unwrap_or(usable)
+        }
+        TextReadKind::ByteNul => {
+            let cap =
+                usize::try_from(limit).map_or(bytes.len(), |cap| bytes.len().min(cap.saturating_add(1)));
+            bytes[..cap]
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(cap)
+        }
+        TextReadKind::None => bytes.len(),
+    };
+    if end as u64 > limit {
+        return Err(ReadError::OverBudget);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(end)
+        .map_err(|_| ReadError::OverBudget)?;
+    out.extend_from_slice(&bytes[..end]);
+    Ok(out)
 }
 
 fn read_handle(format: u32, limit: u64) -> Result<Vec<u8>, ReadError> {
@@ -475,22 +583,26 @@ fn read_handle(format: u32, limit: u64) -> Result<Vec<u8>, ReadError> {
     if size == 0 {
         return Err(ReadError::Missing);
     }
-    // GlobalSize may include arbitrary padding. Read through at most the
-    // first code unit beyond the budget so read_text can detect overflow.
-    let size = if format == CF_UNICODETEXT.0 as u32 {
-        unicode_read_cap(size, limit)
-    } else if size as u64 > limit {
-        return Err(ReadError::OverBudget);
-    } else {
-        size
+    // GlobalSize may include arbitrary padding. For NUL-terminated text
+    // formats, scan at most through the first terminator unit beyond the
+    // budget so trailing heap garbage neither triggers false OverBudget nor
+    // allocates past `limit`.
+    let kind = read_text_kind(format);
+    let scan_len = match kind {
+        TextReadKind::Utf16 => unicode_read_cap(size, limit),
+        TextReadKind::ByteNul => {
+            usize::try_from(limit).map_or(size, |cap| size.min(cap.saturating_add(1)))
+        }
+        TextReadKind::None => {
+            if size as u64 > limit {
+                return Err(ReadError::OverBudget);
+            }
+            size
+        }
     };
-    let pointer = unsafe { GlobalLock(global) };
-    if pointer.is_null() {
-        return Err(ReadError::Missing);
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(pointer as *const u8, size) }.to_vec();
-    let _ = unsafe { GlobalUnlock(global) };
-    Ok(bytes)
+    let guard = GlobalLockGuard::lock(global).ok_or(ReadError::Missing)?;
+    let bytes = unsafe { std::slice::from_raw_parts(guard.as_ptr(), scan_len) };
+    copy_slice_bounded(bytes, kind, limit)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,11 +688,11 @@ pub fn last_write_sequence() -> Option<u32> {
 enum MarkerEvidence {
     Presence {
         format: u32,
-        name: String,
+        name: Cow<'static, str>,
     },
     Dword {
         format: u32,
-        name: String,
+        name: Cow<'static, str>,
         value: Option<Vec<u8>>,
     },
 }
@@ -648,6 +760,36 @@ fn opt_out_from_evidence(
         .any(|marker| !marker_matches_own(marker, own))
 }
 
+struct OptOutFormatCache {
+    presence: [u32; 6],
+    dword_zero: [u32; 2],
+    all_registered: bool,
+}
+
+fn cached_opt_out_formats() -> &'static OptOutFormatCache {
+    static CACHE: LazyLock<OptOutFormatCache> = LazyLock::new(|| {
+        let presence = [
+            register(PRESENCE_OPT_OUT_FORMATS[0]),
+            register(PRESENCE_OPT_OUT_FORMATS[1]),
+            register(PRESENCE_OPT_OUT_FORMATS[2]),
+            register(PRESENCE_OPT_OUT_FORMATS[3]),
+            register(PRESENCE_OPT_OUT_FORMATS[4]),
+            register(PRESENCE_OPT_OUT_FORMATS[5]),
+        ];
+        let dword_zero = [
+            register(DWORD_ZERO_OPT_OUT_FORMATS[0]),
+            register(DWORD_ZERO_OPT_OUT_FORMATS[1]),
+        ];
+        let all_registered = !presence.contains(&0) && !dword_zero.contains(&0);
+        OptOutFormatCache {
+            presence,
+            dword_zero,
+            all_registered,
+        }
+    });
+    &CACHE
+}
+
 fn opt_out_with_own(
     formats: &[u32],
     own: Option<&WrittenBoard>,
@@ -655,8 +797,30 @@ fn opt_out_with_own(
     current_sequence: Option<u32>,
 ) -> bool {
     // Windows assigns registered (named) clipboard formats IDs in 0xC000..=0xFFFF.
+    let cache = cached_opt_out_formats();
     let mut markers = Vec::new();
     for format in formats.iter().copied().filter(|format| *format >= 0xc000) {
+        if cache.all_registered {
+            if let Some(index) = cache.presence.iter().position(|&id| id == format) {
+                markers.push(MarkerEvidence::Presence {
+                    format,
+                    name: Cow::Borrowed(PRESENCE_OPT_OUT_FORMATS[index]),
+                });
+                continue;
+            }
+            let Some(index) = cache.dword_zero.iter().position(|&id| id == format) else {
+                continue;
+            };
+            let value = read_handle(format, 16).ok();
+            if dword_value_excludes(value.as_deref()) {
+                markers.push(MarkerEvidence::Dword {
+                    format,
+                    name: Cow::Borrowed(DWORD_ZERO_OPT_OUT_FORMATS[index]),
+                    value,
+                });
+            }
+            continue;
+        }
         let Some(name) = format_name(format) else {
             return true;
         };
@@ -664,7 +828,10 @@ fn opt_out_with_own(
             .iter()
             .any(|candidate| candidate.eq_ignore_ascii_case(&name))
         {
-            markers.push(MarkerEvidence::Presence { format, name });
+            markers.push(MarkerEvidence::Presence {
+                format,
+                name: Cow::Owned(name),
+            });
             continue;
         }
         if !DWORD_ZERO_OPT_OUT_FORMATS
@@ -677,7 +844,7 @@ fn opt_out_with_own(
         if dword_value_excludes(value.as_deref()) {
             markers.push(MarkerEvidence::Dword {
                 format,
-                name,
+                name: Cow::Owned(name),
                 value,
             });
         }
@@ -859,12 +1026,11 @@ fn valid_drop_header(handle: HGLOBAL) -> bool {
         if size < size_of::<DROPFILES>() {
             return false;
         }
-        let data = GlobalLock(handle);
-        if data.is_null() {
+        let Some(guard) = GlobalLockGuard::lock(handle) else {
             return false;
-        }
-        let header = data.cast::<DROPFILES>().read_unaligned();
-        let _ = GlobalUnlock(handle);
+        };
+        let header = guard.as_ptr().cast::<DROPFILES>().read_unaligned();
+        drop(guard);
         let offset = header.pFiles as usize;
         let wide = header.fWide.0 != 0;
         offset >= size_of::<DROPFILES>()
@@ -932,20 +1098,26 @@ fn text_from_utf16(mut data: Vec<u8>) -> Option<Vec<u8>> {
 
 /// CF_TEXT is ANSI; convert the current ANSI code page to our UTF-16 storage
 /// representation instead of decoding it as UTF-16.
-fn text_from_ansi(data: &[u8]) -> Option<Vec<u8>> {
+fn text_from_ansi(data: &[u8], budget: u64) -> Result<Option<Vec<u8>>, ReadError> {
     let end = data
         .iter()
         .position(|byte| *byte == 0)
         .unwrap_or(data.len());
     let ansi = &data[..end];
     if ansi.is_empty() || ansi.len() > i32::MAX as usize {
-        return None;
+        return Ok(None);
     }
     let len = unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), ansi, None) };
     if len <= 0 {
-        return None;
+        return Ok(None);
     }
-    let mut wide = vec![0u16; len as usize];
+    if (len as u64).saturating_mul(2) > budget {
+        return Err(ReadError::OverBudget);
+    }
+    let mut wide = Vec::new();
+    wide.try_reserve_exact(len as usize)
+        .map_err(|_| ReadError::OverBudget)?;
+    wide.resize(len as usize, 0);
     let written = unsafe {
         MultiByteToWideChar(
             CP_ACP,
@@ -955,13 +1127,22 @@ fn text_from_ansi(data: &[u8]) -> Option<Vec<u8>> {
         )
     };
     if written <= 0 {
-        return None;
+        return Ok(None);
     }
-    let mut bytes = Vec::with_capacity(written as usize * 2);
+    let byte_len = (written as usize)
+        .checked_mul(2)
+        .ok_or(ReadError::OverBudget)?;
+    if byte_len as u64 > budget {
+        return Err(ReadError::OverBudget);
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(byte_len)
+        .map_err(|_| ReadError::OverBudget)?;
     for unit in &wide[..written as usize] {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
-    Some(bytes)
+    Ok(Some(bytes))
 }
 
 fn is_image_copy_text(data: &[u8]) -> bool {
@@ -1647,9 +1828,10 @@ pub fn capture(
             };
             match read_image() {
                 Ok(raw) => {
-                    // Verify the owner and record the sequence before releasing
-                    // the clipboard lock and converting the image outside it.
-                    if owner_pid() != owner_pid_before {
+                    // Verify the owner did not hand off during delayed rendering.
+                    // A short-lived source (e.g. clip.exe or a closing dialog)
+                    // may legally exit while we hold the clipboard open.
+                    if owner_changed_during_read(owner_pid_before, owner_pid()) {
                         return held_capture_result(&board, |sequence| CaptureResult::Empty {
                             sequence,
                         });
@@ -1696,8 +1878,14 @@ pub fn capture(
                 }
                 match read_handle(format, remaining) {
                     Ok(mut data) => {
-                        while data.last() == Some(&0) {
-                            data.pop();
+                        if format == formats.html {
+                            if let Some(end) = data.iter().position(|&b| b == 0) {
+                                data.truncate(end);
+                            }
+                        } else {
+                            while data.last() == Some(&0) {
+                                data.pop();
+                            }
                         }
                         if data.is_empty() {
                             continue;
@@ -1729,8 +1917,8 @@ pub fn capture(
     }
 
     // The owner cannot change while we hold the board, but verify it did not
-    // vanish or hand off during delayed rendering.
-    if owner_pid() != owner_pid_before {
+    // hand off during delayed rendering (short-lived owners may legally exit).
+    if owner_changed_during_read(owner_pid_before, owner_pid()) {
         return held_capture_result(&board, |sequence| CaptureResult::Empty { sequence });
     }
     let Some(final_sequence) = board.final_sequence() else {
@@ -1749,6 +1937,10 @@ pub fn capture(
     )
 }
 
+fn owner_changed_during_read(before: Option<u32>, after: Option<u32>) -> bool {
+    after.is_some() && after != before
+}
+
 fn set_bytes(format: u32, bytes: &[u8]) -> bool {
     unsafe {
         let flags = if bytes.is_empty() {
@@ -1759,15 +1951,14 @@ fn set_bytes(format: u32, bytes: &[u8]) -> bool {
         let Ok(handle) = GlobalAlloc(flags, bytes.len().max(1)) else {
             return false;
         };
-        let pointer = GlobalLock(handle);
-        if pointer.is_null() {
+        let Some(mut guard) = GlobalLockGuard::lock(handle) else {
             let _ = windows::Win32::Foundation::GlobalFree(Some(handle));
             return false;
-        }
+        };
         if !bytes.is_empty() {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer as *mut u8, bytes.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), guard.as_mut_ptr(), bytes.len());
         }
-        let _ = GlobalUnlock(handle);
+        drop(guard);
         if SetClipboardData(format, Some(HANDLE(handle.0))).is_err() {
             let _ = windows::Win32::Foundation::GlobalFree(Some(handle));
             return false;
@@ -1844,26 +2035,60 @@ pub struct PreparedWrite {
 
 #[cfg(test)]
 fn prepare_content(formats: &Formats, representations: &[Representation]) -> PreparedWrite {
-    prepare_content_with_origin(formats, representations, ReplayOrigin::History).unwrap()
+    let owned = representations
+        .iter()
+        .map(|rep| Representation {
+            uti: rep.uti.clone(),
+            data: rep.data.clone(),
+        })
+        .collect();
+    prepare_content_with_origin(formats, owned, ReplayOrigin::History).unwrap()
+}
+
+fn decode_utf16_le_units(data: &[u8]) -> Result<Vec<u16>, PasteOutcome> {
+    let (body, big_endian) = if let Some(rest) = data.strip_prefix(&[0xFE, 0xFF]) {
+        (rest, true)
+    } else if let Some(rest) = data.strip_prefix(&[0xFF, 0xFE]) {
+        (rest, false)
+    } else {
+        (data, false)
+    };
+    let mut units = Vec::with_capacity(body.len() / 2 + usize::from(!body.len().is_multiple_of(2)));
+    let raw_units = body.chunks_exact(2).map(|pair| {
+        if big_endian {
+            u16::from_be_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_le_bytes([pair[0], pair[1]])
+        }
+    });
+    for decoded in char::decode_utf16(raw_units) {
+        match decoded {
+            Ok('\0') => return Err(PasteOutcome::UnsupportedNullText),
+            Ok(ch) => {
+                let mut buf = [0u16; 2];
+                units.extend_from_slice(ch.encode_utf16(&mut buf));
+            }
+            Err(_) => units.push(char::REPLACEMENT_CHARACTER as u16),
+        }
+    }
+    if !body.len().is_multiple_of(2) {
+        units.push(char::REPLACEMENT_CHARACTER as u16);
+    }
+    Ok(units)
 }
 
 pub fn prepare_content_with_origin(
     formats: &Formats,
-    representations: &[Representation],
+    representations: Vec<Representation>,
     origin: ReplayOrigin,
 ) -> Result<PreparedWrite, PasteOutcome> {
     // Publish rich/image formats before plain text so receivers pick the
     // highest-fidelity representation first, matching macOS replay ordering.
     // Perform all encoding/decoding (especially png_to_dib) BEFORE opening the
     // global clipboard lock so other apps never stall on large images.
-    let ordered = representations
-        .iter()
-        .filter(|rep| !clipmini::is_plain_text_uti(&rep.uti))
-        .chain(
-            representations
-                .iter()
-                .filter(|rep| clipmini::is_plain_text_uti(&rep.uti)),
-        );
+    let (plain, rich): (Vec<_>, Vec<_>) = representations
+        .into_iter()
+        .partition(|rep| clipmini::is_plain_text_uti(&rep.uti));
     let mut entries: Vec<(WrittenContent, Vec<u8>)> = Vec::new();
     let mut dib_image_hash = None;
     let mut wrote_text = false;
@@ -1889,7 +2114,7 @@ pub fn prepare_content_with_origin(
         };
         entries.push((content, bytes));
     };
-    for rep in ordered {
+    for rep in rich.into_iter().chain(plain) {
         if rep.data.is_empty() {
             continue;
         }
@@ -1899,17 +2124,26 @@ pub fn prepare_content_with_origin(
                     if rep.uti == UTI_UTF16_PLAIN_TEXT && rep.data == [0, 0] {
                         continue;
                     }
-                    let text = clipmini::model::decode_plain_text(Representation {
-                        uti: rep.uti.clone(),
-                        data: rep.data.clone(),
-                    });
-                    if text.contains('\0') {
-                        return Err(PasteOutcome::UnsupportedNullText);
-                    }
                     if wrote_text {
+                        if rep.uti == UTI_UTF16_PLAIN_TEXT {
+                            let _ = decode_utf16_le_units(&rep.data)?;
+                        } else {
+                            let text = clipmini::model::decode_plain_text(rep);
+                            if text.contains('\0') {
+                                return Err(PasteOutcome::UnsupportedNullText);
+                            }
+                        }
                         continue;
                     }
-                    text.encode_utf16().collect()
+                    if rep.uti == UTI_UTF16_PLAIN_TEXT {
+                        decode_utf16_le_units(&rep.data)?
+                    } else {
+                        let text = clipmini::model::decode_plain_text(rep);
+                        if text.contains('\0') {
+                            return Err(PasteOutcome::UnsupportedNullText);
+                        }
+                        text.encode_utf16().collect()
+                    }
                 }
                 ReplayOrigin::Synthesized if rep.uti == clipmini::UTI_UTF8_PLAIN_TEXT => {
                     let text = std::str::from_utf8(&rep.data).map_err(|_| PasteOutcome::Failed)?;
@@ -1936,12 +2170,11 @@ pub fn prepare_content_with_origin(
             if wrote_text || units.is_empty() {
                 continue;
             }
-            let bytes = units
-                .iter()
-                .copied()
-                .chain([0])
-                .flat_map(u16::to_le_bytes)
-                .collect();
+            let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+            for &unit in &units {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[0, 0]);
             push(formats.unicode, bytes);
             wrote_text = true;
             if units.len() > i32::MAX as usize {
@@ -1963,7 +2196,7 @@ pub fn prepare_content_with_origin(
         }
         match rep.uti.as_str() {
             UTI_RTF => {
-                let mut bytes = rep.data.clone();
+                let mut bytes = rep.data;
                 if bytes.last() != Some(&0) {
                     bytes.push(0);
                 }
@@ -1981,8 +2214,9 @@ pub fn prepare_content_with_origin(
             }
             UTI_PNG if !wrote_image => {
                 wrote_image = true;
-                push(formats.png, rep.data.clone());
-                if let Some(dib) = crate::platform::image::png_to_dib(&rep.data) {
+                let dib = crate::platform::image::png_to_dib(&rep.data);
+                push(formats.png, rep.data);
+                if let Some(dib) = dib {
                     push(formats.dib, dib);
                 }
             }
@@ -2009,18 +2243,24 @@ fn matches_written_formats(written: &[u32], available: &[u32]) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifyError {
+    ForeignFormat,
+    Unavailable,
+}
+
 fn verify_write_sequence(
     before: u32,
     after: u32,
     written: &[u32],
     mut inspect: impl FnMut() -> Option<(u32, Vec<u32>)>,
-) -> Result<u32, PasteOutcome> {
+) -> Result<u32, VerifyError> {
     if before == after {
         return Ok(after);
     }
-    let (verified_sequence, formats) = inspect().ok_or(PasteOutcome::CancelClipboardChanged)?;
+    let (verified_sequence, formats) = inspect().ok_or(VerifyError::Unavailable)?;
     if !matches_written_formats(written, &formats) {
-        return Err(PasteOutcome::CancelClipboardChanged);
+        return Err(VerifyError::ForeignFormat);
     }
     Ok(verified_sequence)
 }
@@ -2036,6 +2276,74 @@ fn verified_write_sequence(
     verify_write_sequence(before, after, written, || {
         inspect.take()?().map(|formats| (after, formats))
     })
+    .map_err(|_| PasteOutcome::CancelClipboardChanged)
+}
+
+struct PendingVerify {
+    owner: isize,
+    before: u32,
+    written: Vec<u32>,
+}
+
+static HAS_PENDING_VERIFY: AtomicBool = AtomicBool::new(false);
+static PENDING_VERIFY: Mutex<Option<PendingVerify>> = Mutex::new(None);
+
+pub(crate) fn has_pending_verify() -> bool {
+    HAS_PENDING_VERIFY.load(Ordering::Acquire)
+}
+
+fn set_pending_verify(owner: isize, before: u32, written: Vec<u32>) {
+    *PENDING_VERIFY.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingVerify {
+        owner,
+        before,
+        written,
+    });
+    HAS_PENDING_VERIFY.store(true, Ordering::Release);
+}
+
+fn clear_pending_verify() {
+    HAS_PENDING_VERIFY.store(false, Ordering::Release);
+    *PENDING_VERIFY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Attempts a single non-blocking reconciliation if a prior write could not
+/// reopen the clipboard during verification. Clears the pending state once
+/// verified as ours, superseded by another owner, or containing foreign formats.
+pub(crate) fn try_reconcile_pending_verify() {
+    if !has_pending_verify() || verifying_write() {
+        return;
+    }
+    let Some(pending) = PENDING_VERIFY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|p| (p.owner, p.before, p.written.clone()))
+    else {
+        HAS_PENDING_VERIFY.store(false, Ordering::Release);
+        return;
+    };
+    let (owner_raw, before, written) = pending;
+    if owner_window().map(|h| h.0 as isize) != Some(owner_raw) {
+        clear_pending_verify();
+        return;
+    }
+    let Some(board) = Board::open_with(None, 1, Duration::ZERO) else {
+        return;
+    };
+    if owner_window().map(|h| h.0 as isize) != Some(owner_raw) {
+        clear_pending_verify();
+        return;
+    }
+    let current = sequence();
+    let formats = list_formats();
+    let _ = board.close();
+    let (Some(current), Some(formats)) = (current, formats) else {
+        return;
+    };
+    if matches_written_formats(&written, &formats) {
+        update_last_write_sequence(before, current);
+    }
+    clear_pending_verify();
 }
 
 fn update_last_write_sequence(before: u32, final_sequence: u32) {
@@ -2051,7 +2359,7 @@ fn update_last_write_sequence(before: u32, final_sequence: u32) {
 // A synthesised sequence can arrive before the post-close inspection.
 // Defer only persistent-owner notifications, so an external replacement
 // remains immediately observable and an add-only change is retried.
-static VERIFYING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static VERIFYING: AtomicUsize = AtomicUsize::new(0);
 
 pub fn verifying_write() -> bool {
     VERIFYING.load(Ordering::Acquire) != 0
@@ -2068,7 +2376,7 @@ impl Drop for Verifying<'_> {
 
 pub fn write(
     runtime: &crate::runtime::Runtime,
-    representations: &[Representation],
+    representations: Vec<Representation>,
     origin: ReplayOrigin,
     validate: impl FnOnce() -> Result<(), PasteOutcome>,
 ) -> Result<u32, PasteOutcome> {
@@ -2082,20 +2390,25 @@ pub fn write(
     let board = Board::open_for_write(Some(owner)).ok_or(PasteOutcome::Failed)?;
     // OpenClipboard already serializes publishers. Only bracket actual
     // publication, never conversion, owner creation, open retries or verification.
+    clear_pending_verify();
     let mut written_formats = Vec::new();
+    let mut receipt_sequence = None;
+    let mut published = false;
     VERIFYING.fetch_add(1, Ordering::AcqRel);
     let _verifying = Verifying(runtime);
-    let before = runtime.self_write(|| {
+    let write_result = runtime.self_write(|| {
         validate()?;
         unsafe { EmptyClipboard() }.map_err(|_| PasteOutcome::Failed)?;
         forget_write();
         let (complete, written_markers) = write_privacy_markers(markers, set_bytes);
-        let (published, content_hashes, dib_image_hash) = if complete {
+        let (did_publish, content_hashes, dib_image_hash) = if complete {
             write_prepared(&formats, &prepared, set_bytes)
         } else {
             (false, Vec::new(), None)
         };
         let sequence = sequence().ok_or(PasteOutcome::Failed)?;
+        receipt_sequence = Some(sequence);
+        published = did_publish;
         let records = written_marker_records(markers, &written_markers);
         written_formats = written_markers;
         written_formats.extend(content_hashes.iter().map(|content| content.format));
@@ -2111,14 +2424,26 @@ pub fn write(
         }
         Ok(WriteReceipt {
             sequence,
-            published,
+            published: did_publish,
         })
-    })?;
-    let after = sequence().ok_or(PasteOutcome::Failed)?;
-    if owner_window() != Some(owner) {
-        return Err(PasteOutcome::CancelClipboardChanged);
+    });
+    let before = match (write_result, receipt_sequence) {
+        (Ok(seq), _) => seq,
+        (Err(_), Some(seq)) if !published => seq,
+        (Err(error), _) => return Err(error),
+    };
+    let Some(after) = sequence() else {
+        return Err(PasteOutcome::Failed);
+    };
+    let owner_still_ours = owner_window() == Some(owner);
+    if !owner_still_ours {
+        return Err(if published {
+            PasteOutcome::CancelClipboardChanged
+        } else {
+            PasteOutcome::Failed
+        });
     }
-    let final_sequence = verify_write_sequence(before, after, &written_formats, || {
+    let verify_result = verify_write_sequence(before, after, &written_formats, || {
         for _ in 0..VERIFY_SEQUENCE_RETRIES {
             let board = Board::open_for_verify(None)?;
             if owner_window() != Some(owner) {
@@ -2136,9 +2461,32 @@ pub fn write(
             }
         }
         None
-    })?;
-    update_last_write_sequence(before, final_sequence);
-    Ok(final_sequence)
+    });
+    match verify_result {
+        Ok(final_sequence) => {
+            update_last_write_sequence(before, final_sequence);
+            if published {
+                Ok(final_sequence)
+            } else {
+                Err(PasteOutcome::Failed)
+            }
+        }
+        Err(VerifyError::ForeignFormat) => Err(if published {
+            PasteOutcome::CancelClipboardChanged
+        } else {
+            PasteOutcome::Failed
+        }),
+        Err(VerifyError::Unavailable) => {
+            if owner_window() == Some(owner) {
+                set_pending_verify(owner.0 as isize, before, written_formats);
+            }
+            Err(if published {
+                PasteOutcome::CancelClipboardChanged
+            } else {
+                PasteOutcome::Failed
+            })
+        }
+    }
 }
 
 fn write_prepared(
@@ -2309,7 +2657,7 @@ mod tests {
             ));
             let history = prepare_content_with_origin(
                 &formats,
-                &[stored.representation],
+                vec![stored.representation],
                 ReplayOrigin::History,
             )
             .unwrap();
@@ -2321,7 +2669,7 @@ mod tests {
                     uti: UTI_UTF16_PLAIN_TEXT.into(),
                     data: data.clone(),
                 };
-                let prepared = prepare_content_with_origin(&formats, &[rep], origin).unwrap();
+                let prepared = prepare_content_with_origin(&formats, vec![rep], origin).unwrap();
                 assert_eq!(prepared.entries[0].1, [data.as_slice(), &[0, 0]].concat());
                 assert_eq!(prepared.entries[0].1, history.entries[0].1);
             }
@@ -2357,7 +2705,7 @@ mod tests {
                     data,
                 };
                 assert!(matches!(
-                    prepare_content_with_origin(&formats, &[rep], origin),
+                    prepare_content_with_origin(&formats, vec![rep], origin),
                     Err(PasteOutcome::UnsupportedNullText)
                 ));
             }
@@ -2978,16 +3326,16 @@ mod tests {
         vec![
             MarkerEvidence::Presence {
                 format: 0xc001,
-                name: EXCLUDE_MONITOR.to_string(),
+                name: Cow::Borrowed(EXCLUDE_MONITOR),
             },
             MarkerEvidence::Dword {
                 format: 0xc002,
-                name: DWORD_ZERO_OPT_OUT_FORMATS[0].to_string(),
+                name: Cow::Borrowed(DWORD_ZERO_OPT_OUT_FORMATS[0]),
                 value: Some(0u32.to_le_bytes().to_vec()),
             },
             MarkerEvidence::Dword {
                 format: 0xc003,
-                name: DWORD_ZERO_OPT_OUT_FORMATS[1].to_string(),
+                name: Cow::Borrowed(DWORD_ZERO_OPT_OUT_FORMATS[1]),
                 value: Some(0u32.to_le_bytes().to_vec()),
             },
         ]
@@ -3148,12 +3496,12 @@ mod tests {
         let mut foreign = markers.clone();
         foreign.push(MarkerEvidence::Presence {
             format: 0xc009,
-            name: "1Password".to_string(),
+            name: Cow::Borrowed("1Password"),
         });
         assert!(opt_out_from_evidence(Some(&own), true, Some(51), &foreign));
         let mut renamed = markers;
         if let MarkerEvidence::Presence { name, .. } = &mut renamed[0] {
-            *name = "1Password".to_string();
+            *name = Cow::Borrowed("1Password");
         }
         assert!(opt_out_from_evidence(Some(&own), true, Some(51), &renamed));
     }
@@ -3223,6 +3571,54 @@ mod tests {
         update_last_write_sequence(10, 12);
         assert_eq!(last_write_sequence(), Some(12));
         forget_write();
+    }
+
+    #[test]
+    fn verify_write_distinguishes_foreign_format_from_transient_contention() {
+        assert_eq!(
+            verify_write_sequence(10, 11, &[13, 1], || None),
+            Err(VerifyError::Unavailable)
+        );
+        assert_eq!(
+            verify_write_sequence(10, 11, &[13, 1], || Some((11, vec![13, 1, 0xc099]))),
+            Err(VerifyError::ForeignFormat)
+        );
+        assert_eq!(
+            verify_write_sequence(10, 11, &[13, 1], || Some((12, vec![13, 1, 16, 7]))),
+            Ok(12)
+        );
+    }
+
+    #[test]
+    fn short_lived_owner_exit_does_not_drop_capture_but_handoff_does() {
+        assert!(!owner_changed_during_read(Some(42), None));
+        assert!(!owner_changed_during_read(Some(42), Some(42)));
+        assert!(!owner_changed_during_read(None, None));
+        assert!(owner_changed_during_read(Some(42), Some(99)));
+        assert!(owner_changed_during_read(None, Some(99)));
+    }
+
+    #[test]
+    fn bounded_copy_truncates_text_before_padding_and_caps_capacity() {
+        let mut padded_u16 = b"H\0i\0\0\0".to_vec();
+        padded_u16.extend(vec![0xaa; 256]);
+        let copied = copy_slice_bounded(&padded_u16, TextReadKind::Utf16, 4).unwrap();
+        assert_eq!(copied, b"H\0i\0");
+        assert_eq!(copied.capacity(), 4);
+        assert_eq!(
+            copy_slice_bounded(&padded_u16, TextReadKind::Utf16, 2),
+            Err(ReadError::OverBudget)
+        );
+
+        let mut padded_html = b"<b>ok</b>\0".to_vec();
+        padded_html.extend(vec![0xff; 256]);
+        let copied = copy_slice_bounded(&padded_html, TextReadKind::ByteNul, 9).unwrap();
+        assert_eq!(copied, b"<b>ok</b>");
+        assert_eq!(copied.capacity(), 9);
+        assert_eq!(
+            copy_slice_bounded(&padded_html, TextReadKind::ByteNul, 8),
+            Err(ReadError::OverBudget)
+        );
     }
 
     #[test]

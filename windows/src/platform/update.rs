@@ -14,21 +14,22 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Read, Seek, Write};
 use std::mem::size_of;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, HANDLE,
+    HWND, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Networking::WinHttp::{
     INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
@@ -60,6 +61,7 @@ const USER_AGENT: &str = concat!("Clipmini/", env!("CARGO_PKG_VERSION"));
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_ASSET_BYTES: usize = 512 * 1024 * 1024;
+const MAX_INITIAL_RESERVE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const DOWNLOAD_BUFFER_BYTES: usize = 64 * 1024;
 const PARENT_WAIT_TIMEOUT_MS: u32 = 60_000;
@@ -343,6 +345,7 @@ const DOWNLOADING: u8 = 1;
 const CANCELLED: u8 = 2;
 const INSTALLING: u8 = 3;
 static INSTALL_STATE: AtomicU8 = AtomicU8::new(IDLE);
+static ACTIVE_REQUEST: RequestSlot = Mutex::new(None);
 
 pub fn can_cancel_install() -> bool {
     INSTALL_STATE.load(Ordering::SeqCst) == DOWNLOADING
@@ -350,9 +353,17 @@ pub fn can_cancel_install() -> bool {
 
 /// A successful cancellation prevents helper launch, including during extraction.
 pub fn cancel_install() -> bool {
-    INSTALL_STATE
+    let cancelled = INSTALL_STATE
         .compare_exchange(DOWNLOADING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
+        .is_ok();
+    if cancelled {
+        let _ = cancel_active_request_in(&ACTIVE_REQUEST);
+    }
+    cancelled
+}
+
+fn is_install_cancelled() -> bool {
+    INSTALL_STATE.load(Ordering::SeqCst) == CANCELLED
 }
 
 fn begin_install(state: &AtomicU8) -> Result<(), String> {
@@ -447,6 +458,7 @@ fn repair_uninstaller(runtime: Arc<Runtime>) -> Result<(), String> {
         &url,
         MAX_BODY_BYTES,
         Some("application/vnd.github+json"),
+        Some(&ACTIVE_REQUEST),
         |_, _| check_cancelled(),
     )?;
     let body = String::from_utf8(bytes)
@@ -466,28 +478,13 @@ fn download_verify_and_stage(
         plan.checksums_url,
         MAX_MANIFEST_BYTES,
         Some("text/plain"),
+        Some(&ACTIVE_REQUEST),
         |_, _| check_cancelled(),
     )?;
     let manifest = String::from_utf8(manifest_bytes)
         .map_err(|_| "The update checksum file is not valid UTF-8.".to_string())
         .inspect_err(|_| release.remember_failure())?;
-
-    let mut progress = ProgressReporter::default();
-    let asset = http_get(
-        plan.download_url,
-        MAX_ASSET_BYTES,
-        Some("application/octet-stream"),
-        |downloaded, total| {
-            if let Some(message) = progress.update(downloaded, total) {
-                send_status(runtime, &message);
-            }
-            check_cancelled()
-        },
-    )?;
-
-    check_cancelled()?;
-    send_status(runtime, "Verifying update…");
-    verify_sha256(&asset, &manifest, plan.download_name)
+    parse_sha256_manifest(&manifest, plan.download_name)
         .inspect_err(|_| release.remember_failure())?;
 
     let data_dir = clipmini_data_dir()
@@ -499,13 +496,48 @@ fn download_verify_and_stage(
         &data_dir,
     ))?;
     prepare_staging_dir(&staging_dir)?;
+
+    let mut progress = ProgressReporter::default();
+    let target = HttpTarget {
+        url: plan.download_url,
+        max_bytes: MAX_ASSET_BYTES,
+        accept: Some("application/octet-stream"),
+        cancel_slot: Some(&ACTIVE_REQUEST),
+    };
     let result = match plan.kind {
         InstallKind::Zip => {
-            send_status(runtime, "Extracting update…");
-            stage_and_launch(runtime, &staging_dir, &asset, release)
+            let zip_path = staging_dir.join("update.zip");
+            let actual_sha256 = http_download_to_file(&target, &zip_path, |downloaded, total| {
+                if let Some(message) = progress.update(downloaded, total) {
+                    send_status(runtime, &message);
+                }
+                check_cancelled()
+            });
+            actual_sha256.and_then(|digest| {
+                check_cancelled()?;
+                send_status(runtime, "Verifying update…");
+                verify_sha256_digest(&digest, &manifest, plan.download_name)
+                    .inspect_err(|_| release.remember_failure())?;
+                send_status(runtime, "Extracting update…");
+                stage_and_launch_from_file(runtime, &staging_dir, &zip_path, release)
+            })
         }
         InstallKind::Installer => {
-            stage_and_launch_installer(runtime, &staging_dir, &asset, &sha256_hex(&asset))
+            let setup_path = staging_dir.join("setup.exe");
+            let actual_sha256 =
+                http_download_to_file(&target, &setup_path, |downloaded, total| {
+                    if let Some(message) = progress.update(downloaded, total) {
+                        send_status(runtime, &message);
+                    }
+                    check_cancelled()
+                });
+            actual_sha256.and_then(|digest| {
+                check_cancelled()?;
+                send_status(runtime, "Verifying update…");
+                let verified_sha256 = verify_sha256_digest(&digest, &manifest, plan.download_name)
+                    .inspect_err(|_| release.remember_failure())?;
+                launch_staged_installer(runtime, &staging_dir, &setup_path, &verified_sha256)
+            })
         }
     };
     if result.is_err() {
@@ -646,16 +678,19 @@ fn windows_x64_name(name: &str) -> bool {
         .any(|token| lower.contains(token))
 }
 
-fn stage_and_launch(
+fn stage_and_launch_from_file(
     runtime: &Runtime,
     staging_dir: &Path,
-    asset: &[u8],
+    zip_path: &Path,
     release: &ReleaseInfo,
 ) -> Result<(), String> {
     let extract_dir = staging_dir.join("extracted");
     fs::create_dir_all(&extract_dir)
         .map_err(|error| format!("Cannot prepare the update extraction directory: {error}"))?;
-    extract_zip(asset, &extract_dir)?;
+    let file = fs::File::open(zip_path)
+        .map_err(|error| format!("Cannot open the staged update archive: {error}"))?;
+    extract_zip_reader(BufReader::new(file), &extract_dir)?;
+    let _ = fs::remove_file(zip_path);
     let staged_app_dir = find_app_dir(&extract_dir)
         .ok_or_else(|| "The update archive does not contain clipmini.exe.".to_string())?;
     let staged_app_dir = absolute_path(&staged_app_dir)?;
@@ -666,25 +701,19 @@ fn stage_and_launch(
     launch_helper_with_mode(HelperMode::Zip, &staged_app_dir, staging_dir, None)
 }
 
-fn stage_and_launch_installer(
+fn launch_staged_installer(
     runtime: &Runtime,
     staging_dir: &Path,
-    asset: &[u8],
-    expected_sha256: &str,
+    setup_path: &Path,
+    verified_sha256: &str,
 ) -> Result<(), String> {
-    let setup_path = staging_dir.join("setup.exe");
-    let mut file = fs::File::create_new(&setup_path)
-        .map_err(|error| format!("Cannot stage the update installer: {error}"))?;
-    std::io::Write::write_all(&mut file, asset)
-        .map_err(|error| format!("Cannot write the update installer: {error}"))?;
-    drop(file);
     begin_install(&INSTALL_STATE)?;
     send_status(runtime, "Installing update…");
     launch_helper_with_mode(
         HelperMode::Installer,
-        &setup_path,
+        setup_path,
         staging_dir,
-        Some(expected_sha256),
+        Some(verified_sha256),
     )
 }
 
@@ -738,9 +767,14 @@ fn safe_zip_component(part: &str) -> bool {
         .is_some_and(|suffix| suffix.chars().count() == 1 && "0123456789¹²³".contains(suffix))
 }
 
+#[cfg(test)]
 fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
+    extract_zip_reader(std::io::Cursor::new(bytes), destination)
+}
+
+fn extract_zip_reader<R: Read + Seek>(reader: R, destination: &Path) -> Result<(), String> {
     const INVALID: &str = "The update archive is invalid or contains unsafe entries.";
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| INVALID)?;
+    let mut zip = zip::ZipArchive::new(reader).map_err(|_| INVALID)?;
     if zip.is_empty() || zip.has_duplicate_names() {
         return Err(INVALID.into());
     }
@@ -1332,18 +1366,185 @@ impl ProgressReporter {
     }
 }
 
-/// Blocking HTTPS GET with manual redirect handling. Only URLs accepted by
-/// [`trusted_url`] are requested, each redirect target is re-validated, and the
-/// body is capped at `max_bytes`.
+type CloseFn = fn(usize);
+type RequestSlot = Mutex<Option<Arc<CloseOnceHandle>>>;
+
+struct CloseOnceHandle {
+    raw: Mutex<Option<usize>>,
+    close: CloseFn,
+}
+
+impl CloseOnceHandle {
+    fn new(handle: *mut core::ffi::c_void) -> Self {
+        Self::with_closer(handle as usize, close_winhttp_raw)
+    }
+
+    fn with_closer(handle: usize, close: CloseFn) -> Self {
+        Self {
+            raw: Mutex::new(Some(handle)),
+            close,
+        }
+    }
+
+    fn close_once(&self) -> bool {
+        let taken = self.raw.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = taken {
+            (self.close)(handle);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for CloseOnceHandle {
+    fn drop(&mut self) {
+        let _ = self.close_once();
+    }
+}
+
+fn close_winhttp_raw(handle: usize) {
+    unsafe {
+        let _ = WinHttpCloseHandle(handle as *mut core::ffi::c_void);
+    }
+}
+
+fn cancel_active_request_in(slot: &RequestSlot) -> bool {
+    let active = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    active.is_some_and(|handle| handle.close_once())
+}
+
+struct ActiveRequestGuard<'a> {
+    slot: Option<&'a RequestSlot>,
+    handle: Arc<CloseOnceHandle>,
+    raw: *mut core::ffi::c_void,
+}
+
+impl<'a> ActiveRequestGuard<'a> {
+    fn register(slot: Option<&'a RequestSlot>, raw: *mut core::ffi::c_void) -> Self {
+        let handle = Arc::new(CloseOnceHandle::new(raw));
+        if let Some(slot) = slot {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&handle));
+        }
+        Self { slot, handle, raw }
+    }
+}
+
+impl Drop for ActiveRequestGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.handle))
+            {
+                guard.take();
+            }
+        }
+        let _ = self.handle.close_once();
+    }
+}
+
+struct HttpTarget<'a> {
+    url: &'a str,
+    max_bytes: usize,
+    accept: Option<&'a str>,
+    cancel_slot: Option<&'static RequestSlot>,
+}
+
+/// Blocking HTTPS GET into memory with manual redirect handling. Only URLs
+/// accepted by [`trusted_url`] are requested, each redirect target is
+/// re-validated, initial reservation is capped, and the body is capped at
+/// `max_bytes`.
 fn http_get(
     url: &str,
     max_bytes: usize,
     accept: Option<&str>,
-    mut on_progress: impl FnMut(u64, Option<u64>) -> Result<(), String>,
+    cancel_slot: Option<&'static RequestSlot>,
+    on_progress: impl FnMut(u64, Option<u64>) -> Result<(), String>,
 ) -> Result<Vec<u8>, String> {
-    if !trusted_url(url) {
+    let target = HttpTarget {
+        url,
+        max_bytes,
+        accept,
+        cancel_slot,
+    };
+    let mut body = Vec::new();
+    http_stream_get(
+        &target,
+        &mut body,
+        |body, content_length| {
+            if let Some(length) = content_length {
+                let reserve = (length as usize)
+                    .min(max_bytes)
+                    .min(MAX_INITIAL_RESERVE_BYTES);
+                body.try_reserve(reserve)
+                    .map_err(|_| "Not enough memory for the update download.".to_string())?;
+            }
+            Ok(())
+        },
+        |body, chunk| {
+            body.try_reserve(chunk.len())
+                .map_err(|_| "Not enough memory for the update download.".to_string())?;
+            body.extend_from_slice(chunk);
+            Ok(())
+        },
+        on_progress,
+    )?;
+    Ok(body)
+}
+
+/// Streams a verified HTTPS GET response directly to `dest`, computing its
+/// lowercase hex SHA-256 digest in a single pass.
+fn http_download_to_file(
+    target: &HttpTarget<'_>,
+    dest: &Path,
+    on_progress: impl FnMut(u64, Option<u64>) -> Result<(), String>,
+) -> Result<String, String> {
+    let mut file = fs::File::create_new(dest)
+        .map_err(|error| format!("Cannot stage the update download: {error}"))?;
+    let mut hasher = Sha256::new();
+    let mut state = (&mut file, &mut hasher);
+    let result = http_stream_get(
+        target,
+        &mut state,
+        |_, _| Ok(()),
+        |(file, hasher), chunk| {
+            hasher.update(chunk);
+            file.write_all(chunk)
+                .map_err(|error| format!("Cannot write the update download: {error}"))
+        },
+        on_progress,
+    );
+    if let Err(error) = result {
+        drop(file);
+        let _ = fs::remove_file(dest);
+        return Err(error);
+    }
+    file.flush()
+        .map_err(|error| format!("Cannot finish writing the update download: {error}"))?;
+    drop(file);
+    Ok(digest_hex(hasher.finalize()))
+}
+
+fn http_stream_get<T>(
+    target: &HttpTarget<'_>,
+    state: &mut T,
+    mut on_response: impl FnMut(&mut T, Option<u64>) -> Result<(), String>,
+    mut on_chunk: impl FnMut(&mut T, &[u8]) -> Result<(), String>,
+    mut on_progress: impl FnMut(u64, Option<u64>) -> Result<(), String>,
+) -> Result<(u64, Option<u64>), String> {
+    if !trusted_url(target.url) {
         return Err("The update URL is not a trusted HTTPS GitHub URL.".into());
     }
+    let cancellable = target.cancel_slot.is_some();
+    let map_err = |context: &str, error: &windows::core::Error| -> String {
+        if cancellable && is_install_cancelled() {
+            "Update cancelled.".into()
+        } else {
+            error_text(context, error)
+        }
+    };
     unsafe {
         let agent = wide(USER_AGENT);
         let session = WinHttpOpen(
@@ -1358,7 +1559,7 @@ fn http_get(
         }
         let session = InternetHandle(session);
         WinHttpSetTimeouts(session.0, 5_000, 15_000, 15_000, 30_000)
-            .map_err(|error| error_text("Cannot configure the update download", &error))?;
+            .map_err(|error| map_err("Cannot configure the update download", &error))?;
         let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         let _ = WinHttpSetOption(
             Some(session.0 as *const _),
@@ -1366,9 +1567,10 @@ fn http_get(
             Some(&policy.to_ne_bytes()),
         );
 
-        let mut current = url.to_owned();
+        let mut current = target.url.to_owned();
         for hop in 0..=MAX_REDIRECTS {
-            let (host, target) = parse_https_url(&current)
+            on_progress(0, None)?;
+            let (host, request_target) = parse_https_url(&current)
                 .ok_or_else(|| "The update URL is not a trusted HTTPS GitHub URL.".to_string())?;
             let wide_host = wide(host);
             let connection = WinHttpConnect(
@@ -1378,11 +1580,14 @@ fn http_get(
                 0,
             );
             if connection.is_null() {
+                if cancellable && is_install_cancelled() {
+                    return Err("Update cancelled.".into());
+                }
                 return Err(thread_error("Cannot connect to the update server"));
             }
             let connection = InternetHandle(connection);
             let verb = wide("GET");
-            let path = wide(&target);
+            let path = wide(&request_target);
             let request = WinHttpOpenRequest(
                 connection.0,
                 PCWSTR(verb.as_ptr()),
@@ -1393,64 +1598,73 @@ fn http_get(
                 WINHTTP_FLAG_SECURE,
             );
             if request.is_null() {
+                if cancellable && is_install_cancelled() {
+                    return Err("Update cancelled.".into());
+                }
                 return Err(thread_error("Cannot create the update request"));
             }
-            let request = InternetHandle(request);
+            let request = ActiveRequestGuard::register(target.cancel_slot, request);
+            on_progress(0, None)?;
             WinHttpSetOption(
-                Some(request.0 as *const _),
+                Some(request.raw as *const _),
                 WINHTTP_OPTION_REDIRECT_POLICY,
                 Some(&policy.to_ne_bytes()),
             )
-            .map_err(|error| error_text("Cannot configure the update redirect policy", &error))?;
+            .map_err(|error| map_err("Cannot configure the update redirect policy", &error))?;
 
             let mut header_text = format!("User-Agent: {USER_AGENT}");
-            if let Some(accept) = accept {
+            if let Some(accept) = target.accept {
                 header_text.push_str("\r\nAccept: ");
                 header_text.push_str(accept);
             }
             let headers: Vec<u16> = header_text.encode_utf16().collect();
-            WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0)
-                .map_err(|error| error_text("Cannot send the update request", &error))?;
-            WinHttpReceiveResponse(request.0, std::ptr::null_mut())
-                .map_err(|error| error_text("Cannot read the update server response", &error))?;
+            on_progress(0, None)?;
+            WinHttpSendRequest(request.raw, Some(&headers), None, 0, 0, 0)
+                .map_err(|error| map_err("Cannot send the update request", &error))?;
+            on_progress(0, None)?;
+            WinHttpReceiveResponse(request.raw, std::ptr::null_mut())
+                .map_err(|error| map_err("Cannot read the update server response", &error))?;
 
-            let status = query_status(request.0)?;
+            let status = query_status(request.raw).map_err(|error| {
+                if cancellable && is_install_cancelled() {
+                    "Update cancelled.".into()
+                } else {
+                    error
+                }
+            })?;
             match status {
                 200 => {
                     let content_length =
-                        query_content_length(request.0).filter(|length| *length > 0);
+                        query_content_length(request.raw).filter(|length| *length > 0);
                     if let Some(length) = content_length
-                        && length > max_bytes as u64
+                        && length > target.max_bytes as u64
                     {
                         return Err("The update download is too large.".into());
                     }
-                    let mut body = Vec::new();
-                    if let Some(length) = content_length {
-                        body.reserve((length as usize).min(max_bytes));
-                    }
+                    on_response(state, content_length)?;
                     let mut buffer = vec![0u8; DOWNLOAD_BUFFER_BYTES];
                     let mut downloaded = 0u64;
                     loop {
                         let mut read = 0u32;
                         WinHttpReadData(
-                            request.0,
+                            request.raw,
                             buffer.as_mut_ptr().cast(),
                             buffer.len() as u32,
                             &mut read,
                         )
-                        .map_err(|error| error_text("Cannot read the update download", &error))?;
+                        .map_err(|error| map_err("Cannot read the update download", &error))?;
                         if read == 0 {
                             break;
                         }
                         let read = read as usize;
-                        if body.len().saturating_add(read) > max_bytes {
+                        if downloaded.saturating_add(read as u64) > target.max_bytes as u64 {
                             return Err("The update download is too large.".into());
                         }
-                        body.extend_from_slice(&buffer[..read]);
+                        on_chunk(state, &buffer[..read])?;
                         downloaded = downloaded.saturating_add(read as u64);
                         on_progress(downloaded, content_length)?;
                     }
-                    if body.is_empty() {
+                    if downloaded == 0 {
                         return Err("The update server returned an empty response.".into());
                     }
                     if let Some(expected) = content_length
@@ -1459,13 +1673,20 @@ fn http_get(
                         return Err("The update download ended before completing.".into());
                     }
                     on_progress(downloaded, content_length)?;
-                    return Ok(body);
+                    return Ok((downloaded, content_length));
                 }
                 301 | 302 | 303 | 307 | 308 => {
                     if hop == MAX_REDIRECTS {
                         return Err("The update download redirected too many times.".into());
                     }
-                    let location = query_location(request.0)?;
+                    on_progress(0, None)?;
+                    let location = query_location(request.raw).map_err(|error| {
+                        if cancellable && is_install_cancelled() {
+                            "Update cancelled.".into()
+                        } else {
+                            error
+                        }
+                    })?;
                     current = resolve_redirect(&current, &location)?;
                 }
                 403 | 429 => {
@@ -1821,8 +2042,8 @@ fn check_upgrade_with_repair(
 }
 
 fn apply_installer_update(helper: &HelperArgs) -> Result<(), String> {
-    wait_for_process_exit(helper.parent_pid)?;
     let install_dir = absolute_path(&helper.install_dir)?;
+    wait_for_process_exit(helper.parent_pid, &install_dir)?;
     let expected_setup = helper.staging_dir.join("setup.exe");
     if helper.staged_app_dir != expected_setup {
         return Err(MANUAL_UPDATE.into());
@@ -1911,9 +2132,14 @@ fn apply_installer_update(helper: &HelperArgs) -> Result<(), String> {
     spawn_updated_app(&install_dir)
 }
 
+fn write_sorted_manifest(dir: &Path, entries: &mut [String]) -> std::io::Result<()> {
+    entries.sort();
+    fs::write(dir.join(INSTALL_MARKER), entries.join("\n"))
+}
+
 fn apply_update(helper: &HelperArgs) -> Result<(), String> {
-    wait_for_process_exit(helper.parent_pid)?;
     let install_dir = absolute_path(&helper.install_dir)?;
+    wait_for_process_exit(helper.parent_pid, &install_dir)?;
     let staged_app_dir = &helper.staged_app_dir;
     let extracted = helper.staging_dir.join("extracted");
     if staged_app_dir != &extracted && staged_app_dir.parent() != Some(&extracted) {
@@ -1938,24 +2164,33 @@ fn apply_update(helper: &HelperArgs) -> Result<(), String> {
             entries.push(format!("{} {name}", sha256_hex(&bytes)));
         }
     }
-    fs::write(staged_app_dir.join(INSTALL_MARKER), entries.join("\n"))
-        .map_err(|_| MANUAL_UPDATE)?;
-    entries.sort();
+    write_sorted_manifest(staged_app_dir, &mut entries).map_err(|_| MANUAL_UPDATE)?;
     if verified_inventory(staged_app_dir)? != entries {
         return Err(MANUAL_UPDATE.into());
     }
     // `original` was just verified in full above; the swap loop re-checks the
     // manifest cheaply and re-hashes the moved backup before going live.
-    let backup = swap_install_dirs_inner(
+    let backup = match swap_install_dirs_inner(
         &install_dir,
         staged_app_dir,
         std::process::id(),
         &original,
         false,
-    )?;
+    ) {
+        Ok(backup) => backup,
+        Err(error) => {
+            if error.rolled_back && install_dir.join("clipmini.exe").is_file() {
+                let _ = spawn_updated_app(&install_dir);
+            }
+            return Err(error.message);
+        }
+    };
     if let Err(message) = spawn_updated_app(&install_dir) {
         rollback(&install_dir, staged_app_dir, &backup, &original, &entries)
             .map_err(|error| format!("{message} {error}"))?;
+        if install_dir.join("clipmini.exe").is_file() {
+            let _ = spawn_updated_app(&install_dir);
+        }
         return Err(message);
     }
     update_registered_display_version(&install_dir, &version);
@@ -2030,13 +2265,69 @@ where
     Err("Rename retry exhausted.".into())
 }
 
-fn wait_for_process_exit(pid: u32) -> Result<(), String> {
+fn query_process_image_path(handle: HANDLE) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 1024];
+    loop {
+        let mut len = buf.len() as u32;
+        let result = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        };
+        match result {
+            Ok(()) => {
+                use std::os::windows::ffi::OsStringExt;
+                return Some(PathBuf::from(OsString::from_wide(&buf[..len as usize])));
+            }
+            Err(error)
+                if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() && buf.len() < 32_768 =>
+            {
+                buf.resize(buf.len() * 2, 0);
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn process_image_matches(image: &Path, expected_exe: &Path) -> bool {
+    let norm = |path: &Path| {
+        let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        strip_verbatim_prefix(&resolved)
+            .unwrap_or(resolved)
+            .to_string_lossy()
+            .to_lowercase()
+    };
+    norm(image) == norm(expected_exe)
+}
+
+fn wait_for_process_exit(pid: u32, install_dir: &Path) -> Result<(), String> {
+    let expected_exe = install_dir.join("clipmini.exe");
     unsafe {
-        let handle = match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+        let handle = match OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        ) {
             Ok(handle) => handle,
-            Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
+            Err(error)
+                if error.code() == ERROR_INVALID_PARAMETER.to_hresult()
+                    || error.code() == ERROR_ACCESS_DENIED.to_hresult() =>
+            {
+                return Ok(());
+            }
             Err(error) => return Err(error_text("Cannot wait for Clipmini to exit", &error)),
         };
+        let Some(image) = query_process_image_path(handle) else {
+            let _ = CloseHandle(handle);
+            return Ok(());
+        };
+        if !process_image_matches(&image, &expected_exe) {
+            let _ = CloseHandle(handle);
+            return Ok(());
+        }
         let wait = WaitForSingleObject(handle, PARENT_WAIT_TIMEOUT_MS);
         let _ = CloseHandle(handle);
         if wait == WAIT_OBJECT_0 {
@@ -2055,6 +2346,21 @@ fn backup_path(install_dir: &Path, pid: u32) -> PathBuf {
     PathBuf::from(format!("{trimmed}.old-{pid}"))
 }
 
+#[derive(Debug)]
+struct SwapError {
+    message: String,
+    rolled_back: bool,
+}
+
+impl SwapError {
+    fn plain(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            rolled_back: false,
+        }
+    }
+}
+
 #[cfg(test)]
 fn swap_install_dirs(
     install_dir: &Path,
@@ -2062,7 +2368,16 @@ fn swap_install_dirs(
     pid: u32,
     original: &[String],
 ) -> Result<PathBuf, String> {
-    swap_install_dirs_inner(install_dir, staged_app_dir, pid, original, true)
+    swap_install_dirs_with_retry(
+        install_dir,
+        staged_app_dir,
+        pid,
+        original,
+        true,
+        3,
+        Duration::from_millis(1),
+    )
+    .map_err(|error| error.message)
 }
 
 fn swap_install_dirs_inner(
@@ -2071,42 +2386,77 @@ fn swap_install_dirs_inner(
     pid: u32,
     original: &[String],
     verify_before_swap: bool,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, SwapError> {
+    swap_install_dirs_with_retry(
+        install_dir,
+        staged_app_dir,
+        pid,
+        original,
+        verify_before_swap,
+        SWAP_RETRY_ATTEMPTS,
+        SWAP_RETRY_DELAY,
+    )
+}
+
+fn swap_install_dirs_with_retry(
+    install_dir: &Path,
+    staged_app_dir: &Path,
+    pid: u32,
+    original: &[String],
+    verify_before_swap: bool,
+    attempts: usize,
+    delay: Duration,
+) -> Result<PathBuf, SwapError> {
     let backup = backup_path(install_dir, pid);
-    if backup.try_exists().map_err(|_| MANUAL_UPDATE)? {
-        return Err(
-            "An earlier update backup exists. Keep it and replace Clipmini manually.".into(),
-        );
+    if backup.try_exists().map_err(|_| SwapError::plain(MANUAL_UPDATE))? {
+        return Err(SwapError::plain(
+            "An earlier update backup exists. Keep it and replace Clipmini manually.",
+        ));
     }
     if verify_before_swap && !owns_install(install_dir, original) {
-        return Err(MANUAL_UPDATE.into());
+        return Err(SwapError::plain(MANUAL_UPDATE));
     }
-    let deadline = Instant::now() + SWAP_RETRY_DELAY * SWAP_RETRY_ATTEMPTS as u32;
+    let deadline = Instant::now() + delay * attempts.max(1) as u32;
     loop {
-        // Avoid rehashing the full installation every 150ms. The moved
+        // Avoid rehashing the full installation every retry tick. The moved
         // backup is verified in full before the new directory goes live.
-        if read_inventory(install_dir)? != original {
-            return Err(MANUAL_UPDATE.into());
+        if read_inventory(install_dir).map_err(SwapError::plain)? != original {
+            return Err(SwapError::plain(MANUAL_UPDATE));
         }
         match fs::rename(install_dir, &backup) {
             Ok(()) => break,
             Err(error) if Instant::now() >= deadline => {
-                return Err(format!(
+                return Err(SwapError::plain(format!(
                     "Cannot replace the existing Clipmini install: {error}"
-                ));
+                )));
             }
-            Err(_) => thread::sleep(SWAP_RETRY_DELAY),
+            Err(_) => thread::sleep(delay),
         }
     }
     // Both paths live under LocalAppData. Refuse cross-volume moves instead
     // of copying into a partially populated destination.
     if !owns_install(&backup, original) {
-        return Err(backup_error(&backup));
+        return Err(SwapError::plain(backup_error(&backup)));
     }
-    if install_dir.try_exists().unwrap_or(true) || fs::rename(staged_app_dir, install_dir).is_err()
-    {
-        restore_backup(install_dir, &backup, original)?;
-        return Err(MANUAL_UPDATE.into());
+    let rename_result =
+        retry_rename_with_guard(staged_app_dir, install_dir, attempts, delay, || {
+            if install_dir.try_exists().unwrap_or(true) {
+                Err(MANUAL_UPDATE.into())
+            } else {
+                Ok(())
+            }
+        });
+    if let Err(error) = rename_result {
+        restore_backup(install_dir, &backup, original).map_err(SwapError::plain)?;
+        let message = if error == MANUAL_UPDATE {
+            error
+        } else {
+            format!("Cannot move the staged update into place: {error}")
+        };
+        return Err(SwapError {
+            message,
+            rolled_back: true,
+        });
     }
     Ok(backup)
 }
@@ -2263,23 +2613,22 @@ fn wide_os(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(Some(0)).collect()
 }
 
-/// Returns the lowercase hexadecimal SHA-256 digest of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut text = String::with_capacity(digest.len() * 2);
-    for byte in digest {
+fn digest_hex(digest: impl AsRef<[u8]>) -> String {
+    let bytes = digest.as_ref();
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         use std::fmt::Write as _;
         let _ = write!(text, "{byte:02x}");
     }
     text
 }
 
-/// Verifies `bytes` against the `file_name` entry of a `SHA256SUMS` manifest.
-///
-/// Accepts the standard `<hex>  <name>` layout, an optional `*` binary marker,
-/// blank lines, and `#` comments. A missing entry or a malformed digest is an
-/// error, never a silent success.
-pub fn verify_sha256(bytes: &[u8], manifest: &str, file_name: &str) -> Result<(), String> {
+/// Returns the lowercase hexadecimal SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    digest_hex(Sha256::digest(bytes))
+}
+
+fn parse_sha256_manifest<'a>(manifest: &'a str, file_name: &str) -> Result<&'a str, String> {
     let mut matched: Option<&str> = None;
     for line in manifest.lines() {
         if line.trim().is_empty() || line.starts_with('#') {
@@ -2302,13 +2651,29 @@ pub fn verify_sha256(bytes: &[u8], manifest: &str, file_name: &str) -> Result<()
         }
         matched = Some(expected);
     }
-    let Some(expected) = matched else {
-        return Err(format!("No SHA-256 entry for {file_name}."));
-    };
-    if expected.eq_ignore_ascii_case(&sha256_hex(bytes)) {
-        return Ok(());
+    matched.ok_or_else(|| format!("No SHA-256 entry for {file_name}."))
+}
+
+fn verify_sha256_digest(
+    actual_hex: &str,
+    manifest: &str,
+    file_name: &str,
+) -> Result<String, String> {
+    let expected = parse_sha256_manifest(manifest, file_name)?;
+    if expected.eq_ignore_ascii_case(actual_hex) {
+        return Ok(actual_hex.to_ascii_lowercase());
     }
     Err("The update checksum does not match.".into())
+}
+
+/// Verifies `bytes` against the `file_name` entry of a `SHA256SUMS` manifest.
+///
+/// Accepts the standard `<hex>  <name>` layout, an optional `*` binary marker,
+/// blank lines, and `#` comments. A missing entry or a malformed digest is an
+/// error, never a silent success.
+#[cfg(test)]
+pub fn verify_sha256(bytes: &[u8], manifest: &str, file_name: &str) -> Result<(), String> {
+    verify_sha256_digest(&sha256_hex(bytes), manifest, file_name).map(|_| ())
 }
 
 /// Blocking. Run on a worker when consuming the full outcome directly.
@@ -2319,6 +2684,7 @@ pub fn check_for_updates() -> UpdateCheckOutcome {
             &url,
             MAX_BODY_BYTES,
             Some("application/vnd.github+json"),
+            None,
             |_, _| Ok(()),
         )?;
         String::from_utf8(bytes).map_err(|_| "GitHub returned invalid UTF-8.".into())
@@ -2471,6 +2837,8 @@ fn release_info(tag: String, version: Version, assets: &[GithubAsset]) -> Option
         checksums_url: None,
         invalid_checksums: false,
     };
+    let mut duplicate_zip = false;
+    let mut duplicate_setup = false;
     for asset in assets {
         let url = &asset.browser_download_url;
         let trusted = matches_asset_url(url, &release.tag, &asset.name);
@@ -2481,12 +2849,28 @@ fn release_info(tag: String, version: Version, assets: &[GithubAsset]) -> Option
                 release.checksums_url = Some(url.clone());
             }
         } else if trusted && is_update_asset_name(&asset.name) {
-            release.download_name = Some(asset.name.clone());
-            release.download_url = Some(url.clone());
+            if release.download_url.is_some() {
+                duplicate_zip = true;
+            } else {
+                release.download_name = Some(asset.name.clone());
+                release.download_url = Some(url.clone());
+            }
         } else if trusted && is_setup_asset_name(&asset.name) {
-            release.setup_name = Some(asset.name.clone());
-            release.setup_url = Some(url.clone());
+            if release.setup_url.is_some() {
+                duplicate_setup = true;
+            } else {
+                release.setup_name = Some(asset.name.clone());
+                release.setup_url = Some(url.clone());
+            }
         }
+    }
+    if duplicate_zip {
+        release.download_name = None;
+        release.download_url = None;
+    }
+    if duplicate_setup {
+        release.setup_name = None;
+        release.setup_url = None;
     }
     (release.setup_url.is_some() || release.download_url.is_some()).then_some(release)
 }
@@ -3015,7 +3399,7 @@ mod tests {
     }
 
     fn zip_fixture(names: &[&str]) -> Vec<u8> {
-        use std::io::Write;
+        use std::io::{Cursor, Write};
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default();
         for &name in names {
@@ -3718,5 +4102,198 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn swap_retry_rollback_preserves_underlying_rename_error() {
+        let root = TestDir::new("swap-error");
+        let dir = root.path().join("Clipmini");
+        let missing = root.path().join("does-not-exist");
+        let original = managed(&dir, "1.0.0");
+
+        let error = swap_install_dirs_with_retry(
+            &dir,
+            &missing,
+            7777,
+            &original,
+            true,
+            3,
+            Duration::from_millis(1),
+        )
+        .expect_err("swap with missing staged dir must fail");
+        assert!(error.rolled_back);
+        assert_ne!(error.message, MANUAL_UPDATE);
+        assert!(
+            error
+                .message
+                .starts_with("Cannot move the staged update into place:"),
+            "unexpected error: {}",
+            error.message
+        );
+        assert!(owns_install(&dir, &original));
+        assert!(!backup_path(&dir, 7777).exists());
+    }
+
+    #[test]
+    fn write_sorted_manifest_sorts_entries_before_writing() {
+        let root = TestDir::new("sorted-manifest");
+        let mut entries = vec![
+            "ccc z.dll".to_string(),
+            "aaa a.exe".to_string(),
+            "bbb m.txt".to_string(),
+        ];
+        write_sorted_manifest(root.path(), &mut entries).unwrap();
+        let expected = "aaa a.exe\nbbb m.txt\nccc z.dll";
+        assert_eq!(
+            fs::read_to_string(root.path().join(INSTALL_MARKER)).unwrap(),
+            expected
+        );
+        assert_eq!(entries, ["aaa a.exe", "bbb m.txt", "ccc z.dll"]);
+    }
+
+    #[test]
+    fn release_info_rejects_duplicate_windows_assets() {
+        let tag = "v0.6.0".to_string();
+        let version = tagged("0.6.0");
+        let asset = |name: &str| GithubAsset {
+            name: name.to_string(),
+            browser_download_url: format!("{RELEASE_DOWNLOAD_PREFIX}{tag}/{name}"),
+        };
+        let setup_a = "Clipmini-0.6.0-windows-x64-setup.exe";
+        let setup_b = "Clipmini-0.6.0-alt-windows-x64-setup.exe";
+        let zip_a = "Clipmini-0.6.0-windows-x64.zip";
+        let zip_b = "Clipmini-0.6.0-alt-windows-x64.zip";
+
+        // Two matching ZIPs (distinct or identical names) without setup => None.
+        assert!(
+            release_info(tag.clone(), version.clone(), &[asset(zip_a), asset(zip_b), asset(SUMS)])
+                .is_none()
+        );
+        assert!(
+            release_info(tag.clone(), version.clone(), &[asset(zip_a), asset(zip_a), asset(SUMS)])
+                .is_none()
+        );
+
+        // Two matching setups without ZIP => None.
+        assert!(
+            release_info(
+                tag.clone(),
+                version.clone(),
+                &[asset(setup_a), asset(setup_b), asset(SUMS)]
+            )
+            .is_none()
+        );
+
+        // Duplicate ZIP + single valid setup => ZIP cleared, setup remains usable.
+        let dup_zip = release_info(
+            tag.clone(),
+            version.clone(),
+            &[asset(zip_a), asset(zip_b), asset(setup_a), asset(SUMS)],
+        )
+        .expect("unambiguous setup should remain");
+        assert!(dup_zip.download_url.is_none());
+        assert!(dup_zip.download_name.is_none());
+        assert_eq!(dup_zip.setup_name.as_deref(), Some(setup_a));
+        assert!(plan_install(&dup_zip, false).is_err());
+        assert!(plan_install(&dup_zip, true).is_ok());
+
+        // Valid ZIP + duplicate setup => setup cleared, ZIP remains usable.
+        let dup_setup = release_info(
+            tag.clone(),
+            version,
+            &[asset(zip_a), asset(setup_a), asset(setup_b), asset(SUMS)],
+        )
+        .expect("unambiguous zip should remain");
+        assert!(dup_setup.setup_url.is_none());
+        assert!(dup_setup.setup_name.is_none());
+        assert_eq!(dup_setup.download_name.as_deref(), Some(zip_a));
+        assert_eq!(plan_install(&dup_setup, false).unwrap().kind, InstallKind::Zip);
+        assert_eq!(plan_install(&dup_setup, true).unwrap().kind, InstallKind::Zip);
+    }
+
+    #[test]
+    fn verify_sha256_digest_returns_verified_lowercase_digest() {
+        let digest = sha256_hex(b"installer-payload");
+        let manifest = format!("{}  Clipmini-0.6.0-windows-x64-setup.exe\n", digest.to_uppercase());
+        let verified = verify_sha256_digest(
+            &digest.to_uppercase(),
+            &manifest,
+            "Clipmini-0.6.0-windows-x64-setup.exe",
+        )
+        .unwrap();
+        assert_eq!(verified, digest);
+        assert!(
+            verify_sha256_digest(
+                &sha256_hex(b"tampered"),
+                &manifest,
+                "Clipmini-0.6.0-windows-x64-setup.exe",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn close_once_handle_closes_at_most_once_across_cancel_and_drop() {
+        use std::sync::atomic::AtomicUsize;
+
+        static CLOSES: AtomicUsize = AtomicUsize::new(0);
+        fn record_close(_: usize) {
+            CLOSES.fetch_add(1, Ordering::SeqCst);
+        }
+
+        CLOSES.store(0, Ordering::SeqCst);
+        let slot: RequestSlot = Mutex::new(None);
+        let handle = Arc::new(CloseOnceHandle::with_closer(0x1234, record_close));
+        *slot.lock().unwrap() = Some(Arc::clone(&handle));
+        assert!(cancel_active_request_in(&slot));
+        assert!(!cancel_active_request_in(&slot));
+        drop(handle);
+        assert_eq!(CLOSES.load(Ordering::SeqCst), 1);
+
+        // Dropping without cancelling still closes exactly once.
+        let handle = CloseOnceHandle::with_closer(0x5678, record_close);
+        drop(handle);
+        assert_eq!(CLOSES.load(Ordering::SeqCst), 2);
+
+        // Concurrent cancel attempts close exactly once.
+        let slot = Arc::new(Mutex::new(Some(Arc::new(CloseOnceHandle::with_closer(
+            0x9abc,
+            record_close,
+        )))));
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let slot = Arc::clone(&slot);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    cancel_active_request_in(&slot)
+                })
+            })
+            .collect();
+        let closed_by: usize = workers
+            .into_iter()
+            .map(|worker| usize::from(worker.join().unwrap()))
+            .sum();
+        assert_eq!(closed_by, 1);
+        assert_eq!(CLOSES.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn process_image_matches_and_wait_returns_fast_on_mismatch() {
+        assert!(process_image_matches(
+            Path::new(r"\\?\C:\Users\Test\AppData\Local\Programs\Clipmini\CLIPMINI.EXE"),
+            Path::new(r"C:\Users\test\AppData\Local\Programs\Clipmini\clipmini.exe"),
+        ));
+        assert!(!process_image_matches(
+            Path::new(r"C:\Windows\System32\notepad.exe"),
+            Path::new(r"C:\Users\test\AppData\Local\Programs\Clipmini\clipmini.exe"),
+        ));
+
+        let root = TestDir::new("pid-mismatch");
+        let start = Instant::now();
+        wait_for_process_exit(std::process::id(), root.path()).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        wait_for_process_exit(u32::MAX, root.path()).unwrap();
     }
 }

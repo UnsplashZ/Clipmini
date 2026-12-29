@@ -104,6 +104,29 @@ pub struct TextDocument {
     long_lines: Vec<LongLine>,
 }
 
+fn next_line_break(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let rel = bytes[start..]
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')?;
+    let end = start + rel;
+    let next = if bytes[end] == b'\r' && bytes.get(end + 1) == Some(&b'\n') {
+        end + 2
+    } else {
+        end + 1
+    };
+    Some((end, next))
+}
+
+fn count_line_breaks(bytes: &[u8], start: usize, byte: usize) -> usize {
+    let mut count = 0;
+    for i in start..byte {
+        if bytes[i] == b'\n' || (bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
+            count += 1;
+        }
+    }
+    count
+}
+
 impl TextDocument {
     /// Takes ownership of the original allocation. None means superseded.
     pub fn build(text: String, cancel: impl Fn() -> bool) -> Option<Self> {
@@ -118,6 +141,7 @@ impl TextDocument {
         } else {
             title
         };
+        let raw = text.as_bytes();
         let mut block_starts = Offsets::new(text.len());
         block_starts.push(0);
         let mut long_lines = Vec::new();
@@ -128,6 +152,7 @@ impl TextDocument {
         let mut visual_x = Vec::new();
         let mut x = 0.0;
         let mut check_at = 0;
+        let mut skip_lf = false;
         for (pos, ch) in text.char_indices().chain([(text.len(), '\n')]) {
             if pos >= check_at {
                 if cancel() {
@@ -135,7 +160,13 @@ impl TextDocument {
                 }
                 check_at = pos.saturating_add(CANCEL_INTERVAL);
             }
-            if ch != '\n' {
+            if skip_lf {
+                skip_lf = false;
+                if pos < text.len() && ch == '\n' {
+                    continue;
+                }
+            }
+            if ch != '\n' && ch != '\r' {
                 if chars != 0 && chars.is_multiple_of(CHECKPOINT_CHARS) {
                     bytes.push(pos);
                     visual_x.push(x);
@@ -144,13 +175,9 @@ impl TextDocument {
                 x += advance(ch);
                 continue;
             }
-            let cr = pos > start && text.as_bytes()[pos - 1] == b'\r';
-            let end = pos - usize::from(cr);
-            if cr {
-                x -= advance('\r');
-            }
+            let end = pos;
             max_visual_width = max_visual_width.max(x);
-            let line_ascii = chars == pos - start;
+            let line_ascii = chars == end - start;
             ascii &= line_ascii;
             if end - start > LONG_LINE_BYTES {
                 long_lines.push(LongLine {
@@ -171,7 +198,9 @@ impl TextDocument {
                 visual_x.clear();
             }
             line += 1;
-            start = pos + 1;
+            let crlf = ch == '\r' && raw.get(pos + 1) == Some(&b'\n');
+            start = pos + 1 + usize::from(crlf);
+            skip_lf = crlf;
             if pos < text.len() && line.is_multiple_of(LINES_PER_BLOCK) {
                 block_starts.push(start);
             }
@@ -208,7 +237,12 @@ impl TextDocument {
     // The final line has a synthetic newline one byte beyond the buffer.
     fn after_line(&self, line: &LongLine) -> usize {
         let end = line.span.end;
-        end + usize::from(self.text.as_bytes().get(end) == Some(&b'\r')) + 1
+        let bytes = self.text.as_bytes();
+        if bytes.get(end) == Some(&b'\r') && bytes.get(end + 1) == Some(&b'\n') {
+            end + 2
+        } else {
+            end + 1
+        }
     }
 
     // Start at the later of a block boundary and the end of the last
@@ -232,15 +266,11 @@ impl TextDocument {
             return Some((p.span.clone(), Some(p)));
         }
         let (first, mut start) = self.seek(line / LINES_PER_BLOCK, previous);
+        let bytes = self.text.as_bytes();
         for _ in first..line {
-            start += self.text[start..].find('\n')? + 1;
+            start = next_line_break(bytes, start)?.1;
         }
-        let mut end = self.text[start..]
-            .find('\n')
-            .map_or(self.text.len(), |n| start + n);
-        if end > start && self.text.as_bytes()[end - 1] == b'\r' {
-            end -= 1;
-        }
+        let end = next_line_break(bytes, start).map_or(self.text.len(), |(end, _)| end);
         Some((start..end, None))
     }
 
@@ -260,13 +290,7 @@ impl TextDocument {
             // The seek skipped the long line containing this byte.
             return Some(first - 1);
         }
-        Some(
-            first
-                + self.text.as_bytes()[start..byte]
-                    .iter()
-                    .filter(|&&b| b == b'\n')
-                    .count(),
-        )
+        Some(first + count_line_breaks(self.text.as_bytes(), start, byte))
     }
 
     /// Horizontal DIP relative to the text inset. CR and LF map to line end.
@@ -567,9 +591,8 @@ impl TextDocument {
                 start = self.after_line(line).min(self.text.len());
                 line.ascii
             } else {
-                start = self.text[base..]
-                    .find('\n')
-                    .map_or(self.text.len(), |n| base + n + 1);
+                start = next_line_break(self.text.as_bytes(), base)
+                    .map_or(self.text.len(), |(_, next)| next);
                 self.text[base..start].is_ascii()
             };
             Some((base, &self.text[base..start], ascii))
@@ -918,6 +941,57 @@ impl GridIndex {
         (!cancel()).then_some(result)
     }
 
+    #[cfg(test)]
+    pub fn doc(&self) -> &Arc<TextDocument> {
+        &self.doc
+    }
+
+    /// Exports a nonempty non-transposed rectangle directly via the sparse
+    /// grid index in O(selected cells) without re-parsing the full table.
+    pub fn export_range(&self, rows: Range<usize>, cols: Range<usize>) -> Option<String> {
+        if rows.is_empty() || rows.end > self.rows || cols.is_empty() || cols.end > self.cols {
+            return None;
+        }
+        let max_bytes = clipmini::table::MAX_OUTPUT_BYTES;
+        let data = self.doc.text.as_bytes();
+        let delim = char::from(self.delimiter);
+        let single_column = cols.len() == 1;
+        let mut output = String::new();
+        for row in rows.clone() {
+            let mut field = self.field(self.index(row, cols.start)?)?;
+            for col in cols.clone() {
+                let sep = if col == cols.start {
+                    (row != rows.start).then_some('\n')
+                } else {
+                    Some(delim)
+                };
+                let raw = self.doc.text.get(field.start..field.end)?;
+                let piece = if single_column && raw.is_empty() {
+                    "\"\""
+                } else {
+                    raw
+                };
+                let added = piece.len() + usize::from(sep.is_some());
+                if added > max_bytes - output.len() {
+                    return None;
+                }
+                let needed = output.len() + added;
+                if needed > output.capacity() {
+                    let capacity = (2 * output.capacity()).clamp(needed, max_bytes);
+                    output.reserve_exact(capacity - output.len());
+                }
+                if let Some(ch) = sep {
+                    output.push(ch);
+                }
+                output.push_str(piece);
+                if col + 1 < cols.end {
+                    field = Field::read(data, field.next, self.delimiter, &|| false)?;
+                }
+            }
+        }
+        Some(output)
+    }
+
     pub fn extent(&self) -> (f64, f64) {
         (
             GRID_GUTTER + self.cols as f64 * GRID_CELL_WIDTH,
@@ -1261,15 +1335,27 @@ mod tests {
         assert_eq!(doc.visual_x(5), Some(6.0 * TEXT_CELL_WIDTH));
         assert_eq!(doc.byte_at(0, 5.9 * TEXT_CELL_WIDTH), Some(4));
         let mut pos = 0;
-        for (line, value) in doc.text().split('\n').enumerate() {
-            let end = pos + value.strip_suffix('\r').unwrap_or(value).len();
+        let mut line = 0usize;
+        let bytes = doc.text().as_bytes();
+        loop {
+            let (end, next) = match next_line_break(bytes, pos) {
+                Some(pair) => pair,
+                None => (bytes.len(), bytes.len()),
+            };
             assert_eq!(doc.line_range(line), Some(pos..end));
-            for (i, _) in value.char_indices() {
+            let slice_end = if next > end { next } else { end };
+            for (i, _) in doc.text()[pos..slice_end].char_indices() {
                 assert_eq!(doc.line_of(pos + i), Some(line));
             }
-            assert_eq!(doc.line_of(pos + value.len()), Some(line));
-            pos += value.len() + 1;
+            if next == end {
+                assert_eq!(doc.line_of(end), Some(line));
+                line += 1;
+                break;
+            }
+            pos = next;
+            line += 1;
         }
+        assert_eq!(doc.total_lines, line);
         assert_eq!(doc.line_range(doc.total_lines), None);
         assert!(doc.line_of(1).is_none());
         assert!(doc.selection(1..3).is_none());
@@ -1283,6 +1369,35 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn standalone_cr_splits_lines_consistently_with_grid() {
+        let text = "a\rb\r\nc\nd\r";
+        let text_doc = doc(text);
+        assert_eq!(text_doc.total_lines, 5);
+        assert_eq!(
+            (0..5)
+                .map(|i| text_doc.line_range(i).unwrap())
+                .collect::<Vec<_>>(),
+            [0..1, 2..3, 5..6, 7..8, 9..9]
+        );
+        assert_eq!(
+            (0..=text.len())
+                .map(|b| text_doc.line_of(b).unwrap())
+                .collect::<Vec<_>>(),
+            [0, 0, 1, 1, 1, 2, 2, 3, 3, 4]
+        );
+        let grid = GridIndex::build(Arc::new(text_doc), || false);
+        assert!(grid.is_none());
+
+        let tsv = Arc::new(doc("a\tb\rc\td\r\ne\t"));
+        let grid = GridIndex::build(tsv.clone(), || false).unwrap();
+        assert_eq!((grid.rows, grid.cols), (3, 2));
+        assert_eq!(grid.export_range(0..2, 0..2).as_deref(), Some("a\tb\nc\td"));
+        assert_eq!(grid.export_range(1..3, 1..2).as_deref(), Some("d\n\"\""));
+        assert!(grid.export_range(0..0, 0..1).is_none());
+        assert!(grid.export_range(0..4, 0..1).is_none());
     }
 
     #[test]

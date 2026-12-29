@@ -49,7 +49,7 @@ pub enum ExportSlice {
         range: Range<usize>,
     },
     Grid {
-        doc: Arc<TextDocument>,
+        grid: Arc<GridIndex>,
         rows: Range<usize>,
         cols: Range<usize>,
     },
@@ -60,9 +60,7 @@ impl ExportSlice {
     pub fn materialize(self) -> Option<String> {
         match self {
             Self::Text { doc, range } => doc.text().get(range).map(str::to_owned),
-            Self::Grid { doc, rows, cols } => {
-                Table::parse_preserving_bom(doc.text())?.export(doc.text(), rows, cols, false)
-            }
+            Self::Grid { grid, rows, cols } => grid.export_range(rows, cols),
         }
     }
 }
@@ -630,7 +628,7 @@ impl Component for QuickLookWindow {
                 }
             }
             Msg::ToggleFind => {
-                if mode != BodyMode::Image {
+                if mode != BodyMode::Image && self.document().is_some() {
                     self.find_open = true;
                     self.find_focused.set(true);
                     self.focus_serial += 1;
@@ -749,6 +747,8 @@ impl Component for QuickLookWindow {
                 if mode == BodyMode::Image {
                     if self.fit_image
                         && !self.drag.blocked()
+                        && !self.has_selection()
+                        && input.feedback.is_none()
                         && let Some(size) = self.image_size
                         && let Some(zoom) =
                             fit_image_zoom(size, m.viewport_width, m.viewport_height)
@@ -1031,6 +1031,10 @@ impl QuickLookWindow {
             None
         };
         let doc = self.document().cloned();
+        if grid.is_none() && doc.is_none() {
+            self.search.busy = false;
+            return;
+        }
         let cancel = self.search.generation.cancellation();
         let completion = context.completion();
         if !submit(&mut self.find_worker, "quicklook-find", move || {
@@ -1189,7 +1193,7 @@ impl QuickLookWindow {
             BodyMode::Grid => {
                 let region = self.grid_selection.clone()?;
                 ExportSlice::Grid {
-                    doc: self.doc.clone()?,
+                    grid: self.grid.clone()?,
                     rows: region.rows,
                     cols: region.cols,
                 }
@@ -1392,6 +1396,9 @@ impl QuickLookWindow {
         {
             let rect = (ax.min(px), ay.min(py), ax.max(px), ay.max(py));
             self.image_selection = display_rect_to_image_pixels(rect, self.zoom, width, height);
+            if self.image_selection.is_some() {
+                self.fit_image = false;
+            }
         }
     }
 
@@ -1455,8 +1462,6 @@ impl QuickLookWindow {
             open: self.find_open,
             image: self.mode() == BodyMode::Image,
             transposing: self.transposing,
-            virtual_mode: self.virtual_mode(),
-            in_flight: self.scroll.in_flight_programmatic_target.clone(),
         };
         let serial = self.scroll.scroll_serial;
         RoutedCallback::new(move |event: KeyEventInfo| {
@@ -1760,12 +1765,11 @@ impl QuickLookWindow {
         };
         let offset = (view.x - origin.0, view.y - origin.1);
         let is_grid = self.mode() == BodyMode::Grid;
-        let children = if is_grid {
+        let canvas = if is_grid {
             self.grid_cells(view, offset)
         } else {
             self.text_lines(view, offset)
         };
-        let canvas = Canvas::new().is_hit_test_visible(false).children(children);
         let serial = self.scroll.scroll_serial;
         let send = context.forward();
         let in_flight = self.scroll.in_flight_programmatic_target.clone();
@@ -1814,11 +1818,24 @@ impl QuickLookWindow {
         }
         // Only the empty spacer and this one placement use native document
         // coordinates. Descendants and pointer input stay near the viewport.
+        let (doc_w, doc_h) = if is_grid {
+            extent
+        } else {
+            (extent.0.max(view.width), extent.1.max(view.height))
+        };
         let surface = surface
             .canvas_left(origin.0)
             .canvas_top(origin.1)
-            .width((extent.0 - origin.0).min(view.width + offset.0 + 2.0 * GRID_CELL_WIDTH))
-            .height((extent.1 - origin.1).min(view.height + offset.1 + 8.0 * GRID_CELL_HEIGHT))
+            .width(
+                (doc_w - origin.0)
+                    .max(0.0)
+                    .min(view.width + offset.0 + 2.0 * GRID_CELL_WIDTH),
+            )
+            .height(
+                (doc_h - origin.1)
+                    .max(0.0)
+                    .min(view.height + offset.1 + 8.0 * GRID_CELL_HEIGHT),
+            )
             .content(canvas);
         self.document_scroller(
             Border::new()
@@ -1832,6 +1849,14 @@ impl QuickLookWindow {
     fn document_scroller(&self, content: Border) -> ScrollView {
         // WinUI measures the direct child along the enabled content axes.
         let (width, height) = self.extent();
+        let (width, height) = if self.mode() == BodyMode::Grid {
+            (width, height)
+        } else {
+            (
+                width.max(self.scroll.view.width),
+                height.max(self.scroll.view.height),
+            )
+        };
         ScrollView::new()
             .content_orientation(ScrollingContentOrientation::Both)
             .content(
@@ -1929,13 +1954,18 @@ impl QuickLookWindow {
             )
     }
 
-    fn text_lines(&self, view: Viewport, offset: Point) -> Vec<View> {
+    fn text_lines(&self, view: Viewport, offset: Point) -> Grid {
         let Some(doc) = self.document() else {
-            return Vec::new();
+            return Grid::new().is_hit_test_visible(false);
         };
-        let mut lines = Vec::new();
+        let visible = doc.visible_lines(view);
+        let slot_count = ((view.height / TEXT_LINE_HEIGHT).ceil() as usize + 18)
+            .max(visible.len())
+            .min(doc.total_lines.max(1));
+        let mut plain_slots: Vec<Option<(f64, f64, String)>> = vec![None; slot_count];
+        let mut styled_slots: Vec<Option<(f64, f64, Vec<View>)>> = vec![None; slot_count];
         let anchor = self.search.hit();
-        for row in doc.visible_lines(view) {
+        for row in visible {
             let Some(slice) = doc.line_slice(row, view, anchor) else {
                 continue;
             };
@@ -1951,21 +1981,12 @@ impl QuickLookWindow {
                 self.search.index,
                 anchor.is_some(),
             );
+            let slot = row % slot_count;
+            let x = slice.local_x + offset.0;
+            let y = slice.local_y + offset.1;
             if runs.len() == 1 && runs[0].1.kind == RunKind::Normal && !runs[0].1.bold {
                 let text = runs.into_iter().next().unwrap().0;
-                let block = TextBlock::new()
-                    .canvas_left(slice.local_x + offset.0)
-                    .canvas_top(slice.local_y + offset.1)
-                    .text(text)
-                    .font_family("Consolas")
-                    .font_size(TEXT_FONT_SIZE)
-                    .foreground(ThemeBrush::PrimaryText)
-                    .height(TEXT_LINE_HEIGHT)
-                    .line_height(TEXT_LINE_HEIGHT)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .text_wrapping(TextWrapping::NoWrap)
-                    .is_hit_test_visible(false);
-                lines.push(block.into());
+                plain_slots[slot] = Some((x, y, text));
                 continue;
             }
             let mut run_views: Vec<View> = Vec::with_capacity(runs.len());
@@ -2001,25 +2022,72 @@ impl QuickLookWindow {
                     .content(block);
                 run_views.push(run.into());
             }
-            let line_panel = StackPanel::new()
-                .canvas_left(slice.local_x + offset.0)
-                .canvas_top(slice.local_y + offset.1)
-                .orientation(Orientation::Horizontal)
-                .spacing(0.0)
-                .height(TEXT_LINE_HEIGHT)
-                .horizontal_alignment(HorizontalAlignment::Left)
-                .is_hit_test_visible(false)
-                .children(run_views);
-
-            lines.push(line_panel.into());
+            styled_slots[slot] = Some((x, y, run_views));
         }
-        lines
+        let plain_children: Vec<View> = plain_slots
+            .into_iter()
+            .map(|entry| {
+                let (x, y, text, opacity) = match entry {
+                    Some((x, y, text)) => (x, y, text, 1.0),
+                    None => (0.0, 0.0, String::new(), 0.0),
+                };
+                TextBlock::new()
+                    .canvas_left(x)
+                    .canvas_top(y)
+                    .opacity(opacity)
+                    .text(text)
+                    .font_family("Consolas")
+                    .font_size(TEXT_FONT_SIZE)
+                    .foreground(ThemeBrush::PrimaryText)
+                    .height(TEXT_LINE_HEIGHT)
+                    .line_height(TEXT_LINE_HEIGHT)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .text_wrapping(TextWrapping::NoWrap)
+                    .is_hit_test_visible(false)
+                    .into()
+            })
+            .collect();
+        let styled_children: Vec<View> = styled_slots
+            .into_iter()
+            .map(|entry| {
+                let (x, y, runs, opacity) = match entry {
+                    Some((x, y, runs)) => (x, y, runs, 1.0),
+                    None => (0.0, 0.0, Vec::new(), 0.0),
+                };
+                StackPanel::new()
+                    .canvas_left(x)
+                    .canvas_top(y)
+                    .opacity(opacity)
+                    .orientation(Orientation::Horizontal)
+                    .spacing(0.0)
+                    .height(TEXT_LINE_HEIGHT)
+                    .horizontal_alignment(HorizontalAlignment::Left)
+                    .is_hit_test_visible(false)
+                    .children(runs)
+                    .into()
+            })
+            .collect();
+        let plain_canvas = Canvas::new()
+            .is_hit_test_visible(false)
+            .children(plain_children);
+        let styled_canvas = Canvas::new()
+            .is_hit_test_visible(false)
+            .children(styled_children);
+        Grid::new()
+            .is_hit_test_visible(false)
+            .children((plain_canvas, styled_canvas))
     }
-    fn grid_cells(&self, view: Viewport, offset: Point) -> Vec<View> {
+    fn grid_cells(&self, view: Viewport, offset: Point) -> Grid {
         let grid = self.grid.as_ref().unwrap();
         let (rows, cols) = (grid.rows, grid.cols);
         let (visible_rows, visible_cols) = grid.visible_cells(view);
-        let mut children = Vec::new();
+        let row_slots = ((view.height / GRID_CELL_HEIGHT).ceil() as usize + 6)
+            .max(visible_rows.len())
+            .min(rows.max(1));
+        let col_slots = ((view.width / GRID_CELL_WIDTH).ceil() as usize + 4)
+            .max(visible_cols.len())
+            .min(cols.max(1));
+        let mut body_slots: Vec<Option<View>> = vec![None; row_slots * col_slots];
         for row in visible_rows.clone() {
             for col in visible_cols.clone() {
                 let Some((x, y)) = grid.cell_origin(view, row, col) else {
@@ -2028,7 +2096,8 @@ impl QuickLookWindow {
                 let Some(label) = grid.label(row, col) else {
                     continue;
                 };
-                children.push(grid_cell_view(
+                let slot = (row % row_slots) * col_slots + (col % col_slots);
+                body_slots[slot] = Some(grid_cell_view(
                     &label,
                     GridCellBox {
                         x: x + offset.0,
@@ -2053,15 +2122,20 @@ impl QuickLookWindow {
                 ));
             }
         }
+        let body_children: Vec<View> = body_slots
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(grid_empty_slot))
+            .collect();
         let left = offset.0 - view.x;
         let top = offset.1 - view.y;
+        let mut col_header_slots: Vec<Option<View>> = vec![None; col_slots];
         if view.y < GRID_CELL_HEIGHT {
             for col in visible_cols {
                 let selected = self.grid_selection.as_ref().is_some_and(|region| {
                     region.cols.contains(&col) && region.rows.start == 0 && region.rows.end == rows
                 });
                 let label = column_label(col);
-                children.push(grid_cell_view(
+                col_header_slots[col % col_slots] = Some(grid_cell_view(
                     &label,
                     GridCellBox {
                         x: left + GRID_GUTTER + col as f64 * GRID_CELL_WIDTH,
@@ -2078,13 +2152,18 @@ impl QuickLookWindow {
                 ));
             }
         }
+        let col_header_children: Vec<View> = col_header_slots
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(grid_empty_slot))
+            .collect();
+        let mut row_header_slots: Vec<Option<View>> = vec![None; row_slots];
         if view.x < GRID_GUTTER {
             for row in visible_rows {
                 let selected = self.grid_selection.as_ref().is_some_and(|region| {
                     region.rows.contains(&row) && region.cols.start == 0 && region.cols.end == cols
                 });
                 let label = (row + 1).to_string();
-                children.push(grid_cell_view(
+                row_header_slots[row % row_slots] = Some(grid_cell_view(
                     &label,
                     GridCellBox {
                         x: left,
@@ -2101,14 +2180,18 @@ impl QuickLookWindow {
                 ));
             }
         }
-        if view.x < GRID_GUTTER && view.y < GRID_CELL_HEIGHT {
+        let row_header_children: Vec<View> = row_header_slots
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(grid_empty_slot))
+            .collect();
+        let corner_cell = if view.x < GRID_GUTTER && view.y < GRID_CELL_HEIGHT {
             let all_selected = self.grid_selection.as_ref().is_some_and(|region| {
                 region.rows.start == 0
                     && region.rows.end == rows
                     && region.cols.start == 0
                     && region.cols.end == cols
             });
-            children.push(grid_cell_view(
+            grid_cell_view(
                 "",
                 GridCellBox {
                     x: left,
@@ -2122,9 +2205,24 @@ impl QuickLookWindow {
                     matched: false,
                     header: true,
                 },
-            ));
-        }
-        children
+            )
+        } else {
+            grid_empty_slot()
+        };
+        Grid::new().is_hit_test_visible(false).children((
+            Canvas::new()
+                .is_hit_test_visible(false)
+                .children(body_children),
+            Canvas::new()
+                .is_hit_test_visible(false)
+                .children(col_header_children),
+            Canvas::new()
+                .is_hit_test_visible(false)
+                .children(row_header_children),
+            Canvas::new()
+                .is_hit_test_visible(false)
+                .children([corner_cell]),
+        ))
     }
     fn image_view(&self, strings: Strings, context: &mut ViewContext<Self>) -> View {
         let encoded = self.image.clone().expect("image preview has encoded data");
@@ -2138,6 +2236,7 @@ impl QuickLookWindow {
                 .vertical_alignment(VerticalAlignment::Top)
                 .margin(IMAGE_MARGIN);
             return ScrollView::new()
+                .content_orientation(ScrollingContentOrientation::Both)
                 .content(image)
                 .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
                 .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
@@ -2148,6 +2247,21 @@ impl QuickLookWindow {
         let display_height = height as f64 * self.zoom;
         let content_width = display_width + IMAGE_MARGIN * 2.0;
         let content_height = display_height + IMAGE_MARGIN * 2.0;
+        let (viewport_w, viewport_h) = if self.scroll.ready() {
+            (self.scroll.view.width, self.scroll.view.height)
+        } else {
+            (0.0, 0.0)
+        };
+        let h_align = if content_width > viewport_w {
+            HorizontalAlignment::Left
+        } else {
+            HorizontalAlignment::Center
+        };
+        let v_align = if content_height > viewport_h {
+            VerticalAlignment::Top
+        } else {
+            VerticalAlignment::Center
+        };
         let selection_rect = if self.image_drag_anchor.is_some() {
             self.image_drag_rect
         } else {
@@ -2191,12 +2305,13 @@ impl QuickLookWindow {
             .pointer_cursor(InputSystemCursorShape::Cross);
         let pointer_surface = self.selection_surface(pointer_surface, context);
         let canvas = Canvas::new()
-            .horizontal_alignment(HorizontalAlignment::Center)
-            .vertical_alignment(VerticalAlignment::Center)
+            .horizontal_alignment(h_align)
+            .vertical_alignment(v_align)
             .width(content_width)
             .height(content_height)
             .children((image, overlay, pointer_surface));
         ScrollView::new()
+            .content_orientation(ScrollingContentOrientation::Both)
             .content(canvas)
             .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
             .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
@@ -2220,10 +2335,16 @@ fn send_image(input: &WindowInput, paste: bool, rect: [u32; 4]) {
     callback.call((input.id, rect));
 }
 
+const LOCAL_ORIGIN_TILE: f64 = 2048.0;
+
 fn local_origin(view: Viewport) -> Point {
+    let snap = |offset: f64, overscan: f64| {
+        let raw = (offset - overscan).max(0.0);
+        (raw / LOCAL_ORIGIN_TILE).floor() * LOCAL_ORIGIN_TILE
+    };
     (
-        (view.x - 2.0 * GRID_CELL_WIDTH).max(0.0).floor(),
-        (view.y - 9.0 * GRID_CELL_HEIGHT).max(0.0).floor(),
+        snap(view.x, 2.0 * GRID_CELL_WIDTH),
+        snap(view.y, 9.0 * GRID_CELL_HEIGHT),
     )
 }
 
@@ -2247,18 +2368,12 @@ fn transpose(
     region: Option<GridRegion>,
     cancel: impl Fn() -> bool,
 ) -> Option<Arc<TextDocument>> {
-    if cancel() {
-        return None;
-    }
-    let table = Table::parse_preserving_bom(doc.text())?;
-    if cancel() {
-        return None;
-    }
+    let table = Table::parse_cancellable(doc.text(), true, &cancel)?;
     let region = region.unwrap_or_else(|| GridRegion {
         rows: 0..table.rows(),
         cols: 0..table.cols(),
     });
-    let text = table.export(doc.text(), region.rows, region.cols, true)?;
+    let text = table.export_cancellable(doc.text(), region.rows, region.cols, true, &cancel)?;
     TextDocument::build(text, cancel).map(Arc::new)
 }
 fn first_press(event: KeyEventInfo) -> bool {
@@ -2286,8 +2401,6 @@ struct KeyGate {
     open: bool,
     image: bool,
     transposing: bool,
-    virtual_mode: bool,
-    in_flight: Rc<Cell<Option<Point>>>,
 }
 impl KeyGate {
     fn route(&self, event: KeyEventInfo) -> KeyAction {
@@ -2324,18 +2437,19 @@ impl KeyGate {
                 _ => Msg::ResetZoom,
             });
         }
-        if !button
-            && !self.editor.get()
-            && (self.virtual_mode || self.in_flight.get().is_some())
-            && let Some(action) = ScrollInput::key(event)
-        {
+        if !button && !self.editor.get() && !self.image && let Some(action) = ScrollInput::key(event) {
             return Scroll(action);
         }
         if !self.open {
             match key {
                 VirtualKey::UP => return Navigate(-1),
                 VirtualKey::DOWN => return Navigate(1),
-                VirtualKey::C if ctrl && !shift && !button => return Message(Msg::CopyKey),
+                _ => {}
+            }
+        }
+        if !self.editor.get() && !button {
+            match key {
+                VirtualKey::C if ctrl && !shift => return Message(Msg::CopyKey),
                 VirtualKey::ENTER if self.transposing => return Consume,
                 VirtualKey::ENTER => return Message(Msg::PasteKey),
                 _ => {}
@@ -2382,7 +2496,7 @@ fn text_line_runs(
         matches.len()
     };
     let has_match = match_cursor < matches.len() && matches[match_cursor].0 < line_end;
-    if sel_range.is_none() && !has_match && !line.contains('\t') {
+    if sel_range.is_none() && !has_match && !line.contains(['\t', '\r', '\u{2028}', '\u{2029}']) {
         if line.is_empty() {
             return Vec::new();
         }
@@ -2431,6 +2545,8 @@ fn text_line_runs(
         // Keep offsets in the original text, even when a highlight splits a line.
         if ch == '\t' {
             text.push_str(TAB_SPACES);
+        } else if matches!(ch, '\r' | '\u{2028}' | '\u{2029}') {
+            text.push(' ');
         } else {
             text.push(ch);
         }
@@ -2482,6 +2598,38 @@ struct GridCellState {
     current: bool,
     matched: bool,
     header: bool,
+}
+
+fn grid_empty_slot() -> View {
+    let text = TextBlock::new()
+        .text("")
+        .font_size(12.0)
+        .width(0.0)
+        .height(0.0)
+        .text_wrapping(TextWrapping::NoWrap)
+        .text_trimming(TextTrimming::CharacterEllipsis)
+        .text_alignment(TextAlignment::Left)
+        .vertical_alignment(VerticalAlignment::Center)
+        .is_hit_test_visible(false)
+        .ui_font();
+    Border::new()
+        .canvas_left(0.0)
+        .canvas_top(0.0)
+        .width(0.0)
+        .height(0.0)
+        .opacity(0.0)
+        .background(Color::transparent())
+        .border_brush(ThemeBrush::CardStroke)
+        .border_thickness(Thickness::uniform(1.0))
+        .padding(Thickness {
+            left: 4.0,
+            top: 2.0,
+            right: 4.0,
+            bottom: 2.0,
+        })
+        .is_hit_test_visible(false)
+        .content(text)
+        .into()
 }
 
 fn grid_cell_view(label: &str, rect: GridCellBox, state: GridCellState) -> View {
@@ -2680,8 +2828,6 @@ mod tests {
             open: w.find_open,
             image: w.mode() == BodyMode::Image,
             transposing: w.transposing,
-            virtual_mode: w.virtual_mode(),
-            in_flight: w.scroll.in_flight_programmatic_target.clone(),
         }
     }
     fn pointer(id: u32, x: f64, y: f64) -> PointerEventInfo {
@@ -3296,7 +3442,8 @@ mod tests {
                     panic!()
                 };
                 let source = match &slice {
-                    ExportSlice::Text { doc, .. } | ExportSlice::Grid { doc, .. } => doc,
+                    ExportSlice::Text { doc, .. } => doc,
+                    ExportSlice::Grid { grid, .. } => grid.doc(),
                 };
                 assert!(Arc::ptr_eq(source, w.document().unwrap()));
                 assert_eq!(slice.materialize().as_deref(), Some(expected));
@@ -3482,7 +3629,10 @@ mod tests {
         let gate = gate(&w);
         let s = &mut w.scroll;
         let page = key(VirtualKey::PAGE_DOWN, false);
-        assert!(matches!(gate.route(page), KeyAction::Pass));
+        assert!(matches!(
+            gate.route(page),
+            KeyAction::Scroll(ScrollInput::Page(1.0))
+        ));
         let extent = (5000.0, 6000.0);
         s.observe(0, metrics(10.0, 20.0, false));
         s.queue_find((100, 102), None);
@@ -3559,8 +3709,8 @@ mod tests {
         let slice = doc.line_slice(40_000, view, Some(hit)).unwrap();
         assert!(slice.range.contains(&hit.0));
         assert!(slice.range.len() <= 16 * 1024);
-        assert!((0.0..2500.0).contains(&(view.x - origin.0 + slice.local_x)));
-        assert!((0.0..2500.0).contains(&(view.y - origin.1 + slice.local_y)));
+        assert!((0.0..4096.0).contains(&(view.x - origin.0 + slice.local_x)));
+        assert!((0.0..4096.0).contains(&(view.y - origin.1 + slice.local_y)));
     }
     #[test]
     fn stale_failed_and_truncated_find_results_settle_without_overflow() {
@@ -3605,6 +3755,18 @@ mod tests {
             tabbed,
             vec![(
                 format!("a{TAB_SPACES}b"),
+                RunStyle {
+                    kind: RunKind::Normal,
+                    bold: false,
+                }
+            )]
+        );
+
+        let separators = text_line_runs("a\u{2028}b\u{2029}c\rd", 0, None, &[], 0, false);
+        assert_eq!(
+            separators,
+            vec![(
+                "a b c d".to_owned(),
                 RunStyle {
                     kind: RunKind::Normal,
                     bold: false,
@@ -3664,5 +3826,80 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn find_bar_open_keeps_copy_and_enter_outside_editor_and_gates_navigation() {
+        let mut w = window("hello world");
+        w.find_open = true;
+        w.find_focused.set(false);
+        let gate = gate(&w);
+        assert!(matches!(
+            gate.route(key(VirtualKey::C, true)),
+            KeyAction::Message(Msg::CopyKey)
+        ));
+        assert!(matches!(
+            gate.route(key(VirtualKey::ENTER, false)),
+            KeyAction::Message(Msg::PasteKey)
+        ));
+        assert!(matches!(
+            gate.route(key(VirtualKey::UP, false)),
+            KeyAction::Pass
+        ));
+        assert!(matches!(
+            gate.route(key(VirtualKey::DOWN, false)),
+            KeyAction::Pass
+        ));
+        w.find_focused.set(true);
+        assert!(matches!(
+            gate.route(key(VirtualKey::C, true)),
+            KeyAction::Pass
+        ));
+        assert!(matches!(
+            gate.route(key(VirtualKey::ENTER, false)),
+            KeyAction::Pass
+        ));
+    }
+
+    #[test]
+    fn image_selection_freezes_fit_zoom_and_local_origin_tiles_to_2048() {
+        let mut w = image_window();
+        w.fit_image = true;
+        let id = w.drag.press(3);
+        w.handle_drag(DragPhase::Press, id, pointer(3, 18.0, 18.0), w.scroll.view);
+        w.handle_drag(
+            DragPhase::Release,
+            id,
+            pointer(3, 118.0, 58.0),
+            w.scroll.view,
+        );
+        assert!(w.image_selection.is_some());
+        assert!(!w.fit_image);
+
+        let a = local_origin(Viewport {
+            x: 2500.0,
+            y: 3000.0,
+            width: 600.0,
+            height: 400.0,
+        });
+        let b = local_origin(Viewport {
+            x: 3500.0,
+            y: 4000.0,
+            width: 600.0,
+            height: 400.0,
+        });
+        assert_eq!(a, (2048.0, 2048.0));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn export_slice_grid_uses_grid_index_without_reparsing() {
+        let w = window("a\tb\tc\n1\t2\t3\n4\t5\t");
+        let slice = ExportSlice::Grid {
+            grid: w.grid.clone().unwrap(),
+            rows: 1..3,
+            cols: 2..3,
+        };
+        assert_eq!(slice.materialize().as_deref(), Some("3\n\"\""));
     }
 }

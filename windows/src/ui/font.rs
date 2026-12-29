@@ -55,8 +55,12 @@ pub fn family() -> Option<Rc<str>> {
 
 /// Returns a canonical installed family, falling back to system when unknown.
 pub fn validate(saved: Option<&str>) -> Option<String> {
+    let saved = saved?.trim();
+    if saved.is_empty() {
+        return None;
+    }
     let installed = installed_families();
-    validate_against(saved, &installed)
+    validate_against(Some(saved), &installed)
 }
 
 /// Sorted, de-duplicated installed families, enumerated once per process.

@@ -454,7 +454,12 @@ fn sources_text(entries: &[ComposeEntry], order: MergeOrder, strings: Strings) -
             text.push('\n');
         }
         let entry = &entries[index];
-        let line = entry.text.lines().next().unwrap_or_default();
+        let line = entry
+            .text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default();
         if line.is_empty() {
             text.push_str(&format!(
                 "{}. {}",
@@ -520,5 +525,23 @@ mod tests {
     #[test]
     fn sources_max_lines_fits_header_entries_and_ellipsis() {
         assert_eq!(SOURCE_MAX_LINES, (SOURCE_LINES + 2) as i32);
+    }
+
+    #[test]
+    fn sources_text_skips_leading_empty_lines() {
+        let entries = [
+            ComposeEntry {
+                id: 1,
+                text: "\n  \n  first non-empty\nsecond".into(),
+                copied_at: 0,
+            },
+            ComposeEntry {
+                id: 2,
+                text: "   \n\t".into(),
+                copied_at: 0,
+            },
+        ];
+        let text = sources_text(&entries, MergeOrder::Selection, Strings::new(false));
+        assert_eq!(text, "1. first non-empty\n2. (empty)");
     }
 }

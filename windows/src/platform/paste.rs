@@ -97,7 +97,7 @@ pub fn run_report(
         let (representations, origin) = select(capture, text_only)?;
         replay(
             runtime,
-            &representations,
+            representations,
             origin,
             copy_only,
             target,
@@ -135,7 +135,7 @@ pub fn paste_current_plain_text_report(
         task.expected = sequence;
         replay(
             runtime,
-            &[text],
+            vec![text],
             ReplayOrigin::NativeClipboardUtf16,
             false,
             Some(target),
@@ -147,7 +147,7 @@ pub fn paste_current_plain_text_report(
 
 fn replay(
     runtime: &Runtime,
-    representations: &[Representation],
+    representations: Vec<Representation>,
     origin: ReplayOrigin,
     copy_only: bool,
     target: Option<&TargetSnapshot>,
@@ -181,7 +181,7 @@ fn replay(
     let Some(target) = target.filter(|_| !copy_only) else {
         return Ok(PasteOutcome::Copied);
     };
-    if process::target_elevated(target) == Some(true) && !process::own_elevated() {
+    if process::target_blocks_input(target) == Some(true) {
         return Ok(PasteOutcome::CopiedElevation);
     }
     task.expected = written;
@@ -228,7 +228,7 @@ pub fn write_text_report(
         let representation = synthesized(text)?;
         replay(
             runtime,
-            &[representation],
+            vec![representation],
             ReplayOrigin::Synthesized,
             target.is_none(),
             target,
@@ -247,7 +247,7 @@ pub fn paste_image(
     ReplayReport::run(|receipt| {
         replay(
             runtime,
-            &[image],
+            vec![image],
             ReplayOrigin::History,
             target.is_none(),
             target,

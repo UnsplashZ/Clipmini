@@ -1,13 +1,15 @@
 //! Native Windows OCR through `Windows.Media.Ocr` (offline, device local).
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
+use windows::Foundation::AsyncOperationCompletedHandler;
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
 use windows::Win32::Foundation::E_INVALIDARG;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 use crate::config::OcrOutcome;
 use crate::events::UiEvent;
@@ -50,53 +52,156 @@ pub struct OcrJob {
     pub selection: Option<[u32; 4]>,
 }
 
-/// Runs a recognition job on a dedicated MTA thread and reports the outcome
-/// through `UiEvent::OcrReady` while `is_current` still holds.
+struct PendingOcr {
+    runtime: Arc<Runtime>,
+    job: OcrJob,
+    is_current: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+struct ActiveOperation {
+    cancel: Box<dyn Fn() + Send>,
+}
+
+struct QueueState {
+    pending: Option<PendingOcr>,
+    active: Option<ActiveOperation>,
+}
+
+struct OcrQueue {
+    state: Mutex<QueueState>,
+    ready: Condvar,
+}
+
+impl OcrQueue {
+    fn global() -> Option<&'static Arc<Self>> {
+        static WORKER: OnceLock<Option<Arc<OcrQueue>>> = OnceLock::new();
+        WORKER
+            .get_or_init(|| {
+                let queue = Arc::new(Self {
+                    state: Mutex::new(QueueState {
+                        pending: None,
+                        active: None,
+                    }),
+                    ready: Condvar::new(),
+                });
+                let worker_queue = Arc::clone(&queue);
+                thread::Builder::new()
+                    .name("clipmini-ocr".into())
+                    .spawn(move || worker_loop(worker_queue))
+                    .ok()?;
+                Some(queue)
+            })
+            .as_ref()
+    }
+
+    fn submit(&self, pending: PendingOcr) {
+        let cancel_op = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending = Some(pending);
+            state.active.take()
+        };
+        if let Some(active) = cancel_op {
+            (active.cancel)();
+        }
+        self.ready.notify_one();
+    }
+
+    fn has_pending(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .is_some()
+    }
+
+    fn set_active(&self, cancel: Box<dyn Fn() + Send>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.pending.is_some() {
+            return false;
+        }
+        state.active = Some(ActiveOperation { cancel });
+        true
+    }
+
+    fn clear_active(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = None;
+    }
+}
+
+/// Runs a recognition job on a single reusable MTA worker thread (latest-wins)
+/// and reports the outcome through `UiEvent::OcrReady` while `is_current` still holds.
 pub fn spawn(runtime: Arc<Runtime>, job: OcrJob, is_current: Arc<dyn Fn() -> bool + Send + Sync>) {
     if !is_current() {
         return;
     }
-    let id = job.id;
-    let generation = job.generation;
-    let thread_runtime = Arc::clone(&runtime);
-    let thread_current = Arc::clone(&is_current);
-    let spawned = thread::Builder::new()
-        .name(format!("ocr-{id}"))
-        .spawn(move || {
-            if !thread_current() {
-                return;
-            }
-            let outcome = run_job(job.png, job.selection);
-            if thread_current() {
-                let _ = thread_runtime.ui.send(UiEvent::OcrReady {
-                    id,
-                    generation,
-                    outcome,
-                });
-            }
-        });
-    if spawned.is_err() && is_current() {
-        let _ = runtime.ui.send(UiEvent::OcrReady {
-            id,
-            generation,
-            outcome: OcrOutcome::Failed(msg_recognition_failed()),
-        });
-    }
+    let Some(queue) = OcrQueue::global() else {
+        if is_current() {
+            let _ = runtime.ui.send(UiEvent::OcrReady {
+                id: job.id,
+                generation: job.generation,
+                outcome: OcrOutcome::Failed(msg_recognition_failed()),
+            });
+        }
+        return;
+    };
+    queue.submit(PendingOcr {
+        runtime,
+        job,
+        is_current,
+    });
 }
 
-fn run_job(png: Vec<u8>, selection: Option<[u32; 4]>) -> OcrOutcome {
+fn worker_loop(queue: Arc<OcrQueue>) {
     if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
-        return OcrOutcome::Failed(msg_recognition_failed());
+        loop {
+            let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pending) = state.pending.take() else {
+                drop(queue.ready.wait(state).unwrap_or_else(|e| e.into_inner()));
+                continue;
+            };
+            drop(state);
+            if (pending.is_current)() {
+                let _ = pending.runtime.ui.send(UiEvent::OcrReady {
+                    id: pending.job.id,
+                    generation: pending.job.generation,
+                    outcome: OcrOutcome::Failed(msg_recognition_failed()),
+                });
+            }
+        }
     }
-    // Every WinRT value lives inside `recognize_png`, so it is released before
-    // the apartment is uninitialized.
-    let outcome = match recognize_png(&png, selection) {
-        Ok(Some(text)) => OcrOutcome::Text(text),
-        Ok(None) => OcrOutcome::NoText,
-        Err(message) => OcrOutcome::Failed(message),
-    };
-    unsafe { CoUninitialize() };
-    outcome
+    loop {
+        let pending = {
+            let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(pending) = state.pending.take() {
+                    break pending;
+                }
+                state = queue.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if !(pending.is_current)() {
+            continue;
+        }
+        let outcome = match recognize_png(
+            &pending.job.png,
+            pending.job.selection,
+            &queue,
+            &*pending.is_current,
+        ) {
+            Ok(Some(text)) => OcrOutcome::Text(text),
+            Ok(None) => OcrOutcome::NoText,
+            Err(None) => continue, // superseded or cancelled
+            Err(Some(message)) => OcrOutcome::Failed(message),
+        };
+        if (pending.is_current)() && !queue.has_pending() {
+            let _ = pending.runtime.ui.send(UiEvent::OcrReady {
+                id: pending.job.id,
+                generation: pending.job.generation,
+                outcome,
+            });
+        }
+    }
 }
 
 fn premultiply_rgba(pixels: &mut [u8]) {
@@ -134,26 +239,107 @@ fn software_bitmap_from_rgba(mut rgba: image::RgbaImage) -> windows::core::Resul
     )
 }
 
-fn recognize_png(png: &[u8], selection: Option<[u32; 4]>) -> Result<Option<String>, String> {
-    let rgba =
-        imaging::image_for_ocr(png, selection, OCR_MAX_EDGE).ok_or_else(msg_image_unreadable)?;
-    let bitmap = software_bitmap_from_rgba(rgba).map_err(|_| msg_image_unreadable())?;
-
-    let engine =
-        OcrEngine::TryCreateFromUserProfileLanguages().map_err(|_| msg_language_missing())?;
-    let result = engine
+/// Returns `Err(None)` when the job was cancelled/superseded before completion.
+fn recognize_png(
+    png: &[u8],
+    selection: Option<[u32; 4]>,
+    queue: &OcrQueue,
+    is_current: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<Option<String>, Option<String>> {
+    let rgba = imaging::image_for_ocr(png, selection, OCR_MAX_EDGE)
+        .ok_or_else(|| Some(msg_image_unreadable()))?;
+    if !is_current() || queue.has_pending() {
+        return Err(None);
+    }
+    let bitmap = software_bitmap_from_rgba(rgba).map_err(|_| Some(msg_image_unreadable()))?;
+    if !is_current() || queue.has_pending() {
+        return Err(None);
+    }
+    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+        .map_err(|_| Some(msg_language_missing()))?;
+    // Re-check staleness right before invoking RecognizeAsync.
+    if !is_current() || queue.has_pending() {
+        return Err(None);
+    }
+    let operation = engine
         .RecognizeAsync(&bitmap)
-        .and_then(|operation| operation.join())
-        .map_err(|_| msg_recognition_failed())?;
+        .map_err(|_| Some(msg_recognition_failed()))?;
 
-    let lines = result.Lines().map_err(|_| msg_recognition_failed())?;
-    let count = lines.Size().map_err(|_| msg_recognition_failed())?;
+    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_signal = Arc::clone(&signal);
+    let handler = AsyncOperationCompletedHandler::new(move |_op, _status| {
+        let (lock, cvar) = &*done_signal;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+        Ok(())
+    });
+    let mut cancelled = false;
+    let set_completed_ok = operation.SetCompleted(&handler).is_ok();
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_flag_submit = Arc::clone(&cancel_flag);
+    let done_signal_submit = Arc::clone(&signal);
+    // WinRT async operations created in MTA are safe to cancel across threads;
+    // signaling the condition variable also wakes the wait immediately.
+    struct SendOp<T>(T);
+    unsafe impl<T> Send for SendOp<T> {}
+    let op_for_cancel = SendOp(operation.clone());
+    if !queue.set_active(Box::new(move || {
+        cancel_flag_submit.store(true, std::sync::atomic::Ordering::Release);
+        let _ = op_for_cancel.0.Cancel();
+        let (lock, cvar) = &*done_signal_submit;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    })) {
+        let _ = operation.Cancel();
+        return Err(None);
+    }
+
+    if set_completed_ok {
+        let (lock, cvar) = &*signal;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            if !cancelled
+                && (cancel_flag.load(std::sync::atomic::Ordering::Acquire)
+                    || !is_current()
+                    || queue.has_pending())
+            {
+                cancelled = true;
+                let _ = operation.Cancel();
+            }
+            let (guard, _) = cvar
+                .wait_timeout(done, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+        }
+    }
+    queue.clear_active();
+    cancelled |= cancel_flag.load(std::sync::atomic::Ordering::Acquire);
+
+    let result = if set_completed_ok {
+        if cancelled || !is_current() || queue.has_pending() {
+            return Err(None);
+        }
+        operation
+            .GetResults()
+            .map_err(|_| Some(msg_recognition_failed()))?
+    } else {
+        if cancelled || !is_current() || queue.has_pending() {
+            let _ = operation.Cancel();
+            return Err(None);
+        }
+        operation
+            .join()
+            .map_err(|_| Some(msg_recognition_failed()))?
+    };
+
+    let lines = result.Lines().map_err(|_| Some(msg_recognition_failed()))?;
+    let count = lines.Size().map_err(|_| Some(msg_recognition_failed()))?;
     let mut texts = Vec::with_capacity(count as usize);
     for index in 0..count {
-        let line = lines.GetAt(index).map_err(|_| msg_recognition_failed())?;
+        let line = lines.GetAt(index).map_err(|_| Some(msg_recognition_failed()))?;
         texts.push(
             line.Text()
-                .map_err(|_| msg_recognition_failed())?
+                .map_err(|_| Some(msg_recognition_failed()))?
                 .to_string_lossy(),
         );
     }
@@ -192,6 +378,41 @@ mod tests {
     #[test]
     fn blank_lines_have_no_text() {
         assert_eq!(join_lines(vec!["   ".to_string(), String::new()]), None);
+    }
+
+    #[test]
+    fn ocr_queue_cancels_active_job_and_keeps_only_latest_pending() {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let runtime = Runtime::new(Default::default(), crate::events::UiSender::new(tx));
+        let queue = OcrQueue {
+            state: Mutex::new(QueueState {
+                pending: None,
+                active: None,
+            }),
+            ready: Condvar::new(),
+        };
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let cancelled_cb = Arc::clone(&cancelled);
+        assert!(queue.set_active(Box::new(move || {
+            cancelled_cb.fetch_add(1, Ordering::SeqCst);
+        })));
+        let make = |id: i64| PendingOcr {
+            runtime: Arc::clone(&runtime),
+            job: OcrJob {
+                id,
+                generation: 1,
+                png: Vec::new(),
+                selection: None,
+            },
+            is_current: Arc::new(|| true),
+        };
+        queue.submit(make(1));
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+        assert!(!queue.set_active(Box::new(|| panic!("must not install over pending"))));
+        queue.submit(make(2));
+        assert_eq!(queue.state.lock().unwrap().pending.as_ref().unwrap().job.id, 2);
     }
 
     #[test]
