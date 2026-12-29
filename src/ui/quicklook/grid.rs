@@ -196,12 +196,12 @@ impl Source {
     }
 }
 
-struct CellFrame {
+struct RawCellFrame {
     area: Region,
     labels: Vec<String>,
 }
 
-impl CellFrame {
+impl RawCellFrame {
     fn new(source: &Source, area: Region, cancelled: &AtomicBool) -> Self {
         let mut labels = Vec::with_capacity(area.rows.len() * area.cols.len());
         source.table.visit_range(
@@ -226,20 +226,43 @@ impl CellFrame {
         );
         Self { area, labels }
     }
+}
 
-    fn label(&self, (row, col): Position) -> Option<&str> {
+struct CellFrame {
+    area: Region,
+    labels: Vec<Retained<NSString>>,
+}
+
+impl CellFrame {
+    fn from_raw(raw: RawCellFrame) -> Self {
+        Self {
+            area: raw.area,
+            labels: raw
+                .labels
+                .iter()
+                .map(|label| NSString::from_str(label))
+                .collect(),
+        }
+    }
+
+    #[cfg(test)]
+    fn new(source: &Source, area: Region, cancelled: &AtomicBool) -> Self {
+        Self::from_raw(RawCellFrame::new(source, area, cancelled))
+    }
+
+    fn label(&self, (row, col): Position) -> Option<&NSString> {
         if !self.area.contains((row, col)) {
             return None;
         }
         let offset =
             (row - self.area.rows.start) * self.area.cols.len() + col - self.area.cols.start;
-        self.labels.get(offset).map(String::as_str)
+        self.labels.get(offset).map(|s| &**s)
     }
 }
 
 struct PendingFrame {
     area: Region,
-    task: Task<CellFrame>,
+    task: Task<RawCellFrame>,
 }
 
 struct GridIvars {
@@ -365,10 +388,24 @@ define_class!(
                     NSBezierPath::fillRect(rect);
                     let label = cached.as_ref().and_then(|frame| frame.label(position));
                     if let Some(label) = label {
-                        draw_label(label, rect, label_attrs);
+                        draw_ns_label(label, rect, label_attrs);
                     }
-                    draw_dividers(rect, &divider);
                 }
+            }
+            divider.setFill();
+            for row in area.rows.clone() {
+                let y = self.cell_rect((row, 0)).max().y - 1.0;
+                NSBezierPath::fillRect(NSRect::new(
+                    NSPoint::new(body.origin.x, y),
+                    NSSize::new(body.size.width, 1.0),
+                ));
+            }
+            for col in area.cols.clone() {
+                let x = self.cell_rect((0, col)).max().x - 1.0;
+                NSBezierPath::fillRect(NSRect::new(
+                    NSPoint::new(x, body.origin.y),
+                    NSSize::new(1.0, body.size.height),
+                ));
             }
             NSGraphicsContext::restoreGraphicsState_class();
 
@@ -484,7 +521,7 @@ impl ClipTableDocument {
         let source = grid.source.clone();
         grid.pending.replace(Some(PendingFrame {
             area: buffered.clone(),
-            task: Task::start(move |cancelled| CellFrame::new(&source, buffered, cancelled)),
+            task: Task::start(move |cancelled| RawCellFrame::new(&source, buffered, cancelled)),
         }));
         if grid.polling.replace(true) {
             return;
@@ -503,7 +540,7 @@ impl ClipTableDocument {
                     return;
                 };
                 if let Ok(frame) = frame {
-                    grid.cached.replace(Some(frame));
+                    grid.cached.replace(Some(CellFrame::from_raw(frame)));
                     document.setNeedsDisplayInRect(document.visibleRect());
                 }
             }
@@ -600,7 +637,7 @@ impl GridView {
 
 type Attributes = NSDictionary<objc2_foundation::NSAttributedStringKey, objc2::runtime::AnyObject>;
 
-fn draw_label(text: &str, rect: NSRect, attrs: &Attributes) {
+fn draw_ns_label(text: &NSString, rect: NSRect, attrs: &Attributes) {
     let rect = NSRect::new(
         NSPoint::new(rect.origin.x + 6.0, rect.origin.y + 4.0),
         NSSize::new(
@@ -609,7 +646,7 @@ fn draw_label(text: &str, rect: NSRect, attrs: &Attributes) {
         ),
     );
     unsafe {
-        NSString::from_str(text).drawWithRect_options_attributes_context(
+        text.drawWithRect_options_attributes_context(
             rect,
             NSStringDrawingOptions::UsesLineFragmentOrigin
                 | NSStringDrawingOptions::TruncatesLastVisibleLine,
@@ -617,6 +654,10 @@ fn draw_label(text: &str, rect: NSRect, attrs: &Attributes) {
             None,
         );
     }
+}
+
+fn draw_label(text: &str, rect: NSRect, attrs: &Attributes) {
+    draw_ns_label(&NSString::from_str(text), rect, attrs);
 }
 
 fn draw_dividers(rect: NSRect, color: &NSColor) {
@@ -671,14 +712,32 @@ mod tests {
         let area = Region::corners((63, 125), (65, 127));
         let frame = CellFrame::new(&source, area, &AtomicBool::new(false));
         assert_eq!(frame.labels.len(), 9);
-        assert_eq!(frame.label((63, 125)), Some("a\"b…"));
-        assert_eq!(frame.label((63, 126)), Some(""));
-        assert_eq!(frame.label((63, 127)), Some("A\"B"));
-        assert_eq!(frame.label((64, 124)), None);
-        assert_eq!(frame.label((64, 125)), Some("64-125"));
+        assert_eq!(
+            frame.label((63, 125)).map(NSString::to_string).as_deref(),
+            Some("a\"b…")
+        );
+        assert_eq!(
+            frame.label((63, 126)).map(NSString::to_string).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            frame.label((63, 127)).map(NSString::to_string).as_deref(),
+            Some("A\"B")
+        );
+        assert!(frame.label((64, 124)).is_none());
+        assert_eq!(
+            frame.label((64, 125)).map(NSString::to_string).as_deref(),
+            Some("64-125")
+        );
         let truncated = format!("{}…", "x".repeat(1023));
-        assert_eq!(frame.label((64, 126)), Some(truncated.as_str()));
-        assert_eq!(frame.label((65, 127)), Some("65-127"));
+        assert_eq!(
+            frame.label((64, 126)).map(NSString::to_string).as_deref(),
+            Some(truncated.as_str())
+        );
+        assert_eq!(
+            frame.label((65, 127)).map(NSString::to_string).as_deref(),
+            Some("65-127")
+        );
     }
 
     #[test]

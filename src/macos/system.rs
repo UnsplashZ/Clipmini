@@ -147,11 +147,8 @@ fn bundle_name(info: &NSDictionary<NSString, AnyObject>) -> Option<String> {
         })
 }
 
-pub fn app_name_for_bundle(bundle_id: &str) -> Option<String> {
-    let workspace = NSWorkspace::sharedWorkspace();
-    let id = NSString::from_str(bundle_id);
-    let url = workspace.URLForApplicationWithBundleIdentifier(&id)?;
-    if let Some(bundle) = NSBundle::bundleWithURL(&url) {
+fn app_name_for_url(url: &NSURL) -> Option<String> {
+    if let Some(bundle) = NSBundle::bundleWithURL(url) {
         if let Some(name) = bundle
             .localizedInfoDictionary()
             .as_deref()
@@ -170,12 +167,24 @@ pub fn app_name_for_bundle(bundle_id: &str) -> Option<String> {
     })
 }
 
-pub fn app_icon_for_bundle(bundle_id: &str) -> Option<Retained<objc2_app_kit::NSImage>> {
+pub fn app_name_for_bundle(bundle_id: &str) -> Option<String> {
     let workspace = NSWorkspace::sharedWorkspace();
     let id = NSString::from_str(bundle_id);
     let url = workspace.URLForApplicationWithBundleIdentifier(&id)?;
-    let path = url.path()?;
-    Some(workspace.iconForFile(&path))
+    app_name_for_url(&url)
+}
+
+pub fn app_info_for_bundle(
+    bundle_id: &str,
+) -> (Option<String>, Option<Retained<objc2_app_kit::NSImage>>) {
+    let workspace = NSWorkspace::sharedWorkspace();
+    let id = NSString::from_str(bundle_id);
+    let Some(url) = workspace.URLForApplicationWithBundleIdentifier(&id) else {
+        return (None, None);
+    };
+    let name = app_name_for_url(&url);
+    let icon = url.path().map(|path| workspace.iconForFile(&path));
+    (name, icon)
 }
 
 const SYSTEM_SETTINGS_ID: &str = "com.apple.systempreferences";

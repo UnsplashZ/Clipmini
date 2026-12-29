@@ -25,16 +25,10 @@ xcrun --find stapler >/dev/null 2>&1 \
     || fail "stapler is unavailable; install the Xcode command line tools"
 
 (
-    # Cargo uses only the highest-priority source of rustflags.
-    CLIPMINI_REMAP="--remap-path-prefix=$HOME=~"
-    if [ -n "${CARGO_ENCODED_RUSTFLAGS+x}" ]; then
-        export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}$CLIPMINI_REMAP"
-    elif [ -n "${RUSTFLAGS+x}" ]; then
-        export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$CLIPMINI_REMAP"
-    else
-        CLIPMINI_FLAGS="${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-${CARGO_BUILD_RUSTFLAGS:-}}"
-        export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="${CLIPMINI_FLAGS:+$CLIPMINI_FLAGS }$CLIPMINI_REMAP"
-    fi
+    # Cargo merges target arrays from --config with the repository's ARM flags.
+    unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS
+    CLIPMINI_REMAP_FLAGS="$(python3 -c 'import json, os; print(json.dumps([f"--remap-path-prefix={os.path.expanduser(\"~\")}=~"], ensure_ascii=False))')"
+    export CLIPMINI_REMAP_FLAGS
     CLIPMINI_PROFILE=release \
         CLIPMINI_SIGN_IDENTITY="$CLIPMINI_SIGN_IDENTITY" \
         "$CLIPMINI_ROOT/packaging/build-app.sh"
@@ -43,8 +37,6 @@ xcrun --find stapler >/dev/null 2>&1 \
 CLIPMINI_APP="$CLIPMINI_ROOT/dist/Clipmini.app"
 CLIPMINI_VERSION="$(/usr/libexec/PlistBuddy \
     -c 'Print :CFBundleShortVersionString' "$CLIPMINI_APP/Contents/Info.plist")"
-CLIPMINI_BUILD="$(/usr/libexec/PlistBuddy \
-    -c 'Print :CFBundleVersion' "$CLIPMINI_APP/Contents/Info.plist")"
 
 if ! CLIPMINI_SIGNATURE="$(codesign --display --verbose=4 "$CLIPMINI_APP" 2>&1)"; then
     fail "could not read the app signature"
@@ -63,7 +55,7 @@ case "$CLIPMINI_SIGNATURE" in
 esac
 codesign --verify --strict --verbose=2 "$CLIPMINI_APP"
 
-CLIPMINI_ARCHIVE="$CLIPMINI_ROOT/dist/Clipmini-$CLIPMINI_VERSION-$CLIPMINI_BUILD.zip"
+CLIPMINI_ARCHIVE="$CLIPMINI_ROOT/dist/Clipmini-$CLIPMINI_VERSION-arm64.zip"
 CLIPMINI_WORK="$(mktemp -d "${TMPDIR:-/tmp}/clipmini-release.XXXXXX")"
 trap 'rm -rf "$CLIPMINI_WORK"' EXIT
 CLIPMINI_SUBMISSION="$CLIPMINI_WORK/Clipmini.zip"

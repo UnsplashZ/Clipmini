@@ -5,13 +5,34 @@
 //! exception boundary and is safe to call from a secondary thread.
 
 use objc2_app_kit::{NSPasteboard, NSPasteboardContentsOptions, NSPasteboardItem};
-use objc2_foundation::{NSArray, NSData, NSString, NSURL};
+use objc2_foundation::{ns_string, NSArray, NSData, NSString, NSURL};
 
 use crate::config::ClipboardAccess;
 use crate::macos::bridge::{guard, pool};
 
 pub const SOURCE_HINT_TYPE: &str = "org.nspasteboard.source";
 pub const FILE_URL_TYPE: &str = "public.file-url";
+
+fn uti_ns_string(uti: &str) -> std::borrow::Cow<'static, NSString> {
+    use std::borrow::Cow;
+    match uti {
+        FILE_URL_TYPE => Cow::Borrowed(ns_string!("public.file-url")),
+        SOURCE_HINT_TYPE => Cow::Borrowed(ns_string!("org.nspasteboard.source")),
+        clipmini::UTI_UTF8_PLAIN_TEXT => Cow::Borrowed(ns_string!("public.utf8-plain-text")),
+        clipmini::UTI_UTF16_PLAIN_TEXT => Cow::Borrowed(ns_string!("public.utf16-plain-text")),
+        clipmini::UTI_UTF16_EXTERNAL_PLAIN_TEXT => {
+            Cow::Borrowed(ns_string!("public.utf16-external-plain-text"))
+        }
+        clipmini::UTI_PLAIN_TEXT => Cow::Borrowed(ns_string!("public.plain-text")),
+        clipmini::UTI_HTML => Cow::Borrowed(ns_string!("public.html")),
+        clipmini::UTI_RTF => Cow::Borrowed(ns_string!("public.rtf")),
+        "com.apple.flat-rtfd" => Cow::Borrowed(ns_string!("com.apple.flat-rtfd")),
+        clipmini::UTI_PNG => Cow::Borrowed(ns_string!("public.png")),
+        clipmini::UTI_TIFF => Cow::Borrowed(ns_string!("public.tiff")),
+        "public.jpeg" => Cow::Borrowed(ns_string!("public.jpeg")),
+        _ => Cow::Owned(NSString::from_str(uti)),
+    }
+}
 
 /// Standard + common password-manager markers checked before any body read.
 pub const SENSITIVE_TYPES: &[&str] = &[
@@ -85,27 +106,49 @@ fn first_item(pasteboard: &NSPasteboard) -> Option<objc2::rc::Retained<NSPastebo
     Some(items.objectAtIndex(0))
 }
 
-/// Metadata-only read: item count, first item's types, and change count.
-pub fn read_meta(pasteboard: &NSPasteboard) -> Option<BoardMeta> {
+/// One fetched pasteboard item snapshot for a single capture pass, avoiding
+/// repeated `pasteboardItems()` IPC calls.
+pub struct CaptureItem {
+    item: objc2::rc::Retained<NSPasteboardItem>,
+}
+
+/// Metadata-only read: item count, first item's types, change count, and the
+/// single retained item for subsequent reads in the same capture pass.
+pub fn read_meta_for_capture(pasteboard: &NSPasteboard) -> Option<(BoardMeta, Option<CaptureItem>)> {
     pool(|| {
         guard(|| {
             let change_count = pasteboard.changeCount() as i64;
             let items = pasteboard.pasteboardItems()?;
             let item_count = items.count();
-            let types = if item_count == 1 {
+            if item_count == 1 {
                 let item = items.objectAtIndex(0);
-                array_strings(&item.types())
+                let types = array_strings(&item.types());
+                Some((
+                    BoardMeta {
+                        change_count,
+                        item_count,
+                        types,
+                    },
+                    Some(CaptureItem { item }),
+                ))
             } else {
-                Vec::new()
-            };
-            Some(BoardMeta {
-                change_count,
-                item_count,
-                types,
-            })
+                Some((
+                    BoardMeta {
+                        change_count,
+                        item_count,
+                        types: Vec::new(),
+                    },
+                    None,
+                ))
+            }
         })
         .flatten()
     })
+}
+
+/// Metadata-only read: item count, first item's types, and change count.
+pub fn read_meta(pasteboard: &NSPasteboard) -> Option<BoardMeta> {
+    read_meta_for_capture(pasteboard).map(|(meta, _)| meta)
 }
 
 pub fn has_sensitive_marker(types: &[String]) -> bool {
@@ -115,16 +158,21 @@ pub fn has_sensitive_marker(types: &[String]) -> bool {
 }
 
 /// The caller checks the declaration and sensitive markers before requesting the URL.
-pub fn read_file_extension(pasteboard: &NSPasteboard) -> Option<String> {
-    pool(|| guard(|| item_file_extension(first_item(pasteboard).as_deref()?)).flatten())
+pub fn read_file_extension_from_item(item: &CaptureItem) -> Option<String> {
+    pool(|| guard(|| item_file_extension(&item.item)).flatten())
 }
 
 fn item_file_extension(item: &NSPasteboardItem) -> Option<String> {
-    let value = item.stringForType(&NSString::from_str(FILE_URL_TYPE))?;
+    let value = item.stringForType(ns_string!("public.file-url"))?;
     let url = NSURL::URLWithString(&value)?;
     if !url.isFileURL() {
         return None;
     }
+    let url = if url.isFileReferenceURL() {
+        url.filePathURL().unwrap_or(url)
+    } else {
+        url
+    };
     let extension = url.pathExtension()?.to_string();
     (!extension.is_empty()).then(|| extension.to_ascii_lowercase())
 }
@@ -141,6 +189,22 @@ pub enum ReadBytes {
     OverBudget,
 }
 
+fn read_item_type_bytes(item: &NSPasteboardItem, uti: &str, max_bytes: u64) -> ReadBytes {
+    let data_type = uti_ns_string(uti);
+    let Some(data) = item.dataForType(&data_type) else {
+        return ReadBytes::Missing;
+    };
+    if data.len() as u64 > max_bytes {
+        return ReadBytes::OverBudget;
+    }
+    ReadBytes::Data(data.to_vec())
+}
+
+/// Reads one representation from an already-fetched pasteboard item.
+pub fn read_type_bytes_from_item(item: &CaptureItem, uti: &str, max_bytes: u64) -> ReadBytes {
+    pool(|| guard(|| read_item_type_bytes(&item.item, uti, max_bytes)).unwrap_or(ReadBytes::Missing))
+}
+
 /// Reads one representation from the single pasteboard item, enforcing the
 /// remaining byte budget before allocating the Rust buffer.
 ///
@@ -152,39 +216,29 @@ pub fn read_type_bytes(pasteboard: &NSPasteboard, uti: &str, max_bytes: u64) -> 
             let Some(item) = first_item(pasteboard) else {
                 return ReadBytes::Missing;
             };
-            let data_type = NSString::from_str(uti);
-            let Some(data) = item.dataForType(&data_type) else {
-                return ReadBytes::Missing;
-            };
-            if data.len() as u64 > max_bytes {
-                return ReadBytes::OverBudget;
-            }
-            ReadBytes::Data(data.to_vec())
+            read_item_type_bytes(&item, uti, max_bytes)
         })
         .unwrap_or(ReadBytes::Missing)
     })
 }
 
-/// Reads the pasteboard source hint if it is small enough to be useful.
-pub fn read_source_hint(pasteboard: &NSPasteboard) -> Option<String> {
-    pool(|| {
-        guard(|| {
-            let item = first_item(pasteboard)?;
-            let data_type = NSString::from_str(SOURCE_HINT_TYPE);
-            let data = item.dataForType(&data_type)?;
-            if data.len() > 1024 || data.is_empty() {
-                return None;
-            }
-            let bytes = data.to_vec();
-            let text = String::from_utf8(bytes).ok()?;
-            if text.len() > 256 || text.is_empty() {
-                None
-            } else {
-                Some(text)
-            }
-        })
-        .flatten()
-    })
+fn read_item_source_hint(item: &NSPasteboardItem) -> Option<String> {
+    let data = item.dataForType(ns_string!("org.nspasteboard.source"))?;
+    if data.len() > 1024 || data.is_empty() {
+        return None;
+    }
+    let bytes = data.to_vec();
+    let text = String::from_utf8(bytes).ok()?;
+    if text.len() > 256 || text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Reads the pasteboard source hint from an already-fetched pasteboard item.
+pub fn read_source_hint_from_item(item: &CaptureItem) -> Option<String> {
+    pool(|| guard(|| read_item_source_hint(&item.item)).flatten())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,7 +317,7 @@ pub fn write_representations(
         };
         finish_write(prepared, || {
             representations.into_iter().all(|(uti, bytes)| {
-                let data_type = NSString::from_str(&uti);
+                let data_type = uti_ns_string(&uti);
                 // NSData takes ownership of each Vec without copying.
                 let data = NSData::from_vec(bytes);
                 pasteboard.setData_forType(Some(&data), &data_type)

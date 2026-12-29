@@ -67,7 +67,10 @@ impl PopoverPlacement {
             };
             (bounds, edge, visible.size.width, above.max(below))
         };
-        let room = NSSize::new(width - reserved, height - reserved);
+        let room = NSSize::new(
+            width - reserved,
+            (height - reserved).min(visible.size.height * 0.7),
+        );
         (room.width > 0.0 && room.height > 0.0).then_some(Self {
             anchor,
             rect,

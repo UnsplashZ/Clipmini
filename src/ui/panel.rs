@@ -417,7 +417,7 @@ impl ClipRowView {
             .set((fonts.summary_height, fonts.secondary_height));
     }
 
-    fn configure(&self, row: &RowModel, data: &PanelIvars, selected: bool) {
+    fn configure(&self, row: &RowModel, table_dim: Option<&str>, data: &PanelIvars, selected: bool) {
         let ivars = self.ivars();
         let strings = &data.strings;
         if ivars.entry_id.get() != Some(row.summary.id) {
@@ -445,7 +445,7 @@ impl ClipRowView {
             width,
             &data.colors,
         );
-        let meta = row_content::metadata(row, strings, original);
+        let meta = row_content::metadata(row, table_dim, original);
         ivars.meta.setStringValue(&NSString::from_str(&meta));
         ivars.digit.setHidden(row.checked.is_some());
         ivars.check.setHidden(row.checked.is_none());
@@ -508,7 +508,7 @@ impl ClipRowView {
         };
         let view: &NSView = self;
         view.setAccessibilityLabel(Some(&NSString::from_str(&label)));
-        self.arrange();
+        self.setNeedsLayout(true);
     }
 
     fn set_selected(&self, selected: bool) {
@@ -613,6 +613,7 @@ pub struct PanelIvars {
     colors: Rc<Palette>,
     app: Weak<App>,
     rows: RefCell<Vec<RowModel>>,
+    table_dims: RefCell<Vec<Option<String>>>,
     strings: Strings,
     table: ObjcWeak<NSTableView>,
     preview: Rc<HoverPreview>,
@@ -819,10 +820,12 @@ define_class!(
                     app.prepare_row_thumbnail(rows.get_mut(row as usize)?);
                 }
                 let rows = self.ivars().rows.borrow();
+                let table_dims = self.ivars().table_dims.borrow();
                 let model = rows.get(row as usize)?;
+                let table_dim = table_dims.get(row as usize).and_then(Option::as_deref);
                 let selected = table_view.selectedRow() == row;
                 view.set_fonts(&self.ivars().fonts.borrow());
-                view.configure(model, self.ivars(), selected);
+                view.configure(model, table_dim, self.ivars(), selected);
                 Self::set_divider(&view, row, table_view.selectedRow(), rows.len());
                 Some(view.into_super())
             })()
@@ -882,6 +885,7 @@ impl PanelDataSource {
             colors: Palette::new(),
             app,
             rows: RefCell::new(Vec::new()),
+            table_dims: RefCell::new(Vec::new()),
             strings,
             table: ObjcWeak::new(table),
             preview,
@@ -894,7 +898,13 @@ impl PanelDataSource {
     }
 
     pub fn set_rows(&self, rows: Vec<crate::config::RowModel>) {
+        let strings = &self.ivars().strings;
+        let dims = rows
+            .iter()
+            .map(|row| row_content::row_table_dimensions(row, strings))
+            .collect();
         *self.ivars().rows.borrow_mut() = rows;
+        *self.ivars().table_dims.borrow_mut() = dims;
     }
 
     pub fn len(&self) -> usize {
@@ -907,6 +917,11 @@ impl PanelDataSource {
 
     pub fn rows(&self) -> Vec<crate::config::RowModel> {
         self.ivars().rows.borrow().clone()
+    }
+
+    pub fn with_rows<R>(&self, f: impl FnOnce(&[crate::config::RowModel]) -> R) -> R {
+        let rows = self.ivars().rows.borrow();
+        f(&rows)
     }
 
     /// Replaces one row's thumbnail without touching row order or metadata.
@@ -1583,18 +1598,25 @@ impl Panel {
     pub fn set_rows_selecting(&self, rows: Vec<RowModel>, index: usize) {
         self.close_preview();
         let is_empty = rows.is_empty();
+        let had_selection = self.table.selectedRow() >= 0;
         self.controller.set_rows(rows);
         self.table.reloadData();
         if is_empty {
             self.empty_label.setHidden(false);
             self.scroll.setHidden(true);
             unsafe { self.table.deselectAll(None) };
+            if !had_selection {
+                self.controller.refresh_selection(&self.table);
+            }
         } else {
             self.empty_label.setHidden(true);
             self.scroll.setHidden(false);
+            let prev = self.table.selectedRow();
             self.select_index(index);
+            if self.table.selectedRow() == prev {
+                self.controller.refresh_selection(&self.table);
+            }
         }
-        self.controller.refresh_selection(&self.table);
         self.update_controls();
     }
 
@@ -1620,11 +1642,13 @@ impl Panel {
         let data = self.controller.ivars();
         let fonts = data.fonts.borrow();
         let rows = data.rows.borrow();
+        let table_dims = data.table_dims.borrow();
         let selected = self.table.selectedRow();
         self.controller.for_each_row(&self.table, |view, index| {
             if let Some(row) = rows.get(index as usize) {
+                let table_dim = table_dims.get(index as usize).and_then(Option::as_deref);
                 view.set_fonts(&fonts);
-                view.configure(row, data, index == selected);
+                view.configure(row, table_dim, data, index == selected);
                 PanelDataSource::set_divider(view, index, selected, rows.len());
             }
         });
@@ -1680,8 +1704,11 @@ impl Panel {
         let Ok(row_view) = view.downcast::<ClipRowView>() else {
             return;
         };
+        let table_dims = self.controller.ivars().table_dims.borrow();
+        let table_dim = table_dims.get(index).and_then(Option::as_deref);
         row_view.configure(
             model,
+            table_dim,
             self.controller.ivars(),
             self.table.selectedRow() == index as isize,
         );
@@ -2178,5 +2205,9 @@ impl Panel {
 
     pub fn rows(&self) -> Vec<crate::config::RowModel> {
         self.controller.rows()
+    }
+
+    pub fn with_rows<R>(&self, f: impl FnOnce(&[crate::config::RowModel]) -> R) -> R {
+        self.controller.with_rows(f)
     }
 }

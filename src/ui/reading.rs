@@ -113,11 +113,13 @@ fn page_prefix(text: &str, continuing_row: bool, table: bool) -> &str {
         }
     }
     if end < text.len() {
-        let sample = &text[..text.floor_char_boundary(end + PAGE_BYTES)];
+        let win_start = text.floor_char_boundary(end.saturating_sub(64));
+        let win_end = text.ceil_char_boundary((end + 64).min(text.len()));
+        let sample = &text[win_start..win_end];
         let string = ns_string_utf16(sample);
-        let boundary = page.encode_utf16().count();
+        let boundary = text[win_start..end].encode_utf16().count();
         let cluster = string.rangeOfComposedCharacterSequenceAtIndex(boundary);
-        let start = byte_at_utf16(sample, cluster.location);
+        let start = win_start + byte_at_utf16(sample, cluster.location);
         if start != 0 && start < end {
             return &text[..start];
         }

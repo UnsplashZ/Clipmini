@@ -386,6 +386,7 @@ impl QuickPanel {
             ),
         );
         let target: &AnyObject = self;
+        let button_font = font::regular(NSFont::systemFontSize());
         let text_button = |view: &NSView, title: &str, action| {
             let button = unsafe {
                 NSButton::buttonWithTitle_target_action(
@@ -395,6 +396,7 @@ impl QuickPanel {
                     mtm,
                 )
             };
+            button.setFont(Some(&button_font));
             view.addSubview(&button);
             button
         };
@@ -424,12 +426,14 @@ impl QuickPanel {
             NSSize::new(find_width, 24.0),
         );
         let dimensions = label(mtm, NSRect::ZERO);
+        dimensions.setFont(Some(&button_font));
         dimensions.setAlignment(NSTextAlignment::Left);
         dimensions.setTextColor(Some(&NSColor::secondaryLabelColor()));
         header.addSubview(&dimensions);
         let this = ClipPreviewFind::alloc(mtm).set_ivars(());
         let find: Retained<ClipPreviewFind> =
             unsafe { msg_send![super(this), initWithFrame: find_frame] };
+        find.setFont(Some(&button_font));
         find.setPlaceholderString(Some(&NSString::from_str(strings.t("查找 ⌘F", "Find ⌘F"))));
         find.setSendsWholeSearchString(true);
         unsafe {

@@ -18,6 +18,7 @@ use objc2_image_io::{
 };
 
 use crate::config::SizedImage;
+use crate::macos::bridge;
 use clipmini::constants::{MAX_IMAGE_PIXELS, THUMBNAIL_MAX_EDGE_PX};
 
 fn number(dict: &CFDictionary<CFString, CFType>, key: &CFString) -> Option<i64> {
@@ -51,9 +52,24 @@ pub(crate) fn pixel_size(data: &[u8]) -> Option<(usize, usize)> {
     if data.is_empty() {
         return None;
     }
-    let data = CFData::from_bytes(data);
-    let source = unsafe { CGImageSource::with_data(&data, None) }?;
-    dimensions(&source)
+    let len = isize::try_from(data.len()).ok()?;
+    bridge::pool(|| {
+        // SAFETY: `kCFAllocatorNull` prevents CFData from freeing `data`;
+        // `source` is dropped before `cf_data`, and both borrow `data` for this call.
+        let cf_data = unsafe {
+            CFData::with_bytes_no_copy(
+                None,
+                data.as_ptr(),
+                len,
+                objc2_core_foundation::kCFAllocatorNull,
+            )
+        }?;
+        let source = unsafe { CGImageSource::with_data(&cf_data, None) }?;
+        let result = dimensions(&source);
+        drop(source);
+        drop(cf_data);
+        result
+    })
 }
 
 fn thumbnail_options(
@@ -146,47 +162,49 @@ fn decode_bounded_image(
     if data.is_empty() {
         return Err(BoundedImageError::Empty);
     }
-    let ns_data = NSData::from_vec(data);
-    let data_ref: &NSData = &ns_data;
-    // NSData and CFData are toll-free bridged; `ns_data` stays alive for the
-    // whole ImageIO source lifetime below.
-    let cf_ptr: *const CFData = (data_ref as *const NSData).cast();
-    let cf_data: &CFData = unsafe { &*cf_ptr };
-    let source =
-        unsafe { CGImageSource::with_data(cf_data, None) }.ok_or(BoundedImageError::Unreadable)?;
-    let (width, height) = dimensions(&source).ok_or(BoundedImageError::Unreadable)?;
-    if (width as u64)
-        .checked_mul(height as u64)
-        .ok_or(BoundedImageError::TooLarge)?
-        > MAX_IMAGE_PIXELS
-    {
-        return Err(BoundedImageError::TooLarge);
-    }
+    bridge::pool(|| {
+        let ns_data = NSData::from_vec(data);
+        let data_ref: &NSData = &ns_data;
+        // NSData and CFData are toll-free bridged; `ns_data` stays alive for the
+        // whole ImageIO source lifetime below.
+        let cf_ptr: *const CFData = (data_ref as *const NSData).cast();
+        let cf_data: &CFData = unsafe { &*cf_ptr };
+        let source = unsafe { CGImageSource::with_data(cf_data, None) }
+            .ok_or(BoundedImageError::Unreadable)?;
+        let (width, height) = dimensions(&source).ok_or(BoundedImageError::Unreadable)?;
+        if (width as u64)
+            .checked_mul(height as u64)
+            .ok_or(BoundedImageError::TooLarge)?
+            > MAX_IMAGE_PIXELS
+        {
+            return Err(BoundedImageError::TooLarge);
+        }
 
-    let source_edge = width.max(height);
-    let (max_edge, reuse_embedded) = match target {
-        DecodeTarget::Thumbnail {
-            max_edge,
-            reuse_embedded,
-        } => (source_edge.min(max_edge as usize), reuse_embedded),
-        DecodeTarget::Hover {
-            width_px,
-            height_px,
-        } => (hover_edge(width, height, width_px, height_px), false),
-        DecodeTarget::Expanded => (source_edge, false),
-    };
-    let image = bounded_thumbnail(max_edge, reuse_embedded, |embedded| {
-        let options = thumbnail_options(max_edge as u32, embedded)?;
-        unsafe { source.thumbnail_at_index(0, Some(options.as_opaque())) }
-    })?;
-    if matches!(target, DecodeTarget::Expanded)
-        && (CGImage::width(Some(&image)), CGImage::height(Some(&image))) != (width, height)
-    {
-        return Err(BoundedImageError::Unreadable);
-    }
-    Ok(SizedImage {
-        image,
-        pixels: (width, height),
+        let source_edge = width.max(height);
+        let (max_edge, reuse_embedded) = match target {
+            DecodeTarget::Thumbnail {
+                max_edge,
+                reuse_embedded,
+            } => (source_edge.min(max_edge as usize), reuse_embedded),
+            DecodeTarget::Hover {
+                width_px,
+                height_px,
+            } => (hover_edge(width, height, width_px, height_px), false),
+            DecodeTarget::Expanded => (source_edge, false),
+        };
+        let image = bounded_thumbnail(max_edge, reuse_embedded, |embedded| {
+            let options = thumbnail_options(max_edge as u32, embedded)?;
+            unsafe { source.thumbnail_at_index(0, Some(options.as_opaque())) }
+        })?;
+        if matches!(target, DecodeTarget::Expanded)
+            && (CGImage::width(Some(&image)), CGImage::height(Some(&image))) != (width, height)
+        {
+            return Err(BoundedImageError::Unreadable);
+        }
+        Ok(SizedImage {
+            image,
+            pixels: (width, height),
+        })
     })
 }
 
@@ -282,22 +300,24 @@ pub(crate) fn expanded_preview(data: Vec<u8>) -> Option<CFRetained<CGImage>> {
 
 /// Encodes the supplied bitmap at its current pixel dimensions.
 pub fn encode_png(image: &CGImage) -> Option<Vec<u8>> {
-    let output = CFMutableData::new(None, 0)?;
-    let png = CFString::from_str("public.png");
-    let destination = unsafe { CGImageDestination::with_data(&output, &png, 1, None) }?;
-    unsafe { destination.add_image(image, None) };
-    if !unsafe { destination.finalize() } {
-        return None;
-    }
-    let len = usize::try_from(output.length()).ok()?;
-    if len == 0 {
-        return None;
-    }
-    let mut png_bytes = vec![0u8; len];
-    unsafe {
-        output.bytes(CFRange::new(0, len as isize), png_bytes.as_mut_ptr());
-    }
-    Some(png_bytes)
+    bridge::pool(|| {
+        let output = CFMutableData::new(None, 0)?;
+        let png = CFString::from_str("public.png");
+        let destination = unsafe { CGImageDestination::with_data(&output, &png, 1, None) }?;
+        unsafe { destination.add_image(image, None) };
+        if !unsafe { destination.finalize() } {
+            return None;
+        }
+        let len = usize::try_from(output.length()).ok()?;
+        if len == 0 {
+            return None;
+        }
+        let mut png_bytes = vec![0u8; len];
+        unsafe {
+            output.bytes(CFRange::new(0, len as isize), png_bytes.as_mut_ptr());
+        }
+        Some(png_bytes)
+    })
 }
 
 /// Returns the decoded list bitmap and orientation-adjusted source dimensions.

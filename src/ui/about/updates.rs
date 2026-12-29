@@ -228,8 +228,8 @@ impl Releases {
         self.stable_update(installed)
     }
 
-    fn needs_page(&self, page: u8, next: bool, installed: Option<&Version>) -> bool {
-        next && page < MAX_PAGES && self.stable_update(installed).is_none()
+    fn needs_page(&self, page: u8, next: bool, _installed: Option<&Version>) -> bool {
+        next && page < MAX_PAGES && self.stable.is_none()
     }
 
     fn add_page(&mut self, data: &NSData) -> Result<(), ()> {
@@ -363,6 +363,102 @@ fn session_config() -> Retained<NSURLSessionConfiguration> {
     config
 }
 
+const CACHE_ETAG_KEY: &str = "ClipminiUpdateETag";
+const CACHE_TAG_KEY: &str = "ClipminiUpdateCachedTag";
+const CACHE_NAME_KEY: &str = "ClipminiUpdateCachedName";
+const CACHE_URL_KEY: &str = "ClipminiUpdateCachedURL";
+const CACHE_SIZE_KEY: &str = "ClipminiUpdateCachedSize";
+const CACHE_CHECKSUMS_KEY: &str = "ClipminiUpdateCachedChecksums";
+const CACHE_INVALID_CHECKSUMS_KEY: &str = "ClipminiUpdateCachedInvalidChecksums";
+
+fn defaults_string(defaults: &objc2_foundation::NSUserDefaults, key: &str) -> Option<String> {
+    defaults
+        .stringForKey(&NSString::from_str(key))
+        .map(|s| s.to_string())
+}
+
+fn load_cached_check() -> Option<(String, Releases)> {
+    let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+    let etag = defaults_string(&defaults, CACHE_ETAG_KEY)?;
+    if etag.is_empty() {
+        return None;
+    }
+    let tag = defaults_string(&defaults, CACHE_TAG_KEY)?;
+    if tag.is_empty() {
+        return Some((etag, Releases::default()));
+    }
+    let version = Version::parse(&tag)?;
+    let download_url = defaults_string(&defaults, CACHE_URL_KEY);
+    let download_name = defaults_string(&defaults, CACHE_NAME_KEY);
+    let download_size =
+        defaults_string(&defaults, CACHE_SIZE_KEY).and_then(|s| s.parse::<u64>().ok());
+    let checksums_url = defaults_string(&defaults, CACHE_CHECKSUMS_KEY);
+    let invalid_checksums =
+        defaults.boolForKey(&NSString::from_str(CACHE_INVALID_CHECKSUMS_KEY));
+    Some((
+        etag,
+        Releases {
+            stable: Some(Release {
+                tag,
+                version,
+                download_url,
+                download_name,
+                download_size,
+                checksums_url,
+                invalid_checksums,
+            }),
+        },
+    ))
+}
+
+fn save_cached_check(etag: &str, releases: &Releases) {
+    let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+    let set = |key: &str, value: Option<&str>| {
+        let key = NSString::from_str(key);
+        match value {
+            Some(value) => unsafe {
+                defaults.setObject_forKey(Some(&*NSString::from_str(value)), &key)
+            },
+            None => defaults.removeObjectForKey(&key),
+        }
+    };
+    set(CACHE_ETAG_KEY, Some(etag));
+    if let Some(release) = releases.stable.as_ref() {
+        let size = release.download_size.map(|n| n.to_string());
+        set(CACHE_TAG_KEY, Some(&release.tag));
+        set(CACHE_NAME_KEY, release.download_name.as_deref());
+        set(CACHE_URL_KEY, release.download_url.as_deref());
+        set(CACHE_SIZE_KEY, size.as_deref());
+        set(CACHE_CHECKSUMS_KEY, release.checksums_url.as_deref());
+        defaults.setBool_forKey(
+            release.invalid_checksums,
+            &NSString::from_str(CACHE_INVALID_CHECKSUMS_KEY),
+        );
+    } else {
+        set(CACHE_TAG_KEY, Some(""));
+        set(CACHE_NAME_KEY, None);
+        set(CACHE_URL_KEY, None);
+        set(CACHE_SIZE_KEY, None);
+        set(CACHE_CHECKSUMS_KEY, None);
+        defaults.removeObjectForKey(&NSString::from_str(CACHE_INVALID_CHECKSUMS_KEY));
+    }
+}
+
+fn clear_cached_check() {
+    let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+    for key in [
+        CACHE_ETAG_KEY,
+        CACHE_TAG_KEY,
+        CACHE_NAME_KEY,
+        CACHE_URL_KEY,
+        CACHE_SIZE_KEY,
+        CACHE_CHECKSUMS_KEY,
+        CACHE_INVALID_CHECKSUMS_KEY,
+    ] {
+        defaults.removeObjectForKey(&NSString::from_str(key));
+    }
+}
+
 pub(crate) fn check(
     installed: Option<Version>,
     complete: impl Fn(Result<Releases, CheckError>) + Send + Sync + 'static,
@@ -379,11 +475,14 @@ pub(crate) fn check(
             None,
         )
     };
+    let cached = load_cached_check();
     fetch_page(
         &session,
         1,
         Releases::default(),
         installed,
+        cached,
+        None,
         Arc::new(complete),
     );
 }
@@ -393,6 +492,10 @@ fn releases_url(page: u8) -> String {
 }
 
 fn page_request(page: u8) -> Retained<NSMutableURLRequest> {
+    page_request_with_etag(page, None)
+}
+
+fn page_request_with_etag(page: u8, etag: Option<&str>) -> Retained<NSMutableURLRequest> {
     let url = NSURL::URLWithString(&NSString::from_str(&releases_url(page)))
         .expect("valid Clipmini releases URL");
     let request = NSMutableURLRequest::requestWithURL(&url);
@@ -401,6 +504,12 @@ fn page_request(page: u8) -> Retained<NSMutableURLRequest> {
         ns_string!("Accept"),
     );
     request.setValue_forHTTPHeaderField(Some(ns_string!("Clipmini")), ns_string!("User-Agent"));
+    if let Some(etag) = etag {
+        request.setValue_forHTTPHeaderField(
+            Some(&NSString::from_str(etag)),
+            ns_string!("If-None-Match"),
+        );
+    }
     request.setHTTPShouldHandleCookies(false);
     request
 }
@@ -449,12 +558,20 @@ fn fetch_page(
     page: u8,
     releases: Releases,
     installed: Option<Version>,
+    cached: Option<(String, Releases)>,
+    page1_etag: Option<String>,
     complete: Arc<Completion>,
 ) {
     let active_session = session.retain();
+    let request_etag = (page == 1)
+        .then(|| cached.as_ref().map(|(etag, _)| etag.as_str()))
+        .flatten();
+    let request = page_request_with_etag(page, request_etag);
     let handler = RcBlock::new(
         move |data: *mut NSData, response: *mut NSURLResponse, error: *mut NSError| {
             let mut releases = releases.clone();
+            let mut next_etag = page1_etag.clone();
+            let mut from_cache = false;
             let result = (|| {
                 if let Some(error) = unsafe { error.as_ref() } {
                     if &*error.domain() == unsafe { NSURLErrorDomain }
@@ -467,7 +584,20 @@ fn fetch_page(
                 let response = unsafe { response.as_ref() }
                     .and_then(|value| value.downcast_ref::<NSHTTPURLResponse>())
                     .ok_or(CheckError::Failed)?;
+                if page == 1 && response.statusCode() == 304 {
+                    if let Some((_, cached_releases)) = cached.as_ref() {
+                        releases = cached_releases.clone();
+                        from_cache = true;
+                        return Ok(false);
+                    }
+                }
                 check_response(response)?;
+                if page == 1 {
+                    next_etag = response
+                        .valueForHTTPHeaderField(ns_string!("ETag"))
+                        .map(|value| value.to_string())
+                        .filter(|value| !value.is_empty());
+                }
                 let data = unsafe { data.as_ref() }.ok_or(CheckError::Failed)?;
                 releases.add_page(data).map_err(|_| CheckError::Failed)?;
                 let next = response
@@ -485,16 +615,23 @@ fn fetch_page(
                     page + 1,
                     releases,
                     installed.clone(),
+                    None,
+                    next_etag,
                     Arc::clone(&complete),
                 );
             } else {
+                if result.is_ok() && !from_cache {
+                    match next_etag.as_deref() {
+                        Some(etag) => save_cached_check(etag, &releases),
+                        None => clear_cached_check(),
+                    }
+                }
                 active_session.finishTasksAndInvalidate();
                 complete(result.map(|_| releases));
             }
         },
     );
-    unsafe { session.dataTaskWithRequest_completionHandler(&page_request(page), &handler) }
-        .resume();
+    unsafe { session.dataTaskWithRequest_completionHandler(&request, &handler) }.resume();
 }
 
 fn trusted_download_url(url: &NSURL) -> bool {
@@ -575,6 +712,12 @@ impl DownloadHandle {
         if let Some(session) = &self.session {
             session.invalidateAndCancel();
         }
+    }
+}
+
+impl Drop for DownloadHandle {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -1282,7 +1425,7 @@ mod tests {
         releases
             .add_page(&release_page(&[("1.0.0", "arm64")]))
             .unwrap();
-        assert!(releases.needs_page(1, true, installed.as_ref()));
+        assert!(!releases.needs_page(1, true, installed.as_ref()));
         assert!(!releases.needs_page(MAX_PAGES, true, installed.as_ref()));
         assert!(releases.update(installed.as_ref()).is_none());
         releases

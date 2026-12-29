@@ -441,9 +441,12 @@ trap - EXIT HUP INT TERM
 /bin/rm -rf "$5"
 "#;
 
-pub(super) fn launch_installer_and_quit(install: Install, mtm: MainThreadMarker) -> io::Result<()> {
+pub(super) fn launch_installer_and_quit(
+    install: Install,
+    mtm: MainThreadMarker,
+) -> Result<(), (Install, io::Error)> {
     let root = install.staging.path();
-    Command::new("/bin/sh")
+    let result = Command::new("/bin/sh")
         .args(["-c", REPLACE, "clipmini-update"])
         .arg(std::process::id().to_string())
         .arg(&install.target)
@@ -457,7 +460,10 @@ pub(super) fn launch_installer_and_quit(install: Install, mtm: MainThreadMarker)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn();
+    if let Err(error) = result {
+        return Err((install, error));
+    }
     install.staging.keep();
     NSApplication::sharedApplication(mtm).terminate(None);
     Ok(())

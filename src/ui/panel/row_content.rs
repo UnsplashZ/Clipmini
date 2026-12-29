@@ -39,6 +39,13 @@ pub(super) fn title<'a>(
     (text, None)
 }
 
+pub(super) fn row_table_dimensions(row: &RowModel, strings: &Strings) -> Option<String> {
+    if row.summary.mode != SaveMode::TableText || row.summary.kind == EntryKind::Image {
+        return None;
+    }
+    table_dimensions(&row.summary.summary, strings)
+}
+
 fn table_dimensions(summary: &str, strings: &Strings) -> Option<String> {
     if summary.chars().count() == SUMMARY_MAX_CHARS {
         return None;
@@ -52,14 +59,19 @@ fn table_dimensions(summary: &str, strings: &Strings) -> Option<String> {
     })
 }
 
-pub(super) fn metadata(row: &RowModel, strings: &Strings, original: &str) -> String {
+pub(super) fn metadata(
+    row: &RowModel,
+    table_dim: Option<&str>,
+    original: &str,
+) -> String {
     let detail = match (row.summary.kind, row.summary.mode) {
         (EntryKind::Image, _) => row.thumbnail.as_ref().map(|thumbnail| {
             let (width, height) = thumbnail.pixels;
             format!("{width} × {height}")
         }),
-        (_, SaveMode::TableText) => table_dimensions(&row.summary.summary, strings)
-            .map(|size| format!("{} · {size}", row.mode_label)),
+        (_, SaveMode::TableText) => {
+            table_dim.map(|size| format!("{} · {size}", row.mode_label))
+        }
         _ => None,
     };
     let detail = detail.as_deref().unwrap_or(&row.mode_label);

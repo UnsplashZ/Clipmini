@@ -451,11 +451,27 @@ impl<'a> Reader<'a> {
         pasteboard::change_count(self.board) == Some(self.job.count)
     }
 
-    fn read(&self, uti: &str, max_bytes: u64) -> Result<Representation, CaptureError> {
+    fn read_from_item(
+        &self,
+        item: &pasteboard::CaptureItem,
+        uti: &str,
+        max_bytes: u64,
+    ) -> Result<Representation, CaptureError> {
+        self.read_with(uti, max_bytes, |u, limit| {
+            pasteboard::read_type_bytes_from_item(item, u, limit)
+        })
+    }
+
+    fn read_with(
+        &self,
+        uti: &str,
+        max_bytes: u64,
+        fetch: impl FnOnce(&str, u64) -> pasteboard::ReadBytes,
+    ) -> Result<Representation, CaptureError> {
         if !self.still_current() {
             return Err(CaptureError::Skipped);
         }
-        let read = pasteboard::read_type_bytes(self.board, uti, max_bytes);
+        let read = fetch(uti, max_bytes);
         if !self.still_current() {
             return Err(CaptureError::Skipped);
         }
@@ -570,17 +586,46 @@ pub fn capture_from_board(
         }
     }
 
-    let meta = capture_metadata(job.count, || {
-        if !reader.still_current() {
-            return None;
+    let Some((meta, Some(item))) = ({
+        let initial = if reader.still_current() {
+            pasteboard::read_meta_for_capture(board)
+        } else {
+            None
+        };
+        if let Some((mut meta, mut item)) = initial {
+            let mut valid = true;
+            for delay in [5, 10, 20, 40] {
+                if meta.item_count != 0 || meta.change_count != job.count {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(delay));
+                if !reader.still_current() {
+                    valid = false;
+                    break;
+                }
+                let Some(next) = pasteboard::read_meta_for_capture(board) else {
+                    valid = false;
+                    break;
+                };
+                meta = next.0;
+                item = next.1;
+            }
+            if valid && meta.change_count == job.count && meta.item_count == 1 {
+                Some((meta, item))
+            } else {
+                None
+            }
+        } else {
+            None
         }
-        pasteboard::read_meta(board)
-    })?;
+    }) else {
+        return None;
+    };
     if !reader.still_current() {
         return None;
     }
     if skip_item(&settings, &meta.types, || {
-        pasteboard::read_file_extension(board)
+        pasteboard::read_file_extension_from_item(&item)
     }) || !reader.still_current()
     {
         return None;
@@ -591,7 +636,7 @@ pub fn capture_from_board(
         .iter()
         .any(|uti| uti == pasteboard::SOURCE_HINT_TYPE)
     {
-        let hint = pasteboard::read_source_hint(board);
+        let hint = pasteboard::read_source_hint_from_item(&item);
         if !reader.still_current() {
             return None;
         }
@@ -605,7 +650,7 @@ pub fn capture_from_board(
         job.source.as_ref(),
         hint,
         &meta.types,
-        |uti, limit| reader.read(uti, limit),
+        |uti, limit| reader.read_from_item(&item, uti, limit),
     ) {
         Ok(capture) => return Some(capture),
         Err(CaptureError::Skipped) => return None,
@@ -616,34 +661,101 @@ pub fn capture_from_board(
     None
 }
 
-fn image_copy_text(text: &Representation) -> bool {
-    let decoded;
-    let value = match text.uti.as_str() {
-        UTI_UTF16_PLAIN_TEXT | UTI_UTF16_EXTERNAL_PLAIN_TEXT => {
-            decoded = clipmini::model::decode_plain_text(Representation {
-                uti: text.uti.clone(),
-                data: text.data.clone(),
-            });
-            &decoded
+fn is_http_url_chars(mut chars: impl Iterator<Item = char>) -> bool {
+    let mut first = None;
+    for ch in &mut chars {
+        if !ch.is_whitespace() {
+            first = Some(ch);
+            break;
         }
+    }
+    let Some(first) = first else {
+        return true;
+    };
+    // Match "http://" or "https://" case-insensitively without buffering the input.
+    let mut scheme = [0u8; 5];
+    let mut len = 0usize;
+    let mut pending = Some(first);
+    while len < 5 {
+        let Some(ch) = pending.take().or_else(|| chars.next()) else {
+            return false;
+        };
+        if !ch.is_ascii() {
+            return false;
+        }
+        let byte = (ch as u8).to_ascii_lowercase();
+        if byte == b':' {
+            break;
+        }
+        scheme[len] = byte;
+        len += 1;
+    }
+    let valid_scheme = &scheme[..len] == b"http" || &scheme[..len] == b"https";
+    if !valid_scheme {
+        return false;
+    }
+    // If we stopped at index 5 without seeing ':', consume ':'.
+    if len == 5 && chars.next() != Some(':') {
+        return false;
+    }
+    if chars.next() != Some('/') || chars.next() != Some('/') {
+        return false;
+    }
+    let Some(host_start) = chars.next() else {
+        return false;
+    };
+    if matches!(host_start, '/' | '?' | '#')
+        || host_start.is_whitespace()
+        || host_start.is_control()
+    {
+        return false;
+    }
+    let mut trailing_ws = false;
+    for ch in chars {
+        if ch.is_whitespace() {
+            trailing_ws = true;
+        } else if trailing_ws || ch.is_control() {
+            return false;
+        }
+    }
+    true
+}
+
+fn utf16_iter<'a>(data: &'a [u8], default_big_endian: bool) -> impl Iterator<Item = char> + 'a {
+    let (body, big_endian) = if let Some(rest) = data.strip_prefix(&[0xFE, 0xFF]) {
+        (rest, true)
+    } else if let Some(rest) = data.strip_prefix(&[0xFF, 0xFE]) {
+        (rest, false)
+    } else {
+        (data, default_big_endian)
+    };
+    let units = body.chunks_exact(2).map(move |pair| {
+        if big_endian {
+            u16::from_be_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_le_bytes([pair[0], pair[1]])
+        }
+    });
+    char::decode_utf16(units)
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .chain((!body.len().is_multiple_of(2)).then_some(char::REPLACEMENT_CHARACTER))
+}
+
+fn image_copy_text(text: &Representation) -> bool {
+    match text.uti.as_str() {
+        UTI_UTF16_PLAIN_TEXT => is_http_url_chars(utf16_iter(
+            &text.data,
+            cfg!(target_endian = "big"),
+        )),
+        UTI_UTF16_EXTERNAL_PLAIN_TEXT => is_http_url_chars(utf16_iter(&text.data, true)),
         _ => {
             let Ok(value) = std::str::from_utf8(&text.data) else {
                 return false;
             };
-            value.trim_start_matches('\u{feff}')
+            let value = value.trim_start_matches('\u{feff}');
+            is_http_url_chars(value.chars())
         }
-    };
-    let value = value.trim();
-    if value.is_empty() {
-        return true;
     }
-    let Some((scheme, rest)) = value.split_once("://") else {
-        return false;
-    };
-    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-        && !rest.is_empty()
-        && !rest.starts_with(['/', '?', '#'])
-        && !rest.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn capture_from_types(

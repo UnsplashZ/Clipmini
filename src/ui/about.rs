@@ -120,7 +120,8 @@ impl AboutTab {
         }
         match ui.prepared.take() {
             Some(PreparedInstall::Ready(install)) => {
-                if installer::launch_installer_and_quit(install, self.mtm()).is_err() {
+                if let Err((install, _)) = installer::launch_installer_and_quit(install, self.mtm()) {
+                    ui.prepared.replace(Some(PreparedInstall::Ready(install)));
                     self.update_error(strings.t(
                         "无法启动安装程序，请重试",
                         "Couldn't start the installer. Try again.",
@@ -210,7 +211,7 @@ impl AboutTab {
         self.status(ui.strings.t("正在检查更新…", "Checking for updates…"));
     }
 
-    fn refresh_buttons(&self) {
+    pub(super) fn refresh_buttons(&self) {
         let ui = self.ivars();
         let strings = ui.strings;
         let downloading = ui.transfer.borrow().is_some();
@@ -445,6 +446,7 @@ impl AboutTab {
         view.addSubview(&icon);
 
         let name = NSTextField::labelWithString(ns_string!("Clipmini"), mtm);
+        name.setTag(super::settings::BOLD_TAG);
         name.setFont(Some(&font::bold(16.0)));
         name.setFrame(row(76.0, 51.0, width - 76.0, 22.0));
         view.addSubview(&name);
@@ -491,6 +493,7 @@ impl AboutTab {
             &NSString::from_str(strings.t("软件更新", "Updates")),
             mtm,
         );
+        heading.setTag(super::settings::BOLD_TAG);
         heading.setFont(Some(&font::bold(NSFont::systemFontSize())));
         heading.setFrame(row(0.0, 168.0, width, 20.0));
         view.addSubview(&heading);

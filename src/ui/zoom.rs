@@ -42,8 +42,14 @@ define_class!(
             if size.width >= bounds.size.width && size.height >= bounds.size.height {
                 return bounds;
             }
+            if bounds.size.width <= 0.0 {
+                return bounds;
+            }
             // Round margins to backing pixels, accounting for the new magnification.
-            let scale = self.ivars().backing_scale * self.frame().size.width / bounds.size.width;
+            let scale = self.ivars().backing_scale.max(1.0) * self.frame().size.width / bounds.size.width;
+            if !scale.is_finite() || scale <= 0.0 {
+                return bounds;
+            }
             let center = |space: f64| (space * 0.5 * scale).round() / scale;
             if size.width < bounds.size.width {
                 bounds.origin.x = center(size.width - bounds.size.width);
@@ -253,9 +259,38 @@ impl ClipZoomImage {
     }
 
     fn set_selection(&self, selection: Option<NSRect>) {
-        if self.ivars().selection.replace(selection) != selection {
-            NSView::setNeedsDisplay(self, true);
+        let previous = self.ivars().selection.replace(selection);
+        if previous == selection {
+            return;
         }
+        let coords = self.coordinates();
+        let pad = self
+            .convertSize_fromView(NSSize::new(4.0, 4.0), None)
+            .width
+            .abs()
+            .max(4.0);
+        let to_dirty = |rect: NSRect| {
+            let doc = coords.to_document(rect);
+            NSRect::new(
+                NSPoint::new(doc.origin.x - pad, doc.origin.y - pad),
+                NSSize::new(doc.size.width + 2.0 * pad, doc.size.height + 2.0 * pad),
+            )
+        };
+        let dirty = match (previous, selection) {
+            (Some(a), Some(b)) => {
+                let da = to_dirty(a);
+                let db = to_dirty(b);
+                let min_x = da.origin.x.min(db.origin.x);
+                let min_y = da.origin.y.min(db.origin.y);
+                let max_x = da.max().x.max(db.max().x);
+                let max_y = da.max().y.max(db.max().y);
+                NSRect::new(NSPoint::new(min_x, min_y), NSSize::new(max_x - min_x, max_y - min_y))
+            }
+            (Some(a), None) => to_dirty(a),
+            (None, Some(b)) => to_dirty(b),
+            (None, None) => return,
+        };
+        self.setNeedsDisplayInRect(dirty);
     }
 
     fn refresh_selection_bar(&self) {
@@ -412,6 +447,7 @@ impl ZoomView {
     ) -> Self {
         // At 1x each source pixel occupies exactly one backing pixel. AppKit
         // magnifies the clip view, so zoom changes never resize the bitmap.
+        let backing_scale = backing_scale.max(1.0);
         let pixels = NSSize::new(
             CGImage::width(Some(image)) as f64,
             CGImage::height(Some(image)) as f64,

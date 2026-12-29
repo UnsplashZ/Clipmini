@@ -320,6 +320,13 @@ impl OcrWindow {
         fields.copy.setFont(Some(&button_font));
         fields.paste.setFont(Some(&button_font));
         self.close_button.setFont(Some(&button_font));
+        unsafe {
+            if let (Some(layout), Some(container)) =
+                (fields.text.layoutManager(), fields.text.textContainer())
+            {
+                layout.ensureLayoutForTextContainer(&container);
+            }
+        }
         self.layout();
     }
 
@@ -475,9 +482,10 @@ impl OcrWindow {
             NSSize::new(button_width, 28.0),
         ));
         let text_width = self.scroll.contentSize().width;
+        let current_height = self.editor.ivars().text.frame().size.height;
         self.editor.ivars().text.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(text_width, self.scroll.contentSize().height),
+            NSSize::new(text_width, current_height.max(self.scroll.contentSize().height)),
         ));
     }
 }

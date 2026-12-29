@@ -68,11 +68,69 @@ fn has_team_identifier(codesign_output: &str) -> bool {
     has_team
 }
 
+fn running_app_has_team_identifier_in_process() -> Option<bool> {
+    use objc2_core_foundation::CFNumber;
+    use objc2_security::{
+        kSecCSSigningInformation, kSecCodeInfoFlags, kSecCodeInfoTeamIdentifier, SecCSFlags,
+        SecCode, SecCodeSignatureFlags, SecStaticCode,
+    };
+    let mut code: *mut SecCode = std::ptr::null_mut();
+    let status = unsafe {
+        SecCode::copy_self(SecCSFlags::DefaultFlags, NonNull::new(&mut code)?)
+    };
+    if status != errSecSuccess {
+        return None;
+    }
+    let code = unsafe { CFRetained::from_raw(NonNull::new(code)?) };
+    let mut static_code: *const SecStaticCode = std::ptr::null();
+    let status = unsafe {
+        code.copy_static_code(SecCSFlags::DefaultFlags, NonNull::new(&mut static_code)?)
+    };
+    if status != errSecSuccess {
+        return None;
+    }
+    let static_code =
+        unsafe { CFRetained::from_raw(NonNull::new(static_code.cast_mut())?) };
+    let mut info: *const CFDictionary = std::ptr::null();
+    let status = unsafe {
+        SecCode::copy_signing_information(
+            &static_code,
+            SecCSFlags(kSecCSSigningInformation),
+            NonNull::new(&mut info)?,
+        )
+    };
+    if status != errSecSuccess {
+        return None;
+    }
+    let info = unsafe { CFRetained::from_raw(NonNull::new(info.cast_mut())?) };
+    let typed = unsafe { info.cast_unchecked::<CFString, CFType>() };
+    if let Some(flags) = typed
+        .get(unsafe { kSecCodeInfoFlags })
+        .and_then(|value| value.downcast::<CFNumber>().ok())
+        .and_then(|number| number.as_i64())
+    {
+        if (flags as u32) & SecCodeSignatureFlags::Adhoc.0 != 0 {
+            return Some(false);
+        }
+    }
+    let has_team = typed
+        .get(unsafe { kSecCodeInfoTeamIdentifier })
+        .and_then(|value| value.downcast::<CFString>().ok())
+        .is_some_and(|team| {
+            let team = team.to_string();
+            let team = team.trim();
+            !team.is_empty() && !team.eq_ignore_ascii_case("not set")
+        });
+    Some(has_team)
+}
+
 fn running_app_has_team_identifier() -> Option<bool> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| super::system::codesign(&["-dv", "--verbose=4"], &exe))
-        .map(|details| has_team_identifier(&details))
+    running_app_has_team_identifier_in_process().or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| super::system::codesign(&["-dv", "--verbose=4"], &exe))
+            .map(|details| has_team_identifier(&details))
+    })
 }
 
 pub fn load_or_create_history_key(

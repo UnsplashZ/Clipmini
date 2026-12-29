@@ -166,11 +166,10 @@ fn load_entries(history: &History, ids: &[i64]) -> Option<Vec<(i64, String)>> {
     let mut remaining = MAX_TEXT_OUTPUT_BYTES as usize;
     ids.iter()
         .map(|&id| {
-            let capture = history.load(id).ok()??;
-            let rep = capture
-                .representations
-                .into_iter()
-                .find(|rep| is_plain_text_uti(&rep.uti))?;
+            let capture = history
+                .load_first_matching(id, super::PLAIN_TEXT_UTIS)
+                .ok()??;
+            let rep = capture.representations.into_iter().next()?;
             let text = clipmini::model::decode_plain_text(rep);
             remaining = remaining.checked_sub(text.len())?;
             Some((id, text))
@@ -391,6 +390,7 @@ impl App {
             return;
         };
         let sender = self.ui_tx.clone();
+        let runtime = Arc::clone(&self.runtime);
         self.cancel_composition();
         let token = self.commands.token.get();
         self.commands.transpose.replace(Some(item));
@@ -400,6 +400,7 @@ impl App {
                 let valid = load_entries(&history, &[id])
                     .is_some_and(|entries| clipmini::table::Table::parse(&entries[0].1).is_some());
                 let _ = sender.send(UiEvent::TableChecked { token, valid });
+                super::wake_ui(&runtime);
             })
             .is_err()
         {
@@ -420,8 +421,10 @@ impl App {
             return;
         };
         let multi = self.commands.selection.borrow().as_ref().map(|ids| {
-            let visible: HashSet<_> = panel.rows().into_iter().map(|row| row.summary.id).collect();
-            let hidden = ids.iter().filter(|id| !visible.contains(id)).count();
+            let hidden = panel.with_rows(|rows| {
+                let visible: HashSet<i64> = rows.iter().map(|row| row.summary.id).collect();
+                ids.iter().filter(|id| !visible.contains(id)).count()
+            });
             (ids.len(), hidden)
         });
         panel.set_mode(
@@ -433,7 +436,7 @@ impl App {
 
     pub fn toggle_multi(&self, id: i64, extend: bool) {
         self.panel().close_preview();
-        let panel_rows = self.panel().rows();
+        let panel = self.panel();
         {
             let mut selection = self.commands.selection.borrow_mut();
             let ids = selection.get_or_insert_with(Vec::new);
@@ -442,26 +445,28 @@ impl App {
                 .anchor
                 .get()
                 .filter(|last| extend && ids.contains(last));
-            let rows: Vec<i64> = if anchor.is_some() {
-                panel_rows.iter().map(|row| row.summary.id).collect()
-            } else {
-                Vec::new()
-            };
-            select_ids(ids, id, anchor, &rows);
-            let selected_set: HashSet<i64> = ids.iter().copied().collect();
-            let mut entries = self.commands.selected_entries.borrow_mut();
-            entries.retain(|entry_id, _| selected_set.contains(entry_id));
-            for row in &panel_rows {
-                if selected_set.contains(&row.summary.id) {
-                    entries
-                        .entry(row.summary.id)
-                        .or_insert_with(|| row.summary.clone());
+            panel.with_rows(|panel_rows| {
+                let rows: Vec<i64> = if anchor.is_some() {
+                    panel_rows.iter().map(|row| row.summary.id).collect()
+                } else {
+                    Vec::new()
+                };
+                select_ids(ids, id, anchor, &rows);
+                let selected_set: HashSet<i64> = ids.iter().copied().collect();
+                let mut entries = self.commands.selected_entries.borrow_mut();
+                entries.retain(|entry_id, _| selected_set.contains(entry_id));
+                for row in panel_rows {
+                    if selected_set.contains(&row.summary.id) {
+                        entries
+                            .entry(row.summary.id)
+                            .or_insert_with(|| row.summary.clone());
+                    }
                 }
-            }
+            });
             self.commands.anchor.set(Some(id));
         }
         self.update_mode();
-        self.panel().update_rows(self.row_models());
+        panel.update_rows(self.row_models());
     }
 
     pub fn cancel_multi(&self) {
@@ -581,11 +586,13 @@ impl App {
             window: None,
         }));
         let sender = self.ui_tx.clone();
+        let runtime = Arc::clone(&self.runtime);
         if thread::Builder::new()
             .name("clipmini-compose".into())
             .spawn(move || {
                 let entries = load_entries(&history, &ids);
                 let _ = sender.send(UiEvent::ComposeReady { token, entries });
+                super::wake_ui(&runtime);
             })
             .is_err()
         {
@@ -689,10 +696,13 @@ impl App {
             .as_ref()
             .is_some_and(|request| {
                 let snapshot = self.snapshot.borrow();
-                request
-                    .ids
-                    .iter()
-                    .any(|id| !snapshot.iter().any(|row| row.id == *id))
+                let retained: HashSet<i64> = snapshot.iter().map(|row| row.id).collect();
+                let oldest = snapshot.last().map(|row| row.id);
+                let full_window = self.snapshot_full_window.get();
+                request.ids.iter().any(|id| {
+                    (!full_window || oldest.is_some_and(|min_id| *id >= min_id))
+                        && !retained.contains(id)
+                })
             });
         if missing {
             self.cancel_composition();
@@ -738,6 +748,7 @@ impl App {
             return;
         };
         let sender = self.ui_tx.clone();
+        let runtime = Arc::clone(&self.runtime);
         self.cancel_composition();
         let token = self.commands.token.get();
         self.commands.details.set(Some(row.id));
@@ -753,6 +764,7 @@ impl App {
                 let details =
                     objc2::rc::autoreleasepool(|_| details(&history, row, source_name, strings));
                 let _ = sender.send(UiEvent::DetailsReady { token, details });
+                super::wake_ui(&runtime);
             })
             .is_err()
         {

@@ -213,13 +213,27 @@ FileHandle.standardError.write(
 let exited = DispatchGroup()
 let watchers = apps.map { app in
     exited.enter()
+    let lock = NSLock()
+    var left = false
+    let finish = {
+        lock.lock()
+        let shouldLeave = !left
+        left = true
+        lock.unlock()
+        if shouldLeave {
+            exited.leave()
+        }
+    }
     let watcher = DispatchSource.makeProcessSource(
         identifier: app.processIdentifier,
         eventMask: .exit,
         queue: .global()
     )
-    watcher.setEventHandler { exited.leave() }
+    watcher.setEventHandler { finish() }
     watcher.activate()
+    if app.isTerminated || kill(app.processIdentifier, 0) != 0 {
+        finish()
+    }
     return watcher
 }
 for app in apps where !app.isTerminated {

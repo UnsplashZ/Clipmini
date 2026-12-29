@@ -77,6 +77,7 @@ pub fn start(runtime: Arc<Runtime>, request: PasteRequest) -> std::io::Result<()
 fn run(runtime: Arc<Runtime>, request: PasteRequest) {
     let board = runtime.board();
     run_with_board(&runtime, &request, &board);
+    crate::app::wake_ui(&runtime);
 }
 
 /// Runs one replay against the selected board. Production uses the general
@@ -129,7 +130,12 @@ pub fn run_with_board(runtime: &Runtime, request: &PasteRequest, board: &NSPaste
                 report(PasteOutcome::Failed);
                 return;
             };
-            match history.load(*id) {
+            let loaded = if request.text_only {
+                history.load_first_matching(*id, crate::app::PLAIN_TEXT_UTIS)
+            } else {
+                history.load(*id)
+            };
+            match loaded {
                 Ok(Some(capture)) => capture,
                 Ok(None) => {
                     report(PasteOutcome::CancelStale);

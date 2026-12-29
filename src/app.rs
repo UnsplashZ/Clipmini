@@ -152,6 +152,7 @@ pub struct Runtime {
     pub writer: OnceLock<Sender<WriterMsg>>,
     pub own_pid: i32,
     pub own_bundle: Option<String>,
+    ui_wakeup_pending: AtomicBool,
 }
 
 impl Runtime {
@@ -194,6 +195,7 @@ impl Runtime {
             writer: OnceLock::new(),
             own_pid: system::own_pid(),
             own_bundle: system::own_bundle_id(),
+            ui_wakeup_pending: AtomicBool::new(false),
         }
     }
 
@@ -748,6 +750,15 @@ fn spawn_search_worker(
         .is_ok()
 }
 
+pub(crate) const PLAIN_TEXT_UTIS: &[&str] = &[
+    clipmini::UTI_UTF8_PLAIN_TEXT,
+    clipmini::UTI_UTF16_PLAIN_TEXT,
+    clipmini::UTI_UTF16_EXTERNAL_PLAIN_TEXT,
+    clipmini::UTI_PLAIN_TEXT,
+    clipmini::UTI_NS_STRING_PBOARD_TYPE,
+];
+pub(crate) const IMAGE_UTIS: &[&str] = &[clipmini::UTI_PNG, clipmini::UTI_TIFF];
+
 fn spawn_thumbnail_worker(
     runtime: Arc<Runtime>,
     history: Arc<History>,
@@ -757,56 +768,60 @@ fn spawn_thumbnail_worker(
     thread::Builder::new()
         .name("clipmini-thumbnail".into())
         .spawn(move || loop {
-            let (ThumbnailJob { id, generation }, preview) = queue.pop();
-            if runtime.thumbnail_generation.load(Ordering::SeqCst) != generation {
-                continue;
-            }
-            let text = matches!(preview.as_ref().map(|p| p.kind), Some(PreviewKind::Text));
-            let representation = history.load(id).ok().flatten().and_then(|capture| {
-                capture.representations.into_iter().find(|rep| {
-                    if text {
-                        is_plain_text_uti(&rep.uti)
-                    } else {
-                        is_image_uti(&rep.uti)
-                    }
-                })
-            });
-            let event = match preview {
-                Some(PreviewRequest { request, kind }) => UiEvent::PreviewReady {
-                    id,
-                    generation,
-                    request,
-                    body: representation.and_then(|rep| match kind {
-                        PreviewKind::Hover {
-                            width_px,
-                            height_px,
-                        } => image::hover_preview(rep.data, width_px, height_px)
-                            .map(PreviewBody::Image),
-                        PreviewKind::Image => {
-                            image::expanded_preview(rep.data).map(PreviewBody::Image)
-                        }
-                        PreviewKind::Text => {
-                            Some(PreviewBody::Text(crate::ui::reading::decode_text(rep)))
-                        }
-                    }),
-                },
-                None => {
-                    let thumbnail =
-                        representation.and_then(|rep| image::thumbnail_cgimage(rep.data));
-                    if let Some(thumbnail) = thumbnail {
-                        if runtime.thumbnail_generation.load(Ordering::SeqCst) == generation {
-                            on_main(&runtime, move |app| {
-                                app.handle_thumbnail_ready(id, generation, &thumbnail)
-                            });
-                        }
-                        continue;
-                    }
-                    UiEvent::ThumbnailFailed { id, generation }
+            let keep_going = crate::macos::bridge::pool(|| {
+                let (ThumbnailJob { id, generation }, preview) = queue.pop();
+                if runtime.thumbnail_generation.load(Ordering::SeqCst) != generation {
+                    return true;
                 }
-            };
-            if runtime.thumbnail_generation.load(Ordering::SeqCst) == generation
-                && ui.send(event).is_err()
-            {
+                let text = matches!(preview.as_ref().map(|p| p.kind), Some(PreviewKind::Text));
+                let utis = if text { PLAIN_TEXT_UTIS } else { IMAGE_UTIS };
+                let representation = history
+                    .load_first_matching(id, utis)
+                    .ok()
+                    .flatten()
+                    .and_then(|capture| capture.representations.into_iter().next());
+                let event = match preview {
+                    Some(PreviewRequest { request, kind }) => UiEvent::PreviewReady {
+                        id,
+                        generation,
+                        request,
+                        body: representation.and_then(|rep| match kind {
+                            PreviewKind::Hover {
+                                width_px,
+                                height_px,
+                            } => image::hover_preview(rep.data, width_px, height_px)
+                                .map(PreviewBody::Image),
+                            PreviewKind::Image => {
+                                image::expanded_preview(rep.data).map(PreviewBody::Image)
+                            }
+                            PreviewKind::Text => {
+                                Some(PreviewBody::Text(crate::ui::reading::decode_text(rep)))
+                            }
+                        }),
+                    },
+                    None => {
+                        let thumbnail =
+                            representation.and_then(|rep| image::thumbnail_cgimage(rep.data));
+                        if let Some(thumbnail) = thumbnail {
+                            if runtime.thumbnail_generation.load(Ordering::SeqCst) == generation {
+                                on_main(&runtime, move |app| {
+                                    app.handle_thumbnail_ready(id, generation, &thumbnail)
+                                });
+                            }
+                            return true;
+                        }
+                        UiEvent::ThumbnailFailed { id, generation }
+                    }
+                };
+                if runtime.thumbnail_generation.load(Ordering::SeqCst) == generation {
+                    if ui.send(event).is_err() {
+                        return false;
+                    }
+                    wake_ui(&runtime);
+                }
+                true
+            });
+            if !keep_going {
                 break;
             }
         })
@@ -831,11 +846,11 @@ fn spawn_ocr_worker(
                 let result = if let Some(selection) = job.selection {
                     ocr::recognize_cgimage(selection, prefer_chinese, &runtime.ocr_cancel, current)
                 } else {
-                    match history.load(job.id) {
+                    match history.load_first_matching(job.id, IMAGE_UTIS) {
                         Ok(Some(capture)) => capture
                             .representations
                             .into_iter()
-                            .find(|rep| is_image_uti(&rep.uti))
+                            .next()
                             .ok_or(ocr::OcrError::Image)
                             .and_then(|rep| {
                                 ocr::recognize(
@@ -869,6 +884,7 @@ fn spawn_ocr_worker(
                     generation: job.generation,
                     outcome,
                 });
+                wake_ui(&runtime);
             }
         })
         .is_ok()
@@ -880,6 +896,7 @@ struct SummaryRequest {
     apply_on_open: bool,
     version: u64,
     open_token: u64,
+    requested_limit: usize,
 }
 
 enum PendingSearchView {
@@ -942,6 +959,12 @@ fn next_auto_check_time_ms(
 
 thread_local! {
     static MAIN_APP: RefCell<Weak<App>> = const { RefCell::new(Weak::new()) };
+}
+
+pub(crate) fn wake_ui(runtime: &Arc<Runtime>) {
+    if !runtime.ui_wakeup_pending.swap(true, Ordering::AcqRel) {
+        on_main(runtime, App::tick);
+    }
 }
 
 fn on_main(runtime: &Arc<Runtime>, deliver: impl Fn(&App) + Send + 'static) {
@@ -1016,6 +1039,7 @@ pub struct App {
     snapshot: RefCell<Vec<EntrySummary>>,
     snapshot_bound: Cell<Option<i64>>,
     snapshot_sources: RefCell<Vec<String>>,
+    snapshot_full_window: Cell<bool>,
     fixed_history: RefCell<Vec<EntrySummary>>,
     fixed_bound: Cell<Option<i64>>,
     fixed_sources: RefCell<Vec<String>>,
@@ -1156,6 +1180,7 @@ impl App {
                 snapshot: RefCell::new(Vec::new()),
                 snapshot_bound: Cell::new(None),
                 snapshot_sources: RefCell::new(Vec::new()),
+                snapshot_full_window: Cell::new(false),
                 fixed_history: RefCell::new(Vec::new()),
                 fixed_bound: Cell::new(None),
                 fixed_sources: RefCell::new(Vec::new()),
@@ -1370,6 +1395,9 @@ impl App {
     }
 
     fn tick(&self) {
+        self.runtime
+            .ui_wakeup_pending
+            .store(false, Ordering::Release);
         if self.ticking.get() {
             return;
         }
@@ -1571,6 +1599,7 @@ impl App {
                 self.snapshot.borrow_mut().clear();
                 self.snapshot_bound.set(None);
                 self.snapshot_sources.borrow_mut().clear();
+                self.snapshot_full_window.set(false);
                 self.snapshot_ready.set(false);
                 self.snapshot_dirty.set(true);
                 self.update_empty_label();
@@ -1599,6 +1628,8 @@ impl App {
                 match rows {
                     Ok(loaded) => {
                         self.summary_failed.set(false);
+                        self.snapshot_full_window
+                            .set(loaded.rows.len() >= request.requested_limit);
                         *self.snapshot.borrow_mut() = loaded.rows;
                         self.snapshot_bound.set(Some(loaded.bound));
                         *self.snapshot_sources.borrow_mut() =
@@ -1630,7 +1661,8 @@ impl App {
             }
             UiEvent::CaptureSaved(Ok(())) => {
                 self.resolve_error(Recovery::Save);
-                self.refresh_history();
+                let settings_open = self.ui.settings.borrow().is_some();
+                self.refresh_history_with_usage(settings_open || self.next_expiration.get().is_none());
             }
             UiEvent::CaptureSaved(Err(())) => self.show_error(
                 Recovery::Save,
@@ -1792,6 +1824,10 @@ impl App {
     }
 
     fn refresh_history(&self) {
+        self.refresh_history_with_usage(true);
+    }
+
+    fn refresh_history_with_usage(&self, fetch_usage: bool) {
         if self.clear_pending.get() {
             return;
         }
@@ -1800,7 +1836,9 @@ impl App {
         self.snapshot_dirty.set(true);
         self.summary_failed.set(false);
         self.request_cached_summaries();
-        self.request_usage();
+        if fetch_usage {
+            self.request_usage();
+        }
     }
 
     fn history_error(&self) {
@@ -1902,22 +1940,30 @@ impl App {
                     self.set_transient(self.ui.strings.deleted());
                 }
                 HistoryAction::DeleteSource(source) => {
+                    self.snapshot_sources
+                        .borrow_mut()
+                        .retain(|bundle| bundle != &source);
+                    self.fixed_sources
+                        .borrow_mut()
+                        .retain(|bundle| bundle != &source);
                     self.remove_history(|entry| entry.source_app.as_ref() == Some(&source));
                 }
                 HistoryAction::DeleteRange { ids, .. } => {
                     let deleted: HashSet<_> = ids.into_iter().collect();
-                    self.remove_history(|entry| deleted.contains(&entry.id));
-                    let message = if self.ui.strings.zh() {
-                        format!("已删除 {} 条记录", deleted.len())
-                    } else {
-                        let unit = if deleted.len() == 1 {
-                            "entry"
+                    if !deleted.is_empty() {
+                        self.remove_history(|entry| deleted.contains(&entry.id));
+                        let message = if self.ui.strings.zh() {
+                            format!("已删除 {} 条记录", deleted.len())
                         } else {
-                            "entries"
+                            let unit = if deleted.len() == 1 {
+                                "entry"
+                            } else {
+                                "entries"
+                            };
+                            format!("Deleted {} {unit}", deleted.len())
                         };
-                        format!("Deleted {} {unit}", deleted.len())
-                    };
-                    self.show_feedback(FeedbackKind::Success, &message);
+                        self.show_feedback(FeedbackKind::Success, &message);
+                    }
                 }
                 HistoryAction::Prune => self.resolve_error(Recovery::Prune),
             }
@@ -1933,7 +1979,7 @@ impl App {
         let snapshot = self.snapshot.borrow();
         let retained: HashSet<_> = snapshot.iter().map(|row| row.id).collect();
         let oldest = snapshot.last().map(|row| row.id);
-        let full_window = snapshot.len() >= SNAPSHOT_LIMIT;
+        let full_window = self.snapshot_full_window.get();
         drop(snapshot);
         self.remove_history(|entry| {
             (!full_window || oldest.is_some_and(|min_id| entry.id >= min_id))
@@ -1986,6 +2032,20 @@ impl App {
             .and_then(|panel| panel.selected())
             .map(|row| row.summary.id);
         self.fixed_history.borrow_mut().retain(|row| !removed(row));
+        if fixed_changed && !self.snapshot_full_window.get() {
+            let live_sources: HashSet<String> = self
+                .fixed_history
+                .borrow()
+                .iter()
+                .filter_map(|row| row.source_app.clone())
+                .collect();
+            self.fixed_sources
+                .borrow_mut()
+                .retain(|bundle| live_sources.contains(bundle));
+            self.snapshot_sources
+                .borrow_mut()
+                .retain(|bundle| live_sources.contains(bundle));
+        }
         if let Some(results) = self.search_results.borrow_mut().as_mut() {
             results.retain(|row| !removed(&row.summary));
         }
@@ -2600,6 +2660,7 @@ impl App {
         let history = self.fixed_history.borrow();
         let search = self.search_results.borrow();
         let selection = self.commands.selection.borrow();
+        let selected_entries = self.commands.selected_entries.borrow();
         let search = search.as_deref();
         (0..search.map_or(history.len(), <[_]>::len))
             .map(|index| {
@@ -2626,8 +2687,8 @@ impl App {
                 } else if let Some(search) = search {
                     row.hit = search[index].hit.clone();
                 }
-                if let Some(ids) = selection.as_ref() {
-                    row.checked = Some(ids.contains(&summary.id));
+                if selection.is_some() {
+                    row.checked = Some(selected_entries.contains_key(&summary.id));
                     row.digit = None;
                 }
                 if !self.previews_hidden() && summary.kind == EntryKind::Image {
@@ -3094,6 +3155,7 @@ impl App {
         self.snapshot.borrow_mut().clear();
         self.snapshot_bound.set(None);
         self.snapshot_sources.borrow_mut().clear();
+        self.snapshot_full_window.set(false);
         self.fixed_history.borrow_mut().clear();
         self.fixed_bound.set(None);
         self.fixed_sources.borrow_mut().clear();
@@ -3625,9 +3687,6 @@ impl App {
             .history()
             .and_then(|history| history.prune_count(proposed).ok())
         else {
-            if !capacity_lowered {
-                return true;
-            }
             let message = strings.t(
                 "无法估算清理条数，保留规则未更改。请重试。",
                 "Could not estimate cleanup. Retention rules are unchanged. Try again.",
@@ -4154,14 +4213,6 @@ impl App {
         let token = self.summary_token.get().saturating_add(1);
         self.summary_token.set(token);
         let version = self.history_version.get();
-        self.summary_request.set(Some(SummaryRequest {
-            token,
-            apply_on_open,
-            version,
-            open_token: self.open_token.get(),
-        }));
-        self.summary_failed.set(false);
-
         let limit = self
             .runtime
             .settings
@@ -4174,6 +4225,14 @@ impl App {
                 }
             })
             .unwrap_or(SNAPSHOT_LIMIT);
+        self.summary_request.set(Some(SummaryRequest {
+            token,
+            apply_on_open,
+            version,
+            open_token: self.open_token.get(),
+            requested_limit: limit,
+        }));
+        self.summary_failed.set(false);
         let sender = self.ui_tx.clone();
         let runtime = Arc::clone(&self.runtime);
         let watched = self
@@ -4187,7 +4246,7 @@ impl App {
                     .summaries_snapshot(limit, None)
                     .map_err(|error| error.to_string());
                 let _ = sender.send(UiEvent::SummariesLoaded { token, rows });
-                on_main(&runtime, App::tick);
+                wake_ui(&runtime);
                 if let Some((id, generation)) = watched {
                     if matches!(history.exists(id), Ok(false)) {
                         let _ = sender.send(UiEvent::OcrFinished {
@@ -4195,6 +4254,7 @@ impl App {
                             generation,
                             outcome: OcrOutcome::Canceled,
                         });
+                        wake_ui(&runtime);
                     }
                 }
             });
@@ -4216,6 +4276,7 @@ impl App {
         let version = self.history_version.get();
         self.usage_loading.set(true);
         let sender = self.ui_tx.clone();
+        let runtime = Arc::clone(&self.runtime);
         let path = self.runtime.database_path.get().cloned();
         let spawn = thread::Builder::new()
             .name("clipmini-usage".into())
@@ -4228,6 +4289,7 @@ impl App {
                     version,
                     usage,
                 });
+                wake_ui(&runtime);
             });
         if spawn.is_err() {
             self.usage_loading.set(false);
@@ -4711,18 +4773,31 @@ fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Arc<Runtime>, history: &H
     while let Ok(message) = receiver.recv() {
         let event = match message {
             WriterMsg::Save {
-                capture,
+                mut capture,
                 expected_epoch,
                 ack,
             } => {
-                let result = history.save(
-                    capture,
+                let result = history.save_with_policy(
+                    &mut capture,
                     &runtime.retention(),
                     expected_epoch,
                     &runtime.epoch,
+                    || true,
+                    || true,
                 );
                 let _ = ack.send(());
-                UiEvent::CaptureSaved(result.map(|_| ()).map_err(|_| ()))
+                match result {
+                    Ok(
+                        clipmini::history::SaveOutcome::Inserted(_)
+                        | clipmini::history::SaveOutcome::Refreshed(_),
+                    ) => Some(UiEvent::CaptureSaved(Ok(()))),
+                    Ok(
+                        clipmini::history::SaveOutcome::Cancelled
+                        | clipmini::history::SaveOutcome::PolicyStale
+                        | clipmini::history::SaveOutcome::PolicyRejected,
+                    ) => None,
+                    Err(_) => Some(UiEvent::CaptureSaved(Err(()))),
+                }
             }
             WriterMsg::Apply(mut action) => {
                 let result = match &mut action {
@@ -4745,10 +4820,10 @@ fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Arc<Runtime>, history: &H
                     HistoryAction::Prune => history.prune(&runtime.retention()),
                     HistoryAction::DeleteSource(source) => history.delete_source(source),
                 };
-                UiEvent::HistoryFinished {
+                Some(UiEvent::HistoryFinished {
                     action,
                     result: result.map_err(|_| ()),
-                }
+                })
             }
             WriterMsg::UndoDelete { id, generation } => {
                 let result = if runtime.undo_current(generation) {
@@ -4757,11 +4832,11 @@ fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Arc<Runtime>, history: &H
                 } else {
                     Ok(false)
                 };
-                UiEvent::UndoFinished {
+                Some(UiEvent::UndoFinished {
                     id,
                     generation,
                     result,
-                }
+                })
             }
             WriterMsg::Shutdown(ack) => {
                 history.discard_undo();
@@ -4769,11 +4844,22 @@ fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Arc<Runtime>, history: &H
                 break;
             }
         };
-        let captured = matches!(event, UiEvent::CaptureSaved(Ok(())));
-        let _ = runtime.ui.send(event);
-        if captured {
-            on_main(runtime, App::tick);
-            history.checkpoint_if_needed();
+        if let Some(event) = event {
+            let captured = matches!(event, UiEvent::CaptureSaved(Ok(())));
+            let wake = captured
+                || matches!(
+                    event,
+                    UiEvent::HistoryFinished { .. }
+                        | UiEvent::UndoFinished { .. }
+                        | UiEvent::CaptureSaved(Err(()))
+                );
+            let _ = runtime.ui.send(event);
+            if wake {
+                wake_ui(runtime);
+            }
+            if captured {
+                history.checkpoint_if_needed();
+            }
         }
     }
 }
@@ -5023,10 +5109,7 @@ mod tests {
             .unwrap();
         save(1);
         writer.send(WriterMsg::Apply(HistoryAction::Clear)).unwrap();
-        assert!(matches!(
-            events.recv().unwrap(),
-            UiEvent::CaptureSaved(Ok(()))
-        ));
+        // A cancelled capture (`expected_epoch != runtime.epoch`) must not emit CaptureSaved(Ok(())).
         assert!(matches!(
             events.recv().unwrap(),
             UiEvent::HistoryFinished {
@@ -5180,6 +5263,7 @@ mod tests {
             apply_on_open: true,
             version: 3,
             open_token: 1,
+            requested_limit: crate::config::SNAPSHOT_LIMIT,
         };
         assert_eq!(
             summary_result_state(Some(&request), 6, 3),
@@ -5761,8 +5845,13 @@ mod settings_tests {
         app.refresh_shortcuts();
         let slot = app.ui.settings.borrow();
         let settings = slot.as_ref().unwrap();
-        settings::tests::check_history_edits(settings, &app);
-        let test_database = check_capacity_confirmation(&app, settings);
+        let test_database =
+            std::env::temp_dir().join(format!("clipmini-limit-{}.db", std::process::id()));
+        settings::tests::check_history_edits(settings, &app, || {
+            let history = Arc::new(History::open(&test_database, [2; 32]).unwrap());
+            app.runtime.history.set(history).unwrap();
+        });
+        check_capacity_confirmation(&app, settings);
         for action in Shortcut::ALL {
             let key =
                 hotkey::default_hotkey(action).unwrap_or_else(|| "Control+KeyB".parse().unwrap());
@@ -5789,10 +5878,7 @@ mod settings_tests {
         }
     }
 
-    fn check_capacity_confirmation(app: &App, settings: &SettingsWindow) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("clipmini-limit-{}.db", std::process::id()));
-        let history = Arc::new(History::open(&path, [2; 32]).unwrap());
-        app.runtime.history.set(history).unwrap();
+    fn check_capacity_confirmation(app: &App, settings: &SettingsWindow) {
         for (response, expected) in [
             (NSAlertFirstButtonReturn, None),
             (
@@ -5820,7 +5906,6 @@ mod settings_tests {
         app.apply_history_settings();
         assert_eq!(app.runtime.retention().max_bytes, None);
         assert_eq!(defaults::load_settings().retention.max_bytes, None);
-        path
     }
 
     fn check_recording(app: &App) {

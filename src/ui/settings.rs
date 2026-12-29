@@ -48,7 +48,7 @@ struct Page {
     height: f64,
 }
 
-const BOLD_TAG: isize = 700;
+pub(super) const BOLD_TAG: isize = 700;
 
 impl Page {
     const INSET: f64 = 24.0;
@@ -1131,8 +1131,33 @@ impl SettingsWindow {
         settings
     }
 
+fn select_font_popup_item(popup: &NSPopUpButton, family: Option<&str>, strings: Strings) {
+    if popup.numberOfItems() == 0 {
+        fill_font_popup(popup, family, strings);
+        return;
+    }
+    let Some(family) = family else {
+        popup.selectItemAtIndex(0);
+        return;
+    };
+    for index in 1..popup.numberOfItems() {
+        let Some(item) = popup.itemAtIndex(index) else {
+            continue;
+        };
+        if let Some(obj) = item.representedObject() {
+            if let Ok(value) = obj.downcast::<NSString>() {
+                if value.to_string() == family {
+                    popup.selectItemAtIndex(index);
+                    return;
+                }
+            }
+        }
+    }
+    fill_font_popup(popup, Some(family), strings);
+}
+
     pub fn update_font_family(&self, family: Option<&str>, strings: Strings) {
-        fill_font_popup(&self.font_popup, family, strings);
+        Self::select_font_popup_item(&self.font_popup, family, strings);
         // Only the selected tab is installed in the view hierarchy. Refresh
         // every tab's page so switching tabs does not resurrect old fonts.
         for index in 0..self.tab_view.numberOfTabViewItems() {
@@ -1141,6 +1166,7 @@ impl SettingsWindow {
                 refresh_fonts(&view, self.window.mtm());
             }
         }
+        self.about.refresh_buttons();
         self.exclusions_table.reloadData();
     }
 
@@ -1321,10 +1347,13 @@ impl SettingsWindow {
         let previous = self.exclusions_table.selectedRow();
         let entries: Vec<ExclusionEntry> = bundle_ids
             .iter()
-            .map(|bundle| ExclusionEntry {
-                bundle_id: bundle.clone(),
-                name: system::app_name_for_bundle(bundle).unwrap_or_else(|| bundle.clone()),
-                icon: system::app_icon_for_bundle(bundle),
+            .map(|bundle| {
+                let (name, icon) = system::app_info_for_bundle(bundle);
+                ExclusionEntry {
+                    bundle_id: bundle.clone(),
+                    name: name.unwrap_or_else(|| bundle.clone()),
+                    icon,
+                }
             })
             .collect();
         let empty = entries.is_empty();
@@ -1497,7 +1526,11 @@ pub(crate) mod tests {
         assert!(controls.clear.isHidden());
     }
 
-    pub fn check_history_edits(settings: &SettingsWindow, app: &crate::app::App) {
+    pub fn check_history_edits(
+        settings: &SettingsWindow,
+        app: &crate::app::App,
+        install_history: impl FnOnce(),
+    ) {
         use crate::macos::defaults::load_settings;
         use objc2_app_kit::{NSStandardKeyBindingResponding, NSTextView};
         use std::sync::atomic::Ordering;
@@ -1543,6 +1576,14 @@ pub(crate) mod tests {
         editor.controlTextDidEndEditing(&edit);
         assert_eq!(status(), "");
         assert_eq!(load_settings().retention.max_age_days, 0);
+        // Tightening days without an available history store must also fail closed.
+        fields.days.setStringValue(ns_string!("1000"));
+        editor.controlTextDidEndEditing(&edit);
+        assert!(!status().is_empty());
+        assert_eq!(load_settings().retention.max_age_days, 0);
+        assert_eq!(fields.days.stringValue().to_string(), "0");
+
+        install_history();
         fields.days.setStringValue(ns_string!("1000"));
         editor.controlTextDidEndEditing(&edit);
         assert_eq!(status(), "");
