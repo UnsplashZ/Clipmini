@@ -146,8 +146,12 @@ impl UndoSlot {
         slot
     }
 
-    pub(super) fn take_wal_truncate(&self) -> bool {
+    pub(super) fn needs_wal_truncate(&self) -> bool {
         self.needs_wal_truncate.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark_wal_truncate(&self) {
+        self.needs_wal_truncate.store(true, Ordering::Release);
     }
 
     pub(super) fn clear_wal_truncate(&self) {
@@ -156,7 +160,7 @@ impl UndoSlot {
 
     // Never call while holding `self.state` (lock order: writer -> undo.state).
     // Uses `try_lock` so callers invoked under the writer lock cannot deadlock.
-    fn try_truncate_wal(&self) {
+    pub(super) fn try_truncate_wal(&self) {
         if !self.needs_wal_truncate.load(Ordering::Acquire) {
             return;
         }
@@ -164,8 +168,8 @@ impl UndoSlot {
             return;
         };
         if let Ok(writer) = writer_arc.try_lock() {
-            if self.needs_wal_truncate.swap(false, Ordering::AcqRel) {
-                truncate_wal(&writer);
+            if self.needs_wal_truncate.swap(false, Ordering::AcqRel) && !truncate_wal(&writer) {
+                self.needs_wal_truncate.store(true, Ordering::Release);
             }
         };
     }
@@ -232,19 +236,29 @@ impl History {
     }
 
     pub fn undo_available(&self) -> bool {
-        let available = self
-            .undo
+        self.undo
             .lock()
             .pending
             .as_ref()
-            .is_some_and(|p| !p.restoring);
-        self.undo.try_truncate_wal();
-        available
+            .is_some_and(|p| !p.restoring)
     }
 
     pub fn discard_undo(&self) {
         self.discard_undo_through_locked(u64::MAX);
-        self.undo.try_truncate_wal();
+    }
+
+    /// Truncates the WAL if a prior delete, expiry, discard, or refused undo
+    /// flagged it for scrubbing. Intended for background worker threads only.
+    pub fn scrub_wal_if_needed(&self) {
+        if !self.undo.needs_wal_truncate() {
+            return;
+        }
+        match self.lock_writer() {
+            Ok(writer) => {
+                self.run_truncate_wal(&writer);
+            }
+            Err(error) => eprintln!("Clipmini WAL checkpoint failed: {error}"),
+        }
     }
 
     pub(super) fn discard_undo_locked(&self, generation: u64) -> bool {
@@ -292,9 +306,8 @@ impl History {
             drop(tx);
             if !preserve_missing {
                 let discarded = self.discard_undo_locked(u64::MAX);
-                if discarded || self.undo.take_wal_truncate() {
-                    self.undo.clear_wal_truncate();
-                    truncate_wal(&writer);
+                if discarded || self.undo.needs_wal_truncate() {
+                    self.run_truncate_wal(&writer);
                 }
             }
             return Ok(DeleteOutcome::AlreadyMissing);
@@ -312,12 +325,14 @@ impl History {
             entry: Arc::new(entry),
         });
         let mut replaced = false;
+        let mut installed = false;
         let mut state = self.undo.lock();
         if state.discard_epoch == epoch {
             self.undo.available_until.store(0, Ordering::Release);
             self.undo.generation.fetch_add(1, Ordering::Release);
             let previous = std::mem::replace(&mut state.pending, pending);
             replaced = previous.is_some();
+            installed = eligible;
             let start_timer = eligible && !state.timer_running;
             if eligible {
                 self.undo
@@ -333,9 +348,8 @@ impl History {
         } else {
             drop(state);
         }
-        if !eligible || replaced || self.undo.take_wal_truncate() {
-            self.undo.clear_wal_truncate();
-            truncate_wal(&writer);
+        if !installed || replaced || self.undo.needs_wal_truncate() {
+            self.run_truncate_wal(&writer);
         }
         Ok(DeleteOutcome::Deleted)
     }
@@ -428,6 +442,9 @@ impl History {
                 }
             } else {
                 let completed = state.pending.take();
+                if matches!(result, Ok(false)) && completed.is_some() {
+                    self.undo.mark_wal_truncate();
+                }
                 drop(state);
                 drop(completed);
             }
@@ -797,10 +814,14 @@ mod tests {
             history.pending_checkpoint_bytes.load(Ordering::Relaxed)
                 >= before_charge + 64 * constants::KIB as u32
         );
-        // Eligible undo kept; discard_undo scrubs the WAL.
+        // Eligible undo kept; discard_undo only flags WAL scrubbing without blocking.
         assert!(wal_len() > 0);
         history.discard_undo();
+        assert!(wal_len() > 0);
+        assert!(history.undo.needs_wal_truncate());
+        history.scrub_wal_if_needed();
         assert_eq!(wal_len(), 0);
+        assert!(!history.undo.needs_wal_truncate());
 
         // Ineligible (expired) single delete truncates immediately.
         let expired = save_search_text(&history, None, "old");
@@ -821,8 +842,10 @@ mod tests {
         assert_eq!(wal_len(), 0);
         assert!(history.undo_available());
 
-        // Expiry cleared via undo_available() triggers WAL truncation.
+        // Expiry cleared via undo_available() flags scrubbing without blocking;
+        // checkpoint_if_needed() runs the deferred truncation even below 4 MiB.
         history.discard_undo();
+        history.scrub_wal_if_needed();
         let expiring = save_search_text(&history, None, "expiring");
         history.delete_with_undo(expiring).unwrap();
         assert!(wal_len() > 0);
@@ -831,6 +854,106 @@ mod tests {
             state.pending.as_mut().unwrap().expires = Instant::now();
         }
         assert!(!history.undo_available());
+        assert!(wal_len() > 0);
+        assert!(history.undo.needs_wal_truncate());
+        history.checkpoint_if_needed();
         assert_eq!(wal_len(), 0);
+        assert!(!history.undo.needs_wal_truncate());
+    }
+
+    #[test]
+    fn discard_and_undo_available_never_block_on_writer_lock() {
+        let db = TempDb::new();
+        let history = db.open();
+        let id = save_search_text(&history, None, "nonblocking");
+        history.delete_with_undo(id).unwrap();
+        let _writer = history.lock_writer().unwrap();
+        assert!(history.undo_available());
+        history.discard_undo();
+        assert!(!history.undo_available());
+        assert!(history.undo.needs_wal_truncate());
+    }
+
+    #[test]
+    fn active_reader_defers_wal_truncation_until_released() {
+        let db = TempDb::new();
+        let history = db.open();
+        let wal_len = || fs::metadata(db.dir.join("history.db-wal")).unwrap().len();
+        let id = save_search_text(&history, None, "deferred");
+
+        // Hold an open read transaction so TRUNCATE returns busy=1.
+        let mut reader = history.reader().unwrap();
+        let tx = reader.transaction().unwrap();
+        let _: i64 = tx
+            .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+            .unwrap();
+
+        history.delete(id).unwrap();
+        assert!(history.undo.needs_wal_truncate());
+        assert!(wal_len() > 0);
+
+        // Still blocked: flag must remain armed.
+        history.checkpoint_if_needed();
+        assert!(history.undo.needs_wal_truncate());
+
+        // Release snapshot; next checkpoint truncates WAL and resets bytes.
+        drop(tx);
+        drop(reader);
+        history.checkpoint_if_needed();
+        assert!(!history.undo.needs_wal_truncate());
+        assert_eq!(wal_len(), 0);
+        assert_eq!(history.pending_checkpoint_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn refused_undo_marks_wal_truncate_when_deferred() {
+        let db = TempDb::new();
+        let history = db.open();
+        let wal_len = || fs::metadata(db.dir.join("history.db-wal")).unwrap().len();
+        let id = save_search_text(&history, None, "refused");
+        history.delete_with_undo(id).unwrap();
+
+        let mut reader = history.reader().unwrap();
+        let tx = reader.transaction().unwrap();
+        let _: i64 = tx
+            .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+            .unwrap();
+
+        let reject = Retention {
+            max_bytes: Some(0),
+            ..Retention::default()
+        };
+        assert!(!history.undo_delete(&reject).unwrap());
+        assert!(!history.undo_available());
+        assert!(history.undo.needs_wal_truncate());
+
+        drop(tx);
+        drop(reader);
+        history.scrub_wal_if_needed();
+        assert!(!history.undo.needs_wal_truncate());
+        assert_eq!(wal_len(), 0);
+    }
+
+    #[test]
+    fn delete_single_discard_race_still_truncates_wal() {
+        let db = TempDb::new();
+        let history = db.open();
+        let wal_len = || fs::metadata(db.dir.join("history.db-wal")).unwrap().len();
+        let id = save_search_text(&history, None, "race");
+
+        // Trigger a discarded epoch inside delete_single by holding writer lock
+        // until discard_undo advances discard_epoch before delete_single commits.
+        std::thread::scope(|scope| {
+            let writer = history.lock_writer().unwrap();
+            let handle = scope.spawn(|| history.delete_with_undo(id).unwrap());
+            // Give delete_single a moment to capture `epoch` and wait on `writer`.
+            std::thread::sleep(Duration::from_millis(25));
+            history.discard_undo();
+            drop(writer);
+            handle.join().unwrap();
+        });
+        assert!(!history.undo_available());
+        assert_eq!(wal_len(), 0);
+        assert!(!history.undo.needs_wal_truncate());
     }
 }

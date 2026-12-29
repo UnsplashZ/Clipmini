@@ -358,6 +358,68 @@ pub(crate) fn utf8_chars(data: &[u8], capped: bool) -> impl Iterator<Item = char
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundedTextError {
+    NulByte,
+    TooLarge,
+}
+
+/// Decodes one plain-text representation, stopping immediately if the decoded
+/// UTF-8 output would exceed `max_bytes` or contains a NUL byte (`'\0'`).
+pub fn decode_plain_text_limited(
+    rep: &Representation,
+    max_bytes: usize,
+) -> Result<String, BoundedTextError> {
+    if let Some(default) = utf16_default_big_endian(&rep.uti) {
+        let (body, _) = utf16_byte_order(&rep.data, default);
+        // Every UTF-16 code unit produces at least 1 UTF-8 byte (surrogate pairs
+        // are 2 units -> 4 bytes; an odd trailing byte produces 3-byte U+FFFD).
+        let min_bytes = body.len() / 2 + usize::from(!body.len().is_multiple_of(2));
+        if min_bytes > max_bytes {
+            return Err(BoundedTextError::TooLarge);
+        }
+        let mut text = String::with_capacity(min_bytes);
+        for ch in utf16_chars(&rep.data, default) {
+            if ch == '\0' {
+                return Err(BoundedTextError::NulByte);
+            }
+            if ch.len_utf8() > max_bytes - text.len() {
+                return Err(BoundedTextError::TooLarge);
+            }
+            text.push(ch);
+        }
+        return Ok(text);
+    }
+
+    let body = rep.data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&rep.data);
+    // Valid UTF-8 keeps `body.len()`; each invalid maximal subpart becomes a
+    // 3-byte U+FFFD, so decoded UTF-8 length is never smaller than `body.len()`.
+    if body.len() > max_bytes {
+        return Err(BoundedTextError::TooLarge);
+    }
+    if body.contains(&0) {
+        return Err(BoundedTextError::NulByte);
+    }
+    if let Ok(valid) = std::str::from_utf8(body) {
+        return Ok(valid.to_owned());
+    }
+    let mut text = String::with_capacity(body.len());
+    for chunk in body.utf8_chunks() {
+        let valid = chunk.valid();
+        if valid.len() > max_bytes - text.len() {
+            return Err(BoundedTextError::TooLarge);
+        }
+        text.push_str(valid);
+        if !chunk.invalid().is_empty() {
+            if char::REPLACEMENT_CHARACTER.len_utf8() > max_bytes - text.len() {
+                return Err(BoundedTextError::TooLarge);
+            }
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    Ok(text)
+}
+
 /// Decode one complete plain-text representation on the preview worker.
 /// Reuse the original buffer for valid UTF-8, including legacy string types.
 pub fn decode_plain_text(rep: Representation) -> String {
@@ -543,5 +605,82 @@ mod tests {
         assert!(summary.chars().all(|c| c == '😀'));
 
         assert_eq!(summarize(&[]), "");
+    }
+
+    #[test]
+    fn decode_plain_text_limited_enforces_byte_budget_and_nul() {
+        // UTF-8 valid, exact boundary and over boundary.
+        let utf8 = text_rep(UTI_UTF8_PLAIN_TEXT, b"hello".to_vec());
+        assert_eq!(decode_plain_text_limited(&utf8, 5), Ok("hello".into()));
+        assert_eq!(
+            decode_plain_text_limited(&utf8, 4),
+            Err(BoundedTextError::TooLarge)
+        );
+
+        // UTF-8 with BOM does not double-strip BOM or count BOM against limit.
+        let bom_utf8 = text_rep(UTI_UTF8_PLAIN_TEXT, b"\xEF\xBB\xBF\xEF\xBB\xBFhi".to_vec());
+        assert_eq!(
+            decode_plain_text_limited(&bom_utf8, 5),
+            Ok("\u{feff}hi".into())
+        );
+        assert_eq!(
+            decode_plain_text_limited(&bom_utf8, 4),
+            Err(BoundedTextError::TooLarge)
+        );
+
+        // UTF-8 malformed byte expands to 3-byte U+FFFD and triggers TooLarge.
+        let bad_utf8 = text_rep(UTI_UTF8_PLAIN_TEXT, b"a\xff".to_vec());
+        assert_eq!(decode_plain_text_limited(&bad_utf8, 4), Ok("a\u{fffd}".into()));
+        assert_eq!(
+            decode_plain_text_limited(&bad_utf8, 3),
+            Err(BoundedTextError::TooLarge)
+        );
+
+        // UTF-8 NUL byte rejected.
+        let nul_utf8 = text_rep(UTI_UTF8_PLAIN_TEXT, b"a\0b".to_vec());
+        assert_eq!(
+            decode_plain_text_limited(&nul_utf8, 10),
+            Err(BoundedTextError::NulByte)
+        );
+        // Oversized UTF-8 rejected before NUL check.
+        assert_eq!(
+            decode_plain_text_limited(&nul_utf8, 2),
+            Err(BoundedTextError::TooLarge)
+        );
+
+        // UTF-16 BMP, CJK expansion, surrogate pair, odd byte, and NUL.
+        let utf16_ascii = text_rep(UTI_UTF16_PLAIN_TEXT, [vec![0xFF, 0xFE], utf16_bytes("ab", false)].concat());
+        assert_eq!(decode_plain_text_limited(&utf16_ascii, 2), Ok("ab".into()));
+        assert_eq!(
+            decode_plain_text_limited(&utf16_ascii, 1),
+            Err(BoundedTextError::TooLarge)
+        );
+
+        let utf16_cjk = text_rep(UTI_UTF16_PLAIN_TEXT, utf16_bytes("中", cfg!(target_endian = "big")));
+        assert_eq!(decode_plain_text_limited(&utf16_cjk, 3), Ok("中".into()));
+        assert_eq!(
+            decode_plain_text_limited(&utf16_cjk, 2),
+            Err(BoundedTextError::TooLarge)
+        );
+
+        let utf16_emoji = text_rep(UTI_UTF16_EXTERNAL_PLAIN_TEXT, utf16_bytes("😀", true));
+        assert_eq!(decode_plain_text_limited(&utf16_emoji, 4), Ok("😀".into()));
+        assert_eq!(
+            decode_plain_text_limited(&utf16_emoji, 3),
+            Err(BoundedTextError::TooLarge)
+        );
+
+        let utf16_odd = text_rep(UTI_UTF16_EXTERNAL_PLAIN_TEXT, vec![0]);
+        assert_eq!(decode_plain_text_limited(&utf16_odd, 3), Ok("\u{fffd}".into()));
+        assert_eq!(
+            decode_plain_text_limited(&utf16_odd, 2),
+            Err(BoundedTextError::TooLarge)
+        );
+
+        let utf16_nul = text_rep(UTI_UTF16_EXTERNAL_PLAIN_TEXT, vec![0, b'A', 0, 0]);
+        assert_eq!(
+            decode_plain_text_limited(&utf16_nul, 10),
+            Err(BoundedTextError::NulByte)
+        );
     }
 }

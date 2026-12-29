@@ -114,12 +114,19 @@ impl Transform {
                     output_len([text.len()])?;
                     return Ok(text.to_ascii_lowercase());
                 }
-                output_len(
+                let bytes = output_len(
                     text.chars()
                         .flat_map(char::to_lowercase)
                         .map(char::len_utf8),
                 )?;
-                Ok(text.to_lowercase())
+                let mut output = String::with_capacity(bytes);
+                if text.contains('Σ') {
+                    lowercase_with_sigma(&mut output, text);
+                } else {
+                    output.extend(text.chars().flat_map(char::to_lowercase));
+                }
+                debug_assert_eq!(output.len(), bytes);
+                Ok(output)
             }
             Self::FormatJson => json::format(text),
             Self::UrlEncode => url_encode(text),
@@ -219,7 +226,55 @@ fn url_encode(text: &str) -> Result<String, &'static str> {
     Ok(output)
 }
 
+fn is_cased_for_sigma(ch: char) -> bool {
+    let mut buf = [0u8; 10];
+    let len = ch.encode_utf8(&mut buf).len();
+    let end = len + 'Σ'.encode_utf8(&mut buf[len..]).len();
+    std::str::from_utf8(&buf[..end])
+        .expect("UTF-8")
+        .to_lowercase()
+        .ends_with('ς')
+}
+
+fn is_case_ignorable_for_sigma(ch: char) -> bool {
+    let mut buf = [0u8; 8];
+    buf[0] = b'a';
+    let len = 1 + ch.encode_utf8(&mut buf[1..]).len();
+    let end = len + 'Σ'.encode_utf8(&mut buf[len..]).len();
+    std::str::from_utf8(&buf[..end])
+        .expect("UTF-8")
+        .to_lowercase()
+        .ends_with('ς')
+}
+
+fn lowercase_with_sigma(output: &mut String, text: &str) {
+    for (start, ch) in text.char_indices() {
+        if ch == 'Σ' {
+            let end = start + ch.len_utf8();
+            let before_cased = text[..start]
+                .chars()
+                .rev()
+                .find(|&c| is_cased_for_sigma(c) || !is_case_ignorable_for_sigma(c))
+                .is_some_and(is_cased_for_sigma);
+            let after_cased = text[end..]
+                .chars()
+                .find(|&c| is_cased_for_sigma(c) || !is_case_ignorable_for_sigma(c))
+                .is_some_and(is_cased_for_sigma);
+            output.push(if before_cased && !after_cased {
+                'ς'
+            } else {
+                'σ'
+            });
+        } else {
+            output.extend(ch.to_lowercase());
+        }
+    }
+}
+
 fn url_decode(text: &str) -> Result<String, &'static str> {
+    if !text.as_bytes().contains(&b'%') {
+        return copy(text);
+    }
     let mut bytes = text.bytes();
     let mut output = Vec::new();
     while let Some(byte) = bytes.next() {
@@ -354,5 +409,54 @@ mod tests {
         let too_large = "a".repeat(MAX_OUTPUT_BYTES + 1);
         assert_eq!(Transform::Uppercase.apply(&too_large), Err(OUTPUT_TOO_LARGE));
         assert_eq!(Transform::Lowercase.apply(&too_large), Err(OUTPUT_TOO_LARGE));
+    }
+
+    #[test]
+    fn lowercase_expanding_chars_stay_within_budget_and_match_std_sigma_rules() {
+        // 'İ' (2 UTF-8 bytes) expands to "i\u{307}" (3 UTF-8 bytes).
+        // Exact budget fit must succeed without over-allocating beyond MAX_OUTPUT_BYTES.
+        let fit_count = MAX_OUTPUT_BYTES / 3;
+        let fit_input = "İ".repeat(fit_count);
+        let output = Transform::Lowercase.apply(&fit_input).unwrap();
+        assert_eq!(output.len(), fit_count * 3);
+        assert!(output.capacity() <= MAX_OUTPUT_BYTES);
+
+        // One more 'İ' pushes output past MAX_OUTPUT_BYTES.
+        let over_input = "İ".repeat(fit_count + 1);
+        assert_eq!(
+            Transform::Lowercase.apply(&over_input),
+            Err(OUTPUT_TOO_LARGE)
+        );
+
+        // Greek Final_Sigma matches `str::to_lowercase()` exactly across contexts.
+        for sample in [
+            "Σ",
+            "ΟΣ",
+            "ΣΟΣ",
+            "ΟΣ.",
+            "ΟΣ.Α",
+            "ΟΣ'Α",
+            "ΟΣ1",
+            "1Σ",
+            "Α\u{0301}Σ",
+            "Α\u{0301}Σ\u{0301}",
+            "Α\u{0301}Σ\u{0301}Β",
+            "Α\u{0345}Σ",
+            "Σ ΣΑ ΣΑ. ΣΑ.Β",
+            "ΟΔΥΣΣΕΥΣ",
+            "İΣ ΑΣ",
+        ] {
+            assert_eq!(
+                Transform::Lowercase.apply(sample).unwrap(),
+                sample.to_lowercase(),
+                "mismatch for {sample:?}"
+            );
+        }
+
+        // URL decode fast path without '%' preserves output and enforces budget.
+        let plain = "hello world/abc?x=1&y=2 中文";
+        assert_eq!(Transform::UrlDecode.apply(plain), Ok(plain.into()));
+        let too_large = "a".repeat(MAX_OUTPUT_BYTES + 1);
+        assert_eq!(Transform::UrlDecode.apply(&too_large), Err(OUTPUT_TOO_LARGE));
     }
 }

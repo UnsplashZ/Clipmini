@@ -13,6 +13,15 @@ pub const NONCE_LEN: usize = 12;
 pub const TAG_LEN: usize = 16;
 pub const HEADER_LEN: usize = NONCE_LEN + TAG_LEN;
 
+/// Overwrites a stack key buffer so the compiler cannot optimize the wipe away.
+pub(crate) fn zeroize_key(key: &mut [u8; KEY_LEN]) {
+    for byte in key.iter_mut() {
+        // SAFETY: `byte` is a valid, aligned, uniquely borrowed mutable reference.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Ciphertext plus the small nonce/tag header that authenticates it.
 pub struct Sealed {
     pub header: [u8; HEADER_LEN],

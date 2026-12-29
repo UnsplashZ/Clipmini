@@ -51,8 +51,9 @@ mod search {
             let bound = max_id.unwrap_or(high_water);
             let sources = if refresh_sources {
                 let mut stmt = tx.prepare(
-                    "SELECT DISTINCT source_app FROM entries
-                    WHERE id <= ?1 AND created_at >= ?2 AND source_app IS NOT NULL ORDER BY id DESC",
+                    "SELECT source_app FROM entries
+                    WHERE id <= ?1 AND created_at >= ?2 AND source_app IS NOT NULL
+                    GROUP BY source_app ORDER BY MAX(id) DESC",
                 )?;
                 let mut sources = Vec::new();
                 for source in stmt.query_map([bound, cutoff], |row| row.get(0))? {
@@ -84,13 +85,9 @@ mod search {
                 }
                 let Some(row) = entries.next()? else { break };
                 let (summary, summary_complete) =
-                    match readable(search_entry_from_row(row, &self.cipher)) {
-                        Ok(Some(entry)) => entry,
-                        Ok(None)
-                        | Err(crate::Error::Sqlite(rusqlite::Error::InvalidColumnType(..))) => {
-                            continue
-                        }
-                        Err(error) => return Err(error),
+                    match readable(search_entry_from_row(row, &self.cipher))? {
+                        Some(entry) => entry,
+                        None => continue,
                     };
                 if !include(&summary) {
                     continue;
@@ -267,9 +264,10 @@ impl History {
     /// The parent directory must already exist. Existing databases are never
     /// migrated or rewritten on refusal. Non-empty databases must have an
     /// authenticated summary before migration or enabling WAL.
-    pub fn open(path: &Path, key: [u8; 32]) -> Result<Self> {
+    pub fn open(path: &Path, mut key: [u8; 32]) -> Result<Self> {
         inspect_existing_file(path)?;
         let cipher = Cipher::new(&key);
+        crate::crypto::zeroize_key(&mut key);
 
         let mut writer = Connection::open_with_flags(
             path,
@@ -290,6 +288,8 @@ impl History {
             verify_key(&writer, &cipher)?;
             if version == 1 || version == 2 {
                 migrate_entries(&mut writer)?;
+            } else {
+                maybe_backfill_summary_complete(&mut writer)?;
             }
         } else {
             return Err(Error::UnsupportedSchemaVersion { found: version });
@@ -484,12 +484,36 @@ impl History {
             .store(pending.saturating_add(charge), Ordering::Relaxed);
     }
 
+    fn run_truncate_wal(&self, writer: &Connection) -> bool {
+        self.undo.clear_wal_truncate();
+        if truncate_wal(writer) {
+            self.pending_checkpoint_bytes.store(0, Ordering::Relaxed);
+            true
+        } else {
+            self.undo.mark_wal_truncate();
+            false
+        }
+    }
+
     /// Run on the capture worker after notifying the UI of the committed entry.
     pub fn checkpoint_if_needed(&self) {
+        if self.undo.needs_wal_truncate() {
+            match self.lock_writer() {
+                Ok(writer) => {
+                    self.run_truncate_wal(&writer);
+                }
+                Err(error) => eprintln!("Clipmini WAL checkpoint failed: {error}"),
+            }
+            return;
+        }
         if self.pending_checkpoint_bytes.load(Ordering::Relaxed) < 4 * constants::MIB as u32 {
             return;
         }
         let result = self.lock_writer().and_then(|writer| {
+            if self.undo.needs_wal_truncate() {
+                self.run_truncate_wal(&writer);
+                return Ok(());
+            }
             let complete = writer.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
                 Ok(row.get::<_, i64>(0)? == 0 && row.get::<_, i64>(1)? == row.get::<_, i64>(2)?)
             })?;
@@ -623,20 +647,17 @@ impl History {
             "SELECT uti, header, data FROM representations
              WHERE entry_id = ?1 ORDER BY ord",
         )?;
-        let rows = stmt.query_map(params![id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })?;
+        let mut rows = stmt.query(params![id])?;
 
         let mut representations = Vec::new();
-        for row in rows {
-            let (uti, header, data) = row?;
-            let data = self.cipher.open(REPRESENTATION_AAD, &header, data)?;
+        while let Some(row) = rows.next()? {
+            let uti: String = row.get(0)?;
+            let header = row_blob(row, 1)?;
+            let data: Vec<u8> = row.get(2)?;
+            let data = self.cipher.open(REPRESENTATION_AAD, header, data)?;
             representations.push(Representation { uti, data });
         }
+        drop(rows);
         if representations.is_empty() {
             return Err(Error::Corrupt("entry has no representations"));
         }
@@ -680,13 +701,13 @@ impl History {
             );
             let params = std::iter::once(&id as &dyn rusqlite::ToSql)
                 .chain(utis.iter().map(|uti| uti as &dyn rusqlite::ToSql));
-            let row: Option<(String, Vec<u8>, Vec<u8>)> = tx
-                .query_row(&sql, rusqlite::params_from_iter(params), |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })
-                .optional()?;
-            if let Some((uti, header, data)) = row {
-                let data = self.cipher.open(REPRESENTATION_AAD, &header, data)?;
+            let mut stmt = tx.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+            if let Some(row) = rows.next()? {
+                let uti: String = row.get(0)?;
+                let header = row_blob(row, 1)?;
+                let data: Vec<u8> = row.get(2)?;
+                let data = self.cipher.open(REPRESENTATION_AAD, header, data)?;
                 representations.push(Representation { uti, data });
             }
         }
@@ -729,9 +750,8 @@ impl History {
         }
         tx.commit()?;
         self.forget_mutations(&deleted);
-        if !deleted.is_empty() || self.undo.take_wal_truncate() {
-            self.undo.clear_wal_truncate();
-            truncate_wal(&writer);
+        if !deleted.is_empty() || self.undo.needs_wal_truncate() {
+            self.run_truncate_wal(&writer);
         }
         Ok(deleted)
     }
@@ -742,8 +762,7 @@ impl History {
         delete_all(&tx)?;
         tx.commit()?;
         self.mutations().clear();
-        self.undo.clear_wal_truncate();
-        truncate_wal(&writer);
+        self.run_truncate_wal(&writer);
         Ok(())
     }
 
@@ -912,9 +931,8 @@ impl History {
         committed(&deleted);
         let discarded = self.discard_undo_through_locked(expected_undo_gen);
         self.forget_mutations(&deleted);
-        if !deleted.is_empty() || discarded || self.undo.take_wal_truncate() {
-            self.undo.clear_wal_truncate();
-            truncate_wal(&writer);
+        if !deleted.is_empty() || discarded || self.undo.needs_wal_truncate() {
+            self.run_truncate_wal(&writer);
         }
         Ok(Some(deleted))
     }
@@ -997,9 +1015,8 @@ impl History {
             false
         };
         self.forget_mutations(&plan.ids);
-        if !plan.ids.is_empty() || discarded || self.undo.take_wal_truncate() {
-            self.undo.clear_wal_truncate();
-            truncate_wal(&writer);
+        if !plan.ids.is_empty() || discarded || self.undo.needs_wal_truncate() {
+            self.run_truncate_wal(&writer);
         }
         Ok(PruneOutcome::Applied(plan))
     }
@@ -1015,8 +1032,7 @@ impl History {
         delete_entries(&tx, deleted.iter().copied())?;
         tx.commit()?;
         self.forget_mutations(&deleted);
-        self.undo.clear_wal_truncate();
-        truncate_wal(&writer);
+        self.run_truncate_wal(&writer);
         Ok(())
     }
 
@@ -1315,6 +1331,57 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+const SUMMARY_COMPLETE_BACKFILL_WHERE: &str = "\
+    summary_complete = 0
+    AND has_text = 1
+    AND LENGTH(summary) < 512
+    AND (
+        SELECT COUNT(*) FROM representations r
+        WHERE r.entry_id = entries.id
+          AND r.uti IN (
+              'public.utf8-plain-text',
+              'public.utf16-plain-text',
+              'public.utf16-external-plain-text',
+              'public.plain-text',
+              'NSStringPboardType'
+          )
+    ) = 1
+    AND EXISTS (
+        SELECT 1 FROM representations r
+        WHERE r.entry_id = entries.id
+          AND r.uti IN (
+              'public.utf8-plain-text',
+              'public.plain-text',
+              'NSStringPboardType'
+          )
+          AND LENGTH(r.data) <= 4096
+          AND LENGTH(r.data) = LENGTH(entries.summary)
+    )";
+
+fn backfill_summary_complete(tx: &Connection) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE entries SET summary_complete = 1 WHERE {SUMMARY_COMPLETE_BACKFILL_WHERE}"
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
+fn maybe_backfill_summary_complete(conn: &mut Connection) -> Result<()> {
+    let needs_backfill: bool = conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM entries WHERE {SUMMARY_COMPLETE_BACKFILL_WHERE})"),
+        [],
+        |row| row.get(0),
+    )?;
+    if needs_backfill {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        backfill_summary_complete(&tx)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 fn migrate_entries(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -1340,6 +1407,7 @@ fn migrate_entries(conn: &mut Connection) -> Result<()> {
         }
         _ => return Err(Error::UnsupportedSchemaVersion { found: version }),
     }
+    backfill_summary_complete(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -1403,8 +1471,8 @@ fn verify_key(conn: &Connection, cipher: &Cipher) -> Result<()> {
     let mut rows = stmt.query([])?;
     let mut failure = None;
     while let Some(row) = rows.next()? {
-        let header: Vec<u8> = row.get(0)?;
-        match decrypt_summary(cipher, &header, row.get(1)?) {
+        let header = row_blob(row, 0)?;
+        match decrypt_summary(cipher, header, row.get(1)?) {
             Ok(_) => return Ok(()),
             Err(error @ (Error::Decryption | Error::Corrupt(_))) => failure = Some(error),
             Err(error) => return Err(error),
@@ -1413,12 +1481,41 @@ fn verify_key(conn: &Connection, cipher: &Cipher) -> Result<()> {
     failure.map_or(Ok(()), Err)
 }
 
+fn from_sql_err(row: &Row<'_>, index: usize, err: rusqlite::types::FromSqlError) -> Error {
+    let col_name = row.as_ref().column_name(index).unwrap_or("").to_owned();
+    let ty = row
+        .get_ref(index)
+        .map_or(rusqlite::types::Type::Null, |v| v.data_type());
+    match err {
+        rusqlite::types::FromSqlError::InvalidType => {
+            rusqlite::Error::InvalidColumnType(index, col_name, ty).into()
+        }
+        other => rusqlite::Error::FromSqlConversionFailure(index, ty, Box::new(other)).into(),
+    }
+}
+
+fn row_blob<'a>(row: &'a Row<'_>, index: usize) -> Result<&'a [u8]> {
+    row.get_ref(index)?
+        .as_blob()
+        .map_err(|err| from_sql_err(row, index, err))
+}
+
+fn row_str<'a>(row: &'a Row<'_>, index: usize) -> Result<&'a str> {
+    row.get_ref(index)?
+        .as_str()
+        .map_err(|err| from_sql_err(row, index, err))
+}
+
 // Browsing and duplicate detection can skip a damaged record. Opening the
 // store still requires key verification, and explicit loads report the error.
 fn readable<T>(result: Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(Error::Decryption | Error::Corrupt(_)) => Ok(None),
+        Err(
+            Error::Decryption
+            | Error::Corrupt(_)
+            | Error::Sqlite(rusqlite::Error::InvalidColumnType(..)),
+        ) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -1441,10 +1538,19 @@ fn enable_wal(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn truncate_wal(conn: &Connection) {
+fn truncate_wal(conn: &Connection) -> bool {
     // Deletion is already committed. Active snapshots may defer truncation.
-    if let Err(error) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
-        eprintln!("Clipmini WAL checkpoint failed: {error}");
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        let busy: i64 = row.get(0)?;
+        let log: i64 = row.get(1)?;
+        let checkpointed: i64 = row.get(2)?;
+        Ok(busy == 0 && (log <= 0 || checkpointed == log))
+    }) {
+        Ok(complete) => complete,
+        Err(error) => {
+            eprintln!("Clipmini WAL checkpoint failed: {error}");
+            false
+        }
     }
 }
 
@@ -1488,7 +1594,7 @@ fn entry_summary_from_row(row: &Row<'_>, cipher: &Cipher) -> Result<EntrySummary
     let source_app: Option<String> = row.get(2)?;
     let kind: i64 = row.get(3)?;
     let mode: i64 = row.get(4)?;
-    let header: Vec<u8> = row.get(5)?;
+    let header = row_blob(row, 5)?;
     let summary: Vec<u8> = row.get(6)?;
     let size_bytes: i64 = row.get(7)?;
     let has_text: i64 = row.get(8)?;
@@ -1502,7 +1608,7 @@ fn entry_summary_from_row(row: &Row<'_>, cipher: &Cipher) -> Result<EntrySummary
         1 => true,
         _ => return Err(Error::Corrupt("invalid has_text flag")),
     };
-    let summary = decrypt_summary(cipher, &header, summary)?;
+    let summary = decrypt_summary(cipher, header, summary)?;
 
     Ok(EntrySummary {
         id,
@@ -1552,8 +1658,8 @@ fn latest_duplicate(
         {
             return Ok(None);
         }
-        let header: Vec<u8> = row.get(4)?;
-        let Some(previous) = readable(decrypt_summary(cipher, &header, row.get(5)?))? else {
+        let header = row_blob(row, 4)?;
+        let Some(previous) = readable(decrypt_summary(cipher, header, row.get(5)?))? else {
             return Ok(None);
         };
         // A different prefix rules out equality before reading a large blob.
@@ -1593,8 +1699,8 @@ fn latest_duplicate(
     let mut rows = stmt.query(params![id])?;
     let mut index = 0usize;
     while let Some(row) = rows.next()? {
-        let uti: String = row.get(0)?;
-        let header: Vec<u8> = row.get(1)?;
+        let uti = row_str(row, 0)?;
+        let header = row_blob(row, 1)?;
         let data: Vec<u8> = row.get(2)?;
         let rep = representations
             .get(index)
@@ -1602,7 +1708,7 @@ fn latest_duplicate(
         if uti != rep.uti {
             return Ok(None);
         }
-        let plaintext = readable(cipher.open(REPRESENTATION_AAD, &header, data))?;
+        let plaintext = readable(cipher.open(REPRESENTATION_AAD, header, data))?;
         if plaintext.as_ref() != Some(&rep.data) {
             return Ok(None);
         }
@@ -4572,12 +4678,106 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(old_flag, 0);
+        assert_eq!(old_flag, 1);
         assert_eq!(new_flag, 1);
         assert_eq!(
             history.load(old_id).unwrap().unwrap().representations[0].data,
             "旧记录".as_bytes()
         );
+    }
+
+    #[test]
+    fn v3_open_backfills_only_qualifying_rows_and_skips_legacy_truncated() {
+        let db = TempDb::new();
+        let history = db.open();
+        let save = |mode, reps| {
+            history
+                .save(
+                    capture(model::now_millis(), None, mode, reps),
+                    &Retention::default(),
+                    0,
+                    &Default::default(),
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let valid_cjk = save(
+            SaveMode::TextOnly,
+            vec![rep(UTI_UTF8_PLAIN_TEXT, "中文回填".as_bytes().to_vec())],
+        );
+        let valid_rich = save(
+            SaveMode::Standard,
+            vec![
+                rep(UTI_HTML, b"<b>hi</b>".to_vec()),
+                rep(UTI_UTF8_PLAIN_TEXT, "富文本回填".as_bytes().to_vec()),
+            ],
+        );
+        let truncated_legacy = save(
+            SaveMode::TextOnly,
+            vec![rep(UTI_UTF8_PLAIN_TEXT, b"before\xffneedle".to_vec())],
+        );
+        let utf16_row = save(
+            SaveMode::TextOnly,
+            vec![rep(
+                UTI_UTF16_EXTERNAL_PLAIN_TEXT,
+                "日本語".encode_utf16().flat_map(u16::to_be_bytes).collect(),
+            )],
+        );
+        let multi_plain = save(
+            SaveMode::TextOnly,
+            vec![
+                rep(UTI_UTF8_PLAIN_TEXT, b"a".to_vec()),
+                rep(model::UTI_PLAIN_TEXT, b"b".to_vec()),
+            ],
+        );
+
+        let raw = db.raw();
+        let sealed = history
+            .cipher
+            .seal(SUMMARY_AAD, b"before".to_vec())
+            .unwrap();
+        raw.execute(
+            "UPDATE entries SET summary_header = ?1, summary = ?2 WHERE id = ?3",
+            params![sealed.header.as_slice(), sealed.ciphertext.as_slice(), truncated_legacy],
+        )
+        .unwrap();
+        raw.execute("UPDATE entries SET summary_complete = 0", [])
+            .unwrap();
+        drop(raw);
+        drop(history);
+
+        let reopened = db.open();
+        let flag = |id: i64| -> i64 {
+            db.raw()
+                .query_row(
+                    "SELECT summary_complete FROM entries WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(flag(valid_cjk), 1);
+        assert_eq!(flag(valid_rich), 1);
+        assert_eq!(flag(truncated_legacy), 0);
+        assert_eq!(flag(utf16_row), 0);
+        assert_eq!(flag(multi_plain), 0);
+
+        // Legacy truncated row still finds "needle" in representations.
+        let hits = reopened.search("needle", 10, || true).unwrap().unwrap();
+        assert_eq!(hits.iter().map(|s| s.id).collect::<Vec<_>>(), [truncated_legacy]);
+
+        // Reopening again leaves non-qualifying rows untouched with 0 writes.
+        drop(reopened);
+        db.raw()
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let before_wal = fs::metadata(db.dir.join("history.db-wal"))
+            .map_or(0, |m| m.len());
+        let _reopened2 = db.open();
+        let after_wal = fs::metadata(db.dir.join("history.db-wal"))
+            .map_or(0, |m| m.len());
+        assert_eq!(before_wal, 0);
+        assert_eq!(after_wal, 0);
     }
 
     #[test]
