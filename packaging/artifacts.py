@@ -50,6 +50,7 @@ def macos(dest, version, revision):
         # Cargo merges target arrays from --config with the repository's ARM flags.
         env.pop('CARGO_ENCODED_RUSTFLAGS', None)
         env.pop('RUSTFLAGS', None)
+        env.pop('CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS', None)
         env['CLIPMINI_REMAP_FLAGS'] = json.dumps([f'--remap-path-prefix={Path.home()}=~'], ensure_ascii=False)
         subprocess.run([ROOT / 'packaging/build-app.sh', '--output-dir', work], env=env, check=True)
         archive = dest / f'Clipmini-{version}-arm64.zip'

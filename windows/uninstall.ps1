@@ -169,6 +169,9 @@ function Stop-InstalledClipmini([string]$InstalledExe) {
             if (!$owner.Sid -or $owner.Sid -eq $sid -or $process.Path -eq $InstalledExe) {
                 throw "Close Clipmini in Windows session $($process.SessionId) before continuing."
             }
+        } elseif ($null -eq $process.Path) {
+            if ($process.HasExited) { continue }
+            throw "Close running or elevated Clipmini (PID $($process.Id)) before continuing."
         } elseif ($process.Path -eq $InstalledExe) {
             $process
         }
@@ -235,6 +238,20 @@ function Clear-MatchingRecoveryPending([string]$Data) {
     }
 }
 
+function Remove-StartMenuShortcut {
+    $programsPath = [Environment]::GetFolderPath('Programs')
+    if (-not $programsPath) { return }
+    $programs = Get-SafeDirectory $programsPath
+    if (-not [IO.Directory]::Exists($programs)) { return }
+    $shortcut = Join-Path $programs 'Clipmini.lnk'
+    try { $attributes = [IO.File]::GetAttributes($shortcut) }
+    catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return }
+    if ($attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) {
+        throw "Unsafe shortcut: $shortcut"
+    }
+    [IO.File]::Delete($shortcut)
+}
+
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 $localRoot = Get-LocalRoot
@@ -244,11 +261,12 @@ if (Test-Path -LiteralPath $destination) { Assert-InstallDirectory $destination 
 Stop-InstalledClipmini (Join-Path $destination 'clipmini.exe')
 
 if (Test-Path -LiteralPath $destination) {
-    Set-Location $env:TEMP
-    [Environment]::CurrentDirectory = $env:TEMP
+    $temp = [IO.Path]::GetTempPath()
+    Set-Location -LiteralPath $temp
+    [Environment]::CurrentDirectory = $temp
     Remove-Installation $destination
 }
-[IO.File]::Delete((Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Clipmini.lnk'))
+Remove-StartMenuShortcut
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if ((Test-Path $runKey) -and ((Get-Item $runKey).Property -contains 'Clipmini')) {
     Remove-ItemProperty -Path $runKey -Name 'Clipmini' -Force

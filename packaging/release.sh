@@ -23,18 +23,36 @@ xcrun --find notarytool >/dev/null 2>&1 \
     || fail "notarytool is unavailable; install the Xcode command line tools"
 xcrun --find stapler >/dev/null 2>&1 \
     || fail "stapler is unavailable; install the Xcode command line tools"
+[ -z "$(git --no-optional-locks -C "$CLIPMINI_ROOT" status --porcelain --untracked-files=all)" ] \
+    || fail "release requires a clean git working tree"
+
+CLIPMINI_WORK="$(mktemp -d "${TMPDIR:-/tmp}/clipmini-release.XXXXXX")"
+CLIPMINI_STAGE_DIST=""
+CLIPMINI_DIST="$CLIPMINI_ROOT/dist"
+CLIPMINI_PREVIOUS_APP=""
+cleanup() {
+    if [ -n "$CLIPMINI_PREVIOUS_APP" ] && [ -e "$CLIPMINI_PREVIOUS_APP" ] && [ ! -e "$CLIPMINI_DIST/Clipmini.app" ]; then
+        mv "$CLIPMINI_PREVIOUS_APP" "$CLIPMINI_DIST/Clipmini.app" || true
+    fi
+    if [ -n "$CLIPMINI_STAGE_DIST" ]; then
+        rm -rf "$CLIPMINI_STAGE_DIST"
+    fi
+    rm -rf "$CLIPMINI_WORK"
+}
+trap cleanup EXIT
 
 (
     # Cargo merges target arrays from --config with the repository's ARM flags.
-    unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS
+    unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS
     CLIPMINI_REMAP_FLAGS="$(python3 -c 'import json, os; print(json.dumps([f"--remap-path-prefix={os.path.expanduser(\"~\")}=~"], ensure_ascii=False))')"
     export CLIPMINI_REMAP_FLAGS
-    CLIPMINI_PROFILE=release \
+    CARGO_TARGET_DIR="$CLIPMINI_WORK/target" \
+        CLIPMINI_PROFILE=release \
         CLIPMINI_SIGN_IDENTITY="$CLIPMINI_SIGN_IDENTITY" \
-        "$CLIPMINI_ROOT/packaging/build-app.sh"
+        "$CLIPMINI_ROOT/packaging/build-app.sh" --output-dir "$CLIPMINI_WORK"
 )
 
-CLIPMINI_APP="$CLIPMINI_ROOT/dist/Clipmini.app"
+CLIPMINI_APP="$CLIPMINI_WORK/Clipmini.app"
 CLIPMINI_VERSION="$(/usr/libexec/PlistBuddy \
     -c 'Print :CFBundleShortVersionString' "$CLIPMINI_APP/Contents/Info.plist")"
 
@@ -55,10 +73,8 @@ case "$CLIPMINI_SIGNATURE" in
 esac
 codesign --verify --strict --verbose=2 "$CLIPMINI_APP"
 
-CLIPMINI_ARCHIVE="$CLIPMINI_ROOT/dist/Clipmini-$CLIPMINI_VERSION-arm64.zip"
-CLIPMINI_WORK="$(mktemp -d "${TMPDIR:-/tmp}/clipmini-release.XXXXXX")"
-trap 'rm -rf "$CLIPMINI_WORK"' EXIT
-CLIPMINI_SUBMISSION="$CLIPMINI_WORK/Clipmini.zip"
+CLIPMINI_ARCHIVE_NAME="Clipmini-$CLIPMINI_VERSION-arm64.zip"
+CLIPMINI_SUBMISSION="$CLIPMINI_WORK/Clipmini-submission.zip"
 ditto -c -k --keepParent "$CLIPMINI_APP" "$CLIPMINI_SUBMISSION"
 
 CLIPMINI_NOTARY_LOG="$CLIPMINI_WORK/notary.log"
@@ -74,11 +90,26 @@ xcrun stapler validate "$CLIPMINI_APP"
 codesign --verify --strict --verbose=2 "$CLIPMINI_APP"
 /usr/sbin/spctl --assess --type execute --verbose=4 "$CLIPMINI_APP"
 
-rm -f "$CLIPMINI_ARCHIVE"
-ditto -c -k --keepParent "$CLIPMINI_APP" "$CLIPMINI_ARCHIVE"
+CLIPMINI_WORK_ARCHIVE="$CLIPMINI_WORK/$CLIPMINI_ARCHIVE_NAME"
+ditto -c -k --keepParent "$CLIPMINI_APP" "$CLIPMINI_WORK_ARCHIVE"
 (
-    cd "$CLIPMINI_ROOT/dist"
-    shasum -a 256 "${CLIPMINI_ARCHIVE##*/}" > "$CLIPMINI_WORK/SHA256SUMS.txt"
-    mv "$CLIPMINI_WORK/SHA256SUMS.txt" SHA256SUMS.txt
+    cd "$CLIPMINI_WORK"
+    shasum -a 256 "$CLIPMINI_ARCHIVE_NAME" > "$CLIPMINI_WORK/SHA256SUMS.txt"
 )
+
+[ ! -L "$CLIPMINI_DIST" ] || fail "dist directory is a symbolic link: $CLIPMINI_DIST"
+mkdir -p "$CLIPMINI_DIST"
+CLIPMINI_STAGE_DIST="$(mktemp -d "$CLIPMINI_DIST/.release.XXXXXX")"
+CLIPMINI_PREVIOUS_APP="$CLIPMINI_STAGE_DIST/previous-Clipmini.app"
+ditto "$CLIPMINI_APP" "$CLIPMINI_STAGE_DIST/Clipmini.app"
+cp "$CLIPMINI_WORK_ARCHIVE" "$CLIPMINI_STAGE_DIST/$CLIPMINI_ARCHIVE_NAME"
+cp "$CLIPMINI_WORK/SHA256SUMS.txt" "$CLIPMINI_STAGE_DIST/SHA256SUMS.txt"
+
+CLIPMINI_ARCHIVE="$CLIPMINI_DIST/$CLIPMINI_ARCHIVE_NAME"
+if [ -e "$CLIPMINI_DIST/Clipmini.app" ] || [ -L "$CLIPMINI_DIST/Clipmini.app" ]; then
+    mv "$CLIPMINI_DIST/Clipmini.app" "$CLIPMINI_PREVIOUS_APP"
+fi
+mv "$CLIPMINI_STAGE_DIST/Clipmini.app" "$CLIPMINI_DIST/Clipmini.app"
+mv -f "$CLIPMINI_STAGE_DIST/$CLIPMINI_ARCHIVE_NAME" "$CLIPMINI_ARCHIVE"
+mv -f "$CLIPMINI_STAGE_DIST/SHA256SUMS.txt" "$CLIPMINI_DIST/SHA256SUMS.txt"
 printf '%s\n' "$CLIPMINI_ARCHIVE"

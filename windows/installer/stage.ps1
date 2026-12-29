@@ -106,4 +106,5 @@ foreach ($name in 'clipmini.exe', 'Microsoft.UI.Xaml.dll', 'Microsoft.WindowsApp
     }
 }
 Copy-Item -LiteralPath (Join-Path $windowsDir 'assets\Clipmini.ico') -Destination $Stage
+Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $windowsDir) 'LICENSE') -Destination $Stage
 Assert-PackageImports $Stage

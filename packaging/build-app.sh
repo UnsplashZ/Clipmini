@@ -109,7 +109,7 @@ else
         CLIPMINI_IDENTITY_DESC="SHA-1 $CLIPMINI_SIGN_IDENTITY"
     else
         CLIPMINI_MATCHES="$(clipmini_signing_identities \
-            | awk -F '\t' -v key="$CLIPMINI_SIGN_IDENTITY" '$2 == key')"
+            | CLIPMINI_AWK_KEY="$CLIPMINI_SIGN_IDENTITY" awk -F '\t' '$2 == ENVIRON["CLIPMINI_AWK_KEY"]')"
         CLIPMINI_IDENTITY_DESC="common name '$CLIPMINI_SIGN_IDENTITY'"
     fi
     if [ -z "$CLIPMINI_MATCHES" ]; then
@@ -233,10 +233,8 @@ if [ "$CLIPMINI_SIGN_KIND" = "certificate" ]; then
     if ! CLIPMINI_SIGNATURE="$(codesign --display --verbose=4 "$CLIPMINI_BUNDLE" 2>&1)"; then
         fail "could not read the signature from the signed bundle"
     fi
-    case "$CLIPMINI_SIGNATURE" in
-        *"Authority=$CLIPMINI_SIGN_IDENTITY_NAME"*) ;;
-        *) fail "bundle signature does not name $CLIPMINI_SIGN_IDENTITY_NAME" ;;
-    esac
+    printf '%s\n' "$CLIPMINI_SIGNATURE" | grep -Fqx "Authority=$CLIPMINI_SIGN_IDENTITY_NAME" \
+        || fail "bundle signature does not name $CLIPMINI_SIGN_IDENTITY_NAME"
     case "$CLIPMINI_SIGNATURE" in
         *"TeamIdentifier=not set"*)
             fail "bundle signature has no team identifier"

@@ -89,6 +89,33 @@ class ArtifactTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Increase the version'):
                 artifacts.source()
 
+    def test_macos_unsets_rustflags_env(self):
+        captured = {}
+
+        def fake_run(cmd, env=None, check=False):
+            if cmd[0] == artifacts.ROOT / 'packaging/build-app.sh':
+                captured['env'] = dict(env)
+                (Path(cmd[2]) / 'Clipmini.app').mkdir()
+            elif cmd[0] == '/usr/bin/ditto':
+                Path(cmd[-1]).write_bytes(b'zip fixture')
+
+        dest = self.root / 'macos-out'
+        dest.mkdir()
+        dirty_env = {
+            'RUSTFLAGS': '-C opt-level=0',
+            'CARGO_ENCODED_RUSTFLAGS': '-Copt-level=0',
+            'CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS': '-C target-cpu=native',
+            'KEEP_ME': '1',
+        }
+        with patch.dict('os.environ', dirty_env, clear=False), patch.object(artifacts.subprocess, 'run', side_effect=fake_run):
+            artifacts.macos(dest, self.version, self.revision)
+
+        self.assertNotIn('RUSTFLAGS', captured['env'])
+        self.assertNotIn('CARGO_ENCODED_RUSTFLAGS', captured['env'])
+        self.assertNotIn('CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS', captured['env'])
+        self.assertEqual(captured['env']['KEEP_ME'], '1')
+        self.assertTrue((dest / 'macos.json').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -109,7 +109,7 @@ type
   TInstallKind = (Fresh, InnoUpgrade, PsTakeover);
 
 var
-  PackageLines, PreviousLines, InstalledDirs: TArrayOfString;
+  PackageLines, PreviousLines, InstalledDirs, InstalledFiles, InstalledDigests: TArrayOfString;
   InstallKind: TInstallKind;
   VerifiedLegacyMarker: Boolean;
   FinalizationSucceeded: Boolean;
@@ -228,51 +228,72 @@ var
   I, Count: Integer;
   Image, Sid: String;
   Handles: array of THandle;
+  CheckHandle: THandle;
+  Alive: Boolean;
 begin
   Result := False;
   // WMI sees other sessions, including old releases without an instance lock.
   // Retain verified handles so PID reuse cannot redirect termination.
   Count := 0;
   try
-    Locator := CreateOleObject('WbemScripting.SWbemLocator');
-    Service := Locator.ConnectServer('.', 'root\cimv2');
-    SelfProcess := Service.Get('Win32_Process.Handle="' + IntToStr(CurrentPid) + '"');
-    Session := SelfProcess.SessionId;
-    Owner := SelfProcess.ExecMethod_('GetOwnerSid');
-    Sid := Owner.Sid;
-    Processes := Service.ExecQuery('SELECT * FROM Win32_Process WHERE Name="clipmini.exe"');
-    SetArrayLength(Handles, Processes.Count);
-    for I := 0 to GetArrayLength(Handles) - 1 do
-    begin
-      Instance := Processes.ItemIndex(I);
-      if Instance.SessionId <> Session then
+    try
+      Locator := CreateOleObject('WbemScripting.SWbemLocator');
+      Service := Locator.ConnectServer('.', 'root\cimv2');
+      SelfProcess := Service.Get('Win32_Process.Handle="' + IntToStr(CurrentPid) + '"');
+      Session := SelfProcess.SessionId;
+      Owner := SelfProcess.ExecMethod_('GetOwnerSid');
+      if Owner.ReturnValue <> 0 then Exit;
+      Sid := Owner.Sid;
+      Processes := Service.ExecQuery('SELECT * FROM Win32_Process WHERE Name="clipmini.exe"');
+      SetArrayLength(Handles, Processes.Count);
+      for I := 0 to GetArrayLength(Handles) - 1 do
       begin
-        Owner := Instance.ExecMethod_('GetOwnerSid');
-        if (Owner.ReturnValue <> 0) or (Owner.Sid = Sid) then Exit;
-        if not VarIsNull(Instance.ExecutablePath) and
-          (CompareText(Instance.ExecutablePath, Root + 'clipmini.exe') = 0) then Exit;
-        Continue;
+        Instance := Processes.ItemIndex(I);
+        if Instance.SessionId <> Session then
+        begin
+          Owner := Instance.ExecMethod_('GetOwnerSid');
+          if (Owner.ReturnValue <> 0) or (Owner.Sid = Sid) then Exit;
+          if not VarIsNull(Instance.ExecutablePath) and
+            (CompareText(Instance.ExecutablePath, Root + 'clipmini.exe') = 0) then Exit;
+          Continue;
+        end;
+        if VarIsNull(Instance.ExecutablePath) then
+        begin
+          Pid := Instance.ProcessId;
+          CheckHandle := OpenProcess($100000, False, Pid); // SYNCHRONIZE
+          if CheckHandle <> 0 then
+          begin
+            Alive := WaitForSingleObject(CheckHandle, 0) <> 0;
+            CloseHandle(CheckHandle);
+            if Alive then Exit;
+            Continue;
+          end;
+          if DLLGetLastError <> 87 then Exit; // ERROR_INVALID_PARAMETER means PID already exited
+          Continue;
+        end;
+        if CompareText(Instance.ExecutablePath, Root + 'clipmini.exe') <> 0 then Continue;
+        Pid := Instance.ProcessId;
+        Handles[Count] := OpenProcess($101001, False, Pid); // SYNCHRONIZE | QUERY_LIMITED | TERMINATE
+        if Handles[Count] = 0 then Exit;
+        Count := Count + 1;
+        Size := 32768;
+        SetLength(Image, Size);
+        if not ProcessIdToSessionId(Pid, OtherSession) then Exit;
+        if OtherSession <> Session then Exit;
+        if not QueryImage(Handles[Count - 1], 0, Image, Size) then Exit;
+        if (CompareText(Copy(Image, 1, Size), Root + 'clipmini.exe') <> 0) then Exit;
       end;
-      if VarIsNull(Instance.ExecutablePath) or
-         (CompareText(Instance.ExecutablePath, Root + 'clipmini.exe') <> 0) then Continue;
-      Pid := Instance.ProcessId;
-      Handles[Count] := OpenProcess($101001, False, Pid); // SYNCHRONIZE | QUERY_LIMITED | TERMINATE
-      if Handles[Count] = 0 then Exit;
-      Count := Count + 1;
-      Size := 32768;
-      SetLength(Image, Size);
-      if not ProcessIdToSessionId(Pid, OtherSession) then Exit;
-      if OtherSession <> Session then Exit;
-      if not QueryImage(Handles[Count - 1], 0, Image, Size) then Exit;
-      if (CompareText(Copy(Image, 1, Size), Root + 'clipmini.exe') <> 0) then Exit;
+      for I := 0 to Count - 1 do
+        if WaitForSingleObject(Handles[I], 0) <> 0 then
+        begin
+          if not TerminateProcess(Handles[I], 0) then Exit;
+          if WaitForSingleObject(Handles[I], 5000) <> 0 then Exit;
+        end;
+      Result := True;
+    except
+      Log(GetExceptionMessage);
+      Result := False;
     end;
-    for I := 0 to Count - 1 do
-      if WaitForSingleObject(Handles[I], 0) <> 0 then
-      begin
-        if not TerminateProcess(Handles[I], 0) then Exit;
-        if WaitForSingleObject(Handles[I], 5000) <> 0 then Exit;
-      end;
-    Result := True;
   finally
     for I := 0 to Count - 1 do CloseHandle(Handles[I]);
   end;
@@ -280,13 +301,15 @@ end;
 
 function IsLegacyScript(const Digest: String): Boolean;
 begin
-  // v1, original v2 and protected v2, each with LF and CRLF checkouts.
+  // v1, original v2, protected v2 and v0.5.17 hardened v2, each with LF and CRLF checkouts.
   Result := (Digest = '1ef2d7f6b0dd8a3f4bd502549c9bcaf4028a8e749921ee7079d289c1e1bd06f3') or
             (Digest = '75c1103fea1e5bef34d697af541231f23cec132d2baa68bb7111563a0fa830e4') or
             (Digest = '29f1222c16a7a662bbb90dcd645463b6bf9095254ac681774592e87919e87402') or
             (Digest = '34a8ce22f42974c2d94259d1bf716bd55d0e361f2038fc868a8f54b6c608bda8') or
             (Digest = '3aff34738305657a53b148b593589930c2746b36188f8e09cef1b6a701d97696') or
-            (Digest = 'cb5eeca4baf47578988b89e3877d5af2db56cc680601ae34a12fee68d338d0a5');
+            (Digest = 'cb5eeca4baf47578988b89e3877d5af2db56cc680601ae34a12fee68d338d0a5') or
+            (Digest = '1349991ac96068625037b75dcb3c13686461beae953f6a4248378efea35fd7ec') or
+            (Digest = '3cd0a6b7321988269972a2d3bcb7490627384acd7b686c5bc5cf98fd701ea69d');
 end;
 
 function PackagePath(const Line: String): String;
@@ -332,6 +355,8 @@ begin
               SetArrayLength(InstalledDirs, GetArrayLength(InstalledDirs) + 1);
               InstalledDirs[GetArrayLength(InstalledDirs) - 1] := FullPath;
             end;
+            if Previous.IndexOf(Line) < 0 then
+              Exit;
           end else begin
             // Inno holds its own uninstall log open exclusively. Its path was
             // checked against the inventory above. Upgrades still hash it.
@@ -343,9 +368,17 @@ begin
             Digest := LowerCase(GetSHA256OfFile(FullPath));
             Line := Digest + ' ' + Rel;
             if (CompareText(Rel, LegacyScript) = 0) and not IsLegacyScript(Digest) then Exit;
+            if Previous.IndexOf(Line) < 0 then
+              Exit;
+            // ZIP updates may add files that unins000.dat does not track.
+            if IsUninstaller and (Pos('unins000.', LowerCase(Rel)) <> 1) then
+            begin
+              SetArrayLength(InstalledFiles, GetArrayLength(InstalledFiles) + 1);
+              InstalledFiles[GetArrayLength(InstalledFiles) - 1] := FullPath;
+              SetArrayLength(InstalledDigests, GetArrayLength(InstalledDigests) + 1);
+              InstalledDigests[GetArrayLength(InstalledDigests) - 1] := Digest;
+            end;
           end;
-          if Previous.IndexOf(Line) < 0 then
-            Exit;
           Found := Found + 1;
         end;
       end;
@@ -405,6 +438,12 @@ begin
   InstallKind := Fresh;
   VerifiedLegacyMarker := False;
   SetArrayLength(PreviousLines, 0);
+  if IsUninstaller then
+  begin
+    SetArrayLength(InstalledDirs, 0);
+    SetArrayLength(InstalledFiles, 0);
+    SetArrayLength(InstalledDigests, 0);
+  end;
   if not SeparateDirectories(Root) then Exit;
   if not DirExists(Root) then
   begin
@@ -608,8 +647,16 @@ begin
   ProblemPath := Root + Marker;
   Tmp := ProblemPath + '.tmp';
   if FileAttributes(Tmp) <> InvalidAttributes then Exit;
-  if not SaveStringsToUTF8FileWithoutBOM(Tmp, PackageLines, False) then Exit;
-  if not MoveFileEx(Tmp, ProblemPath, 9) then Exit; // REPLACE_EXISTING | WRITE_THROUGH
+  if not SaveStringsToUTF8FileWithoutBOM(Tmp, PackageLines, False) then
+  begin
+    DeleteFile(Tmp);
+    Exit;
+  end;
+  if not MoveFileEx(Tmp, ProblemPath, 9) then
+  begin
+    DeleteFile(Tmp);
+    Exit; // REPLACE_EXISTING | WRITE_THROUGH
+  end;
   if VerifiedLegacyMarker then
   begin
     Path := Root + LegacyMarker;
@@ -750,6 +797,10 @@ var
 begin
   if CurUninstallStep <> usPostUninstall then Exit;
   RegDeleteValue(HKCU, InnoKey, Protection);
+  for I := 0 to GetArrayLength(InstalledFiles) - 1 do
+    if FileExists(InstalledFiles[I]) and SafeFile(InstalledFiles[I]) and
+       (LowerCase(GetSHA256OfFile(InstalledFiles[I])) = InstalledDigests[I]) then
+      DeleteFile(InstalledFiles[I]);
   for I := 0 to GetArrayLength(InstalledDirs) - 1 do RemoveDir(InstalledDirs[I]);
   RemoveDir(ExpandConstant('{app}'));
   if not UninstallSilent and DirExists(DataDirectory) and

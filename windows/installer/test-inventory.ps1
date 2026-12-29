@@ -105,6 +105,14 @@ function Test-SessionGuard([string]$Fixture) {
     $remote.HasExited = $true
     Stop-InstalledClipmini $target
     if (!$current.Killed) { throw 'Did not stop matching local process' }
+    $current.Killed = $false
+    $elevated = [pscustomobject]@{ Id=99; Path=$null; SessionId=$session; HasExited=$false }
+    function Get-Process { $current; $elevated }
+    Assert-Rejected { Stop-InstalledClipmini $target } 'elevated'
+    if ($current.Killed) { throw 'Stopped a process before checking elevated same-session process' }
+    $elevated.HasExited = $true
+    Stop-InstalledClipmini $target
+    if (!$current.Killed) { throw 'Did not stop matching local process after exited null-path entry' }
 }
 
 # Minimal PE image containing a single import descriptor followed by a null descriptor.
@@ -196,6 +204,12 @@ function Test-InnoUpgrade([string]$Fixture) {
         if ($run.ExitCode -or [IO.File]::Exists("$app\obsolete.txt") -or (Test-Path -LiteralPath "$app\olddir") -or ![IO.File]::Exists($marker)) {
             throw "Inno upgrade removing obsolete files failed (exit $($run.ExitCode))"
         }
+        # Simulate a ZIP update adding a file and subdirectory tracked in .clipmini-install-v2
+        # but absent from unins000.dat. Uninstall must remove both and the app directory.
+        [IO.Directory]::CreateDirectory("$app\zip-added") | Out-Null
+        [IO.File]::WriteAllText("$app\zip-added\extra.dll", 'zip-added')
+        $updatedInventory = [string[]]@(Get-Inventory $app)
+        [IO.File]::WriteAllLines($marker, $updatedInventory, [Text.UTF8Encoding]::new($false))
         $run = Start-Process "$app\unins000.exe" $silent -WindowStyle Hidden -Wait -PassThru
         if ($run.ExitCode -or (Test-Path -LiteralPath $app)) { throw 'Inno uninstall failed' }
     } finally {
