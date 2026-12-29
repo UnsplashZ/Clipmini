@@ -26,10 +26,10 @@
 
 | 系统要求 | 下载 |
 | --- | --- |
-| macOS 27+ · Apple 芯片 | [0.5.16 应用 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.16/Clipmini-0.5.16-arm64.zip) |
-| Windows 11 22H2+ · x64 | [0.5.16 安装程序](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.16/Clipmini-0.5.16-windows-x64-setup.exe) · [便携 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.16/Clipmini-0.5.16-windows-x64.zip) |
+| macOS 27+ · Apple 芯片 | [0.5.17 应用 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.17/Clipmini-0.5.17-arm64.zip) |
+| Windows 11 22H2+ · x64 | [0.5.17 安装程序](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.17/Clipmini-0.5.17-windows-x64-setup.exe) · [便携 ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.17/Clipmini-0.5.17-windows-x64.zip) |
 
-[发行说明](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.16) · [SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.16/SHA256SUMS.txt) · [更新日志](CHANGELOG.md)
+[发行说明](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.17) · [SHA-256 校验文件](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.17/SHA256SUMS.txt) · [更新日志](CHANGELOG.md)
 
 ## 预览
 

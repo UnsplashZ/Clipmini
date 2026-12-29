@@ -1,5 +1,11 @@
 # 验收方法与记录
 
+## 2026-12-29 版本 0.5.17 双端全量代码评审修复与性能/稳定性加固
+
+macOS 端通过全量 `cargo test --all-targets` 与 `--features bundled-sqlite`（核心库 98 项与 macOS 应用 161 项全部通过）、双 feature `cargo clippy --all-targets -- -D warnings` 零警告、`packaging/test_artifacts.py`（4 项通过）、`bash -n packaging/*.sh` 及隔离 `packaging/build-app.sh` 构建与 `codesign --verify --strict` 校验，覆盖非阻塞撤销 WAL 清理与退出刷净、剪贴板采集隐私门控与单次快照、CJK IME 搜索同步、`NSUserDefaults` `CFBoolean` 过滤、`renamex_np` 原子写密钥、4 队列优先级隔离快速查看、多证书重签与状态栏错误优先级。
+
+Windows 11 x64 实机通过 `cargo test --locked --lib --features bundled-sqlite`（98 项通过）、`cargo test --manifest-path windows/Cargo.toml --locked`（343 项通过、1 项发行 ZIP 专测另在打包后验证）、`windows-reactor` 85 项单元测试与 72 项文档测试、`cargo clippy --all-targets -- -D warnings` 零警告及 `windows/installer/test-inventory.ps1` 安装清单与 Inno 卸载清理验证，覆盖 `ElementRef`/原生销毁竞态修复、剪贴板 `GlobalLock` 预算保护、更新器目录切换重试/流式校验、大文本/表格 Quick Look 优化与缩略图缓存同步命中。
+
 ## 2026-12-29 版本 0.5.16 旧版卸载器自动升级与双端稳定性/性能优化
 
 macOS 端通过全量 `cargo test --locked`（核心库 87 项与 macOS 应用 158 项全部通过、零警告）、`bash -n packaging/release.sh packaging/install-app.sh` 与 `python3 packaging/test_artifacts.py`（3 项通过），覆盖 Finder 文件引用 URL 排除、`release.sh` 保留 ARMv8 硬件加速、保留规则收紧 fail-closed、超 2,000 条合并窗口保活、缩略图线程 AutoreleasePool 清理、`ETag`/`304` 更新检查、`load_first_matching` 按需解密、进程内 `SecCodeCopySelf` 签名检查及快速查看/面板绘制优化。
