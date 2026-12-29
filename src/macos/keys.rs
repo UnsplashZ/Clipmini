@@ -59,6 +59,10 @@ fn current_paste_key(_mtm: MainThreadMarker) -> Option<u16> {
     let source = unsafe { CFRetained::from_raw(source) };
     let data =
         unsafe { TISGetInputSourceProperty(&source, kTISPropertyUnicodeKeyLayoutData).as_ref() }?;
+    let layout = data.byte_ptr();
+    if data.length() <= 0 || layout.is_null() {
+        return None;
+    }
     let keyboard_type = u32::from(unsafe { LMGetKbdType() });
     // Carbon's modifier state is shifted by eight bits. Include Command for
     // layouts with a separate shortcut map, such as Dvorak - QWERTY Command.
@@ -67,22 +71,22 @@ fn current_paste_key(_mtm: MainThreadMarker) -> Option<u16> {
     Some(find_paste_key(|code| {
         let mut dead_key = 0;
         let mut length = 0;
-        let mut character = 0;
+        let mut chars = [0u16; 4];
         let status = unsafe {
             UCKeyTranslate(
-                data.byte_ptr(),
+                layout,
                 code,
                 0,
                 COMMAND,
                 keyboard_type,
                 NO_DEAD_KEYS,
                 &mut dead_key,
-                1,
+                chars.len(),
                 &mut length,
-                &mut character,
+                chars.as_mut_ptr(),
             )
         };
-        (status == 0 && length == 1).then_some(character)
+        (status == 0 && length == 1).then_some(chars[0])
     }))
 }
 

@@ -18,6 +18,26 @@ fn as_object<T: objc2::Message>(value: Retained<T>) -> Retained<AnyObject> {
     unsafe { Retained::cast_unchecked(value) }
 }
 
+fn read_integer(defaults: &NSUserDefaults, key: &NSString) -> Option<isize> {
+    use objc2_core_foundation::{CFBoolean, CFGetTypeID, CFType, ConcreteType};
+    use objc2_foundation::NSNumber;
+
+    let object = defaults.objectForKey(key)?;
+    if let Some(number) = object.downcast_ref::<NSNumber>() {
+        // CFBoolean is toll-free bridged as NSNumber; exclude booleans so
+        // malformed plist bools never parse as 0 (Unlimited) or 1.
+        let cf_obj: &CFType = unsafe { &*(&*number as *const NSNumber as *const CFType) };
+        if CFGetTypeID(Some(cf_obj)) == CFBoolean::type_id() {
+            return None;
+        }
+        return Some(number.integerValue());
+    }
+    if let Some(string) = object.downcast_ref::<NSString>() {
+        return string.to_string().trim().parse::<isize>().ok();
+    }
+    None
+}
+
 pub fn load_settings() -> Settings {
     let defaults = NSUserDefaults::standardUserDefaults();
     let excluded_apps = defaults
@@ -38,19 +58,11 @@ pub fn load_settings() -> Settings {
         .unwrap_or_default();
 
     let entries_key = ns_string!("retentionMaxEntries");
-    let raw_entries = defaults
-        .objectForKey(entries_key)
-        .map(|_| defaults.integerForKey(entries_key));
+    let raw_entries = read_integer(&defaults, entries_key);
     let days_key = ns_string!("retentionMaxDays");
-    let raw_days = defaults
-        .objectForKey(days_key)
-        .map(|_| defaults.integerForKey(days_key));
+    let raw_days = read_integer(&defaults, days_key);
     let size_key = ns_string!("maxEntryMib");
-    let max_entry_mib = entry_limit(
-        defaults
-            .objectForKey(size_key)
-            .map(|_| defaults.integerForKey(size_key)),
-    );
+    let max_entry_mib = entry_limit(read_integer(&defaults, size_key));
     let excluded_file_types = defaults
         .stringForKey(ns_string!("excludedFileTypes"))
         .map(|value| parse_excluded_file_types(&value.to_string()))

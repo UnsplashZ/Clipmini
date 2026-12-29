@@ -180,6 +180,7 @@ fn load_or_create_with(
         random_key()?
     };
     write_local_key(&path, &key)?;
+    directory.sync_all()?;
     Ok(key)
 }
 
@@ -211,6 +212,9 @@ fn read_local_key(path: &Path) -> Result<Option<[u8; KEY_LEN]>, KeychainError> {
 }
 
 fn write_local_key(path: &Path, key: &[u8; KEY_LEN]) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
     let suffix = getrandom::u64().map_err(io::Error::other)?;
     let temporary = path.with_extension(format!("key.{suffix:016x}.tmp"));
     let mut file = OpenOptions::new()
@@ -222,16 +226,20 @@ fn write_local_key(path: &Path, key: &[u8; KEY_LEN]) -> io::Result<()> {
         file.set_permissions(Permissions::from_mode(0o600))?;
         file.write_all(key)?;
         file.sync_all()?;
-        // A key or symlink may have appeared while Keychain was prompting.
-        match fs::symlink_metadata(path) {
-            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        // Atomic no-clobber rename prevents replacing a key or symlink that
+        // appeared while Keychain was prompting.
+        let src = CString::new(temporary.as_os_str().as_bytes())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let dst = CString::new(path.as_os_str().as_bytes())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let status = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
+        if status != 0 {
+            return Err(io::Error::last_os_error());
         }
-        fs::rename(&temporary, path)
+        Ok(())
     })();
     if result.is_err() {
-        fs::remove_file(temporary)?;
+        let _ = fs::remove_file(temporary);
     }
     result
 }

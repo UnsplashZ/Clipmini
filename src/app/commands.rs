@@ -135,6 +135,15 @@ impl Commands {
         self.selected_entries.borrow_mut().clear();
         self.anchor.set(None);
     }
+
+    pub(super) fn composition_watch(&self) -> Option<(u64, Vec<i64>)> {
+        let ids = self.composition.borrow().as_ref()?.ids.clone();
+        Some((self.token.get(), ids))
+    }
+
+    pub(super) fn composition_token(&self) -> u64 {
+        self.token.get()
+    }
 }
 
 fn select_ids(ids: &mut Vec<i64>, id: i64, anchor: Option<i64>, rows: &[i64]) {
@@ -466,13 +475,13 @@ impl App {
             self.commands.anchor.set(Some(id));
         }
         self.update_mode();
-        panel.update_rows(self.row_models());
+        panel.update_checked_state(Some(&self.commands.selected_entries.borrow()));
     }
 
     pub fn cancel_multi(&self) {
         self.commands.clear_selection();
         self.update_mode();
-        self.panel().update_rows(self.row_models());
+        self.panel().update_checked_state(None);
         self.panel().focus_search();
     }
 
@@ -486,12 +495,12 @@ impl App {
         else {
             return;
         };
-        let rows = self.panel().rows();
-        let visible_index: HashMap<i64, (usize, bool)> = rows
-            .iter()
-            .enumerate()
-            .map(|(index, row)| (row.summary.id, (index + 1, row.has_text())))
-            .collect();
+        let visible_index: HashMap<i64, (usize, bool)> = self.panel().with_rows(|rows| {
+            rows.iter()
+                .enumerate()
+                .map(|(index, row)| (row.summary.id, (index + 1, row.has_text())))
+                .collect()
+        });
         let selected_entries = self.commands.selected_entries.borrow();
         let fixed_history = self.fixed_history.borrow();
         let mut unsupported_visible = Vec::new();

@@ -6,6 +6,9 @@ impl Runtime {
         if let Some(history) = self.history.get() {
             history.discard_undo();
         }
+        if let Some(writer) = self.writer.get() {
+            let _ = writer.send(WriterMsg::TruncateWal);
+        }
     }
 
     pub(super) fn undo_current(&self, generation: u64) -> bool {
@@ -51,7 +54,7 @@ impl App {
                 .runtime
                 .history
                 .get()
-                .is_some_and(|history| history.undo_available())
+                .is_some_and(|history| history.can_undo())
         {
             self.set_undo(None);
         }

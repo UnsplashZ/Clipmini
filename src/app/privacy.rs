@@ -79,11 +79,7 @@ impl App {
             return;
         }
         let strings = self.ui.strings;
-        let Some(candidates) = self
-            .runtime
-            .history()
-            .and_then(|history| history.cleanup_candidates_between(start, end).ok())
-        else {
+        let Some(history) = self.runtime.history() else {
             self.show_feedback(
                 FeedbackKind::Warning,
                 strings.t(
@@ -93,7 +89,57 @@ impl App {
             );
             return;
         };
-        let ids: Vec<_> = candidates.into_iter().map(|c| c.id).collect();
+        let token = self.range_confirm_token.get().wrapping_add(1);
+        self.range_confirm_token.set(token);
+        let runtime = Arc::clone(&self.runtime);
+        let spawn = thread::Builder::new()
+            .name("clipmini-range-check".into())
+            .spawn(move || {
+                let ids = history
+                    .cleanup_candidates_between(start, end)
+                    .ok()
+                    .map(|candidates| candidates.into_iter().map(|c| c.id).collect::<Vec<_>>());
+                on_main(&runtime, move |app| {
+                    app.present_range_confirm(token, start, end, ids.as_deref());
+                });
+            });
+        if spawn.is_err() {
+            self.show_feedback(
+                FeedbackKind::Warning,
+                strings.t(
+                    "无法读取该时间段的记录，请重试",
+                    "Couldn't read entries in this range. Try again.",
+                ),
+            );
+        }
+    }
+
+    fn present_range_confirm(
+        &self,
+        token: u64,
+        start: i64,
+        end: i64,
+        ids: Option<&[i64]>,
+    ) {
+        if token != self.range_confirm_token.get()
+            || self.clear_pending.get()
+            || !self.runtime.storage_ready.load(Ordering::SeqCst)
+            || self.runtime.locked.load(Ordering::SeqCst)
+            || !self.runtime.session_active.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let strings = self.ui.strings;
+        let Some(ids) = ids else {
+            self.show_feedback(
+                FeedbackKind::Warning,
+                strings.t(
+                    "无法读取该时间段的记录，请重试",
+                    "Couldn't read entries in this range. Try again.",
+                ),
+            );
+            return;
+        };
         if ids.is_empty() {
             self.show_feedback(
                 FeedbackKind::Warning,
@@ -128,7 +174,11 @@ impl App {
             .addButtonWithTitle(&NSString::from_str(strings.t("删除", "Delete")))
             .setHasDestructiveAction(true);
         if self.run_alert(&alert) == NSAlertSecondButtonReturn
-            && self.submit_history(HistoryAction::DeleteRange { ids, start, end })
+            && self.submit_history(HistoryAction::DeleteRange {
+                ids: ids.to_vec(),
+                start,
+                end,
+            })
         {
             self.runtime.cancel_paste_tasks();
         }

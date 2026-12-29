@@ -19,7 +19,7 @@ use objc2_foundation::{
 
 use super::super::reading::find::{Direction, Pattern};
 use super::super::strings::Strings;
-use super::task::Task;
+use super::task::{Lane, Task};
 use crate::ui::font;
 use clipmini::table::Table;
 
@@ -204,20 +204,20 @@ struct RawCellFrame {
 impl RawCellFrame {
     fn new(source: &Source, area: Region, cancelled: &AtomicBool) -> Self {
         let mut labels = Vec::with_capacity(area.rows.len() * area.cols.len());
-        source.table.visit_range(
+        // A single cell may contain most of the source document.
+        source.table.visit_range_prefix(
             &source.text,
             area.rows.clone(),
             area.cols.clone(),
-            |_, _, value| {
+            1024,
+            |_, _, prefix, truncated| {
                 if cancelled.load(Ordering::Relaxed) {
                     return None;
                 }
-                // A single cell may contain most of the source document.
-                let end = value.floor_char_boundary(1024);
-                let text = &value[..end];
-                let first_line = text.split(['\r', '\n']).next().unwrap_or_default();
-                let mut label = first_line.to_string();
-                if first_line.len() < value.len() {
+                let mut label =
+                    String::with_capacity(prefix.len() + usize::from(truncated) * '…'.len_utf8());
+                label.push_str(prefix);
+                if truncated {
                     label.push('…');
                 }
                 labels.push(label);
@@ -341,12 +341,7 @@ define_class!(
         fn draw_grid(&self, _dirty: NSRect) {
             let grid = self.ivars();
             let visible = self.visibleRect();
-            let start = self.position(NSPoint::new(
-                visible.origin.x + grid.gutter,
-                visible.origin.y + grid.cell.height,
-            ));
-            let end = self.position(visible.max());
-            let area = Region::corners(start, end);
+            let area = self.visible_area(visible);
             self.request_labels(&area);
 
             let selected = grid.selection.borrow();
@@ -448,6 +443,16 @@ define_class!(
 );
 
 impl ClipTableDocument {
+    fn visible_area(&self, visible: NSRect) -> Region {
+        let grid = self.ivars();
+        let start = self.position(NSPoint::new(
+            visible.origin.x + grid.gutter,
+            visible.origin.y + grid.cell.height,
+        ));
+        let end = self.position(visible.max());
+        Region::corners(start, end)
+    }
+
     fn position(&self, point: NSPoint) -> Position {
         let grid = self.ivars();
         (
@@ -521,7 +526,9 @@ impl ClipTableDocument {
         let source = grid.source.clone();
         grid.pending.replace(Some(PendingFrame {
             area: buffered.clone(),
-            task: Task::start(move |cancelled| RawCellFrame::new(&source, buffered, cancelled)),
+            task: Task::start(Lane::Labels, move |cancelled| {
+                RawCellFrame::new(&source, buffered, cancelled)
+            }),
         }));
         if grid.polling.replace(true) {
             return;
@@ -535,14 +542,31 @@ impl ClipTableDocument {
             };
             let grid = document.ivars();
             if let Some(request) = grid.pending.take() {
-                let Some(frame) = request.task.poll() else {
+                let Some(result) = request.task.poll() else {
                     grid.pending.replace(Some(request));
                     return;
                 };
-                if let Ok(frame) = frame {
-                    grid.cached.replace(Some(CellFrame::from_raw(frame)));
-                    document.setNeedsDisplayInRect(document.visibleRect());
+                grid.polling.set(false);
+                timer.invalidate();
+                match result {
+                    Ok(frame) => {
+                        grid.cached.replace(Some(CellFrame::from_raw(frame)));
+                        document.setNeedsDisplayInRect(document.visibleRect());
+                    }
+                    Err(_) => {
+                        let visible = document.visibleRect();
+                        let area = document.visible_area(visible);
+                        let covered = grid
+                            .cached
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|frame| frame.area.covers(&area));
+                        if !covered {
+                            document.setNeedsDisplayInRect(visible);
+                        }
+                    }
                 }
+                return;
             }
             grid.polling.set(false);
             timer.invalidate();

@@ -260,9 +260,8 @@ impl Runtime {
         // paste started during the pause, which shares the capture epoch.
         if paused {
             self.epoch.fetch_add(1, Ordering::SeqCst);
-        } else {
-            coord.skip_once = None;
         }
+        coord.skip_once = None;
         coord.reset_baseline(count);
     }
 
@@ -317,6 +316,7 @@ pub enum WriterMsg {
         id: i64,
         generation: u64,
     },
+    TruncateWal,
     Shutdown(Sender<()>),
 }
 
@@ -426,13 +426,23 @@ impl CaptureProblem {
 }
 
 #[derive(Clone, Copy)]
+struct RetentionProposal {
+    token: u64,
+    retention: Retention,
+    max_entry_mib: u32,
+    mode: crate::config::TableMode,
+    previous: Retention,
+    capacity_lowered: bool,
+}
+
+#[derive(Clone, Copy)]
 struct OcrTransfer {
     generation: u64,
     serial: u64,
     copy_only: bool,
 }
 
-const PASTE_DIGITS: [u32; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
+pub(crate) const PASTE_DIGITS: [u32; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
 
 fn paste_shortcut_index(key: &str, row_count: usize) -> Option<usize> {
     if key.len() != 1 {
@@ -934,7 +944,9 @@ fn summary_result_state(
 
 const STARTUP_ACTIVATION_GRACE: Duration = Duration::from_millis(300);
 
-const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const IDLE_MIN_INTERVAL: Duration = Duration::from_millis(50);
+const IDLE_MAX_INTERVAL: Duration = Duration::from_secs(60);
+const UNDO_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const UPDATE_STARTUP_DELAY_MS: i64 = 30_000;
 const UPDATE_ENABLE_DELAY_MS: i64 = 5_000;
 const UPDATE_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
@@ -1025,6 +1037,9 @@ pub struct App {
     command_held: Cell<bool>,
     local_monitor: RefCell<Option<Retained<AnyObject>>>,
     timer: RefCell<Option<Retained<NSTimer>>>,
+    timer_repeating: Cell<bool>,
+    range_confirm_token: Cell<u64>,
+    retention_confirm_token: Cell<u64>,
     modal_or_menu_active: Cell<bool>,
     ticking: Cell<bool>,
     hotkeys: RefCell<VecDeque<GlobalHotKeyEvent>>,
@@ -1166,6 +1181,9 @@ impl App {
                 command_held: Cell::new(false),
                 local_monitor: RefCell::new(None),
                 timer: RefCell::default(),
+                timer_repeating: Cell::new(false),
+                range_confirm_token: Cell::new(0),
+                retention_confirm_token: Cell::new(0),
                 modal_or_menu_active: Cell::new(false),
                 ticking: Cell::new(false),
                 hotkeys: RefCell::default(),
@@ -1360,12 +1378,18 @@ impl App {
     }
 
     fn set_timer_interval(&self, interval: Duration) {
+        self.set_timer(interval, true);
+    }
+
+    fn set_timer(&self, interval: Duration, repeats: bool) {
         let seconds = interval.as_secs_f64();
-        if self
-            .timer
-            .borrow()
-            .as_ref()
-            .is_some_and(|timer| timer.timeInterval() == seconds)
+        if repeats
+            && self.timer_repeating.get()
+            && self
+                .timer
+                .borrow()
+                .as_ref()
+                .is_some_and(|timer| timer.isValid() && timer.timeInterval() == seconds)
         {
             return;
         }
@@ -1375,12 +1399,70 @@ impl App {
                 app.tick();
             }
         });
-        let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(seconds, true, &block) };
+        let timer =
+            unsafe { NSTimer::timerWithTimeInterval_repeats_block(seconds, repeats, &block) };
         timer.setTolerance(seconds * 0.1);
         let run_loop = NSRunLoop::mainRunLoop();
         unsafe { run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes) };
+        self.timer_repeating.set(repeats);
         if let Some(old) = self.timer.replace(Some(timer)) {
             old.invalidate();
+        }
+    }
+
+    fn schedule_idle_timer(&self, delay: Option<Duration>) {
+        let Some(delay) = delay else {
+            self.timer_repeating.set(false);
+            if let Some(old) = self.timer.take() {
+                old.invalidate();
+            }
+            return;
+        };
+        let clamped = delay.clamp(IDLE_MIN_INTERVAL, IDLE_MAX_INTERVAL);
+        self.set_timer(clamped, false);
+    }
+
+    fn next_idle_deadline(&self) -> Option<Duration> {
+        let now_ms = clipmini::now_millis();
+        let now_inst = Instant::now();
+        let mut earliest: Option<Duration> = None;
+        let mut consider = |delay: Duration| {
+            earliest = Some(match earliest {
+                Some(current) => current.min(delay),
+                None => delay,
+            });
+        };
+        if let Some(due_ms) = self.pause_until.get() {
+            consider(Duration::from_millis(due_ms.saturating_sub(now_ms).max(0) as u64));
+        }
+        if let Some(due_inst) = self.release_panel_at.get() {
+            consider(due_inst.saturating_duration_since(now_inst));
+        }
+        if self.undo.get().is_some() {
+            consider(UNDO_POLL_INTERVAL);
+        }
+        if let Some(due_ms) = self.next_expiration.get() {
+            consider(Duration::from_millis(due_ms.saturating_sub(now_ms).max(0) as u64));
+        }
+        if self.runtime.board_name.is_none()
+            && self.auto_check_updates.get()
+            && !self.update_check_in_flight.get()
+        {
+            if let Some(due_ms) = self.next_update_check_ms.get() {
+                consider(Duration::from_millis(due_ms.saturating_sub(now_ms).max(0) as u64));
+            }
+        }
+        earliest
+    }
+
+    fn reconcile_search_input(&self) {
+        let panel = self.panel();
+        if text_input::responder_has_marked_text(panel.window.firstResponder().as_deref()) {
+            return;
+        }
+        let current = panel.search.stringValue().to_string();
+        if current != *self.search_query.borrow() {
+            self.update_search(current);
         }
     }
 
@@ -1401,6 +1483,11 @@ impl App {
         if self.ticking.get() {
             return;
         }
+        if !self.timer_repeating.get() {
+            if let Some(old) = self.timer.take() {
+                old.invalidate();
+            }
+        }
         let _tick = ActivityGuard::enter(&self.ticking);
         let tracking = self.is_modal_or_tracking();
         if self
@@ -1417,12 +1504,18 @@ impl App {
             self.command_held
                 .set(NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Command));
         }
+        let mut drained = 0usize;
         for _ in 0..64 {
-            let event = self.ui_rx.borrow().try_recv();
-            match event {
-                Ok(event) => self.handle_ui_event(event),
+            match self.ui_rx.borrow().try_recv() {
+                Ok(event) => {
+                    drained += 1;
+                    self.handle_ui_event(event);
+                }
                 Err(_) => break,
             }
+        }
+        if drained == 64 {
+            wake_ui(&self.runtime);
         }
         self.expire_undo();
         self.prune_if_due();
@@ -1437,6 +1530,10 @@ impl App {
             self.request_update_check(true);
         }
         self.drain_hotkeys();
+
+        if !tracking && self.panel_visible() {
+            self.reconcile_search_input();
+        }
 
         if !tracking && !self.command_held.get() && self.panel_visible() {
             self.publish_pending_search_view();
@@ -1517,14 +1614,13 @@ impl App {
             || self.feedback_until.get().is_some()
             || self.ocr_copied_until.get().is_some()
             || self.sequence.borrow().is_some()
-            || self.runtime.capture_busy.load(Ordering::SeqCst)
-            || self.authorizing.get();
-        if self.timer.borrow().is_some() {
-            self.set_timer_interval(if active {
-                MODIFIER_POLL_INTERVAL
+            || self.runtime.capture_busy.load(Ordering::SeqCst);
+        if self.local_monitor.borrow().is_some() {
+            if active {
+                self.set_timer_interval(MODIFIER_POLL_INTERVAL);
             } else {
-                IDLE_POLL_INTERVAL
-            });
+                self.schedule_idle_timer(self.next_idle_deadline());
+            }
         }
         if !tracking {
             self.schedule_presentation();
@@ -1626,10 +1722,11 @@ impl App {
                 };
                 self.summary_request.set(None);
                 match rows {
-                    Ok(loaded) => {
+                    Ok(mut loaded) => {
                         self.summary_failed.set(false);
-                        self.snapshot_full_window
-                            .set(loaded.rows.len() >= request.requested_limit);
+                        let has_more = loaded.rows.len() > request.requested_limit;
+                        loaded.rows.truncate(request.requested_limit);
+                        self.snapshot_full_window.set(has_more);
                         *self.snapshot.borrow_mut() = loaded.rows;
                         self.snapshot_bound.set(Some(loaded.bound));
                         *self.snapshot_sources.borrow_mut() =
@@ -1661,8 +1758,15 @@ impl App {
             }
             UiEvent::CaptureSaved(Ok(())) => {
                 self.resolve_error(Recovery::Save);
-                let settings_open = self.ui.settings.borrow().is_some();
-                self.refresh_history_with_usage(settings_open || self.next_expiration.get().is_none());
+                let settings_open = self
+                    .ui
+                    .settings
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|w| w.window.isVisible());
+                let need_expiration = self.runtime.retention().max_age_days > 0
+                    && self.next_expiration.get().is_none();
+                self.refresh_history_with_usage(settings_open || need_expiration);
             }
             UiEvent::CaptureSaved(Err(())) => self.show_error(
                 Recovery::Save,
@@ -1935,6 +2039,11 @@ impl App {
                     self.show_feedback(FeedbackKind::Success, self.ui.strings.history_cleared())
                 }
                 HistoryAction::Delete { id, generation } => {
+                    let deleted = HashSet::from([id]);
+                    if self.ocr_source.get() == Some(id) {
+                        self.cancel_ocr_window(false);
+                    }
+                    self.forget_ids(&deleted);
                     self.remove_history(|entry| entry.id == id);
                     self.offer_undo(id, generation);
                     self.set_transient(self.ui.strings.deleted());
@@ -1951,6 +2060,14 @@ impl App {
                 HistoryAction::DeleteRange { ids, .. } => {
                     let deleted: HashSet<_> = ids.into_iter().collect();
                     if !deleted.is_empty() {
+                        if self
+                            .ocr_source
+                            .get()
+                            .is_some_and(|id| deleted.contains(&id))
+                        {
+                            self.cancel_ocr_window(false);
+                        }
+                        self.forget_ids(&deleted);
                         self.remove_history(|entry| deleted.contains(&entry.id));
                         let message = if self.ui.strings.zh() {
                             format!("已删除 {} 条记录", deleted.len())
@@ -2005,6 +2122,9 @@ impl App {
                     .map(|row| row.summary.id),
             );
         }
+        if let Some(sequence) = self.sequence.borrow().as_ref() {
+            removed_ids.extend(sequence.matching_ids(&removed));
+        }
         if self
             .ocr_source
             .get()
@@ -2015,7 +2135,19 @@ impl App {
         if !removed_ids.is_empty() {
             self.forget_ids(&removed_ids);
         }
+        let snapshot_changed = self.snapshot.borrow().iter().any(&removed);
         self.snapshot.borrow_mut().retain(|row| !removed(row));
+        if snapshot_changed && !self.snapshot_full_window.get() {
+            let live_sources: HashSet<String> = self
+                .snapshot
+                .borrow()
+                .iter()
+                .filter_map(|row| row.source_app.clone())
+                .collect();
+            self.snapshot_sources
+                .borrow_mut()
+                .retain(|bundle| live_sources.contains(bundle));
+        }
         let fixed_changed = self.fixed_history.borrow().iter().any(&removed);
         let search_changed = self
             .search_results
@@ -2040,9 +2172,6 @@ impl App {
                 .filter_map(|row| row.source_app.clone())
                 .collect();
             self.fixed_sources
-                .borrow_mut()
-                .retain(|bundle| live_sources.contains(bundle));
-            self.snapshot_sources
                 .borrow_mut()
                 .retain(|bundle| live_sources.contains(bundle));
         }
@@ -2219,13 +2348,17 @@ impl App {
     }
 
     fn replace_panel_rows(&self) {
-        let selected = self.panel().selected().map(|row| row.summary.id);
+        let panel = self.panel();
+        let selected = panel.selected().map(|row| row.summary.id);
+        let selected_index = panel.selected_index();
         let models = self.row_models();
         let index = models
             .iter()
             .position(|row| Some(row.summary.id) == selected)
-            .unwrap_or(0);
-        self.panel().set_rows_selecting(models, index);
+            .or(selected_index)
+            .unwrap_or(0)
+            .min(models.len().saturating_sub(1));
+        panel.set_rows_selecting(models, index);
         self.update_empty_label();
         self.layout_panel();
         self.refresh_status();
@@ -2479,7 +2612,8 @@ impl App {
             return;
         }
 
-        if self.next_expiration.get().is_none()
+        if self.runtime.retention().max_age_days > 0
+            && self.next_expiration.get().is_none()
             && self.usage.get().is_none_or(|(count, ..)| count > 0)
         {
             self.request_usage();
@@ -2674,12 +2808,11 @@ impl App {
                     .map(|bundle| self.app_name(bundle))
                     .unwrap_or_else(|| self.ui.strings.source_unknown().to_owned());
                 let mode_label = self.ui.strings.mode_label(summary.mode, summary.kind);
-                let time_label = self.ui.time.format(summary.created_at, &self.ui.strings);
                 let mut row = RowModel::new(
                     summary.clone(),
                     source_name,
                     mode_label,
-                    time_label,
+                    String::new(),
                     PASTE_DIGITS.get(index).copied(),
                 );
                 if self.previews_hidden() {
@@ -3235,12 +3368,14 @@ impl App {
         if self.update_check_in_flight.replace(true) {
             return true;
         }
-        let now = clipmini::now_millis();
-        defaults::save_last_update_check_ms(now);
-        let default_next = now.saturating_add(UPDATE_INTERVAL_MS);
-        defaults::save_next_update_check_ms(default_next);
-        if self.auto_check_updates.get() {
-            self.next_update_check_ms.set(Some(default_next));
+        if automatic {
+            let now = clipmini::now_millis();
+            defaults::save_last_update_check_ms(now);
+            let default_next = now.saturating_add(UPDATE_INTERVAL_MS);
+            defaults::save_next_update_check_ms(default_next);
+            if self.auto_check_updates.get() {
+                self.next_update_check_ms.set(Some(default_next));
+            }
         }
         let runtime = Arc::clone(&self.runtime);
         updates::check(updates::installed_version(), move |result| {
@@ -3380,13 +3515,6 @@ impl App {
         let settings_window = self.ui.settings.borrow();
         let window = settings_window.as_ref().expect("settings initialized");
         window.update_auto_check_updates(self.auto_check_updates.get());
-        if first_open {
-            window.set_storage_failure(
-                self.storage_failure.get(),
-                self.runtime.storage_ready.load(Ordering::SeqCst),
-                self.ui.strings,
-            );
-        }
         if let Some(releases) = self.latest_releases.borrow().as_ref() {
             if !self.has_error(Recovery::Update) && !self.has_error(Recovery::CheckUpdate) {
                 window.about().apply_releases(releases);
@@ -3422,6 +3550,13 @@ impl App {
             self.usage.get(),
             self.ui.strings,
         );
+        if first_open || !self.runtime.storage_ready.load(Ordering::SeqCst) {
+            window.set_storage_failure(
+                self.storage_failure.get(),
+                self.runtime.storage_ready.load(Ordering::SeqCst),
+                self.ui.strings,
+            );
+        }
         window.update_excluded_file_types(&settings.excluded_file_types);
         if first_open {
             window.update_exclusions(&settings.excluded_apps, self.ui.strings);
@@ -3512,7 +3647,12 @@ impl App {
     }
 
     fn capture_hotkey(&self, action: Shortcut, event: &NSEvent) {
-        if event.keyCode() == 53 {
+        let has_chord_modifier = event.modifierFlags().intersects(
+            NSEventModifierFlags::Command
+                | NSEventModifierFlags::Option
+                | NSEventModifierFlags::Control,
+        );
+        if event.keyCode() == 53 && !has_chord_modifier {
             self.stop_hotkey_recording();
             return;
         }
@@ -3675,90 +3815,60 @@ impl App {
         }
     }
 
-    fn confirm_retention_prune(
-        &self,
-        proposed: &Retention,
-        capacity_lowered: bool,
-        window: &SettingsWindow,
-    ) -> bool {
+    fn finish_retention_confirm(&self, proposal: RetentionProposal, count: Option<usize>) {
+        if proposal.token != self.retention_confirm_token.get()
+            || self.runtime.locked.load(Ordering::SeqCst)
+            || !self.runtime.session_active.load(Ordering::SeqCst)
+        {
+            return;
+        }
         let strings = self.ui.strings;
-        let Some(count) = self
-            .runtime
-            .history()
-            .and_then(|history| history.prune_count(proposed).ok())
-        else {
+        let Some(count) = count else {
             let message = strings.t(
                 "无法估算清理条数，保留规则未更改。请重试。",
                 "Could not estimate cleanup. Retention rules are unchanged. Try again.",
             );
-            window.set_history_error(message);
+            if let Some(window) = self.ui.settings.borrow().as_ref() {
+                window.set_history_error(message);
+                window.restore_retention(proposal.previous);
+            }
             self.show_error(Recovery::HistorySettings, message);
-            return false;
+            return;
         };
         self.resolve_error(Recovery::HistorySettings);
-        if !capacity_lowered && count == 0 {
-            return true;
-        }
-        let alert = NSAlert::new(self.mtm);
-        alert.setMessageText(&NSString::from_str(
-            strings.t("收紧保留规则？", "Tighten retention rules?"),
-        ));
-        let message = if strings.zh() {
-            format!("按新保留规则，预计清理 {count} 条记录，优先保留较新的记录。")
-        } else {
-            format!(
-                "Estimated entries to remove under these settings: {count}. Newer entries take priority."
-            )
-        };
-        alert.setInformativeText(&NSString::from_str(&message));
-        alert.addButtonWithTitle(&NSString::from_str(strings.cancel()));
-        alert
-            .addButtonWithTitle(&NSString::from_str(strings.t("应用规则", "Apply Rules")))
-            .setHasDestructiveAction(count > 0);
-        self.run_alert(&alert) == NSAlertSecondButtonReturn
-    }
-
-    pub fn apply_history_settings(&self) {
-        let slot = self.ui.settings.borrow();
-        let Some(window) = slot.as_ref() else {
-            return;
-        };
-        let entries = window
-            .entries_value()
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .filter(|&value| isize::try_from(value).is_ok());
-        let days = window.days_value().trim().parse::<u32>().ok();
-        let size = window.max_entry_value().trim().parse::<u32>().ok();
-        let capacity = parse_history_byte_limit(&window.capacity_value());
-        let (Some(max_entries), Some(max_age_days), Some(max_entry_mib), Some(max_bytes)) =
-            (entries, days, size, capacity)
-        else {
-            window.set_history_error(&self.ui.strings.settings_invalid_numbers());
-            return;
-        };
-        let mode = window.selected_table_mode();
-        let retention = Retention {
-            max_entries,
-            max_age_days,
-            max_bytes,
-        };
-        let previous = self.runtime.retention();
-        let capacity_lowered = retention
-            .max_bytes
-            .is_some_and(|limit| previous.max_bytes.is_none_or(|old| limit < old));
-        let entries_tightened = retention.max_entries != 0
-            && (previous.max_entries == 0 || retention.max_entries < previous.max_entries);
-        let days_tightened = retention.max_age_days != 0
-            && (previous.max_age_days == 0 || retention.max_age_days < previous.max_age_days);
-        if capacity_lowered || entries_tightened || days_tightened {
-            // Never hold the settings lock across a modal run loop.
-            if !self.confirm_retention_prune(&retention, capacity_lowered, window) {
-                window.restore_retention(previous);
+        if proposal.capacity_lowered || count > 0 {
+            let alert = NSAlert::new(self.mtm);
+            alert.setMessageText(&NSString::from_str(
+                strings.t("收紧保留规则？", "Tighten retention rules?"),
+            ));
+            let message = if strings.zh() {
+                format!("按新保留规则，预计清理 {count} 条记录，优先保留较新的记录。")
+            } else {
+                format!(
+                    "Estimated entries to remove under these settings: {count}. Newer entries take priority."
+                )
+            };
+            alert.setInformativeText(&NSString::from_str(&message));
+            alert.addButtonWithTitle(&NSString::from_str(strings.cancel()));
+            alert
+                .addButtonWithTitle(&NSString::from_str(strings.t("应用规则", "Apply Rules")))
+                .setHasDestructiveAction(count > 0);
+            if self.run_alert(&alert) != NSAlertSecondButtonReturn {
+                if let Some(window) = self.ui.settings.borrow().as_ref() {
+                    window.restore_retention(proposal.previous);
+                }
                 return;
             }
         }
+        self.commit_history_settings(proposal.retention, proposal.max_entry_mib, proposal.mode);
+    }
+
+    fn commit_history_settings(
+        &self,
+        retention: Retention,
+        max_entry_mib: u32,
+        mode: crate::config::TableMode,
+    ) {
         let mut settings = self
             .runtime
             .settings
@@ -3775,13 +3885,15 @@ impl App {
         settings.max_entry_mib = max_entry_mib;
         drop(settings);
 
-        window.update_history(
-            retention,
-            max_entry_mib,
-            mode,
-            self.usage.get(),
-            self.ui.strings,
-        );
+        if let Some(window) = self.ui.settings.borrow().as_ref() {
+            window.update_history(
+                retention,
+                max_entry_mib,
+                mode,
+                self.usage.get(),
+                self.ui.strings,
+            );
+        }
         if size_changed {
             defaults::save_max_entry_mib(max_entry_mib);
         }
@@ -3802,6 +3914,99 @@ impl App {
             self.submit_history(HistoryAction::Prune);
         }
         self.refresh_status();
+    }
+
+    pub fn apply_history_settings(&self) {
+        let parsed = {
+            let slot = self.ui.settings.borrow();
+            let Some(window) = slot.as_ref() else {
+                return;
+            };
+            let entries = window
+                .entries_value()
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|&value| isize::try_from(value).is_ok());
+            let days = window.days_value().trim().parse::<u32>().ok();
+            let size = window.max_entry_value().trim().parse::<u32>().ok();
+            let capacity = parse_history_byte_limit(&window.capacity_value());
+            let mode = window.selected_table_mode();
+            match (entries, days, size, capacity) {
+                (Some(max_entries), Some(max_age_days), Some(max_entry_mib), Some(max_bytes)) => {
+                    Some((
+                        Retention {
+                            max_entries,
+                            max_age_days,
+                            max_bytes,
+                        },
+                        max_entry_mib,
+                        mode,
+                    ))
+                }
+                _ => {
+                    window.set_history_error(&self.ui.strings.settings_invalid_numbers());
+                    None
+                }
+            }
+        };
+        let Some((retention, max_entry_mib, mode)) = parsed else {
+            return;
+        };
+        let previous = self.runtime.retention();
+        let capacity_lowered = retention
+            .max_bytes
+            .is_some_and(|limit| previous.max_bytes.is_none_or(|old| limit < old));
+        let entries_tightened = retention.max_entries != 0
+            && (previous.max_entries == 0 || retention.max_entries < previous.max_entries);
+        let days_tightened = retention.max_age_days != 0
+            && (previous.max_age_days == 0 || retention.max_age_days < previous.max_age_days);
+        let token = self.retention_confirm_token.get().wrapping_add(1);
+        self.retention_confirm_token.set(token);
+        if capacity_lowered || entries_tightened || days_tightened {
+            let Some(history) = self.runtime.history() else {
+                let message = self.ui.strings.t(
+                    "无法估算清理条数，保留规则未更改。请重试。",
+                    "Could not estimate cleanup. Retention rules are unchanged. Try again.",
+                );
+                if let Some(window) = self.ui.settings.borrow().as_ref() {
+                    window.set_history_error(message);
+                    window.restore_retention(previous);
+                }
+                self.show_error(Recovery::HistorySettings, message);
+                return;
+            };
+            let proposal = RetentionProposal {
+                token,
+                retention,
+                max_entry_mib,
+                mode,
+                previous,
+                capacity_lowered,
+            };
+            let runtime = Arc::clone(&self.runtime);
+            let spawn = thread::Builder::new()
+                .name("clipmini-prune-count".into())
+                .spawn(move || {
+                    let count = history.prune_count(&proposal.retention).ok();
+                    on_main(&runtime, move |app| {
+                        app.finish_retention_confirm(proposal, count);
+                    });
+                });
+            if spawn.is_err() {
+                let message = self.ui.strings.t(
+                    "无法估算清理条数，保留规则未更改。请重试。",
+                    "Could not estimate cleanup. Retention rules are unchanged. Try again.",
+                );
+                if let Some(window) = self.ui.settings.borrow().as_ref() {
+                    window.set_history_error(message);
+                    window.restore_retention(previous);
+                }
+                self.show_error(Recovery::HistorySettings, message);
+            }
+            return;
+        }
+        self.commit_history_settings(retention, max_entry_mib, mode);
     }
 
     pub fn apply_excluded_file_types(&self) {
@@ -4124,12 +4329,13 @@ impl App {
                 return Some(label);
             }
         }
-        if let Some((action, message)) = self.errors.borrow().last() {
-            if matches!(*action, Recovery::Save | Recovery::CheckUpdate) {
-                if let Some(status) = self.privacy_status() {
-                    return Some(status);
-                }
-            }
+        if let Some((_, message)) = self
+            .errors
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(action, _)| !matches!(*action, Recovery::Save | Recovery::CheckUpdate))
+        {
             return Some(message.clone());
         }
         if self.runtime.storage_failed.load(Ordering::SeqCst) {
@@ -4140,6 +4346,9 @@ impl App {
         }
         if let Some(status) = self.privacy_status() {
             return Some(status);
+        }
+        if let Some((_, message)) = self.errors.borrow().last() {
+            return Some(message.clone());
         }
         if self.slow_shown.get() {
             return Some(self.ui.strings.reading_slow().to_owned());
@@ -4239,11 +4448,18 @@ impl App {
             .ocr_source
             .get()
             .map(|id| (id, self.runtime.ocr_generation.load(Ordering::SeqCst)));
+        let watched_composition = self.commands.composition_watch();
+        let watched_sequence = self
+            .sequence
+            .borrow()
+            .as_ref()
+            .map(|sequence| sequence.ids.clone());
+        let query_limit = limit.saturating_add(1);
         let spawn = thread::Builder::new()
             .name("clipmini-summaries".into())
             .spawn(move || {
                 let rows = history
-                    .summaries_snapshot(limit, None)
+                    .summaries_snapshot(query_limit, None)
                     .map_err(|error| error.to_string());
                 let _ = sender.send(UiEvent::SummariesLoaded { token, rows });
                 wake_ui(&runtime);
@@ -4255,6 +4471,29 @@ impl App {
                             outcome: OcrOutcome::Canceled,
                         });
                         wake_ui(&runtime);
+                    }
+                }
+                if let Some((comp_token, ids)) = watched_composition {
+                    if matches!(history.contains_all(&ids), Ok(false)) {
+                        on_main(&runtime, move |app| {
+                            if app.commands.composition_token() == comp_token {
+                                app.cancel_composition();
+                            }
+                        });
+                    }
+                }
+                if let Some(ids) = watched_sequence {
+                    if matches!(history.contains_all(&ids), Ok(false)) {
+                        on_main(&runtime, move |app| {
+                            if app
+                                .sequence
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|sequence| sequence.ids == ids)
+                            {
+                                app.stop_sequence();
+                            }
+                        });
                     }
                 }
             });
@@ -4456,6 +4695,7 @@ impl App {
         if has_marked_text {
             return false;
         }
+        self.reconcile_search_input();
 
         let panel = &self.panel();
         let expanded = panel.expanded();
@@ -4741,7 +4981,7 @@ fn storage_thread(runtime: Arc<Runtime>, injected: Option<Arc<History>>) {
     }
     runtime.storage_ready.store(true, Ordering::SeqCst);
     runtime.storage_failed.store(false, Ordering::SeqCst);
-    runtime.reset_clipboard_baseline_current();
+    crate::macos::bridge::pool(|| runtime.reset_clipboard_baseline_current());
     let _ = runtime.ui.send(UiEvent::StorageReady);
     on_main(&runtime, App::tick);
 }
@@ -4749,6 +4989,7 @@ fn storage_thread(runtime: Arc<Runtime>, injected: Option<Arc<History>>) {
 fn fail_storage(runtime: &Arc<Runtime>, error: StorageFailure) {
     runtime.storage_ready.store(false, Ordering::SeqCst);
     runtime.storage_failed.store(true, Ordering::SeqCst);
+    runtime.capture_queue.wake_monitor();
     let _ = runtime.ui.send(UiEvent::StorageFailed(error));
     on_main(runtime, App::tick);
 }
@@ -4837,6 +5078,10 @@ fn run_writer(receiver: Receiver<WriterMsg>, runtime: &Arc<Runtime>, history: &H
                     generation,
                     result,
                 })
+            }
+            WriterMsg::TruncateWal => {
+                history.scrub_wal_if_needed();
+                None
             }
             WriterMsg::Shutdown(ack) => {
                 history.discard_undo();
@@ -5840,6 +6085,7 @@ mod settings_tests {
             None,
             0,
         );
+        MAIN_APP.with(|slot| slot.replace(app.weak.clone()));
         let window = SettingsWindow::new(mtm, &app.actions, app.ui.strings);
         app.ui.settings.replace(Some(window));
         app.refresh_shortcuts();
@@ -5870,6 +6116,7 @@ mod settings_tests {
             [None; Shortcut::ALL.len()]
         );
         check_recording(&app);
+        MAIN_APP.with(|slot| slot.take());
         drop(slot);
         drop(app);
         std::fs::remove_file(test_database).unwrap();
@@ -5887,17 +6134,40 @@ mod settings_tests {
             ),
         ] {
             let mtm = app.mtm;
-            let stop = RcBlock::new(move |_timer: NonNull<NSTimer>| {
-                NSApplication::sharedApplication(mtm).stopModalWithCode(response);
+            let dismissed = Rc::new(Cell::new(false));
+            let dismissed_flag = Rc::clone(&dismissed);
+            let stop = RcBlock::new(move |timer: NonNull<NSTimer>| {
+                if NSApplication::sharedApplication(mtm).modalWindow().is_some() {
+                    dismissed_flag.set(true);
+                    NSApplication::sharedApplication(mtm).stopModalWithCode(response);
+                    unsafe { timer.as_ref().invalidate() };
+                }
             });
             // Deliver the response only to the test process's native modal loop.
-            unsafe {
-                let timer = NSTimer::timerWithTimeInterval_repeats_block(0.05, false, &stop);
+            let timer = unsafe {
+                let timer = NSTimer::timerWithTimeInterval_repeats_block(0.02, true, &stop);
+                NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
                 NSRunLoop::mainRunLoop()
                     .addTimer_forMode(&timer, objc2_app_kit::NSModalPanelRunLoopMode);
-            }
+                timer
+            };
             settings.set_capacity(Some(256 * clipmini::constants::MIB));
             app.apply_history_settings();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(3) {
+                NSRunLoop::mainRunLoop().runUntilDate(
+                    &objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.01),
+                );
+                if dismissed.get()
+                    && settings.selected_capacity() == expected
+                    && app.runtime.retention().max_bytes == expected
+                    && defaults::load_settings().retention.max_bytes == expected
+                {
+                    break;
+                }
+            }
+            timer.invalidate();
+            assert!(dismissed.get());
             assert_eq!(settings.selected_capacity(), expected);
             assert_eq!(app.runtime.retention().max_bytes, expected);
             assert_eq!(defaults::load_settings().retention.max_bytes, expected);

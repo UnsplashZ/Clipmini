@@ -257,6 +257,7 @@ impl HoverPreview {
             ));
         }
         let summary = &row.summary.summary;
+        self.next_request();
         if summary.trim().is_empty() {
             self.render_text(
                 self.strings.t("暂无文本预览", "No text preview"),
@@ -288,8 +289,15 @@ impl HoverPreview {
             return;
         }
         let pending = self.pending_row.take();
+        let Some(pending) = pending else {
+            return;
+        };
+        if self.exited.get().is_some() {
+            self.close_hover();
+            return;
+        }
         let Some(placement) = pending
-            .and_then(|row| row.load())
+            .load()
             .and_then(|row| PopoverPlacement::for_row(&row, row.visibleRect(), self.scale.get()))
         else {
             self.close_hover();
@@ -337,6 +345,7 @@ impl HoverPreview {
     }
 
     pub(super) fn close_hover(&self) {
+        self.next_request();
         if self.entry_id.take().is_some() {
             self.exited.set(None);
             self.pending_row.take();
@@ -349,6 +358,7 @@ impl HoverPreview {
 
     pub(super) fn close(&self) {
         self.close_hover();
+        self.next_request();
         self.expanded_id.set(None);
         let panel = self.expanded.take();
         if let Some(panel) = panel {

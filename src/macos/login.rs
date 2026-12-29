@@ -48,6 +48,13 @@ pub fn set_enabled(enabled: bool) -> Result<LoginStatus, String> {
     bridge::pool(|| {
         bridge::guard(|| {
             let service = unsafe { SMAppService::mainAppService() };
+            let current = map_status(unsafe { service.status() });
+            if enabled && matches!(current, LoginStatus::Enabled | LoginStatus::RequiresApproval) {
+                return Ok(current);
+            }
+            if !enabled && current == LoginStatus::Disabled {
+                return Ok(current);
+            }
             if enabled {
                 unsafe { service.registerAndReturnError() }
             } else {

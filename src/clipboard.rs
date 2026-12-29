@@ -42,10 +42,15 @@ struct CaptureJob {
     source: Option<FrontmostApp>,
 }
 
+struct MonitorWake {
+    pending: bool,
+    explicit: bool,
+}
+
 pub(crate) struct CaptureQueue {
     pending: Mutex<Option<CaptureJob>>,
     ready: Condvar,
-    monitor_wake: Mutex<bool>,
+    monitor_wake: Mutex<MonitorWake>,
     monitor_changed: Condvar,
     stopped: AtomicBool,
 }
@@ -55,7 +60,10 @@ impl CaptureQueue {
         Self {
             pending: Mutex::new(None),
             ready: Condvar::new(),
-            monitor_wake: Mutex::new(true),
+            monitor_wake: Mutex::new(MonitorWake {
+                pending: true,
+                explicit: true,
+            }),
             monitor_changed: Condvar::new(),
             stopped: AtomicBool::new(false),
         }
@@ -85,11 +93,24 @@ impl CaptureQueue {
             .monitor_wake
             .lock()
             .unwrap_or_else(|err| err.into_inner());
-        *wake = true;
+        wake.pending = true;
+        wake.explicit = true;
         self.monitor_changed.notify_one();
     }
 
+    #[cfg(test)]
     fn wait_for_poll(&self, suspended: impl Fn() -> bool) -> bool {
+        self.wait_for_poll_with_interval(POLL_INTERVAL, suspended)
+            .is_some()
+    }
+
+    /// Returns `None` when stopped, `Some(true)` on explicit wakeup, and
+    /// `Some(false)` when the polling interval elapsed.
+    fn wait_for_poll_with_interval(
+        &self,
+        interval: Duration,
+        suspended: impl Fn() -> bool,
+    ) -> Option<bool> {
         // Latch notifications that arrive during an active poll. Only gates
         // with explicit wakeups can sleep indefinitely (secure input cannot).
         let mut wake = self
@@ -102,24 +123,28 @@ impl CaptureQueue {
                     .monitor_changed
                     .wait(wake)
                     .unwrap_or_else(|err| err.into_inner());
-            } else if *wake {
-                *wake = false;
-                return true;
+            } else if wake.pending {
+                let explicit = wake.explicit;
+                wake.pending = false;
+                wake.explicit = false;
+                return Some(explicit);
             } else {
                 let (guard, timeout) = self
                     .monitor_changed
-                    .wait_timeout(wake, POLL_INTERVAL)
+                    .wait_timeout(wake, interval)
                     .unwrap_or_else(|err| err.into_inner());
                 wake = guard;
-                *wake |= timeout.timed_out();
+                if timeout.timed_out() {
+                    wake.pending = true;
+                }
             }
         }
-        false
+        None
     }
 
-    fn observe(&self, coord: &mut CoordInner, own_pid: i32, job: CaptureJob) {
+    fn observe(&self, coord: &mut CoordInner, own_pid: i32, job: CaptureJob) -> bool {
         if coord.last_seen == job.count {
-            return;
+            return false;
         }
         coord.last_seen = job.count;
         // Native text editors copy directly through AppKit, without a self_write count.
@@ -127,13 +152,14 @@ impl CaptureQueue {
             || coord.nonactivating_panel_key
             || job.source.as_ref().is_some_and(|app| app.pid == own_pid)
         {
-            return;
+            return false;
         }
         if let Some(notify) = coord.skip_once.take() {
             let _ = notify.send(UiEvent::SkippedCopy);
-            return;
+            return true;
         }
         self.push(job);
+        false
     }
 
     fn pop(&self) -> Option<CaptureJob> {
@@ -158,6 +184,7 @@ impl Drop for CaptureActivity {
     fn drop(&mut self) {
         self.runtime.capture_busy.store(false, Ordering::SeqCst);
         let _ = self.runtime.ui.send(UiEvent::SlowCaptureFinished);
+        crate::app::wake_ui(&self.runtime);
     }
 }
 
@@ -167,7 +194,7 @@ pub fn start(runtime: Arc<Runtime>) {
     spawn_worker(runtime);
 }
 
-pub fn observe_before_activation(runtime: &Runtime, source: Option<FrontmostApp>) {
+pub fn observe_before_activation(runtime: &Arc<Runtime>, source: Option<FrontmostApp>) {
     let board = runtime.board();
     let mut coord = runtime.coord.lock();
     observe_current(runtime, &board, &mut coord, source);
@@ -176,7 +203,7 @@ pub fn observe_before_activation(runtime: &Runtime, source: Option<FrontmostApp>
 // Floating editors can receive Cmd+C without NSWorkspace ever switching apps.
 // Observe the last count on each side of the key-window transition, including
 // a native copy immediately followed by a click back into the target app.
-pub fn panel_key_changed(runtime: &Runtime, key: bool) {
+pub fn panel_key_changed(runtime: &Arc<Runtime>, key: bool) {
     let source = runtime.frontmost.read().ok().and_then(|slot| slot.clone());
     let board = runtime.board();
     let mut coord = runtime.coord.lock();
@@ -185,19 +212,20 @@ pub fn panel_key_changed(runtime: &Runtime, key: bool) {
 }
 
 fn observe_current(
-    runtime: &Runtime,
+    runtime: &Arc<Runtime>,
     board: &NSPasteboard,
     coord: &mut CoordInner,
     source: Option<FrontmostApp>,
 ) {
-    if !runtime.capture_gate_open_for(pasteboard::access_behavior(board))
+    if !runtime.access().allows_automatic_capture()
+        || !runtime.capture_gate_open_for(pasteboard::access_behavior(board))
         || system::secure_input_enabled()
     {
         return;
     }
     if let Some(count) = pasteboard::change_count(board) {
         let epoch = runtime.epoch.load(Ordering::SeqCst);
-        runtime.capture_queue.observe(
+        if runtime.capture_queue.observe(
             coord,
             runtime.own_pid,
             CaptureJob {
@@ -205,7 +233,21 @@ fn observe_current(
                 epoch,
                 source,
             },
-        );
+        ) {
+            crate::app::wake_ui(runtime);
+        }
+    }
+}
+
+fn monitor_poll_interval(idle_ticks: u32, allows_capture: bool) -> Duration {
+    if !allows_capture {
+        Duration::from_millis(500)
+    } else if idle_ticks < 20 {
+        POLL_INTERVAL
+    } else if idle_ticks < 50 {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_millis(500)
     }
 }
 
@@ -218,17 +260,22 @@ fn spawn_monitor(runtime: Arc<Runtime>) {
             let mut last_access = ClipboardAccess::Unknown;
             let mut last_secure: Option<bool> = None;
             let mut last_allowed: Option<bool> = None;
-            while runtime.capture_queue.wait_for_poll(|| {
-                runtime.paused.load(Ordering::SeqCst)
-                    || runtime.locked.load(Ordering::SeqCst)
-                    || !runtime.session_active.load(Ordering::SeqCst)
-            }) {
-                bridge::pool(|| {
+            let mut idle_ticks: u32 = 0;
+            while let Some(woken) = runtime.capture_queue.wait_for_poll_with_interval(
+                monitor_poll_interval(idle_ticks, runtime.access().allows_automatic_capture()),
+                || {
+                    runtime.paused.load(Ordering::SeqCst)
+                        || runtime.locked.load(Ordering::SeqCst)
+                        || !runtime.session_active.load(Ordering::SeqCst)
+                        || runtime.storage_failed.load(Ordering::SeqCst)
+                },
+            ) {
+                let changed = bridge::pool(|| {
                     let access = pasteboard::access_behavior(&board);
                     let secure = system::secure_input_enabled();
                     let mut coord = runtime.coord.lock();
                     let Some(count) = pasteboard::change_count(&board) else {
-                        return;
+                        return false;
                     };
                     let observed_epoch = runtime.epoch.load(Ordering::SeqCst);
                     let explicit_baseline = last_baseline != coord.baseline_generation;
@@ -247,7 +294,11 @@ fn spawn_monitor(runtime: Arc<Runtime>) {
                     }
 
                     if access_changed || secure_changed || gate_changed {
-                        if baseline_on_gate_transition(explicit_baseline) {
+                        if baseline_on_gate_transition(
+                            explicit_baseline,
+                            access_changed,
+                            secure_changed,
+                        ) {
                             runtime.epoch.fetch_add(1, Ordering::SeqCst);
                             coord.last_seen = count;
                             coord.self_write = None;
@@ -259,20 +310,25 @@ fn spawn_monitor(runtime: Arc<Runtime>) {
                         last_baseline = coord.baseline_generation;
                         if !first_tick && access_changed {
                             let _ = runtime.ui.send(UiEvent::PermissionChanged);
+                            crate::app::wake_ui(&runtime);
                         }
                         if !first_tick && (access_changed || secure_changed) {
                             let _ = runtime.ui.send(UiEvent::SystemChanged);
+                            crate::app::wake_ui(&runtime);
                         }
                     }
+
+                    let transitioned =
+                        access_changed || secure_changed || gate_changed || explicit_baseline;
 
                     if !allowed {
                         coord.last_seen = count;
                         coord.self_write = None;
-                        return;
+                        return transitioned;
                     }
 
                     if count == coord.last_seen {
-                        return;
+                        return transitioned;
                     }
                     let candidate_baseline = coord.baseline_generation;
                     drop(coord);
@@ -294,9 +350,9 @@ fn spawn_monitor(runtime: Arc<Runtime>) {
                         .capture_gate_open_for(pasteboard::access_behavior(&board))
                         && !system::secure_input_enabled();
                     if !current {
-                        return;
+                        return true;
                     }
-                    runtime.capture_queue.observe(
+                    if runtime.capture_queue.observe(
                         &mut coord,
                         runtime.own_pid,
                         CaptureJob {
@@ -304,15 +360,27 @@ fn spawn_monitor(runtime: Arc<Runtime>) {
                             epoch: observed_epoch,
                             source,
                         },
-                    );
+                    ) {
+                        crate::app::wake_ui(&runtime);
+                    }
+                    true
                 });
+                if woken || changed {
+                    idle_ticks = 0;
+                } else {
+                    idle_ticks = idle_ticks.saturating_add(1);
+                }
             }
         })
         .expect("clipboard monitor thread");
 }
 
-fn baseline_on_gate_transition(explicit_baseline: bool) -> bool {
-    !explicit_baseline
+fn baseline_on_gate_transition(
+    explicit_baseline: bool,
+    access_changed: bool,
+    secure_changed: bool,
+) -> bool {
+    access_changed || secure_changed || !explicit_baseline
 }
 
 fn observation_current(
@@ -547,7 +615,7 @@ fn capture_metadata(
 /// settings, exclusion and completeness checks still apply. This performs no
 /// storage and never writes the board.
 pub fn capture_from_board(
-    runtime: &Runtime,
+    runtime: &Arc<Runtime>,
     board: &NSPasteboard,
     expected_count: i64,
     expected_epoch: u64,
@@ -659,6 +727,7 @@ pub fn capture_from_board(
         Err(CaptureError::OverBudget) => CaptureProblem::TooLarge,
     };
     let _ = runtime.ui.send(UiEvent::CaptureProblem(problem));
+    crate::app::wake_ui(runtime);
     None
 }
 
@@ -844,7 +913,7 @@ fn capture_from_types(
 }
 
 fn capture_job(
-    runtime: &Runtime,
+    runtime: &Arc<Runtime>,
     count: i64,
     epoch: u64,
     source: Option<FrontmostApp>,
@@ -895,8 +964,10 @@ mod tests {
 
     #[test]
     fn explicit_resume_baseline_survives_monitor_gate_reopen() {
-        assert!(baseline_on_gate_transition(false));
-        assert!(!baseline_on_gate_transition(true));
+        assert!(baseline_on_gate_transition(false, false, false));
+        assert!(!baseline_on_gate_transition(true, false, false));
+        assert!(baseline_on_gate_transition(true, true, false));
+        assert!(baseline_on_gate_transition(true, false, true));
     }
 
     #[test]

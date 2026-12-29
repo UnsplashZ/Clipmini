@@ -14,7 +14,7 @@ impl TimeFormatter {
         let formatter = NSDateFormatter::init(NSDateFormatter::alloc());
         formatter.setDateStyle(NSDateFormatterStyle::ShortStyle);
         formatter.setTimeStyle(NSDateFormatterStyle::ShortStyle);
-        formatter.setLocale(Some(&NSLocale::currentLocale()));
+        formatter.setLocale(Some(&NSLocale::autoupdatingCurrentLocale()));
         Self {
             absolute: formatter,
         }

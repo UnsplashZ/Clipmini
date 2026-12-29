@@ -1583,9 +1583,18 @@ pub(crate) mod tests {
         assert_eq!(load_settings().retention.max_age_days, 0);
         assert_eq!(fields.days.stringValue().to_string(), "0");
 
+        let wait_until = |done: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !done() && start.elapsed() < std::time::Duration::from_secs(3) {
+                objc2_foundation::NSRunLoop::mainRunLoop().runUntilDate(
+                    &objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.01),
+                );
+            }
+        };
         install_history();
         fields.days.setStringValue(ns_string!("1000"));
         editor.controlTextDidEndEditing(&edit);
+        wait_until(&|| load_settings().retention.max_age_days == 1000);
         assert_eq!(status(), "");
         assert_eq!(
             crate::macos::defaults::load_settings()
@@ -1595,6 +1604,7 @@ pub(crate) mod tests {
         );
         fields.entries.setStringValue(ns_string!("10000"));
         app.apply_history_settings();
+        wait_until(&|| load_settings().retention.max_entries == 10_000);
         assert_eq!(status(), "");
         assert_eq!(load_settings().retention.max_entries, 10_000);
         fields.entries.setStringValue(ns_string!("0"));
@@ -1603,6 +1613,7 @@ pub(crate) mod tests {
         assert_eq!(load_settings().retention.max_entries, 0);
         fields.entries.setStringValue(ns_string!("500"));
         app.apply_history_settings();
+        wait_until(&|| load_settings().retention.max_entries == 500);
         assert_eq!(status(), "");
         fields.entries.setStringValue(ns_string!("250"));
         unsafe {
@@ -1610,6 +1621,7 @@ pub(crate) mod tests {
                 .mode
                 .sendAction_to(fields.mode.action(), fields.mode.target().as_deref())
         };
+        wait_until(&|| load_settings().retention.max_entries == 250);
         assert_eq!(status(), "");
         assert_eq!(
             crate::macos::defaults::load_settings()

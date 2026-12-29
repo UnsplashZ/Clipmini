@@ -92,12 +92,17 @@ pub fn recognize(
         return Ok(None);
     }
     bridge::pool(|| {
-        bridge::guard(|| {
-            let image = image::decode_thumbnail_cgimage(data, OCR_INPUT_MAX_EDGE_PX, false)
-                .map_err(|_| OcrError::Image)?;
-            recognize_prepared(image, false, prefer_chinese, cancel, &is_current)
+        let image = bridge::guard(|| {
+            image::decode_thumbnail_cgimage(data, OCR_INPUT_MAX_EDGE_PX, false).ok()
         })
-        .ok_or(OcrError::Image)?
+        .flatten()
+        .ok_or(OcrError::Image)?;
+        bridge::guard(|| recognize_prepared(image, false, prefer_chinese, cancel, &is_current))
+            .unwrap_or_else(|| {
+                Err(OcrError::Recognition(
+                    "Vision text recognition raised an Objective-C exception".to_string(),
+                ))
+            })
     })
 }
 

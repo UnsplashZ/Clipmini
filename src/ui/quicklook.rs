@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::rc::Weak as AppWeak;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use block2::RcBlock;
@@ -35,7 +36,7 @@ mod grid;
 mod task;
 
 use grid::{GridView, Source};
-use task::Task;
+use task::{Lane, Task};
 
 struct TextPreview {
     text: Arc<String>,
@@ -796,7 +797,7 @@ impl QuickPanel {
             table: text.parsed.as_ref().unwrap().as_ref().unwrap().clone(),
         });
         let raw = text.text.clone();
-        ui.jobs.borrow_mut().search = Some(Task::start(move |cancelled| {
+        ui.jobs.borrow_mut().search = Some(Task::start(Lane::Search, move |cancelled| {
             let (location, total) = if let Some(source) = source {
                 let ((row, col), total) = match &current {
                     Some(SearchHit {
@@ -877,7 +878,11 @@ impl QuickPanel {
                     let mut jobs = ui.jobs.borrow_mut();
                     if jobs.parse.is_none() {
                         let raw = text.text.clone();
-                        jobs.parse = Some(Task::start(move |_| Table::parse(&raw)));
+                        jobs.parse = Some(Task::start(Lane::Parse, move |cancelled| {
+                            Table::parse_cancellable(&raw, false, || {
+                                cancelled.load(Ordering::Relaxed)
+                            })
+                        }));
                         self.set_status(ui.strings.t("正在读取表格…", "Reading table…"));
                         self.poll_jobs();
                     }
@@ -916,7 +921,11 @@ impl QuickPanel {
         let expected = region.clone();
         ui.jobs.borrow_mut().export = Some((
             expected,
-            Task::start(move |_| table.export(&source, region.rows, region.cols, transpose)),
+            Task::start(Lane::Export, move |cancelled| {
+                table.export_cancellable(&source, region.rows, region.cols, transpose, || {
+                    cancelled.load(Ordering::Relaxed)
+                })
+            }),
         ));
         self.set_status(ui.strings.t("正在准备预览…", "Preparing preview…"));
         self.poll_jobs();
@@ -1163,6 +1172,8 @@ impl QuickPanel {
                         .and_then(GridView::region);
                     if current.as_ref() == Some(&expected) {
                         self.show_output(exported);
+                    } else if ui.jobs.borrow().export.is_none() {
+                        self.update_toolbar();
                     }
                 }
                 Err(_) => self.set_status(

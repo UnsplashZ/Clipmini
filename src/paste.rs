@@ -271,11 +271,14 @@ fn read_current_text_with_limit(
     expected: i64,
     limit: u64,
 ) -> Result<Representation, PasteOutcome> {
-    let meta = pasteboard::read_meta(board).ok_or(PasteOutcome::NoPlainText)?;
+    let (meta, item) = pasteboard::read_meta_for_capture(board).ok_or(PasteOutcome::NoPlainText)?;
     if meta.change_count != expected {
         return Err(PasteOutcome::CancelClipboardChanged);
     }
-    if meta.item_count != 1 || pasteboard::has_sensitive_marker(&meta.types) {
+    let Some(item) = item else {
+        return Err(PasteOutcome::NoPlainText);
+    };
+    if pasteboard::has_sensitive_marker(&meta.types) {
         return Err(PasteOutcome::NoPlainText);
     }
     let uti = crate::clipboard::TYPED_TEXT_ORDER
@@ -283,7 +286,7 @@ fn read_current_text_with_limit(
         .copied()
         .find(|uti| meta.types.iter().any(|kind| kind == uti))
         .ok_or(PasteOutcome::NoPlainText)?;
-    let bytes = pasteboard::read_type_bytes(board, uti, limit);
+    let bytes = pasteboard::read_type_bytes_from_item(&item, uti, limit);
     if !clipboard_count_matches(board, expected) {
         return Err(PasteOutcome::CancelClipboardChanged);
     }
@@ -374,14 +377,11 @@ pub(crate) fn validate_sequence_target(target: &TargetSnapshot) -> Result<(), Pa
 }
 
 fn target_window_available(target: &TargetSnapshot, exact_window: bool) -> bool {
-    let frontmost = target
+    let state = target
         .window_id
-        .and_then(|_| window::front_window(target.pid))
-        .map(|info| info.id);
-    let still_exists = target
-        .window_id
-        .filter(|_| frontmost.is_none() && !exact_window)
-        .and_then(|window_id| window::window_still_exists(target.pid, window_id));
+        .and_then(|window_id| window::inspect_target_window(target.pid, window_id));
+    let frontmost = state.and_then(|state| state.frontmost_id);
+    let still_exists = state.map(|state| state.target_exists);
     window_identity_matches(target.window_id, frontmost, still_exists, exact_window)
 }
 
@@ -432,6 +432,7 @@ fn app_is_alive(pid: i32) -> bool {
 }
 
 const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(35);
+const TARGET_WINDOW_RECHECK_INTERVAL: Duration = Duration::from_millis(120);
 
 fn wait_until_target_ready(
     runtime: &Runtime,
@@ -444,6 +445,7 @@ fn wait_until_target_ready(
     let own_pid = runtime.own_pid;
     let exact_window = request.source.requires_exact_window();
     let mut settling = wants_keys && request.focus_restored;
+    let mut last_target_check: Option<Instant> = None;
     loop {
         if !base_state_current(runtime, request) {
             return Err(PasteOutcome::CancelStale);
@@ -453,9 +455,19 @@ fn wait_until_target_ready(
         }
         let front = frontmost_pid();
         let ready = front == Some(target.pid);
+        let modifiers = wants_keys && keys::modifiers_held();
+        let now = Instant::now();
+        let can_finish = ready && !settling && !modifiers;
         if ready && !settling {
-            validate_target(target, exact_window)?;
+            let check_due = can_finish
+                || last_target_check
+                    .is_none_or(|last| now.duration_since(last) >= TARGET_WINDOW_RECHECK_INTERVAL);
+            if check_due {
+                validate_target(target, exact_window)?;
+                last_target_check = Some(now);
+            }
         } else if !ready {
+            last_target_check = None;
             if !app_is_alive(target.pid) {
                 return Err(PasteOutcome::CancelTargetExited);
             }
@@ -464,11 +476,10 @@ fn wait_until_target_ready(
             }
             settling = wants_keys;
         }
-        let modifiers = wants_keys && keys::modifiers_held();
-        if ready && !settling && !modifiers {
+        if can_finish {
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        if now >= deadline {
             if modifiers {
                 return Err(PasteOutcome::CancelModifiersHeld);
             }
@@ -547,9 +558,6 @@ fn write_clipboard(
             _ => WriteResult::Cancel(outcome),
         };
     }
-    // Keep metadata observation serialized across prepare + setData so the
-    // monitor never observes a half-written pasteboard as an external copy.
-    let mut coord = runtime.coord.lock();
     if let Some(target) = target {
         if let Err(outcome) =
             validate_foreground_target(target, request.source.requires_exact_window())
@@ -562,6 +570,12 @@ fn write_clipboard(
             return WriteResult::Cancel(outcome);
         }
     }
+    let Some(prepared) = pasteboard::prepare_representations(owned) else {
+        return WriteResult::Failed;
+    };
+    // Keep metadata observation serialized across prepare + writeObjects so the
+    // monitor never observes a half-written pasteboard as an external copy.
+    let mut coord = runtime.coord.lock();
     let clipboard_current = clipboard_count_matches(board, request.expected_change_count);
     if !base_state_current(runtime, request) {
         return WriteResult::Cancel(PasteOutcome::CancelStale);
@@ -569,7 +583,7 @@ fn write_clipboard(
     if !clipboard_current {
         return WriteResult::Cancel(PasteOutcome::CancelClipboardChanged);
     }
-    apply_pasteboard_write(&mut coord, pasteboard::write_representations(board, owned))
+    apply_pasteboard_write(&mut coord, pasteboard::write_prepared(board, prepared))
 }
 
 #[cfg(test)]

@@ -118,9 +118,7 @@ define_class!(
 
         #[unsafe(method(clearHistory:))]
         fn clear_history(&self, _sender: Option<&AnyObject>) {
-            if let Some(app) = self.ivars().app.upgrade() {
-                app.request_clear_history();
-            }
+            self.show_window_after_menu(App::request_clear_history);
         }
 
         #[unsafe(method(openSettings:))]

@@ -36,6 +36,14 @@ fn snippet(summary: &str) -> String {
 }
 
 impl Sequence {
+    pub(super) fn matching_ids(&self, pred: impl Fn(&EntrySummary) -> bool) -> Vec<i64> {
+        self.entries
+            .values()
+            .filter(|entry| pred(entry))
+            .map(|entry| entry.id)
+            .collect()
+    }
+
     fn copied(&mut self, count: i64) {
         self.expected_count = count;
         self.copied_current = true;

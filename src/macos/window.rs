@@ -83,12 +83,25 @@ pub fn front_window(pid: i32) -> Option<WindowInfo> {
     windows(pid)?.into_iter().next()
 }
 
-/// Whether a previously observed window id is still on screen.
+/// Result of inspecting a target process's on-screen windows in a single
+/// `CGWindowListCopyWindowInfo` snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetWindowState {
+    pub frontmost_id: Option<u32>,
+    pub target_exists: bool,
+}
+
+/// Inspects `pid`'s on-screen windows in one snapshot, returning the frontmost
+/// window id and whether `window_id` is still on screen.
 ///
 /// `None` means enumeration failed, which callers treat as supplemental
 /// information rather than proof the target disappeared.
-pub fn window_still_exists(pid: i32, window_id: u32) -> Option<bool> {
-    windows(pid).map(|list| list.iter().any(|window| window.id == window_id))
+pub fn inspect_target_window(pid: i32, window_id: u32) -> Option<TargetWindowState> {
+    let list = windows(pid)?;
+    Some(TargetWindowState {
+        frontmost_id: list.first().map(|window| window.id),
+        target_exists: list.iter().any(|window| window.id == window_id),
+    })
 }
 
 #[cfg(test)]

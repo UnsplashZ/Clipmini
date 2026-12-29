@@ -254,19 +254,21 @@ define_class!(
             // old one. The monitor keeps the first observation for each count.
             let previous = runtime.frontmost.read().ok().and_then(|slot| slot.clone());
             if let (Some(previous), Some(front_pid)) = (previous, front_pid) {
-                if (front_pid == runtime.own_pid) != (previous.pid == runtime.own_pid) {
+                if front_pid != previous.pid {
                     crate::clipboard::observe_before_activation(runtime, Some(previous.clone()));
                 }
                 if previous.bundle_id.as_deref() == Some(SYSTEM_SETTINGS_ID)
                     && previous.pid != front_pid
                 {
                     let _ = runtime.ui.send(UiEvent::LeftSystemSettings(previous.pid));
+                    crate::app::wake_ui(runtime);
                 }
             }
             if let Ok(mut slot) = runtime.frontmost.write() {
                 *slot = frontmost;
             }
             let _ = runtime.ui.send(UiEvent::SystemChanged);
+            crate::app::wake_ui(runtime);
         }
 
         #[unsafe(method(panelKeyChanged:))]
@@ -287,17 +289,20 @@ define_class!(
                 .and_then(|app| app.downcast::<NSRunningApplication>().ok());
             if app.and_then(|app| app.bundleIdentifier()).is_some_and(|id| id.to_string() == SYSTEM_SETTINGS_ID) {
                 let _ = self.ivars().runtime.ui.send(UiEvent::SystemSettingsTerminated);
+                crate::app::wake_ui(&self.ivars().runtime);
             }
         }
 
         #[unsafe(method(workspaceDeactivated:))]
         fn workspace_deactivated(&self, _notification: &NSNotification) {
             let _ = self.ivars().runtime.ui.send(UiEvent::SystemChanged);
+            crate::app::wake_ui(&self.ivars().runtime);
         }
 
         #[unsafe(method(screenParametersChanged:))]
         fn screen_parameters_changed(&self, _notification: &NSNotification) {
             let _ = self.ivars().runtime.ui.send(UiEvent::SystemChanged);
+            crate::app::wake_ui(&self.ivars().runtime);
         }
 
         #[unsafe(method(inputSourceChanged:))]
@@ -347,6 +352,7 @@ impl SystemObserver {
         runtime.reset_clipboard_baseline_current();
         runtime.capture_queue.wake_monitor();
         let _ = runtime.ui.send(UiEvent::SystemChanged);
+        crate::app::wake_ui(runtime);
     }
 
     fn new(runtime: Arc<Runtime>) -> Retained<Self> {

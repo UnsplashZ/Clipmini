@@ -294,9 +294,60 @@ pub enum PasteboardWrite {
     NotWritten,
 }
 
+/// Pre-built pasteboard item ready for an atomic commit while holding the
+/// clipboard coordination lock.
+pub struct PreparedItem {
+    item: objc2::rc::Retained<NSPasteboardItem>,
+}
+
+/// Builds an `NSPasteboardItem` populated with `NSData` representations outside
+/// the coordination lock so `coord` is only held across the pasteboard commit.
+pub fn prepare_representations(representations: Vec<(String, Vec<u8>)>) -> Option<PreparedItem> {
+    if representations.is_empty() {
+        return None;
+    }
+    pool(|| {
+        guard(|| {
+            let item = NSPasteboardItem::new();
+            for (uti, bytes) in representations {
+                let data_type = uti_ns_string(&uti);
+                // NSData takes ownership of each Vec without copying.
+                let data = NSData::from_vec(bytes);
+                if !item.setData_forType(&data, &data_type) {
+                    return None;
+                }
+            }
+            Some(PreparedItem { item })
+        })
+        .flatten()
+    })
+}
+
+/// Commits a pre-built pasteboard item using `currentHostOnly`. Returns the
+/// count assigned to this write, including a partial write whose `writeObjects`
+/// failed after preparation.
+pub fn write_prepared(pasteboard: &NSPasteboard, prepared: PreparedItem) -> PasteboardWrite {
+    pool(|| {
+        let Some(count) = guard(|| {
+            pasteboard
+                .prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly)
+                as i64
+        }) else {
+            return PasteboardWrite::NotWritten;
+        };
+        finish_write(count, || {
+            use objc2::runtime::ProtocolObject;
+            use objc2_app_kit::NSPasteboardWriting;
+            let object = ProtocolObject::<dyn NSPasteboardWriting>::from_ref(&*prepared.item);
+            let objects = NSArray::from_slice(&[object]);
+            pasteboard.writeObjects(&objects)
+        })
+    })
+}
+
 /// Write all stored representations as one pasteboard item using
 /// `currentHostOnly`. Returns the count assigned to this write, including a
-/// partial write whose `setData` failed after preparation.
+/// partial write whose write failed after preparation.
 ///
 /// The caller serializes this with clipboard metadata observation and
 /// validates task/generation/change count before entering.
@@ -304,26 +355,10 @@ pub fn write_representations(
     pasteboard: &NSPasteboard,
     representations: Vec<(String, Vec<u8>)>,
 ) -> PasteboardWrite {
-    if representations.is_empty() {
+    let Some(prepared) = prepare_representations(representations) else {
         return PasteboardWrite::NotWritten;
-    }
-    pool(|| {
-        let Some(prepared) = guard(|| {
-            pasteboard
-                .prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly)
-                as i64
-        }) else {
-            return PasteboardWrite::NotWritten;
-        };
-        finish_write(prepared, || {
-            representations.into_iter().all(|(uti, bytes)| {
-                let data_type = uti_ns_string(&uti);
-                // NSData takes ownership of each Vec without copying.
-                let data = NSData::from_vec(bytes);
-                pasteboard.setData_forType(Some(&data), &data_type)
-            })
-        })
-    })
+    };
+    write_prepared(pasteboard, prepared)
 }
 
 fn finish_write(prepared: i64, write: impl FnOnce() -> bool) -> PasteboardWrite {

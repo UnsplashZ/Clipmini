@@ -114,12 +114,17 @@ fn faces_for(family: &str) -> Option<Faces> {
     if !manager.availableFontFamilies().containsObject(&family) {
         return None;
     }
-    let regular = manager.fontWithFamily_traits_weight_size(
-        &family,
-        NSFontTraitMask::empty(),
-        REGULAR_WEIGHT,
-        13.0,
-    )?;
+    let regular = manager
+        .fontWithFamily_traits_weight_size(&family, NSFontTraitMask::empty(), REGULAR_WEIGHT, 13.0)
+        .or_else(|| {
+            manager
+                .availableMembersOfFontFamily(&family)?
+                .firstObject()?
+                .firstObject()?
+                .downcast::<NSString>()
+                .ok()
+                .and_then(|name| NSFont::fontWithName_size(&name, 13.0))
+        })?;
     let bold = manager
         .fontWithFamily_traits_weight_size(
             &family,

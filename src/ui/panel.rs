@@ -34,6 +34,7 @@ use crate::macos::glass;
 use crate::ui::font;
 use crate::ui::preview::HoverPreview;
 use crate::ui::strings::Strings;
+use crate::ui::time::TimeFormatter;
 
 mod chrome;
 mod row_content;
@@ -613,7 +614,8 @@ pub struct PanelIvars {
     colors: Rc<Palette>,
     app: Weak<App>,
     rows: RefCell<Vec<RowModel>>,
-    table_dims: RefCell<Vec<Option<String>>>,
+    table_dims: RefCell<Vec<Option<Option<String>>>>,
+    time: TimeFormatter,
     strings: Strings,
     table: ObjcWeak<NSTableView>,
     preview: Rc<HoverPreview>,
@@ -819,13 +821,12 @@ define_class!(
                     let mut rows = self.ivars().rows.borrow_mut();
                     app.prepare_row_thumbnail(rows.get_mut(row as usize)?);
                 }
+                let table_dim = self.ensure_row_labels(row as usize);
                 let rows = self.ivars().rows.borrow();
-                let table_dims = self.ivars().table_dims.borrow();
                 let model = rows.get(row as usize)?;
-                let table_dim = table_dims.get(row as usize).and_then(Option::as_deref);
                 let selected = table_view.selectedRow() == row;
                 view.set_fonts(&self.ivars().fonts.borrow());
-                view.configure(model, table_dim, self.ivars(), selected);
+                view.configure(model, table_dim.as_deref(), self.ivars(), selected);
                 Self::set_divider(&view, row, table_view.selectedRow(), rows.len());
                 Some(view.into_super())
             })()
@@ -886,6 +887,7 @@ impl PanelDataSource {
             app,
             rows: RefCell::new(Vec::new()),
             table_dims: RefCell::new(Vec::new()),
+            time: TimeFormatter::new(),
             strings,
             table: ObjcWeak::new(table),
             preview,
@@ -898,13 +900,27 @@ impl PanelDataSource {
     }
 
     pub fn set_rows(&self, rows: Vec<crate::config::RowModel>) {
-        let strings = &self.ivars().strings;
-        let dims = rows
-            .iter()
-            .map(|row| row_content::row_table_dimensions(row, strings))
-            .collect();
+        let len = rows.len();
         *self.ivars().rows.borrow_mut() = rows;
-        *self.ivars().table_dims.borrow_mut() = dims;
+        *self.ivars().table_dims.borrow_mut() = vec![None; len];
+    }
+
+    fn ensure_row_labels(&self, index: usize) -> Option<String> {
+        let mut rows = self.ivars().rows.borrow_mut();
+        let row = rows.get_mut(index)?;
+        if row.time_label.is_empty() {
+            row.time_label = self
+                .ivars()
+                .time
+                .format(row.summary.created_at, &self.ivars().strings);
+        }
+        let mut dims = self.ivars().table_dims.borrow_mut();
+        dims.get_mut(index).and_then(|slot| {
+            slot.get_or_insert_with(|| {
+                row_content::row_table_dimensions(row, &self.ivars().strings)
+            })
+            .clone()
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -925,23 +941,19 @@ impl PanelDataSource {
     }
 
     /// Replaces one row's thumbnail without touching row order or metadata.
-    fn set_thumbnail(
-        &self,
-        id: i64,
-        thumbnail: Thumbnail,
-    ) -> Option<(usize, crate::config::RowModel)> {
+    fn set_thumbnail(&self, id: i64, thumbnail: Thumbnail) -> Option<usize> {
         let mut rows = self.ivars().rows.borrow_mut();
         let index = rows.iter().position(|row| row.summary.id == id)?;
         rows[index].thumbnail = Some(thumbnail);
-        Some((index, rows[index].clone()))
+        Some(index)
     }
 
     /// Drops one row's thumbnail while preserving its id, order and metadata.
-    fn clear_thumbnail(&self, id: i64) -> Option<(usize, crate::config::RowModel)> {
+    fn clear_thumbnail(&self, id: i64) -> Option<usize> {
         let mut rows = self.ivars().rows.borrow_mut();
         let index = rows.iter().position(|row| row.summary.id == id)?;
         rows[index].thumbnail.take()?;
-        Some((index, rows[index].clone()))
+        Some(index)
     }
 
     /// Drops every row thumbnail and returns the affected row indices.
@@ -1638,17 +1650,39 @@ impl Panel {
         }
     }
 
+    /// Updates multi-select checkbox and shortcut digit badges in place.
+    pub fn update_checked_state(
+        &self,
+        selected: Option<&std::collections::HashMap<i64, clipmini::EntrySummary>>,
+    ) {
+        {
+            let mut rows = self.controller.ivars().rows.borrow_mut();
+            for (index, row) in rows.iter_mut().enumerate() {
+                match selected {
+                    Some(entries) => {
+                        row.checked = Some(entries.contains_key(&row.summary.id));
+                        row.digit = None;
+                    }
+                    None => {
+                        row.checked = None;
+                        row.digit = crate::app::PASTE_DIGITS.get(index).copied();
+                    }
+                }
+            }
+        }
+        self.refresh_rows();
+    }
+
     pub fn refresh_rows(&self) {
         let data = self.controller.ivars();
         let fonts = data.fonts.borrow();
-        let rows = data.rows.borrow();
-        let table_dims = data.table_dims.borrow();
         let selected = self.table.selectedRow();
         self.controller.for_each_row(&self.table, |view, index| {
+            let table_dim = self.controller.ensure_row_labels(index as usize);
+            let rows = data.rows.borrow();
             if let Some(row) = rows.get(index as usize) {
-                let table_dim = table_dims.get(index as usize).and_then(Option::as_deref);
                 view.set_fonts(&fonts);
-                view.configure(row, table_dim, data, index == selected);
+                view.configure(row, table_dim.as_deref(), data, index == selected);
                 PanelDataSource::set_divider(view, index, selected, rows.len());
             }
         });
@@ -1658,18 +1692,18 @@ impl Panel {
     /// untouched; rows outside the visible viewport update their stored model
     /// only and are configured on reuse.
     pub fn set_row_thumbnail(&self, id: i64, thumbnail: Thumbnail) {
-        let Some((index, model)) = self.controller.set_thumbnail(id, thumbnail) else {
+        let Some(index) = self.controller.set_thumbnail(id, thumbnail) else {
             return;
         };
-        self.configure_row(index, &model);
+        self.configure_row(index);
     }
 
     /// Drops one evicted thumbnail from its row model and any existing cell.
     pub fn clear_row_thumbnail(&self, id: i64) {
-        let Some((index, model)) = self.controller.clear_thumbnail(id) else {
+        let Some(index) = self.controller.clear_thumbnail(id) else {
             return;
         };
-        self.configure_row(index, &model);
+        self.configure_row(index);
     }
 
     /// Drops all row thumbnails without rebuilding rows or losing selection.
@@ -1680,35 +1714,30 @@ impl Panel {
             let Some(view) = self.table.viewAtColumn_row_makeIfNecessary(0, row, false) else {
                 continue;
             };
-            let Some(model) = self.controller.row_at(index) else {
-                continue;
-            };
-            self.configure_row_view(view, index, &model);
+            self.configure_row_view(view, index);
         }
     }
 
-    fn configure_row(&self, index: usize, model: &crate::config::RowModel) {
+    fn configure_row(&self, index: usize) {
         let row = index as isize;
         let Some(view) = self.table.viewAtColumn_row_makeIfNecessary(0, row, false) else {
             return;
         };
-        self.configure_row_view(view, index, model);
+        self.configure_row_view(view, index);
     }
 
-    fn configure_row_view(
-        &self,
-        view: Retained<NSView>,
-        index: usize,
-        model: &crate::config::RowModel,
-    ) {
+    fn configure_row_view(&self, view: Retained<NSView>, index: usize) {
         let Ok(row_view) = view.downcast::<ClipRowView>() else {
             return;
         };
-        let table_dims = self.controller.ivars().table_dims.borrow();
-        let table_dim = table_dims.get(index).and_then(Option::as_deref);
+        let table_dim = self.controller.ensure_row_labels(index);
+        let rows = self.controller.ivars().rows.borrow();
+        let Some(model) = rows.get(index) else {
+            return;
+        };
         row_view.configure(
             model,
-            table_dim,
+            table_dim.as_deref(),
             self.controller.ivars(),
             self.table.selectedRow() == index as isize,
         );

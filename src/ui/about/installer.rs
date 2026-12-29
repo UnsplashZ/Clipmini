@@ -100,16 +100,31 @@ fn plist(app: &Path, key: &str) -> Option<String> {
     .map(|value| value.trim_end_matches('\n').to_owned())
 }
 
-fn safe_archive(zip: &Path) -> bool {
-    // Clipmini ships ordinary files and directories only. Reject symlink entries
-    // before ditto can follow them, and bound the uncompressed payload as well.
-    let Some(list) = output("/usr/bin/zipinfo", &["-l"], zip) else {
+fn safe_archive_listing(list: &str) -> bool {
+    let mut lines = list.lines();
+    // Line 1: "Archive:  ..."
+    if lines.next().is_none() {
+        return false;
+    }
+    // Line 2: "Zip file size: <bytes> bytes, number of entries: <N>"
+    let Some(header) = lines.next() else {
         return false;
     };
+    let Some(expected_count) = header
+        .split_once("number of entries:")
+        .and_then(|(_, rest)| rest.trim().parse::<usize>().ok())
+    else {
+        return false;
+    };
+    if expected_count == 0 {
+        return false;
+    }
     let mut total = 0u64;
-    let mut found = false;
-    for line in list.lines().skip(2) {
+    let mut found_count = 0usize;
+    let mut saw_summary = false;
+    for line in lines.by_ref() {
         if line.starts_with(|c: char| c.is_ascii_digit()) {
+            saw_summary = true;
             break;
         }
         let mut fields = line.split_whitespace();
@@ -131,9 +146,18 @@ fn safe_archive(zip: &Path) -> bool {
         {
             return false;
         }
-        found = true;
+        found_count += 1;
     }
-    found
+    saw_summary && found_count == expected_count && lines.next().is_none()
+}
+
+fn safe_archive(zip: &Path) -> bool {
+    // Clipmini ships ordinary files and directories only. Reject symlink entries
+    // before ditto can follow them, and bound the uncompressed payload as well.
+    let Some(list) = output("/usr/bin/zipinfo", &["-l"], zip) else {
+        return false;
+    };
+    safe_archive_listing(&list)
 }
 
 fn find_bundle(root: &Path) -> Option<PathBuf> {
@@ -215,18 +239,26 @@ fn designated_requirement(text: &str) -> Option<&str> {
         .filter(|requirement| !requirement.is_empty())
 }
 
-fn matching_identity<'a>(identities: &'a str, authority: &str) -> Option<&'a str> {
-    identities.lines().find_map(|line| {
-        let (prefix, quoted) = line.trim().split_once('"')?;
-        let sha = prefix.split_whitespace().nth(1)?;
-        (quoted.strip_suffix('"') == Some(authority)
-            && sha.len() == 40
-            && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then_some(sha)
-    })
+fn matching_identities<'a>(identities: &'a str, authority: &str) -> Vec<&'a str> {
+    identities
+        .lines()
+        .filter_map(|line| {
+            let (prefix, quoted) = line.trim().split_once('"')?;
+            let sha = prefix.split_whitespace().nth(1)?;
+            (quoted.strip_suffix('"') == Some(authority)
+                && sha.len() == 40
+                && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then_some(sha)
+        })
+        .collect()
 }
 
-fn resign(app: &Path, authority: &str) -> bool {
+fn resign(
+    app: &Path,
+    authority: &str,
+    cancelled: &AtomicBool,
+    matches_requirement: impl Fn() -> bool,
+) -> bool {
     let Ok(result) = Command::new("/usr/bin/security")
         .args(["find-identity", "-v", "-p", "codesigning"])
         .output()
@@ -237,15 +269,18 @@ fn resign(app: &Path, authority: &str) -> bool {
         return false;
     }
     let identities = String::from_utf8_lossy(&result.stdout);
-    let Some(sha) = matching_identity(&identities, authority) else {
-        return false;
-    };
-    codesign(
-        &["--force", "--deep", "--sign", sha, "--timestamp=none"],
-        app,
-    )
-    .is_some()
-        && codesign(&["--verify", "--strict", "--deep"], app).is_some()
+    matching_identities(&identities, authority)
+        .into_iter()
+        .any(|sha| {
+            !cancelled.load(Ordering::Acquire)
+                && codesign(
+                    &["--force", "--deep", "--sign", sha, "--timestamp=none"],
+                    app,
+                )
+                .is_some()
+                && codesign(&["--verify", "--strict", "--deep"], app).is_some()
+                && matches_requirement()
+        })
 }
 
 fn install_mode(
@@ -326,15 +361,19 @@ fn prepare_replacement(
         "Unable to verify the update signature. Install manually in Finder.",
     );
     let incoming = codesign(&["-dv", "--verbose=4"], &staged).ok_or(invalid_update)?;
+    let matches_requirement = || {
+        requirement.is_some_and(|dr| {
+            codesign(&["--verify", "--strict", "-R", &format!("={dr}")], &staged).is_some()
+        })
+    };
     let mode = install_mode(
         current,
         signature(&incoming).ok_or(invalid_update)?,
-        || {
-            requirement.is_some_and(|dr| {
-                codesign(&["--verify", "--strict", "-R", &format!("={dr}")], &staged).is_some()
-            })
+        &matches_requirement,
+        |authority| {
+            !cancelled.load(Ordering::Acquire)
+                && resign(&staged, authority, cancelled, &matches_requirement)
         },
-        |authority| !cancelled.load(Ordering::Acquire) && resign(&staged, authority),
         strings,
     )?;
     codesign(&["--verify", "--strict", "--deep"], &staged).ok_or(invalid_update)?;
@@ -420,7 +459,7 @@ done
 rollback() {
     trap - EXIT HUP INT TERM
     if [ -d "$3" ]; then
-        if [ -e "$2" ]; then /bin/mv "$2" "$4" || exit 1; fi
+        if [ -e "$2" ] || [ -L "$2" ]; then /bin/mv "$2" "$4" || exit 1; fi
         /bin/mv "$3" "$2" || exit 1
     fi
     /bin/rm -rf "$5"
@@ -568,17 +607,42 @@ mod tests {
     }
 
     #[test]
-    fn identity_matches_only_the_first_valid_exact_authority() {
+    fn safe_archive_listing_checks_entry_count_and_trailing_lines() {
+        let valid = "\
+Archive:  Clipmini-arm64.zip
+Zip file size: 100 bytes, number of entries: 2
+drwxr-xr-x  2.0 unx        0 bx        0 stor 26-Dec-29 14:30 Clipmini.app/
+-rw-r--r--  2.0 unx       12 b-       10 defN 26-Dec-29 14:30 Clipmini.app/Contents/Info.plist
+2 files, 12 bytes uncompressed, 10 bytes compressed:  16.7%
+";
+        assert!(safe_archive_listing(valid));
+        let wrong_count = valid.replace("number of entries: 2", "number of entries: 3");
+        assert!(!safe_archive_listing(&wrong_count));
+        let missing_summary = valid.lines().take(4).collect::<Vec<_>>().join("\n");
+        assert!(!safe_archive_listing(&missing_summary));
+        let trailing =
+            format!("{valid}lrwxr-xr-x  2.0 unx        5 b-        5 stor 26-Dec-29 14:30 evil\n");
+        assert!(!safe_archive_listing(&trailing));
+        let zero = "\
+Archive:  empty.zip
+Zip file size: 22 bytes, number of entries: 0
+0 files, 0 bytes uncompressed, 0 bytes compressed:  0.0%
+";
+        assert!(!safe_archive_listing(zero));
+    }
+
+    #[test]
+    fn identity_matches_all_valid_exact_authorities() {
         let first = "1234567890ABCDEF1234567890ABCDEF12345678";
         let second = "A".repeat(40);
         let list = format!(
             " 1) {second} \"{DEV} other\"\n 2) not-a-hash \"{DEV}\"\n 3) {first} \"{DEV}\"\n 4) {second} \"{DEV}\"\n"
         );
-        assert_eq!(matching_identity(&list, DEV), Some(first));
         assert_eq!(
-            matching_identity(&list, "Apple Development: Example Name"),
-            None
+            matching_identities(&list, DEV),
+            vec![first, second.as_str()]
         );
+        assert!(matching_identities(&list, "Apple Development: Example Name").is_empty());
         assert_eq!(
             signature(&format!("Authority={DEV}\nAuthority=Apple Root CA")),
             Some(Development(DEV))
