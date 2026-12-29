@@ -354,7 +354,7 @@ impl Drop for ThumbnailQueue {
 }
 
 fn load(history: &History, id: i64, state: &Mutex<State>) -> Option<Thumbnail> {
-    let capture = history.load(id).ok().flatten()?;
+    let capture = history.load_first_matching(id, &[UTI_PNG]).ok().flatten()?;
     state
         .lock()
         .unwrap_or_else(|error| error.into_inner())

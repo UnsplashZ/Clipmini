@@ -199,6 +199,7 @@ impl WinUiAdapter {
         element: Option<&native::UIElement>,
         property: PropertyId,
         value: Option<&PropertyValue>,
+        style_dirty: &mut bool,
     ) -> Result<Option<DependencyWrite>, WinUiError> {
         if property == PropertyId::Source
             && value.is_none()
@@ -223,12 +224,14 @@ impl WinUiAdapter {
                 Some(self.set_key_accelerators(object, value))
             }
             (PropertyId::Style, None) if kind == ObjectType::Button => {
-                Some(self.set_button_style(object, None))
+                *style_dirty |= self.set_button_style_deferred(object, None);
+                Some(Ok(()))
             }
             (PropertyId::Style, Some(PropertyValue::ButtonStyle(value)))
                 if kind == ObjectType::Button =>
             {
-                Some(self.set_button_style(object, Some(*value)))
+                *style_dirty |= self.set_button_style_deferred(object, Some(*value));
+                Some(Ok(()))
             }
             _ => None,
         };
@@ -248,12 +251,11 @@ impl WinUiAdapter {
                         return Err(WinUiError::InvalidObject(object));
                     };
                     write?.apply()?;
-                    return self
-                        .set_theme_brush(object, property, Some(*value))
-                        .map(|()| None);
+                    *style_dirty |= self.set_theme_brush_deferred(object, property, Some(*value));
+                    return Ok(None);
                 }
                 None | Some(PropertyValue::Brush(Brush::Solid(_))) => {
-                    self.set_theme_brush(object, property, None)?;
+                    *style_dirty |= self.set_theme_brush_deferred(object, property, None);
                 }
                 _ => {}
             }
@@ -566,6 +568,7 @@ pub(super) fn set_properties(
                 .map(|property| (property.id, Some(&property.value))),
         )
         .filter(|(id, _)| !is_implicit_transition(*id));
+    let mut style_dirty = false;
     for (property, value) in properties {
         // Reactor's write raises the event that reports it; drop it and record the native value
         // the write produced instead.
@@ -584,10 +587,14 @@ pub(super) fn set_properties(
             // element factories cannot render rows.
             element.Measure(native::LayoutInformation::GetAvailableSize(element)?)?;
         }
-        let write =
-            state
-                .borrow_mut()
-                .apply_property(object, kind, element.as_ref(), property, value);
+        let write = state.borrow_mut().apply_property(
+            object,
+            kind,
+            element.as_ref(),
+            property,
+            value,
+            &mut style_dirty,
+        );
         let result = write.and_then(|write| write.map_or(Ok(()), DependencyWrite::apply));
         if let Some((owner, event)) = suppressed {
             event_queue.feedback.borrow_mut().release(owner, event);
@@ -599,6 +606,9 @@ pub(super) fn set_properties(
         if let Some(event) = feedback {
             state.borrow().record_feedback(object, event)?;
         }
+    }
+    if style_dirty {
+        state.borrow_mut().apply_style_state(object)?;
     }
     if initializing {
         state

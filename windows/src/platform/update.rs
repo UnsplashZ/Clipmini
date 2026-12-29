@@ -1860,6 +1860,7 @@ fn apply_installer_update(helper: &HelperArgs) -> Result<(), String> {
     let mut setup_file = fs::File::open(&expected_setup).map_err(|_| MANUAL_UPDATE)?;
     let mut digest = Sha256::new();
     std::io::copy(&mut setup_file, &mut digest).map_err(|_| MANUAL_UPDATE)?;
+    drop(setup_file);
     if !format!("{:x}", digest.finalize()).eq_ignore_ascii_case(expected_sha256) {
         return Err("The staged installer checksum does not match.".into());
     }

@@ -69,31 +69,31 @@ impl WinUiAdapter {
         Ok(())
     }
 
-    pub(super) fn set_button_style(
+    pub(super) fn set_button_style_deferred(
         &mut self,
         object: ObjectId,
         value: Option<ButtonStyle>,
-    ) -> Result<(), WinUiError> {
+    ) -> bool {
         let base = match value {
             None | Some(ButtonStyle::Default) => None,
             Some(value) => Some(value),
         };
         // State exists only while a style is applied, so clearing without state is a no-op.
         if base.is_none() && !self.style_states.contains_key(&object) {
-            return Ok(());
+            return false;
         }
         self.style_states.entry(object).or_default().base = base;
-        self.apply_style_state(object)
+        true
     }
 
-    pub(super) fn set_theme_brush(
+    pub(super) fn set_theme_brush_deferred(
         &mut self,
         object: ObjectId,
         property: PropertyId,
         value: Option<ThemeBrush>,
-    ) -> Result<(), WinUiError> {
+    ) -> bool {
         if value.is_none() && !self.style_states.contains_key(&object) {
-            return Ok(());
+            return false;
         }
         let state = self.style_states.entry(object).or_default();
         if let Some(value) = value {
@@ -101,10 +101,10 @@ impl WinUiAdapter {
         } else {
             state.brushes.remove(&property);
         }
-        self.apply_style_state(object)
+        true
     }
 
-    fn apply_style_state(&mut self, object: ObjectId) -> Result<(), WinUiError> {
+    pub(super) fn apply_style_state(&mut self, object: ObjectId) -> Result<(), WinUiError> {
         let kind = self.kind(object)?;
         let state = self.style_states.get(&object).cloned().unwrap_or_default();
         let element = self

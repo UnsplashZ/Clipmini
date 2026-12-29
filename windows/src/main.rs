@@ -3468,6 +3468,7 @@ impl RootApp {
         toast::shutdown();
         self.runtime.shutdown();
         platform::panel_keys::uninstall();
+        platform::process::release_taskbar_list();
         context.exit();
     }
 
