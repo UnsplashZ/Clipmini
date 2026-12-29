@@ -82,7 +82,11 @@ impl WinUiAdapter {
         if base.is_none() && !self.style_states.contains_key(&object) {
             return false;
         }
-        self.style_states.entry(object).or_default().base = base;
+        let state = self.style_states.entry(object).or_default();
+        if state.base == base {
+            return false;
+        }
+        state.base = base;
         true
     }
 
@@ -96,15 +100,16 @@ impl WinUiAdapter {
             return false;
         }
         let state = self.style_states.entry(object).or_default();
-        if let Some(value) = value {
-            state.brushes.insert(property, value);
-        } else {
-            state.brushes.remove(&property);
+        match value {
+            Some(value) => state.brushes.insert(property, value) != Some(value),
+            None => state.brushes.remove(&property).is_some(),
         }
-        true
     }
 
-    pub(super) fn apply_style_state(&mut self, object: ObjectId) -> Result<(), WinUiError> {
+    pub(super) fn prepare_style_state(
+        &mut self,
+        object: ObjectId,
+    ) -> Result<(native::IFrameworkElement, Option<native::Style>), WinUiError> {
         let kind = self.kind(object)?;
         let state = self.style_states.get(&object).cloned().unwrap_or_default();
         let element = self
@@ -112,13 +117,11 @@ impl WinUiAdapter {
             .cast::<native::IFrameworkElement>()?;
         if state.base.is_none() && state.brushes.is_empty() {
             self.style_states.remove(&object);
-            element.SetStyle(None::<&native::Style>)?;
-            return Ok(());
+            return Ok((element, None));
         }
         if state.brushes.is_empty() {
             let style = self.lookup_button_style(state.base.unwrap())?;
-            element.SetStyle(&style)?;
-            return Ok(());
+            return Ok((element, Some(style)));
         }
         let key = NativeStyleKey {
             kind,
@@ -156,8 +159,7 @@ impl WinUiAdapter {
             self.style_cache.insert(key, style.clone());
             style
         };
-        element.SetStyle(&style)?;
-        Ok(())
+        Ok((element, Some(style)))
     }
 
     fn lookup_button_style(&self, style: ButtonStyle) -> Result<native::Style, WinUiError> {

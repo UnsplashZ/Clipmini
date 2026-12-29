@@ -17,6 +17,7 @@ mod style;
 mod virtualization;
 mod window;
 
+pub(crate) use acrylic::IClosable;
 pub(crate) use adapter::SharedWinUiAdapter;
 use attachments::*;
 use automation::*;

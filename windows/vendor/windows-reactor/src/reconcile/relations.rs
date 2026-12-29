@@ -245,8 +245,7 @@ impl Planner<'_> {
         let mut matched = Vec::with_capacity(desired.len());
         let mut removed = Vec::new();
         for desired in desired.iter().copied() {
-            let key = desired.key.clone().unwrap();
-            let previous = match by_key.remove(&key) {
+            let previous = match by_key.remove(desired.key.as_ref().unwrap()) {
                 Some((previous, _))
                     if self.retained.get(previous).unwrap().kind == desired.kind =>
                 {
@@ -262,10 +261,22 @@ impl Planner<'_> {
         }
         removed.extend(by_key.into_values());
         removed.sort_unstable_by_key(|(_, index)| std::cmp::Reverse(*index));
-        let mut native = previous.clone();
+        let mut removed_mask = vec![false; previous.len()];
         for (child, index) in removed {
-            self.remove_child(object, relation_id, &mut native, index, child);
+            removed_mask[index] = true;
+            self.mutations.push(Mutation::Remove {
+                parent: object,
+                relation: relation_id,
+                child,
+                index,
+            });
+            self.retire(child);
         }
+        let mut native = previous
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &child)| (!removed_mask[index]).then_some(child))
+            .collect::<Vec<_>>();
 
         let mut next = Vec::with_capacity(desired.len());
         for (index, (previous, desired)) in matched.into_iter().enumerate() {

@@ -183,13 +183,12 @@ impl ComponentServices {
 }
 
 fn cancel_timer(id: u64) {
-    UI_TIMERS.with(|timers| {
-        if let Some(mut state) = timers.borrow_mut().remove(&id) {
-            state.callback.take();
-            _ = state.timer.Stop();
-            state.tick.take();
-        }
-    });
+    let Some(mut state) = UI_TIMERS.with(|timers| timers.borrow_mut().remove(&id)) else {
+        return;
+    };
+    state.callback.take();
+    _ = state.timer.Stop();
+    state.tick.take();
 }
 
 fn fire_timer(id: u64) {
@@ -603,7 +602,7 @@ impl Drop for LiveApplication {
                     .then(|| state.window.clone())
             });
             if let Some(native) = native {
-                native.close().unwrap();
+                _ = native.close();
             }
             window.dispose();
         }

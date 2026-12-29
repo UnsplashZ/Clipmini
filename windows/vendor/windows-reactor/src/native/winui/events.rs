@@ -85,8 +85,17 @@ impl WinUiAdapter {
         args: Ref<native::DragEventArgs>,
         policy: &Rc<RefCell<Option<Rc<DragDropPolicy>>>>,
     ) -> Result<(), WinUiError> {
+        struct DeferralGuard(Option<native::DragOperationDeferral>);
+        impl Drop for DeferralGuard {
+            fn drop(&mut self) {
+                if let Some(deferral) = self.0.take() {
+                    _ = deferral.Complete();
+                }
+            }
+        }
         let args = args.unwrap();
         let deferral = args.GetDeferral()?;
+        let mut deferral_guard = DeferralGuard(Some(deferral.clone()));
         let data = args.DataView()?;
         let kind = if data.Contains("Shell IDList Array")? {
             DragKind::StorageItems
@@ -102,7 +111,9 @@ impl WinUiAdapter {
             .cloned();
         let Some(action) = action else {
             args.SetAcceptedOperation(native::DataPackageOperation::None)?;
-            deferral.Complete()?;
+            if let Some(deferral) = deferral_guard.0.take() {
+                deferral.Complete()?;
+            }
             Self::dispatch(
                 event,
                 event_queue,
@@ -162,9 +173,12 @@ impl WinUiAdapter {
                     }
                 }) {
                     callback.cancel();
-                    deferral.Complete()?;
+                    if let Some(deferral) = deferral_guard.0.take() {
+                        deferral.Complete()?;
+                    }
                     return Err(error.into());
                 }
+                deferral_guard.0 = None;
             }
             DragKind::Text => {
                 let operation = data.GetTextAsync()?;
@@ -178,9 +192,12 @@ impl WinUiAdapter {
                     }
                 }) {
                     callback.cancel();
-                    deferral.Complete()?;
+                    if let Some(deferral) = deferral_guard.0.take() {
+                        deferral.Complete()?;
+                    }
                     return Err(error.into());
                 }
+                deferral_guard.0 = None;
             }
             DragKind::Unsupported => unreachable!(),
         }
@@ -272,7 +289,7 @@ impl WinUiAdapter {
                 pending_focus_states
                     .borrow_mut()
                     .insert(object, ElementFocusState::Pointer);
-                if !element.Focus(native::FocusState::Pointer).unwrap() {
+                if !matches!(element.Focus(native::FocusState::Pointer), Ok(true)) {
                     pending_focus_states.borrow_mut().remove(&object);
                     return;
                 }
@@ -281,11 +298,12 @@ impl WinUiAdapter {
                     cleanup_states.borrow_mut().remove(&object);
                 }));
                 // The dispatcher rejects work only once it is shutting down.
-                if !native::DispatcherQueue::GetForCurrentThread()
-                    .unwrap()
-                    .TryEnqueueWithPriority(native::DispatcherQueuePriority::Low, &cleanup)
-                    .unwrap()
-                {
+                let enqueued = native::DispatcherQueue::GetForCurrentThread()
+                    .and_then(|queue| {
+                        queue.TryEnqueueWithPriority(native::DispatcherQueuePriority::Low, &cleanup)
+                    })
+                    .unwrap_or(false);
+                if !enqueued {
                     pending_focus_states.borrow_mut().remove(&object);
                 }
             }));

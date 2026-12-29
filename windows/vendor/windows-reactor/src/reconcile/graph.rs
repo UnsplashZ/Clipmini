@@ -284,21 +284,27 @@ impl RetainedGraph {
     }
 
     pub(super) fn set_window_title_bar(&mut self, object: ObjectId, height: WindowTitleBarHeight) {
-        assert!(
-            self.window_title_bar
-                .is_none_or(|(current, _)| current == object),
-            "window title bar declared more than once"
-        );
-        self.window_title_bar = Some((object, height));
+        if let Some((_, current_height)) = self
+            .window_title_bars
+            .iter_mut()
+            .find(|(current, _)| *current == object)
+        {
+            *current_height = height;
+        } else {
+            self.window_title_bars.push((object, height));
+        }
     }
 
     pub(super) fn clear_window_title_bar(&mut self, object: ObjectId) {
-        if self
-            .window_title_bar
-            .is_some_and(|(current, _)| current == object)
-        {
-            self.window_title_bar = None;
-        }
+        self.window_title_bars
+            .retain(|(current, _)| *current != object);
+    }
+
+    pub(super) fn assert_unique_window_title_bar(&self) {
+        assert!(
+            self.window_title_bars.len() <= 1,
+            "window title bar declared more than once"
+        );
     }
 
     pub(super) fn allocate(&mut self, object: RetainedObject) -> ObjectId {

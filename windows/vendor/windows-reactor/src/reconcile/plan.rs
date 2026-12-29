@@ -15,6 +15,7 @@ impl Planner<'_> {
         }
         let previous_attachments = self.take_attachments(object);
         self.detach_attachments(object, &previous_attachments);
+        let virtual_items = self.retained.get_mut(object).virtual_items.take();
         let previous = std::mem::take(&mut self.retained.get_mut(object).relations);
         for relation in previous {
             match relation.value {
@@ -27,14 +28,35 @@ impl Planner<'_> {
                     self.retire(child);
                 }
                 RetainedRelationValue::Many(children) => {
-                    for (index, child) in children.into_iter().enumerate().rev() {
-                        self.mutations.push(Mutation::Remove {
-                            parent: object,
-                            relation: relation.id,
-                            child,
-                            index,
+                    if let Some(items) = virtual_items
+                        .as_ref()
+                        .filter(|items| items.relation == relation.id)
+                    {
+                        let mut containers = items.containers.iter().collect::<Vec<_>>();
+                        containers.sort_unstable_by_key(|(container, realization)| {
+                            (realization.index, container.0)
                         });
-                        self.retire(child);
+                        for (container, realization) in containers {
+                            self.mutations.push(Mutation::Recycle {
+                                parent: object,
+                                relation: relation.id,
+                                container: *container,
+                                child: realization.child,
+                            });
+                        }
+                        for child in children.into_iter().rev() {
+                            self.retire(child);
+                        }
+                    } else {
+                        for (index, child) in children.into_iter().enumerate().rev() {
+                            self.mutations.push(Mutation::Remove {
+                                parent: object,
+                                relation: relation.id,
+                                child,
+                                index,
+                            });
+                            self.retire(child);
+                        }
                     }
                 }
                 RetainedRelationValue::One(None) => {}
@@ -343,8 +365,10 @@ impl Planner<'_> {
                 .map(|event| event.id)
                 .collect::<Rc<[_]>>();
             self.retained.get_mut(object).events = retain_events(&declaration.events);
-            self.mutations
-                .push(Mutation::SetEvents { object, set, clear });
+            if !set.is_empty() || !clear.is_empty() {
+                self.mutations
+                    .push(Mutation::SetEvents { object, set, clear });
+            }
         }
         self.reconcile_virtual_items(object, declaration);
         let start = self.mutations.len();

@@ -18,6 +18,8 @@ pub use tasks::*;
 pub use window::*;
 
 use expand::*;
+#[cfg(test)]
+pub(crate) use expand::merge_attachments;
 use scope::*;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -219,11 +221,15 @@ pub(crate) fn drive_host<S>(
     }
 }
 
+const ACTIVE_EVENT_DRAIN_CAP: usize = 64;
+
 /// Progress of a drain across the batches it plans.
 pub(crate) struct DrainState {
     report: ComponentDrain,
     processed: usize,
     active_event: Option<NativeEventDispatch>,
+    active_until: Option<u64>,
+    active_processed: usize,
     limit: usize,
 }
 
@@ -362,6 +368,8 @@ impl ComponentHost {
             report: ComponentDrain::default(),
             processed: 0,
             active_event: None,
+            active_until: None,
+            active_processed: 0,
             limit,
         }
     }
@@ -376,33 +384,59 @@ impl ComponentHost {
                 return None;
             }
             let native_pending = state.active_event.is_none() && !self.runtime.prepare_update();
-            let message = (!native_pending)
-                .then(|| {
-                    let mut queue = self.queue.lock().unwrap();
-                    let mut local_queue = self.local_queue.borrow_mut();
-                    let take_local = match (local_queue.front(), queue.messages.front()) {
-                        (Some(local), Some(shared)) => local.sequence < shared.sequence,
-                        (Some(_), None) => true,
-                        _ => false,
-                    };
-                    if take_local {
+            let (message, clear_active) = if native_pending {
+                (None, false)
+            } else {
+                let mut queue = self.queue.lock().unwrap();
+                let mut local_queue = self.local_queue.borrow_mut();
+                let (next_seq, take_local) = match (local_queue.front(), queue.messages.front()) {
+                    (Some(local), Some(shared)) => {
+                        if local.sequence < shared.sequence {
+                            (Some(local.sequence), true)
+                        } else {
+                            (Some(shared.sequence), false)
+                        }
+                    }
+                    (Some(local), None) => (Some(local.sequence), true),
+                    (None, Some(shared)) => (Some(shared.sequence), false),
+                    (None, None) => (None, false),
+                };
+                if let Some(until) = state.active_until
+                    && (state.active_processed >= ACTIVE_EVENT_DRAIN_CAP
+                        || next_seq.is_none_or(|sequence| sequence >= until))
+                {
+                    (None, true)
+                } else if take_local {
+                    (
                         local_queue
                             .pop_front()
-                            .map(|message| (message.component, None, message.value))
-                    } else {
+                            .map(|message| (message.component, None, message.value)),
+                        false,
+                    )
+                } else {
+                    (
                         queue.messages.pop_front().map(|message| {
                             let value = match message.value {
                                 MessageValue::Send(value) => LocalMessageValue::Message(value),
                                 MessageValue::Local(factory) => LocalMessageValue::Factory(factory),
                             };
                             (message.component, message.control, value)
-                        })
-                    }
-                })
-                .flatten();
+                        }),
+                        false,
+                    )
+                }
+            };
+            if clear_active {
+                state.active_event = None;
+                state.active_until = None;
+                state.active_processed = 0;
+                continue;
+            }
             if let Some((component, control, value)) = message {
                 if state.active_event.is_none() {
                     state.processed += 1;
+                } else {
+                    state.active_processed += 1;
                 }
                 if self.scope(component).is_none() {
                     if let Some(control) = control {
@@ -442,13 +476,18 @@ impl ComponentHost {
                 return Some(batch);
             }
             if state.active_event.take().is_some() {
+                state.active_until = None;
+                state.active_processed = 0;
                 continue;
             }
             match self.runtime.next_native_work() {
                 Some(NativeWork::Event(mut event)) => {
                     state.processed += 1;
                     event.invoke();
+                    let until = self.queue.lock().unwrap().next_sequence;
                     state.active_event = Some(event);
+                    state.active_until = Some(until);
+                    state.active_processed = 0;
                 }
                 Some(NativeWork::Virtual(work)) => {
                     state.processed += 1;

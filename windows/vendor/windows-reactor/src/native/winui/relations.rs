@@ -247,11 +247,11 @@ impl WinUiAdapter {
                             return Err(WinUiError::ChildNotFound(movement.child));
                         }
                         values.RemoveAt(previous)?;
-                        let index = if let Some(before) = movement.before {
-                            let before = self.tree_node(before)?;
+                        let index = if let Some(before_id) = movement.before {
+                            let before = self.tree_node(before_id)?;
                             let mut index = 0;
                             if !values.IndexOf(&before, &mut index)? {
-                                return Err(WinUiError::ChildNotFound(movement.child));
+                                return Err(WinUiError::ChildNotFound(before_id));
                             }
                             index
                         } else {
@@ -280,11 +280,11 @@ impl WinUiAdapter {
                                 selected = Some(moved.clone());
                             }
                             values.RemoveAt(previous)?;
-                            let index = if let Some(before) = movement.before {
-                                let before = self.inspectable(before)?;
+                            let index = if let Some(before_id) = movement.before {
+                                let before = self.inspectable(before_id)?;
                                 let mut index = 0;
                                 if !values.IndexOf(&before, &mut index)? {
-                                    return Err(WinUiError::ChildNotFound(movement.child));
+                                    return Err(WinUiError::ChildNotFound(before_id));
                                 }
                                 index
                             } else {

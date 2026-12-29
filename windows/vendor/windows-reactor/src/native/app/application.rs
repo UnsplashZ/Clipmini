@@ -34,6 +34,7 @@ struct IconSlot {
     generation: u64,
     image_pending: bool,
     tooltip_pending: bool,
+    recover_pending: bool,
 }
 
 struct IconEvent {
@@ -194,6 +195,16 @@ impl<A: Application> ApplicationState<A> {
                 }
             }
             if let Some(icon) = self.icons.get_mut(&key) {
+                if icon.recover_pending {
+                    if let Err(error) = icon.native.recover() {
+                        eprintln!(
+                            "failed to recover notification-area icon for {key:?}: {error:?}; \
+                             will retry on the next application render"
+                        );
+                    } else {
+                        icon.recover_pending = false;
+                    }
+                }
                 if icon.image_pending || icon.declaration.path != declaration.path {
                     icon.image_pending = !icon.native.set_icon(&declaration.path).unwrap();
                     if icon.image_pending {
@@ -248,6 +259,7 @@ impl<A: Application> ApplicationState<A> {
                         generation,
                         image_pending: false,
                         tooltip_pending: false,
+                        recover_pending: false,
                     },
                 );
             }
@@ -266,7 +278,7 @@ impl<A: Application> ApplicationState<A> {
     fn dispatch_icon_event(&mut self, event: IconEvent) {
         let Some(icon) = self
             .icons
-            .get(&event.key)
+            .get_mut(&event.key)
             .filter(|icon| icon.generation == event.generation)
         else {
             return;
@@ -308,7 +320,18 @@ impl<A: Application> ApplicationState<A> {
                     .unwrap();
                 self.menu_owner = Some(event.key);
             }
-            NotifyIconEvent::Recover => icon.native.recover().unwrap(),
+            NotifyIconEvent::Recover => {
+                if let Err(error) = icon.native.recover() {
+                    eprintln!(
+                        "failed to recover notification-area icon for {:?}: {error:?}; \
+                         will retry on the next application render",
+                        event.key
+                    );
+                    icon.recover_pending = true;
+                } else {
+                    icon.recover_pending = false;
+                }
+            }
         }
     }
 

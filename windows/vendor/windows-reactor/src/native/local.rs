@@ -87,8 +87,7 @@ impl<T> Drop for Local<T> {
             // Rejected cleanup is covered by the UI thread's shutdown clear.
             _ = self
                 .dispatcher
-                .TryEnqueueWithPriority(DispatcherQueuePriority::Normal, &handler)
-                .unwrap();
+                .TryEnqueueWithPriority(DispatcherQueuePriority::Normal, &handler);
         }
     }
 }

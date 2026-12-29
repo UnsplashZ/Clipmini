@@ -35,6 +35,7 @@ pub(super) struct NativeWindowState {
     rendered: RefCell<Option<windows_core::EventRevoker>>,
     cloak_commit: RefCell<Option<windows_future::IAsyncAction>>,
     closed: Cell<bool>,
+    closed_atomic: Arc<AtomicBool>,
     close_guard: RefCell<Option<windows_core::EventRevoker>>,
     maximize_on_first_show: Cell<bool>,
     placement_callback: RefCell<Option<Rc<dyn Fn(WindowPlacement)>>>,
@@ -197,7 +198,9 @@ impl NativeWindow {
                         return;
                     }
                     // Root layout can exclude a border pixel from the native client area.
-                    let size = window.ClientSize().unwrap();
+                    let Ok(size) = window.ClientSize() else {
+                        return;
+                    };
                     let dpi = unsafe { native::GetDpiForWindow(hwnd.cast()) }.max(96);
                     let dips = 96.0 / f64::from(dpi);
                     observer(WindowSize {
@@ -231,7 +234,10 @@ impl NativeWindow {
                     let Some(sender) = sender.as_ref() else {
                         return;
                     };
-                    let scheme = match sender.ActualTheme().unwrap() {
+                    let Ok(actual_theme) = sender.ActualTheme() else {
+                        return;
+                    };
+                    let scheme = match actual_theme {
                         native::ElementTheme::Dark => ColorScheme::Dark,
                         _ => ColorScheme::Light,
                     };
@@ -456,7 +462,7 @@ impl NativeWindow {
                     .AppWindow()?
                     .Changed(local::handler(move |_, _| {
                         if let Some(state) = state.upgrade() {
-                            state.observe_placement().unwrap();
+                            _ = state.observe_placement();
                         }
                     }))?,
             );
@@ -466,6 +472,7 @@ impl NativeWindow {
     }
 
     pub fn close(&self) -> Result<(), WinUiError> {
+        self.state.closed_atomic.store(true, Ordering::Release);
         // WinUI's backdrop controller crashes when it detaches targets after the
         // window has closed. Release it while the window is still alive.
         self.state.inactive_acrylic.replace(None);
@@ -487,6 +494,7 @@ impl NativeWindow {
 impl NativeWindowState {
     fn mark_closed(&self) {
         self.closed.set(true);
+        self.closed_atomic.store(true, Ordering::Release);
         if let Ok(acrylic) = self.inactive_acrylic.try_borrow()
             && let Some(acrylic) = acrylic.as_ref()
         {
@@ -667,8 +675,11 @@ fn uncloak_on_first_frame(state: &Rc<NativeWindowState>) {
         let compositor = state.window.cast::<native::IWindow>()?.Compositor()?;
         let action = compositor.RequestCommitAsync()?;
         let raw = hwnd as usize;
+        let closed = Arc::clone(&state.closed_atomic);
         action.when(move |_| {
-            set_cloaked(raw as *mut core::ffi::c_void, false);
+            if !closed.load(Ordering::Acquire) {
+                set_cloaked(raw as *mut core::ffi::c_void, false);
+            }
         })?;
         *state.cloak_commit.borrow_mut() = Some(action);
         Ok(())
@@ -741,6 +752,7 @@ impl WinUiAdapter {
             rendered: RefCell::new(None),
             cloak_commit: RefCell::new(None),
             closed: Cell::new(false),
+            closed_atomic: Arc::new(AtomicBool::new(false)),
             close_guard: RefCell::new(None),
             maximize_on_first_show: Cell::new(false),
             placement_callback: RefCell::new(None),

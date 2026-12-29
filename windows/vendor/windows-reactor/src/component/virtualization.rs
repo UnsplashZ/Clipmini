@@ -88,7 +88,6 @@ impl ComponentHost {
                 self.scope_mut(id).unwrap().contexts = contexts;
                 let declaration = self.expand_virtual_view(id, view, &mut expansion);
                 let retired = self.unseen_scopes(&expansion.seen);
-                let publication = self.resolve_window_publication(&expansion.pending, &retired);
                 let batch = self
                     .runtime
                     .plan_realize_virtual(&lease, index, declaration.clone());
@@ -103,7 +102,7 @@ impl ComponentHost {
                 self.prepare_scope_retirement(&retired);
                 self.retire_unseen(&expansion.seen);
                 self.sweep_virtual_rows();
-                self.publish_committed_window(publication);
+                self.publish_window();
                 batch
             }
             VirtualWork::Recycle { lease } => {

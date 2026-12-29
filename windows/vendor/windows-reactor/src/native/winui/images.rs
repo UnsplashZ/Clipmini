@@ -132,9 +132,41 @@ impl<T> ImageCache<T> {
         });
         // Holding a weak reference keeps the allocation, and so its key, from being reused.
         self.bytes.retain(|_, (owner, pool)| {
-            pool.retain(|pooled| pooled.used.get() || !pending(&pooled.image));
+            let mut kept_idle = false;
+            pool.retain(|pooled| {
+                if pooled.used.get() {
+                    true
+                } else if !pending(&pooled.image) && !kept_idle {
+                    kept_idle = true;
+                    true
+                } else {
+                    false
+                }
+            });
             !pool.is_empty() && owner.as_ref().is_none_or(|owner| owner.strong_count() != 0)
         });
+    }
+}
+
+#[cfg(test)]
+impl<T> ImageCache<T> {
+    pub(super) fn byte_pool_used_flags(&self) -> Vec<bool> {
+        self.bytes
+            .values()
+            .next()
+            .map(|(_, pool)| pool.iter().map(|entry| entry.used.get()).collect())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn byte_pool_values(&self) -> Vec<T>
+    where
+        T: Copy,
+    {
+        self.bytes
+            .values()
+            .next()
+            .map(|(_, pool)| pool.iter().map(|entry| *entry.image).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -290,7 +322,7 @@ impl NativeImageSource {
         let image = Rc::downgrade(self);
         let loaded = element.Loaded(local::handler(move |_, _| {
             if let Some(image) = image.upgrade() {
-                start(&image).unwrap();
+                _ = start(&image);
             }
         }))?;
         // Replaces the observer of a previous user that left before loading.

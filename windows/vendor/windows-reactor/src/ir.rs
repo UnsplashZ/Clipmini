@@ -195,6 +195,8 @@ pub(crate) const MAX_OBJECTS: usize = 65_536;
 pub(crate) struct DeclarationValidator {
     references: HashSet<usize>,
     keys: HashSet<Key>,
+    menu_keys: HashSet<Key>,
+    has_title_bar: bool,
 }
 
 impl DeclarationValidator {
@@ -204,6 +206,8 @@ impl DeclarationValidator {
     pub(crate) fn validate(&mut self, root: &Declaration) -> usize {
         self.references.clear();
         self.keys.clear();
+        self.menu_keys.clear();
+        self.has_title_bar = false;
         let mut objects = 0;
         validate_object(
             root,
@@ -211,6 +215,8 @@ impl DeclarationValidator {
             &mut objects,
             &mut self.references,
             &mut self.keys,
+            &mut self.menu_keys,
+            &mut self.has_title_bar,
             true,
             None,
         );
@@ -265,6 +271,8 @@ fn validate_object(
     objects: &mut usize,
     references: &mut HashSet<usize>,
     keys: &mut HashSet<Key>,
+    menu_keys: &mut HashSet<Key>,
+    has_title_bar: &mut bool,
     content_dialog_allowed: bool,
     internal_kind: Option<ObjectType>,
 ) {
@@ -276,6 +284,10 @@ fn validate_object(
     ) && internal_kind != Some(declaration.kind)
     {
         invalid_attachment(declaration.kind);
+    }
+    if declaration.window_title_bar.is_some() {
+        assert!(!*has_title_bar, "window title bar declared more than once");
+        *has_title_bar = true;
     }
     assert!(
         declaration
@@ -295,6 +307,8 @@ fn validate_object(
                 objects,
                 references,
                 keys,
+                menu_keys,
+                has_title_bar,
                 false,
                 None,
             );
@@ -314,6 +328,8 @@ fn validate_object(
                 objects,
                 references,
                 keys,
+                menu_keys,
+                has_title_bar,
                 false,
                 None,
             );
@@ -322,15 +338,16 @@ fn validate_object(
             if object_category(declaration.kind) != ObjectCategory::Visual {
                 invalid_attachment(declaration.kind);
             }
-            validate_menu_items(&menu.menu.items, &mut HashSet::new());
+            menu_keys.clear();
+            validate_menu_items(&menu.menu.items, menu_keys);
         }
         if let Some(flyout) = &attachments.command_bar_flyout {
             if declaration.kind != ObjectType::Button {
                 invalid_attachment(declaration.kind);
             }
-            let mut keys = HashSet::new();
-            validate_commands(&flyout.flyout.primary, &mut keys);
-            validate_commands(&flyout.flyout.secondary, &mut keys);
+            menu_keys.clear();
+            validate_commands(&flyout.flyout.primary, menu_keys);
+            validate_commands(&flyout.flyout.secondary, menu_keys);
         }
         if attachments.flyout.is_some()
             && (attachments.menu.is_some() || attachments.command_bar_flyout.is_some())
@@ -348,6 +365,8 @@ fn validate_object(
                 objects,
                 references,
                 keys,
+                menu_keys,
+                has_title_bar,
                 false,
                 Some(ObjectType::ContentDialog),
             );
@@ -451,6 +470,8 @@ fn validate_object(
                         objects,
                         references,
                         keys,
+                        menu_keys,
+                        has_title_bar,
                         content_dialog_allowed,
                         None,
                     );
@@ -476,6 +497,8 @@ fn validate_object(
                         objects,
                         references,
                         keys,
+                        menu_keys,
+                        has_title_bar,
                         content_dialog_allowed,
                         None,
                     );

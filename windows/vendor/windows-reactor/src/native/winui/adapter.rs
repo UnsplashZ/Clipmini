@@ -631,7 +631,7 @@ impl WinUiAdapter {
                 let loaded_element = element;
                 let loaded_changed = Rc::clone(&changed);
                 let loaded = framework.Loaded(local::handler(move |_, _| {
-                    observe_xaml_scale(&loaded_element, &loaded_changed, callback.clone()).unwrap();
+                    _ = observe_xaml_scale(&loaded_element, &loaded_changed, callback.clone());
                 }))?;
                 self.observations.insert(
                     (object, observation),
@@ -668,11 +668,12 @@ impl WinUiAdapter {
                         move |_, args| {
                             if let Some(args) = args.as_ref()
                                 && let Ok(value) = args.NewSize()
+                                && let Ok(scale) = xaml_scale(&size_element)
                             {
                                 size_callback.call(CompositionHostEvent::Metrics {
                                     width: f64::from(value.width),
                                     height: f64::from(value.height),
-                                    scale: xaml_scale(&size_element).unwrap(),
+                                    scale,
                                 });
                             }
                         },
@@ -699,7 +700,7 @@ impl WinUiAdapter {
                     .clone()
                     .Loaded(local::handler(move |_, _| {
                         let framework = loaded_framework.clone();
-                        observe_xaml_scale(
+                        _ = observe_xaml_scale(
                             &loaded_element,
                             &loaded_changed,
                             Callback::new({
@@ -712,8 +713,7 @@ impl WinUiAdapter {
                                     });
                                 }
                             }),
-                        )
-                        .unwrap();
+                        );
                     }))?;
                 self.observations.insert(
                     (object, observation),
@@ -975,7 +975,9 @@ fn resolve_scroll_id(
             Some((completion, Err(IntegrationError::Unavailable)))
         }
         Ok(id) => {
-            if let Some(result) = sync_completed.remove(&(object, id)) {
+            let sync = sync_completed.remove(&(object, id));
+            sync_completed.retain(|&(obj, _), _| obj != object);
+            if let Some(result) = sync {
                 return Some((completion, result));
             }
             tracking.issued = Some(Instant::now());
@@ -1089,5 +1091,53 @@ mod tests {
             Callback::new(|_| {}),
         );
         assert!(matches!(noop, Some((_, Err(IntegrationError::Unavailable)))));
+    }
+
+    #[test]
+    fn resolve_scroll_id_clears_stale_sync_entries_on_ok_id() {
+        let object = ObjectId::test(3);
+        let other = ObjectId::test(4);
+        let mut tracking = ScrollTracking {
+            issuing: true,
+            issued: None,
+            pending: HashMap::new(),
+        };
+        let mut sync_completed = HashMap::new();
+        sync_completed.insert((object, 1), Ok(sample_metrics()));
+        sync_completed.insert((object, 2), Ok(sample_metrics()));
+        sync_completed.insert((other, 99), Ok(sample_metrics()));
+
+        // Completing Ok(2) removes both (object, 2) and stale (object, 1), leaving `other`.
+        let immediate = resolve_scroll_id(
+            object,
+            Ok(2),
+            0.0,
+            0.0,
+            &mut tracking,
+            &mut sync_completed,
+            Callback::new(|_| {}),
+        );
+        assert!(immediate.is_some());
+        assert!(!sync_completed.contains_key(&(object, 1)));
+        assert!(!sync_completed.contains_key(&(object, 2)));
+        assert!(sync_completed.contains_key(&(other, 99)));
+
+        // Non-sync Ok(5) still purges any stale entries for `object` without touching `other`.
+        sync_completed.insert((object, 3), Ok(sample_metrics()));
+        tracking.issuing = true;
+        assert!(
+            resolve_scroll_id(
+                object,
+                Ok(5),
+                0.0,
+                0.0,
+                &mut tracking,
+                &mut sync_completed,
+                Callback::new(|_| {}),
+            )
+            .is_none()
+        );
+        assert!(!sync_completed.contains_key(&(object, 3)));
+        assert!(sync_completed.contains_key(&(other, 99)));
     }
 }

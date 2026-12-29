@@ -4,8 +4,8 @@ use bindings::{Grid, HorizontalAlignment, VerticalAlignment, *};
 const HOST_SIZE: i32 = 2;
 
 pub(super) struct TransientMenuHost {
+    _loaded: Option<windows_core::EventRevoker>,
     state: Rc<RefCell<TransientMenuState>>,
-    _loaded: windows_core::EventRevoker,
 }
 
 #[derive(Clone)]
@@ -112,8 +112,8 @@ impl TransientMenuHost {
         }))?;
 
         Ok(Self {
+            _loaded: Some(loaded),
             state,
-            _loaded: loaded,
         })
     }
 
@@ -199,7 +199,7 @@ impl TransientMenuHandle {
     pub(super) fn is_open(&self) -> bool {
         self.state.upgrade().is_some_and(|state| {
             let state = state.borrow();
-            state.menu.is_some() || state.pending.is_some()
+            state.menu.as_ref().is_some_and(|menu| menu.live.get()) || state.pending.is_some()
         })
     }
 
@@ -228,6 +228,9 @@ impl TransientMenuHandle {
         })?;
         {
             let mut state = state.borrow_mut();
+            if state.menu.as_ref().is_some_and(|menu| !menu.live.get()) {
+                state.menu = None;
+            }
             if state.pending.is_some() || state.menu.is_some() {
                 return Err(windows_core::Error::new(
                     E_FAIL,
@@ -261,6 +264,7 @@ fn position_host(host: &windows_window::Window, position: ScreenPoint) -> window
 
 impl Drop for TransientMenuHost {
     fn drop(&mut self) {
+        self._loaded.take();
         let mut state = self.state.borrow_mut();
         if let Some(active) = state.menu.take() {
             let flyout = active.flyout.clone();
@@ -268,6 +272,10 @@ impl Drop for TransientMenuHost {
             _ = flyout.Hide();
         }
         state.pending = None;
+        _ = state._source.SetContent(None::<&UIElement>);
+        if let Ok(closable) = state._source.cast::<IClosable>() {
+            _ = closable.close();
+        }
     }
 }
 
@@ -317,8 +325,11 @@ fn menu_callback(callback: Rc<RefCell<Callback<Key>>>, live: Rc<Cell<bool>>) -> 
 fn show_pending(state: &Rc<RefCell<TransientMenuState>>) -> windows_core::Result<()> {
     let (theme, dispatcher, host_hwnd, menu, generation) = {
         let mut state = state.borrow_mut();
-        if !state.loaded || state.menu.is_some() {
+        if !state.loaded || state.menu.as_ref().is_some_and(|menu| menu.live.get()) {
             return Ok(());
+        }
+        if state.menu.is_some() {
+            state.menu = None;
         }
         let Some(menu) = state.pending.take() else {
             return Ok(());
@@ -370,9 +381,7 @@ fn show_pending(state: &Rc<RefCell<TransientMenuState>>) -> windows_core::Result
                 state.menu = None;
             }));
             // A dispatcher that is shutting down rejects the cleanup and drops the menu itself.
-            dispatcher
-                .TryEnqueueWithPriority(DispatcherQueuePriority::Normal, &cleanup)
-                .unwrap();
+            _ = dispatcher.TryEnqueueWithPriority(DispatcherQueuePriority::Normal, &cleanup);
         }))?);
 
         state.borrow_mut().menu = Some(ActiveMenu {

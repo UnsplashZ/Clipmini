@@ -158,8 +158,19 @@ impl Planner<'_> {
             return;
         };
         let declaration = desired.declaration();
-        let object = match &previous {
-            Some(previous) => self.reconcile_object(previous.object, &declaration),
+        let object = match previous.as_ref() {
+            Some(previous)
+                if self.retained.get(previous.object).unwrap().kind == declaration.kind =>
+            {
+                self.reconcile_object(previous.object, &declaration)
+            }
+            Some(previous) => {
+                if !replaced {
+                    self.detach_tooltip(target, previous);
+                }
+                self.retire(previous.object);
+                self.mount(&declaration)
+            }
             None => self.mount(&declaration),
         };
         let tooltip = RetainedTooltip {
@@ -201,8 +212,19 @@ impl Planner<'_> {
             return;
         };
         let declaration = desired.declaration();
-        let object = match &previous {
-            Some(previous) => self.reconcile_object(previous.object, &declaration),
+        let object = match previous.as_ref() {
+            Some(previous)
+                if self.retained.get(previous.object).unwrap().kind == declaration.kind =>
+            {
+                self.reconcile_object(previous.object, &declaration)
+            }
+            Some(previous) => {
+                if !replaced {
+                    self.detach_flyout(target, previous);
+                }
+                self.retire(previous.object);
+                self.mount(&declaration)
+            }
             None => self.mount(&declaration),
         };
         let flyout = RetainedFlyout {

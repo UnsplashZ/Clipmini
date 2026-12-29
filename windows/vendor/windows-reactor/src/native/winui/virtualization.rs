@@ -253,7 +253,16 @@ impl NativeVirtualSource_Impl {
             .iter()
             .filter(|&&key| survivors.contains(key))
             .eq(survivors.keys.iter());
-        if survivors.keys.is_empty() || !ordered {
+        let removed_count = previous
+            .keys
+            .iter()
+            .filter(|&&key| !survivors.contains(key))
+            .count();
+        let inserted_count = keys.keys.len() - survivors.keys.len();
+        if survivors.keys.is_empty()
+            || !ordered
+            || removed_count.saturating_add(inserted_count) > 64
+        {
             *self.keys.lock().unwrap() = Keys::new(keys);
             return self.notify(CollectionChange::Reset, 0);
         }

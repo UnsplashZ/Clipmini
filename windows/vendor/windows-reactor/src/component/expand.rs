@@ -1,7 +1,7 @@
 use super::*;
 use std::borrow::Cow;
 
-fn merge_attachments(
+pub(crate) fn merge_attachments(
     current: &mut Option<Box<DeclaredAttachments>>,
     additional: Option<Box<DeclaredAttachments>>,
 ) {
@@ -12,9 +12,25 @@ fn merge_attachments(
     if additional.tooltip.is_some() {
         current.tooltip = additional.tooltip;
     }
+    if additional.flyout.is_some() {
+        current.flyout = additional.flyout;
+    }
+    if additional.menu.is_some() {
+        current.menu = additional.menu;
+    }
+    if additional.command_bar_flyout.is_some() {
+        current.command_bar_flyout = additional.command_bar_flyout;
+    }
     if additional.content_dialog.is_some() {
         current.content_dialog = additional.content_dialog;
     }
+    assert!(
+        u8::from(current.flyout.is_some())
+            + u8::from(current.menu.is_some())
+            + u8::from(current.command_bar_flyout.is_some())
+            <= 1,
+        "flyout, menu, and command bar flyout are mutually exclusive"
+    );
 }
 
 struct PreparedComponentExpansion {
@@ -330,6 +346,7 @@ impl ComponentHost {
                 path,
             )
             .map(Cow::into_owned);
+        self.scope_mut(prepared.id).unwrap().attachments = attachments.clone();
         merge_attachments(&mut declaration.attachments, attachments);
         (prepared.id, declaration)
     }
@@ -515,17 +532,23 @@ impl ComponentHost {
         self.refresh_roots_from(declaration, object);
     }
 
-    pub(super) fn refresh_roots_from(&mut self, declaration: &Declaration, object: ObjectId) {
+    pub(super) fn bind_root_chain(&mut self, mut component: Option<ComponentId>, object: ObjectId) {
+        let endpoint = self.runtime.reference_endpoint();
         // The declaring component and each ancestor whose view is that component share the root.
-        let mut component = declaration.component;
         while let Some(id) = component {
             let scope = self.scope_mut(id).unwrap();
             scope.root = Some(object);
-            scope.reference.set(Some(object));
+            if !scope.reference.is_bound_to(&endpoint, object) {
+                scope.reference.bind(endpoint.clone(), object);
+            }
             component = scope
                 .parent
                 .filter(|&parent| self.scope(parent).unwrap().root_child == Some(id));
         }
+    }
+
+    pub(super) fn refresh_roots_from(&mut self, declaration: &Declaration, object: ObjectId) {
+        self.bind_root_chain(declaration.component, object);
         if let Some(attachments) = &declaration.attachments {
             if let Some(tooltip) = &attachments.tooltip {
                 let tooltip_object = self.runtime.graph().tooltip(object).unwrap();
@@ -552,10 +575,14 @@ impl ComponentHost {
                     self.refresh_roots_from(child.as_object(), object);
                 }
                 RelationValue::Many(children) => {
+                    let child_objects = self.runtime.graph().children(object, relation.id).unwrap();
+                    let child_objects = if children.is_empty() {
+                        Vec::new()
+                    } else {
+                        child_objects.to_vec()
+                    };
                     for (index, child) in children.iter().enumerate() {
-                        let object =
-                            self.runtime.graph().children(object, relation.id).unwrap()[index];
-                        self.refresh_roots_from(child.as_object(), object);
+                        self.refresh_roots_from(child.as_object(), child_objects[index]);
                     }
                 }
                 RelationValue::One(None) => {}

@@ -132,6 +132,7 @@ impl<C: Component> ErasedComponent for TypedScope<C> {
 }
 
 pub(super) struct Scope {
+    pub(super) attachments: Option<Box<DeclaredAttachments>>,
     pub(super) children: HashMap<Key, ComponentId>,
     pub(super) component: Box<dyn ErasedComponent>,
     pub(super) contexts: ContextEnvironment,
@@ -222,6 +223,7 @@ impl ComponentHost {
             &contexts,
         );
         let scope = Scope {
+            attachments: None,
             children: HashMap::new(),
             component,
             contexts,
@@ -248,22 +250,33 @@ impl ComponentHost {
     /// Plans a component render and completes its structural host work. Effect setup waits for
     /// `complete_batch` so it runs after the native application.
     pub(super) fn plan_render(&mut self, id: ComponentId, render: ComponentRender) -> NativeBatch {
-        let contexts = Rc::clone(&self.scope(id).unwrap().contexts);
+        let (contexts, parent_attachments) = {
+            let scope = self.scope(id).unwrap();
+            (Rc::clone(&scope.contexts), scope.attachments.clone())
+        };
         self.begin_batch();
         self.mark_busy_ancestors(id);
         let root = self.scope(id).unwrap().root.unwrap();
         let mut expansion = ExpansionState::default();
         let view = expansion.push_render(id, render, Rc::clone(&contexts));
-        let view = self.expand_view(id, view, &contexts, 0, &mut expansion);
+        let mut view = self.expand_view(id, view, &contexts, 0, &mut expansion);
+        if parent_attachments.is_some() {
+            let mut declaration = view.0.object();
+            merge_attachments(&mut declaration.attachments, parent_attachments);
+            view = View(DeclaredNode::Object(declaration));
+        }
         let retired = self.unseen_scopes(&expansion.seen);
-        let publication = self.resolve_window_publication(&expansion.pending, &retired);
         let batch = self.runtime.plan_subtree_update(root, view.clone());
         self.prepare_pending(expansion.pending);
         self.prepare_scope_retirement(&retired);
-        self.refresh_roots_from(view.0.as_object(), root);
+        if self.scope(id).unwrap().children.is_empty() && expansion.seen.len() <= 1 {
+            self.bind_root_chain(view.0.as_object().component, root);
+        } else {
+            self.refresh_roots_from(view.0.as_object(), root);
+        }
         self.retire_unseen(&expansion.seen);
         self.sweep_virtual_rows();
-        self.publish_committed_window(publication);
+        self.publish_window();
         batch
     }
 

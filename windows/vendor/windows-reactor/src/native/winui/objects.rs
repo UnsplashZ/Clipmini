@@ -328,6 +328,9 @@ impl WinUiAdapter {
                         .insert(com_identity(&node.value)?, Rc::clone(text));
                 } else {
                     node.text = HSTRING::new();
+                    tree_node_texts
+                        .borrow_mut()
+                        .insert(com_identity(&node.value)?, Rc::from(""));
                 }
                 if node.content.is_none() {
                     let content: IInspectable =
@@ -608,7 +611,8 @@ pub(super) fn set_properties(
         }
     }
     if style_dirty {
-        state.borrow_mut().apply_style_state(object)?;
+        let (element, style) = state.borrow_mut().prepare_style_state(object)?;
+        element.SetStyle(style.as_ref())?;
     }
     if initializing {
         state

@@ -138,7 +138,7 @@ pub struct IClosable_Vtbl {
     Close: unsafe extern "system" fn(*mut core::ffi::c_void) -> HRESULT,
 }
 impl IClosable {
-    fn close(&self) -> windows_core::Result<()> {
+    pub(crate) fn close(&self) -> windows_core::Result<()> {
         unsafe { (Interface::vtable(self).Close)(Interface::as_raw(self)).ok() }
     }
 }

@@ -442,7 +442,7 @@ pub struct RetainedGraph {
     root: Option<ObjectId>,
     objects: Vec<RetainedSlot>,
     free: Vec<u32>,
-    window_title_bar: Option<(ObjectId, WindowTitleBarHeight)>,
+    window_title_bars: Vec<(ObjectId, WindowTitleBarHeight)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -497,6 +497,12 @@ fn apply_reference_changes(endpoint: &ReferenceEndpoint, changes: Vec<ReferenceC
 }
 
 fn defer_window_title_bar_sets(mutations: &mut Vec<Mutation>) {
+    if !mutations
+        .iter()
+        .any(|mutation| matches!(mutation, Mutation::SetWindowTitleBar { .. }))
+    {
+        return;
+    }
     let (deferred, immediate): (Vec<_>, Vec<_>) = std::mem::take(mutations)
         .into_iter()
         .partition(|mutation| matches!(mutation, Mutation::SetWindowTitleBar { .. }));

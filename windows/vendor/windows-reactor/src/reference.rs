@@ -95,13 +95,29 @@ impl<T> ElementRef<T> {
     }
 
     pub(crate) fn set(&self, object: Option<ObjectId>) {
+        if object.is_none() {
+            self.retire_current_binding();
+        }
         let mut target = self.target.borrow_mut();
         target.binding = None;
         target.direct = object;
     }
 
+    pub(crate) fn is_bound_to(&self, endpoint: &ReferenceEndpoint, object: ObjectId) -> bool {
+        self.target
+            .borrow()
+            .binding
+            .as_ref()
+            .is_some_and(|binding| binding.object == object && binding.endpoint.same(endpoint))
+    }
+
     pub(crate) fn identity(&self) -> usize {
         Rc::as_ptr(&self.target) as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observation_count(&self) -> usize {
+        self.target.borrow().observations.len()
     }
 
     pub(crate) fn erased(&self) -> ElementRef {
@@ -207,6 +223,11 @@ impl<T> ElementRef<T> {
         });
         let binding = {
             let mut target = self.target.borrow_mut();
+            target.observations.retain(|observation| {
+                observation
+                    .upgrade()
+                    .is_some_and(|observation| observation.active.get())
+            });
             target.observations.push(Rc::downgrade(&registration));
             target.binding.clone()
         };
@@ -593,7 +614,15 @@ impl Drop for ElementObservation {
         let Some(target) = self.0.target.upgrade() else {
             return;
         };
-        let binding = target.borrow().binding.clone();
+        let binding = {
+            let mut target = target.borrow_mut();
+            target.observations.retain(|observation| {
+                observation
+                    .upgrade()
+                    .is_some_and(|observation| observation.active.get())
+            });
+            target.binding.clone()
+        };
         let Some(binding) = binding else {
             return;
         };

@@ -606,6 +606,10 @@ impl Planner<'_> {
             declared.relation,
             declaration.kind
         );
+        let next_owner = declared.owner.or(declaration.component);
+        if previous.items == declared.items && previous.owner == next_owner {
+            return;
+        }
         let keys = match (&previous.items, &declared.items) {
             (VirtualItems::Lazy(previous_source), VirtualItems::Lazy(next_source))
                 if previous_source.key_revision == next_source.key_revision

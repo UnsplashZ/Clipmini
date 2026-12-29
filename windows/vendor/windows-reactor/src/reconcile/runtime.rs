@@ -21,10 +21,39 @@ impl Runtime {
         &self.adapter
     }
 
+    pub(crate) fn reference_endpoint(&self) -> ReferenceEndpoint {
+        self.references.clone()
+    }
+
+    fn enqueue_virtual_refreshes(&mut self, refreshes: Vec<RealizationRequest>) {
+        for request in refreshes {
+            if let RealizationRequest::Realize {
+                collection,
+                container,
+                ..
+            } = request
+            {
+                self.virtual_refreshes.retain(|existing| {
+                    !matches!(
+                        existing,
+                        RealizationRequest::Realize {
+                            collection: existing_collection,
+                            container: existing_container,
+                            ..
+                        } if *existing_collection == collection
+                            && *existing_container == container
+                    )
+                });
+            }
+            self.virtual_refreshes.push_back(request);
+        }
+    }
+
     /// Takes the planned mutations as a batch. The retained graph already reflects the batch, so
     /// later planning, including a realization nested inside the batch's native application,
     /// builds on it.
     pub(super) fn take_batch(&mut self, references: Vec<ReferenceChange>) -> NativeBatch {
+        self.graph.assert_unique_window_title_bar();
         let mut mutations = std::mem::take(&mut self.mutations);
         defer_window_title_bar_sets(&mut mutations);
         NativeBatch {
@@ -44,8 +73,8 @@ impl Runtime {
         let mut mutations = batch.mutations;
         apply_reference_changes(&self.references, batch.references);
         let stats = UpdateStats::capture(&mutations);
-        if mutations.capacity() > 256 {
-            mutations = Vec::with_capacity(256);
+        if mutations.capacity() > 4096 {
+            mutations = Vec::with_capacity(4096);
         }
         if mutations.capacity() > self.mutations.capacity() {
             mutations.clear();
@@ -164,13 +193,15 @@ impl Runtime {
         if let Some(request) = self.virtual_refreshes.pop_front() {
             return Some(self.realization_work(request));
         }
+        let mut dispatched = false;
         for _ in 0..64 {
             if !self.dispatch_imperative() {
-                return None;
+                return dispatched.then_some(NativeWork::Maintenance);
             }
+            dispatched = true;
         }
         self.references.wake();
-        None
+        dispatched.then_some(NativeWork::Maintenance)
     }
 
     fn realization_work(&mut self, request: RealizationRequest) -> NativeWork {
@@ -243,7 +274,7 @@ impl Runtime {
         };
         planner.retained.root = Some(root);
         let batch = self.take_batch(references);
-        self.virtual_refreshes.extend(virtual_refreshes);
+        self.enqueue_virtual_refreshes(virtual_refreshes);
         self.apply_batch(batch)
     }
 
@@ -264,10 +295,19 @@ impl Runtime {
         self.assert_ready();
         self.mutations.clear();
         let declaration = declaration.0.object();
-        self.validator.validate(&declaration);
         let Some(previous) = self.graph.kind(object) else {
             panic!("stale object {object:?}");
         };
+        if previous == declaration.kind {
+            let mut remaining = MAX_OBJECTS;
+            if self
+                .graph
+                .matches_subtree_declaration(object, &declaration, &mut remaining)
+            {
+                return NativeBatch::default();
+            }
+        }
+        self.validator.validate(&declaration);
         if previous != declaration.kind {
             let owner = owner.or_else(|| self.graph.owner(object));
             let Some((parent, relation)) = owner else {
@@ -298,13 +338,6 @@ impl Runtime {
                 declaration.kind
             );
         }
-        let mut remaining = MAX_OBJECTS;
-        if self
-            .graph
-            .matches_subtree_declaration(object, &declaration, &mut remaining)
-        {
-            return NativeBatch::default();
-        }
         let mut references = Vec::new();
         let mut virtual_refreshes = Vec::new();
         let mut planner = Planner {
@@ -319,7 +352,39 @@ impl Runtime {
             planner.replace_object(object, &declaration);
         }
         let batch = self.take_batch(references);
-        self.virtual_refreshes.extend(virtual_refreshes);
+        self.enqueue_virtual_refreshes(virtual_refreshes);
         batch
+    }
+}
+
+#[cfg(test)]
+impl Runtime {
+    pub(crate) fn mount_for_test(&mut self, view: impl Into<View>) -> ObjectId {
+        let declaration = view.into().0.object();
+        let root = {
+            let mut planner = Planner {
+                retained: &mut self.graph,
+                mutations: &mut self.mutations,
+                references: &mut Vec::new(),
+                virtual_refreshes: None,
+            };
+            let root = planner.mount(&declaration);
+            planner.retained.root = Some(root);
+            root
+        };
+        let _ = self.take_batch(Vec::new());
+        root
+    }
+
+    pub(crate) fn virtual_work_for_test(&self, request: RealizationRequest) -> Option<VirtualWork> {
+        self.graph.virtual_work(request)
+    }
+
+    pub(crate) fn enqueue_virtual_refreshes_for_test(&mut self, refreshes: Vec<RealizationRequest>) {
+        self.enqueue_virtual_refreshes(refreshes);
+    }
+
+    pub(crate) fn virtual_refreshes_for_test(&self) -> &VecDeque<RealizationRequest> {
+        &self.virtual_refreshes
     }
 }

@@ -1118,3 +1118,83 @@ fn generated_feedback_pairs_written_properties_with_their_reporting_event() {
         assert_eq!(reporting_event(kind, property), event);
     }
 }
+
+#[test]
+fn image_cache_prune_evicts_surplus_idle_duplicates() {
+    let created = Cell::new(0);
+    let get = |cache: &mut ImageCache<u32>, source: &ImageSourceValue| {
+        cache
+            .get_or_insert(source, || {
+                created.set(created.get() + 1);
+                Ok::<_, ()>(created.get())
+            })
+            .unwrap()
+    };
+    let mut cache = ImageCache::default();
+    let bytes = EncodedImage::new(b"<svg/>".to_vec());
+    let source = ImageSourceValue::Svg(bytes.clone());
+
+    let first = get(&mut cache, &source);
+    let second = get(&mut cache, &source);
+    let third = get(&mut cache, &source);
+    let active_value = **third;
+    assert_eq!(cache.bytes.values().next().unwrap().1.len(), 3);
+
+    // Release two idle non-pending sources while one stays in use.
+    drop(first);
+    drop(second);
+    cache.prune(|_| false);
+
+    let used_flags = cache.byte_pool_used_flags();
+    let values = cache.byte_pool_values();
+    assert_eq!(used_flags.len(), 2, "must retain 1 active + at most 1 idle entry");
+    assert_eq!(used_flags.iter().filter(|used| **used).count(), 1);
+    assert!(values.contains(&active_value));
+
+    // Dropping the last active source and pruning again leaves at most 1 idle entry.
+    drop(third);
+    cache.prune(|_| false);
+    assert_eq!(cache.byte_pool_used_flags(), vec![false]);
+    drop((source, bytes));
+}
+
+#[test]
+fn deferred_style_dirty_check_ignores_noops() {
+    let mut adapter = WinUiAdapter::default();
+    let object = ObjectId::test(42);
+
+    // Clearing when no style state exists is a no-op.
+    assert!(!adapter.set_button_style_deferred(object, None));
+    assert!(!adapter.set_button_style_deferred(object, Some(ButtonStyle::Default)));
+    assert!(!adapter.set_theme_brush_deferred(object, PropertyId::Background, None));
+
+    // Setting a button style for the first time is dirty; setting it again is a no-op.
+    assert!(adapter.set_button_style_deferred(object, Some(ButtonStyle::Accent)));
+    assert!(!adapter.set_button_style_deferred(object, Some(ButtonStyle::Accent)));
+
+    // Setting a theme brush for the first time is dirty; setting the same brush is a no-op.
+    assert!(adapter.set_theme_brush_deferred(
+        object,
+        PropertyId::Background,
+        Some(ThemeBrush::CardBackground)
+    ));
+    assert!(!adapter.set_theme_brush_deferred(
+        object,
+        PropertyId::Background,
+        Some(ThemeBrush::CardBackground)
+    ));
+
+    // Changing to a different brush is dirty; clearing an absent property is a no-op.
+    assert!(adapter.set_theme_brush_deferred(
+        object,
+        PropertyId::Background,
+        Some(ThemeBrush::Accent)
+    ));
+    assert!(!adapter.set_theme_brush_deferred(object, PropertyId::Foreground, None));
+
+    // Clearing an existing brush and base style are dirty once, then no-ops.
+    assert!(adapter.set_theme_brush_deferred(object, PropertyId::Background, None));
+    assert!(!adapter.set_theme_brush_deferred(object, PropertyId::Background, None));
+    assert!(adapter.set_button_style_deferred(object, None));
+    assert!(!adapter.set_button_style_deferred(object, None));
+}
