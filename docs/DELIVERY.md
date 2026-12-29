@@ -1,5 +1,11 @@
 # 验收方法与记录
 
+## 2026-12-29 版本 0.5.16 旧版卸载器自动升级与双端稳定性/性能优化
+
+macOS 端通过全量 `cargo test --locked`（核心库 87 项与 macOS 应用 158 项全部通过、零警告）、`bash -n packaging/release.sh packaging/install-app.sh` 与 `python3 packaging/test_artifacts.py`（3 项通过），覆盖 Finder 文件引用 URL 排除、`release.sh` 保留 ARMv8 硬件加速、保留规则收紧 fail-closed、超 2,000 条合并窗口保活、缩略图线程 AutoreleasePool 清理、`ETag`/`304` 更新检查、`load_first_matching` 按需解密、进程内 `SecCodeCopySelf` 签名检查及快速查看/面板绘制优化。
+
+Windows 11 x64 实机通过 `cargo test --locked --lib --features bundled-sqlite`（87 项通过）、`cargo test --manifest-path windows/Cargo.toml --locked`（311 项通过、1 项发行 ZIP 专测忽略、零警告）、`windows-reactor` 库测试（73 项通过）及 `windows/installer/test-inventory.ps1` 实测 Inno 安装/升级/跨版本删文件/卸载，覆盖旧版卸载器自动切换静默安装程序升级与关于页一键升级卸载器、`WH_KEYBOARD_LL` 无锁钩子、剪贴板合成格式验证、单实例多用户与 `TermService` 容错、OCR 单次解码直构 `SoftwareBitmap`、`InactiveAcrylic`/`ScrollTo` 修复、`EncodedImage` 缩略图缓存及中文/富文本搜索摘要快路径与 WAL 帧头零拷贝启动。
+
 ## 2026-12-28 版本 0.5.15 双端自由保留规则、macOS 专项修复与 Windows 22 项稳定性加固
 
 macOS 端通过 `cargo clippy --all-targets -- -D warnings` 及全量 `cargo test --locked`（核心库 79 项与 macOS 应用 158 项全部通过），覆盖自由保留规则无上限与收紧确认、2,000 条以外全量快照搜索与时间清理、跨搜索多选保留、更新检查持久化退避与限流头解析、页首 `U+FEFF` 分页、OCR 撤销隔离、快速查看按键/表格结果一致性和孤立 WAL 保护。

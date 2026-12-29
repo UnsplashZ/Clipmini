@@ -207,6 +207,7 @@ impl Filters {
 
     /// Intersects kind, source and calendar filters. `now_ms` anchors "today"
     /// so callers keep one clock reading for a whole result set.
+    #[cfg(test)]
     pub fn matches(&self, entry: &EntrySummary, now_ms: i64) -> bool {
         self.compile(now_ms).matches(entry)
     }
@@ -447,6 +448,7 @@ pub fn apply_filter(query: &str, token: &str, sources: &[String]) -> String {
     result
 }
 
+#[cfg(test)]
 pub fn source_matches(stored: Option<&str>, needle: &str) -> bool {
     let needle: String = folded(needle.trim()).collect();
     source_matches_folded(stored, &needle)

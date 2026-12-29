@@ -26,10 +26,10 @@
 
 | System requirements | Download |
 | --- | --- |
-| macOS 27+ · Apple silicon | [0.5.15 App ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.15/Clipmini-0.5.15-arm64.zip) |
-| Windows 11 22H2+ · x64 | [0.5.15 Installer](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.15/Clipmini-0.5.15-windows-x64-setup.exe) · [Portable ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.15/Clipmini-0.5.15-windows-x64.zip) |
+| macOS 27+ · Apple silicon | [0.5.16 App ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.16/Clipmini-0.5.16-arm64.zip) |
+| Windows 11 22H2+ · x64 | [0.5.16 Installer](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.16/Clipmini-0.5.16-windows-x64-setup.exe) · [Portable ZIP](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.16/Clipmini-0.5.16-windows-x64.zip) |
 
-[Release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.15) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.15/SHA256SUMS.txt) · [Changelog](CHANGELOG.md)
+[Release notes](https://github.com/UnsplashZ/Clipmini/releases/tag/v0.5.16) · [SHA-256 checksums](https://github.com/UnsplashZ/Clipmini/releases/download/v0.5.16/SHA256SUMS.txt) · [Changelog](CHANGELOG.md)
 
 ## Preview
 

@@ -2,6 +2,13 @@
 
 当前行为见[操作指南](DESIGN.md)和[隐私与权限](docs/PRIVACY.md)。
 
+## 0.5.16
+
+- Windows 自动更新自动处理旧版卸载器：检测到旧版 Inno 或 PowerShell 卸载器时，应用内更新自动切换至经 `SHA256SUMS.txt` 校验的安装程序静默原地升级并验证保护标记；已是最新版本时在「设置 → 关于」提供一键「升级卸载器」按钮；同步加固 Inno 跨版本移除旧文件升级兼容、更新暂存目录随机 nonce、失败回滚重试、大小写与 8.3 短路径兼容及 `DisplayVersion` 同步刷新。
+- Windows 稳定性与性能优化：移除 `WH_KEYBOARD_LL` 钩子线程上的跨线程 IMM 与全桌面 `EnumWindows` 风险调用，修复剪贴板写入合成格式竞争误报、自身窗口纯文本粘贴被拒、多用户/禁用 `TermService` 单实例误拦截、左手鼠标拖动面板、`InactiveAcrylic` 外部关闭崩溃、`ScrollTo` 同步重入、Quick Look 捕获丢失锁死按钮及热键互换冲突；优化 `EncodedImage` 缩略图缓存、Quick Look 线性匹配扫描、OCR 单次解码直构 `SoftwareBitmap`、剪贴板图像热路径、`CompiledFilters` 时区预计算与空闲后台开销。
+- 共享核心库搜索与启动优化：Schema 升级至 v3 新增精确 `summary_complete` 标志，使中文/3 字节 UTF-8 与短富文本全面命中搜索摘要快路径；启动只读扫描 WAL 24 字节帧头避免拷贝最高 96 MiB 的 WAL 临时文件；新增 `History::load_first_matching` 按需解密单表示；补齐单条删除 WAL 记账与失效/丢弃截断，优化 `json::format` 与大小写转换热路径。
+- macOS 稳定性与性能优化：修复 Finder 文件引用 URL 导致排除文件类型失效、`release.sh` 覆盖 ARMv8 硬件加速参数、`confirm_retention_prune` 报错时静默跳过确认、`reconcile_composition` 误关超 2,000 条合并窗口、`DownloadHandle` 泄漏、横图悬停预览滚动条、切换字体导致关于页粗体/OCR 高度异常及 `install-app.sh` 退出监听竞态；修复缩略图线程 AutoreleasePool 常驻泄漏，新增更新检查 `ETag`/`304` 缓存、`pixel_size` 零拷贝、进程内 `SecCodeCopySelf` 签名检查与 `GridView`/`ZoomView`/面板绘制优化。
+
 ## 0.5.15
 
 - 双端移除保留条数、保留天数、单条上限与历史总容量的固定上限限制，允许自由输入任意非负整数（`0` 表示不限）；收紧任一保留维度且会删除已有记录时均先确认，并优化全部不限时的保存路径跳过全表扫描。

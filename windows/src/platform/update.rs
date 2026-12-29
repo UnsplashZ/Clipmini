@@ -997,7 +997,7 @@ fn update_registered_display_version(install_dir: &Path, version: &Version) {
             )
             .is_err()
                 || !(4..=65536).contains(&size)
-                || size % 2 != 0
+                || !size.is_multiple_of(2)
             {
                 continue;
             }
@@ -2055,6 +2055,7 @@ fn backup_path(install_dir: &Path, pid: u32) -> PathBuf {
     PathBuf::from(format!("{trimmed}.old-{pid}"))
 }
 
+#[cfg(test)]
 fn swap_install_dirs(
     install_dir: &Path,
     staged_app_dir: &Path,

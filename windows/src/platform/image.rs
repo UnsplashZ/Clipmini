@@ -173,6 +173,7 @@ pub fn image_for_ocr(
     })
 }
 
+#[cfg(test)]
 pub fn thumbnail_for_ocr(data: &[u8], max_edge: u32) -> Option<RgbaImage> {
     image_for_ocr(data, None, max_edge)
 }
